@@ -222,7 +222,8 @@ const PROGRAMS_SAID: usize = 8;
 // The formats `plausible` takes are read off traced calls (20 runs, 766
 // traced builds): every geometry of those named index format 53 (16-bit
 // indices, typeless, in Direct3D's numbering), with vertex format 6 and a
-// stride of 12 or vertex format 16 and a stride of 8. That is the first
+// stride of 12 or vertex format 16 and a stride of 8 (or 0x8008, which DXR
+// reads as it is: only its low 32 bits). That is the first
 // builds of each run only, so it stays a guess until the stats line of a
 // run shows `unread` at zero.
 
@@ -238,7 +239,7 @@ fn plausible(d: &GeometryDesc) -> bool {
                 && matches!(d.index_format, 0 | 42 | 53 | 57)
                 && matches!(d.vertex_format, 6 | 10 | 11 | 13 | 16 | 24 | 28 | 31 | 34 | 35 | 37 | 49 | 51)
                 && d.vertices != 0
-                && (4..=256).contains(&d.vertex_stride)
+                && (4..=u64::from(u32::MAX)).contains(&d.vertex_stride)
                 && (1..=1 << 26).contains(&d.vertex_count)
                 && (!indexed || (d.indices != 0 && (3..=1 << 26).contains(&d.index_count) && d.index_count.is_multiple_of(3)))
         }
@@ -356,6 +357,20 @@ fn geometries_whole(inputs: &Inputs, read: &[Option<GeometryDesc>]) -> Result<Ve
         return Err(RtRefused::Layout);
     }
     read.iter().map(|d| d.ok_or(RtRefused::Unread)).collect()
+}
+
+/// The bytes the title's bottom level at `dest` is keyed by: an update over
+/// itself keeps the extent it already has (`held`), at most the fresh
+/// build's size: DXR writes an update no larger than its source, and a
+/// compacted structure updated in place still takes its compacted bytes.
+/// Keyed by the fresh size, its extent would reach over the next compacted
+/// structure packed behind it. Anything else is the builder's size.
+fn kept_extent(kind: u32, flags: u32, dest: u64, source: u64, fresh: u64, held: Option<u64>) -> u64 {
+    let in_place = kind == BOTTOM_LEVEL && flags & PERFORM_UPDATE != 0 && dest != 0 && source == dest;
+    match held {
+        Some(had) if in_place && had != 0 && fresh != 0 => had.min(fresh),
+        _ => fresh,
+    }
 }
 
 /// A top level of `build` as the hardware's structures are built from it,
@@ -1337,7 +1352,9 @@ fn extents(this: *mut c_void, batch: *const BatchedDesc, count: u32) -> Seen {
         // SAFETY: the title's own function, as the title calls it (no stream
         // description in any call seen), on a copy of the title's inputs.
         unsafe { std::mem::transmute::<*const (), Prebuild>(sizes)(this, &raw const build.inputs, std::ptr::null(), &raw mut needs) };
-        victory_gpu::structure_extent(build.dest, needs.result);
+        // (An update over itself keeps the extent it already has.)
+        let len = kept_extent(build.inputs.kind, build.inputs.flags, build.dest, build.source, needs.result, victory_gpu::structure_extent_at(build.dest));
+        victory_gpu::structure_extent(build.dest, len);
         if build.scratch != 0 {
             // (An update has a scratch size of its own; the larger covers both.)
             victory_gpu::structure_extent(build.scratch, needs.scratch.max(needs.update_scratch));
@@ -1392,7 +1409,7 @@ fn extents(this: *mut c_void, batch: *const BatchedDesc, count: u32) -> Seen {
             seen.hw.push(BottomBuild {
                 dest: build.dest,
                 source: build.source,
-                title_len: needs.result,
+                title_len: len,
                 flags: build.inputs.flags,
                 geometries: geometries_whole(&build.inputs, &descs),
             });
@@ -1813,6 +1830,21 @@ mod tests {
         }
     }
 
+    /// An update over itself keeps the extent it has (at most the fresh
+    /// build's size); anything else is the builder's size.
+    #[test]
+    fn an_update_in_place_keeps_its_extent() {
+        let up = PERFORM_UPDATE | 0x2;
+        let d = 0xd_6c29_0000u64;
+        assert_eq!(kept_extent(BOTTOM_LEVEL, up, d, d, 9216, Some(3584)), 3584);
+        assert_eq!(kept_extent(BOTTOM_LEVEL, up, d, d, 9216, Some(12288)), 9216);
+        assert_eq!(kept_extent(BOTTOM_LEVEL, up, d, d, 9216, None), 9216);
+        assert_eq!(kept_extent(BOTTOM_LEVEL, 0x2, d, d, 9216, Some(3584)), 9216);
+        assert_eq!(kept_extent(BOTTOM_LEVEL, up, d, d + 64, 9216, Some(3584)), 9216);
+        assert_eq!(kept_extent(TOP_LEVEL, up, d, d, 9216, Some(3584)), 9216);
+        assert_eq!(kept_extent(BOTTOM_LEVEL, up, d, d, 0, Some(3584)), 0);
+    }
+
     /// The descriptions are read as Direct3D's 56 bytes, in either layout,
     /// bounded; what does not read as Direct3D's counts nothing.
     #[test]
@@ -1847,6 +1879,8 @@ mod tests {
         // index format between the known ones is still not read.
         let typeless = triangles_of(53, 36, 20);
         assert!(plausible(&typeless));
+        // Run F's v16 stride of 0x8008 reads; a stride of 0 does not.
+        assert!(plausible(&GeometryDesc { vertex_format: 16, vertex_stride: 0x8008, ..typeless }));
         assert_eq!((triangle_count(&typeless), format_key(&typeless)), (12, 6 << 8 | 53));
         let packed = GeometryDesc { vertex_format: 16, vertex_stride: 8, ..typeless };
         assert_eq!((triangle_count(&packed), format_key(&packed)), (12, 16 << 8 | 53));

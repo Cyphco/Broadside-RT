@@ -439,13 +439,33 @@ In `crates/victory-gpu/src/rt.rs` and `rt_leaves.rs`, hooks in
    again through DXR right after the title's call, in the same list
    (`list::external`), from the same geometry descriptions (one layout,
    `rt::GeometryDesc`, Direct3D's 56 bytes). Updated in place only over ours
-   of the same flags and shape, else rebuilt. Unpacked statics are built
+   of the same flags and shape, else rebuilt. An update over itself is keyed
+   by the extent the structure already has (`kept_extent` in the builder's
+   hook, `kept_title_len` in `rt.rs`): keyed by the fresh build's size it
+   reached over the compacted structures packed behind it and dropped them,
+   in ours and in `memory.rs`'s extents. Unpacked statics are built
    from the geometry their unpacking names, keyed by the bytes their packed
    header says they take unpacked (statics ship compacted; the builder's
    size of a fresh build would reach over their neighbours), 256 bytes when
    the header is not there yet; one refused for room waits and is tried
-   again, 32 a call, but never where the same call builds. A compaction
-   moves ours, a clone clones it, any other copy lets it go. A refusal (by
+   again, 32 a call, after the call's own builds and never where the same
+   call builds. So do the title's own builds that are not updates (it never
+   repeats them), in the modes other than ON only; in ON one refused for room
+   stays refused (the veto), because a build tried frames later may read
+   vertex memory the title has since reused, and ON gives no signal: a waiting build reads its geometry from the host copies
+   when it is tried, as statics do, so if the title rewrote those vertices
+   in between, ours would differ from the title's (CHECK GUIDED counts
+   that). A compaction moves ours, or a build waiting at its source, or
+   carries the source's refusal to its destination; a clone clones it; a copy
+   forgets any build waiting where it writes; any other copy lets ours go.
+   The stride limit is DXR's 32 bits (`STRIDE_MOST`); that is read from the
+   title's v16 stride of 0x8008 as a literal stride, an inference (it could
+   be 8 with a flag bit), so in ON a stride past 4096 stays refused, and in
+   the other modes what is built with one is
+   counted (`wide strides built`) and the first is logged with where its
+   vertices lie (`OneBuffer` is expected); CHECK GUIDED's `T_OFF` and
+   `UV_OFF` must stay flat for those instances, and if they rise the stride
+   commit is to be reverted. A refusal (by
    reason: unread, boxes, index or vertex format, stride, alignment, no host
    copy, no room, ...) leaves nothing of ours at the address.
 2. **When a top level may name ours** (`Entry::named_from`). A static from
@@ -501,8 +521,10 @@ In `crates/victory-gpu/src/rt.rs` and `rt_leaves.rs`, hooks in
    since was recorded and the last is under 7 frames old, so no list still
    to run traces stale or freed memory.
 6. **Memory**, made on a worker of its own (`victory-rt-memory`) from
-   device creation, never waited for by the title: pools of 64 MiB (4 at
-   first, more when short, up to 8 GiB), 8 scratch and 8 instance regions,
+   device creation, never waited for by the title: pools of 64 MiB (16 at
+   first, another asked for below 256 MiB free or when short, up to 8 GiB),
+   8 scratch regions of 64 MiB at first (the whole ring grows together when
+   one overflows) and 8 instance regions,
    the slots, the veto and, in ON and CHECK GUIDED only (`rt::guides`), the
    leaf tables' 64 MiB, and the card's ring of records (8 regions of 4 MiB,
    32 MiB of card memory, and 64 KiB of verdict cells in mappable card
@@ -527,6 +549,18 @@ reasons give them as averages over the vetoed top levels:
 
     bottom levels missing X (I instances each: not yet named N (retried R), inside another A,
     refused F (no copy a, no room b, ...), never built B)
+
+The clauses that say why they are missing, on the same line: `updates over
+nothing U a frame` (the title's updates that found nothing of ours at their
+address; about 39 a frame before the extent fix, now about 0), `room short a
+frame: scratch s, pool p` (builds refused for room, by what ran short; 0
+after world entry), `compacted from nothing F (waiting w, refused r, none n)
+a frame` (compactions whose source held nothing of ours: a build waited
+there and moved, a refusal was carried to the destination, or neither),
+`waiting W (of the title's builds T)` (T the title's own builds that waited
+for room), `(unsized u)` after `dropped` (compactions whose size did not
+read: ours let go at both ends, the compacted-size race), and `wide strides
+built W a frame` (bottom levels built with a stride past 4096).
 
 The other veto reasons are the build's own refusals; `instances` is a top
 level whose count is 0 or above the slot's 32,768, `not in upload` one whose
@@ -853,6 +887,24 @@ native-path logs from before this work, and BOUND survived one such run of
 (`victory-nvidia-play-20261128-100348-4400`) had one top level whole a
 frame and 4 of 5 vetoed for missing bottom levels, some 330 instances each:
 the cycle of item 2 above, fixed since and not run in the world yet.
+
+Run of 2026-11-28 20:22 UTC (12:22 Pacific, log
+`victory-nvidia-play-20261128-202249-43676`): about 2 vetoed world top levels
+a frame, 467 to 820 instances missing each: inside another 91 to 169, refused
+for stride 39 to 109, refused for room 39 to 117, never built 283 to 433.
+About 57 bottom updates a frame by the title but ours updated 18 and built
+43 fresh (rebuilt 0): some 39 of its updates found nothing of ours, because
+an update was keyed by the fresh build's size and dropped the compacted
+structure packed behind it. Trace 27 to 50 ms, 12 to 17 fps. Not run since
+the fixes above; what it should show is in the clauses above (inside
+another 0, stride 0 outside ON, room about 0, updated 55 to 60 a frame).
+A whole top level also needs `not yet named` and `never built` at 0, which
+these fixes do not promise: a retried or moved build is named only `HOLD`
+frames on, and an unsized compaction leaves no extent at its destination, so
+the next in-place update there is keyed by the fresh size again and restarts
+the chain for a frame or two. Before the next run, count not yet named by
+origin (moved against retried) and updates over nothing whose destination
+had an unsized compaction, to see which cause keeps the veto up.
 
 ### Open
 

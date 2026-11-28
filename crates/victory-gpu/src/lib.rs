@@ -141,7 +141,7 @@ pub fn frames_begun() -> u64 {
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
-pub use memory::{packed_structure_len, read_title_memory, structure_copied, structure_extent, structure_extent_from, structure_size_early, structure_sizes_early, structure_sizes_held, structures_walked};
+pub use memory::{packed_structure_len, read_title_memory, structure_copied, structure_extent, structure_extent_at, structure_extent_from, structure_size_early, structure_sizes_early, structure_sizes_held, structures_walked};
 #[cfg(windows)]
 pub use host::call_stamps::{
     CALL_STAMP_ASSISTED, CALL_STAMP_HW_BOTTOM, CALL_STAMP_MIXED, CALL_STAMP_WHOLE, CALL_STAMP_HW_TOP, CALL_STAMP_KINDS, CALL_STAMP_TRACE, CallStamp, CallStampSums, call_stamp_begin,

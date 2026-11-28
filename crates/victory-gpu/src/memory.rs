@@ -2177,6 +2177,13 @@ pub fn structure_extent_from(at: u64) -> Option<u64> {
     (at < start + len).then(|| start + len - at)
 }
 
+/// The length of the extent that begins exactly at `start`
+/// ([`structure_extent`]), if one does (one that only holds `start` is not it).
+pub fn structure_extent_at(start: u64) -> Option<u64> {
+    let extents = EXTENTS.read().unwrap_or_else(|e| e.into_inner());
+    extents.get(&start).copied()
+}
+
 /// The extent that has bytes on `page` ([`structure_extent`]), as its start
 /// and length, if one does. (Extents do not overlap; one that begins on the
 /// page is taken before one that reaches into it from below.)
