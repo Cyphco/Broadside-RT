@@ -109,3 +109,43 @@ each commit naming its source. In short:
 - Belobug: pipeline workers for screen passes, the ambient stand-in's idea, pipeline and
   constant buffer bookkeeping (romainhedouin).
 - ZJOU: render targets not set again; some shader corrections are being looked at.
+- Zeitad/VIctory-NVIDIA-MemoryStack (read 2026-11-27): one commit (397e584) porting three
+  pieces of skornuta/victory-memory-stack (allocator trim, spare scratch trim, budget
+  packing) onto upstream's .7. Upstream's own port of the same source, one commit later, is
+  what this tree has, fitted to pooled preludes and with slot eviction, so no mechanism was
+  taken. Taken as ideas: the memory sample line, the one-use guard for packed budgets, and
+  an F1 row instead of its profile switch. Left: its launcher, its second cache and log
+  folders (the cache does not move), its per-list prelude shape, and its defaults, which
+  are unmeasured (its own README says the effect on memory and frame rate still needs a
+  matched comparison).
+
+The memory sample, on by default. `VICTORY_MEMORY_SAMPLE_S` (60 by default; 0 off; 1 to
+3600) sets how often every build logs a `memory sample` line (search the log for those
+words): the process's committed and physical MB, the card's MB and budget, lists and
+preludes, and what each switch below has done since the start. The memory switches, all
+off by default: `VICTORY_ALLOCATOR_TRIM=1`, or the F1 row
+TRIM LIST MEMORY (LONG PLAY), gives lists and preludes new allocators when theirs are
+`VICTORY_ALLOCATOR_TRIM_S` old (30; 5 to 3600), destroys idle pooled lists after that time
+(`VICTORY_LIST_POOL_IDLE_S` sets it alone) and frees spare scratch: the switch for item 5
+of "What is next" (lists' allocators). `VICTORY_BUDGET_PACK=1` (indirect budgets in slots
+of shared buffers) and `VICTORY_SLOT_EVICT=1` (idle texture copies let go under card
+pressure) are reached by `--set` only. To compare: two runs of the same place, with and
+without the switch, and the committed MB and the fps lines read at the same marks.
+
+Trial on 2026-11-27 (release build, windowed, 1440 with DLSS quality, samples every 10 s,
+about 180 s in the world; a short run on a PC with a lot of memory, so it shows that the
+switches work, not what they save under pressure). All runs reached world frames and none
+logged a failure. At the last common sample, without the trim (A, 175 s): 38012 committed
+MB, 15477 card MB; with the F1 row's setting (B, 181 s): 37086 and 15168, after 10859 list
+and 2172 prelude allocators taken anew, 121 idle lists destroyed and 1074 MB of spare
+scratch freed. Settled median 31.4 ms/frame for A, 36.0 for B; a repeat pair, cut short
+when the window was closed by hand (64 and 130 s in the world), gave 39.8 with the trim
+and 41.0 without, so the gap is the scene's run-to-run spread, not the trim. A stress run
+(trim every 5 s and packed budgets) stayed stable, with 7 packed buffers in the world.
+With the launcher's fast switches (DLSS performance, about 150 s in the world, same draws
+in each: 4807 to 4853 a frame), none, the trim and packed budgets each gave no failure and
+the same kinds of warnings. At about 145 s: none 37507 committed MB, 14761 card MB, list
+scratch 790 chunks of 1074 MB; trim 36752 and 14692, list scratch 482 chunks of 300 MB;
+packing 37257 and 14755, 7 packed buffers. A few minutes cannot show a long-session fix:
+over hours, the committed MB and the list scratch MB of the `memory sample` lines should
+level off with the trim and keep climbing without it.

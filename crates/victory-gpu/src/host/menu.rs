@@ -133,6 +133,11 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_RELAY", label: "RELAY (SPEED, TRIANGLES)", values: STAGES, live: false },
     Item { var: "VICTORY_CARD_STEPS", label: "CARD STEPS", values: STAGES, live: false },
     Item { var: "VICTORY_INDIRECT_BATCH", label: "INDIRECT BATCH", values: STAGES, live: false },
+    // Lists' command allocators taken anew when 30 s old, idle pooled lists and spare scratch nobody took let go
+    // (`crate::host::allocator_trim`; read once at start): for long sessions and PCs short of memory. Upstream's port of
+    // skornuta's memory stack; the row stands in for Zeitad/VIctory-NVIDIA-MemoryStack's profile switch. The log's
+    // `memory sample` line shows what it did.
+    Item { var: "VICTORY_ALLOCATOR_TRIM", label: "TRIM LIST MEMORY (LONG PLAY)", values: UNSET_ON, live: false },
     Item { var: "VICTORY_CARD_BUFFERS_MIN_KB", label: "CARD COMPARES FROM (KB)", values: &[("64", "64"), ("1024", "1024")], live: false },
     Item { var: "VICTORY_PORT_CONSTANTS", label: "CONSTANTS HEAP IN PLACE", values: UNSET_ON, live: false },
 ];
@@ -894,7 +899,7 @@ mod tests {
             std::env::remove_var("VICTORY_MENU_FILE");
             std::env::set_var("VICTORY_HOME", &home);
         }
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false };
+        let mut menu = Menu { values: vec![String::new(); ITEMS.len() + BINDS.len()], started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, capturing: None };
         menu.started = menu.values.clone();
         let dlss = ITEMS.iter().position(|i| i.var == "VICTORY_MENU_DLSS").expect("in the menu");
         menu.change_and_save(dlss, 1);

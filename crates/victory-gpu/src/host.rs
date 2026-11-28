@@ -431,7 +431,8 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory, staging buffers,
 /// host copies of textures the title fills).
-/// `VICTORY_SWEEP=0` keeps everything, as before.
+/// `VICTORY_SWEEP=0` keeps everything, as before. The memory sample of every
+/// build is logged from here too (`VICTORY_MEMORY_SAMPLE_S`).
 fn sweep() {
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
@@ -460,6 +461,9 @@ fn sweep() {
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
+    // The memory sample of every build, after what the sweep let go
+    // (`VICTORY_MEMORY_SAMPLE_S`: seconds between lines, 0 for none).
+    memory_sample::tick(now);
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -2023,10 +2027,28 @@ fn card_budget() -> bool {
 /// into them at its end, with the buffer promoted from common as every
 /// buffer is, never moved between states by a barrier of ours. The card's
 /// copy is moved between states by the list's own barriers, so it stays a
-/// buffer of its own: other lists sharing it would see those barriers.
+/// buffer of its own: other lists sharing it would see those barriers. A
+/// list whose card copy could not be made while the others have theirs
+/// has its shaders write the mapped words, so its mapped budget stays a
+/// buffer of its own too ([`budget_packs`]).
 fn budget_pack() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_BUDGET_PACK").is_some_and(|v| v == "1"))
+}
+
+/// Whether a list's mapped budget may be a slot of a buffer other lists
+/// use too: when the list has its card copy (the slot is then only ever a
+/// copy destination, at the list's end), or when no list has one
+/// (`VICTORY_INDIRECT_CARD_BUDGET=0`: every list's shaders write it). A
+/// list whose card copy could not be made while the others have theirs
+/// keeps a buffer of its own: its shaders would write, through the root
+/// address, the buffer the other lists of the submission copy into, and
+/// one buffer is promoted from common to one write state in a submission,
+/// not to two. (Guard from Zeitad/VIctory-NVIDIA-MemoryStack 397e584, a
+/// port of skornuta/victory-memory-stack. There the list's card copy alone
+/// decides, which would leave nothing packed without card budgets.)
+fn budget_packs(card: bool, card_budgets: bool) -> bool {
+    card || !card_budgets
 }
 
 /// The bytes of one budget, and of one buffer of [`BUDGET_SLABS`].
@@ -2072,8 +2094,11 @@ impl Drop for BudgetSlot {
 }
 
 impl Budget {
-    fn new() -> Option<Budget> {
-        if !budget_pack() {
+    /// A list's mapped budget. `pack`: whether it may be a slot of a buffer
+    /// other lists use too ([`budget_packs`]); it is one only with
+    /// [`budget_pack`] on as well, and a buffer of its own otherwise.
+    fn new(pack: bool) -> Option<Budget> {
+        if !(pack && budget_pack()) {
             let (b, d) = host()?.shared_buffer(BUDGET_SLOT)?;
             return Some(Budget::Own(b, d as usize));
         }
@@ -4230,6 +4255,7 @@ mod card_steps;
 pub(crate) mod indirects;
 mod font;
 mod lean;
+mod memory_sample;
 mod menu;
 mod panel;
 mod place;
@@ -7875,10 +7901,15 @@ impl HostList {
     pub(crate) fn budget(&self) -> Option<u64> {
         // (`VICTORY_BUDGET_PACK=1`: a slot of a shared buffer; memory stack by skornuta,
         // skornuta/victory-memory-stack 57fb136, GPL-3.0.)
-        let budget = self.budget.get_or_init(Budget::new).as_ref()?;
+        // The card's copy first: whether the mapped words may be a slot of
+        // a shared buffer depends on the list having it ([`budget_packs`]).
+        // So a list whose mapped budget cannot be made has made its card
+        // buffer all the same (once: it is kept); before, it made neither.
+        let card = self.card_budget.get_or_init(|| self.make_card_budget()).as_ref();
+        let pack = budget_packs(card.is_some(), card_budget());
+        let budget = self.budget.get_or_init(|| Budget::new(pack)).as_ref()?;
         let (buffer, offset) = budget.place();
         let data = budget.data();
-        let card = self.card_budget.get_or_init(|| self.make_card_budget()).as_ref();
         let mut deferred = self.deferred();
         if !deferred.budget_zeroed {
             deferred.budget_zeroed = true;
@@ -11693,6 +11724,29 @@ mod spare {
         assert_eq!(gone.iter().map(|g| g.0).collect::<Vec<_>>(), vec![1, 2], "the oldest go");
         assert_eq!(spare.bytes, 4);
         assert_eq!(spare.take(4), Some(3));
+    }
+}
+
+#[cfg(test)]
+mod budget_packs_tests {
+    use super::budget_packs;
+
+    /// A list's mapped budget shares a buffer when the list has its card
+    /// copy, or when no list has one; a list left without its card copy
+    /// while the others have theirs keeps a buffer of its own (guard from
+    /// Zeitad/VIctory-NVIDIA-MemoryStack 397e584).
+    #[test]
+    fn a_list_without_its_card_copy_among_lists_with_theirs_does_not_share() {
+        // With its card copy: the slot is only a copy destination.
+        assert!(budget_packs(true, true));
+        // Card budgets off: every list's shaders write its slot.
+        assert!(budget_packs(false, false));
+        // (No list has a card copy with card budgets off; were there one,
+        // its slot would still only be a copy destination.)
+        assert!(budget_packs(true, false));
+        // The card copy failed for this list alone: shader-written here,
+        // a copy destination for the others.
+        assert!(!budget_packs(false, true));
     }
 }
 
