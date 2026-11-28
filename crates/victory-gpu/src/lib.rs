@@ -81,6 +81,7 @@ pub mod replay;
 mod residency;
 pub mod resource;
 pub mod root;
+mod rt;
 #[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]
@@ -140,11 +141,32 @@ pub fn frames_begun() -> u64 {
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
-pub use memory::{read_title_memory, structure_copied, structure_extent, structure_extent_from, structure_size_early, structure_sizes_early, structure_sizes_held, structures_walked};
+pub use memory::{packed_structure_len, read_title_memory, structure_copied, structure_extent, structure_extent_from, structure_size_early, structure_sizes_early, structure_sizes_held, structures_walked};
 #[cfg(windows)]
-pub use host::call_stamps::{CALL_STAMP_KINDS, CALL_STAMP_TRACE, CallStamp, CallStampSums, call_stamp_begin, call_stamp_end, call_stamps_taken};
+pub use host::call_stamps::{
+    CALL_STAMP_ASSISTED, CALL_STAMP_HW_BOTTOM, CALL_STAMP_HW_TOP, CALL_STAMP_KINDS, CALL_STAMP_TRACE, CallStamp, CallStampSums, call_stamp_begin,
+    call_stamp_end, call_stamps_taken,
+};
+/// The layouts of the title's geometry descriptions and instance records,
+/// described once (`rt`), for the builder's interposer in victory-hle, with
+/// what it hands over of a bottom or top level and why one could not be read.
+pub use rt::{BottomBuild, GeometryDesc, InstanceRecord, Refused as RtRefused, TopBuild};
+/// The hardware's bottom and top levels mirrored from the builder's calls
+/// (`rt`): builds and updates, unpacked statics, the title's copies, and the
+/// stats line's clauses of them.
 #[cfg(windows)]
-pub use shadow::title_memory_write_combined;
+pub use rt::{rt_bottom_said, rt_top_said, structure_copied_hw, structures_built_hw, structures_static_hw};
+/// What the walks counted by program in check mode (`VICTORY_RT_HW=check`):
+/// the hardware's traces and the title's own hits against the bound.
+pub use rt::RtCheck;
+#[cfg(windows)]
+pub use rt::rt_check_taken;
+/// Whether the hardware's ray tracing structures are on for the run
+/// (`VICTORY_RT_HW` with `VICTORY_RT_NATIVE=1`, on a card of tier 1.1): false
+/// until the host's device is made, so asked each time.
+pub use rt::on as rt_on;
+#[cfg(windows)]
+pub use shadow::{TitleRange, title_memory_write_combined, title_range_in_buffers};
 #[cfg(windows)]
 pub use watch::{
     SoftViews, kernel_writing, soft_view_guards, title_memory_allocated, title_memory_freed, title_memory_made_real,

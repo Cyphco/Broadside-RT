@@ -24,10 +24,163 @@
 //!
 //! Each lane reads only the dwords its node's kind needs: 28 for a 32-bit
 //! box node, 16 for a 16-bit one, 10 for a triangle.
+//!
+//! # Walks that ask the card's ray tracing cores
+//!
+//! With the host's hardware walks on (`lower.rs` `set_host_ray_query`) and
+//! the program's walks recognised ([`super::super::walks`]), a node test of
+//! a walk first asks where along its ray the walk may begin:
+//!
+//! ```text
+//! node in a top level the host mirrors (slot table row k)?  world test
+//!   k is the slot this walk traced, with this ray, and no miss short of
+//!   the extent: nothing to do; else trace slot k's DXR structure with the
+//!   ray (FORCE_OPAQUE, every instance) and keep k and from = hw_start(t)
+//!   of a triangle hit, 0 otherwise
+//! no row holds the walk's root, or the ray cannot be traced: the walk is
+//!   marked unassisted (from = 0); outside check mode the rows are read
+//!   once a walk, so its later node tests, the bottom levels' too, read
+//!   only the lane's slot and `from`
+//! boxes: entered only by a ray still in them at `from` or past it
+//! triangles: the title's test, untouched
+//! ```
+//!
+//! `from` is below the nearest hit the card found ([`bvh::hw_start`]) and
+//! the card hits wherever the console's test does inside a mesh, so every
+//! box holding a hit of the title's is still entered, in the same order,
+//! and the walk ends on the title's own hit. Only a hit is a bound: on a
+//! mesh's outer border, exactly on it, the card misses rays the console
+//! counts as hits (`rayquery_tests.rs`), so a miss of the card's leaves the
+//! walk as it was. Within one walk the distance along the ray is the same
+//! in every space (an instance's ray is the world ray put through an affine
+//! transform, its direction not made unit), so a bottom level's boxes are
+//! tested from the same `from`; the walk's resets (`lower.rs`) let it go
+//! where a lane starts a new walk.
+//!
+//! # Check mode
+//!
+//! With the host's walks in check mode (`RAY_QUERY_CHECK`) the walks trace
+//! as above but never begin past the origin, and count, per program, into
+//! the counts buffer (`shader.rs` `rt_count`, [`Lower::hw_count`]): the
+//! traces, those that missed and those the veto ended; the title's own
+//! triangle hits in the walks, those nearer than the bound the walk would
+//! have been given (which must be none) and those in a walk whose trace
+//! missed; walks that found no slot; and traces of another slot within one
+//! walk (which the resets rest on never happening). Each count is added up
+//! over the wave and added once a wave.
 
-use super::{Attr, Bin, Fields, Inst, Lower, Operand, Reg, Term, V, Why, flags, pred};
+use super::{Attr, Bin, Cast, Fields, Inst, Lower, Operand, Reg, Term, V, Why, flags, pred};
+use super::super::shader::{
+    Query, QueryVector, RT_COUNT_BYTES, RT_ROW_BYTES, RT_SLOTS, RayDesc, SLOT_RT_COUNTS, SLOT_RT_TABLE, USER_RT_COUNTS, USER_RT_VIEWS,
+    candidate, committed, ray_flags, rt_count,
+};
+use super::super::walks::Shape;
 use crate::bvh;
-use crate::resource::BvhNodes;
+use crate::native::RootType;
+use crate::resource::{BvhNodes, Site};
+
+/// The slot a lane's walk is marked with once it is known to run without a
+/// trace (-2: neither a slot's number nor -1, none traced): its first node
+/// test, at the top level's root, found no row, or its ray could not be
+/// traced. Outside check mode its later node tests then skip the rows, the
+/// bottom levels' too; in check mode it is counted once as run without a
+/// slot.
+const UNASSISTED: u32 = -2i32 as u32;
+
+/// [`set_host_ray_query`]: the title's walks stay the console's node tests
+/// in shader arithmetic, on the trees its own builder makes.
+pub const RAY_QUERY_OFF: u32 = 0;
+/// [`set_host_ray_query`]: the walks the lowering recognises ask the card's
+/// ray tracing cores (inline RayQuery on the host's DXR mirror of the
+/// title's structures, `shader.rs` `SLOT_RT_TABLE`) where to begin, and
+/// the title's own walk settles the rest.
+pub const RAY_QUERY_ON: u32 = 1;
+/// [`set_host_ray_query`]: as [`RAY_QUERY_ON`], and the walks count, into
+/// `shader.rs` `SLOT_RT_COUNTS`, how often the hardware's answer was used
+/// and how often the title's own walk went past it (which must never be).
+pub const RAY_QUERY_CHECK: u32 = 2;
+
+static HOST_RAY_QUERY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(RAY_QUERY_OFF);
+
+/// Tells the translator whether the title's walks ask the card's ray
+/// tracing cores: [`RAY_QUERY_OFF`], [`RAY_QUERY_ON`] or
+/// [`RAY_QUERY_CHECK`]. The host says so once its device is made: on only
+/// with `VICTORY_RT_HW` asked for and the device at raytracing tier 1.1.
+/// Any other value is taken as off. Part of the translation: the shader
+/// cache keys on it ([`super::host_settings`]).
+pub fn set_host_ray_query(mode: u32) {
+    HOST_RAY_QUERY.store(ray_query_mode(mode), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The mode [`set_host_ray_query`] keeps for `mode`: itself when it is one
+/// of the three, else [`RAY_QUERY_OFF`]. Pure, for testing.
+pub(crate) fn ray_query_mode(mode: u32) -> u32 {
+    if mode <= RAY_QUERY_CHECK { mode } else { RAY_QUERY_OFF }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`host_ray_query`], for its thread only.
+    pub(crate) static TEST_RAY_QUERY: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the walks ask the card's ray tracing cores on this host
+/// ([`set_host_ray_query`]).
+pub(crate) fn host_ray_query() -> u32 {
+    #[cfg(test)]
+    if let Some(mode) = TEST_RAY_QUERY.get() {
+        return mode;
+    }
+    HOST_RAY_QUERY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A program whose walks ask the card's ray tracing cores
+/// ([`super::super::walks`]): the walks, where lanes start them, and what the
+/// lowering made for them in the entry block.
+pub(super) struct HardwareWalks<'a> {
+    pub(super) walks: &'a super::super::walks::Walks,
+    /// The IR blocks at whose end a lane starts a new walk (every walk's
+    /// resets): what it knew of the last trace is let go there.
+    pub(super) resets: std::collections::HashSet<usize>,
+    /// The host's check mode ([`RAY_QUERY_CHECK`]): the walks trace as in
+    /// [`RAY_QUERY_ON`] but never begin past the ray's origin.
+    pub(super) check: bool,
+    /// Made in the entry block before the first IR block is lowered.
+    pub(super) made: Option<HardwareMade>,
+}
+
+/// What the walks asking the hardware share, made in the entry block.
+#[derive(Clone, Copy)]
+pub(super) struct HardwareMade {
+    /// The ray query every walk of the program traces with (FORCE_OPAQUE:
+    /// every triangle is committed without a step).
+    pub(super) query: V,
+    /// The slot table (`shader.rs` `SLOT_RT_TABLE`).
+    pub(super) table: V,
+    /// The view-heap slot of top-level slot 0's structure (`USER_RT_VIEWS`).
+    pub(super) views: V,
+    /// Per lane, kept across blocks: the top-level slot the lane's last
+    /// trace in this walk was of, -1 for none (an `i32` variable).
+    pub(super) slot: V,
+    /// Per lane, kept across blocks: where the lane's walk may begin along
+    /// its ray, 0 for its origin (an `f32` variable).
+    pub(super) from: V,
+    /// In check mode, what the counts need ([`RAY_QUERY_CHECK`]).
+    pub(super) check: Option<HardwareCheck>,
+}
+
+/// What check mode's counts share, made in the entry block
+/// (`intersect.rs`, [`Lower::hw_count`]).
+#[derive(Clone, Copy)]
+pub(super) struct HardwareCheck {
+    /// The counts buffer (`shader.rs` `SLOT_RT_COUNTS`).
+    pub(super) counts: V,
+    /// The byte the program's counts begin at (`USER_RT_COUNTS`).
+    pub(super) base: V,
+    /// Per lane, kept across blocks: 1 when the lane's last trace in this
+    /// walk missed, else 0 (an `i32` variable).
+    pub(super) missed: V,
+}
 
 #[cfg(test)]
 thread_local! {
@@ -176,6 +329,12 @@ impl<'a> Lower<'a> {
         };
         let zero = self.s.m.i32(0);
         let gate = self.begin_guarded(guard);
+        // A walk asking the hardware: where along the ray its boxes are
+        // tested from (lanes that run the instruction only).
+        let start = match at {
+            NodeAt::Memory { low, high, .. } => self.hw_bound(site, low, high, &ray),
+            NodeAt::Buffer { .. } => None,
+        };
         let head = self.cur;
         let (k4, k6, k7) = (self.s.m.i32(4), self.s.m.i32(6), self.s.m.i32(7));
         let kind = self.s.m.bin(head, Bin::And, pointer, k7);
@@ -191,11 +350,15 @@ impl<'a> Lower<'a> {
             .m
             .terminate(leaf_block, Term::CondBr(is_triangle, triangle_block, join));
         self.cur = box_block;
-        let boxes = self.bvh_boxes(at, kind, &ray, sort);
+        let boxes = self.bvh_boxes(at, kind, &ray, sort, start);
         let box_end = self.cur;
         self.s.m.terminate(box_end, Term::Br(join));
         self.cur = triangle_block;
         let triangle = self.bvh_triangle(at, kind, &ray);
+        // Check mode: the title's own hits against the bound the walk had.
+        if start.is_some() {
+            self.hw_candidates(&triangle, &ray);
+        }
         let triangle_end = self.cur;
         self.s.m.terminate(triangle_end, Term::Br(join));
         self.cur = join;
@@ -332,7 +495,9 @@ impl<'a> Lower<'a> {
 
     /// The box test ([`bvh::boxes`]): four result dwords. Starts in the
     /// current block and leaves `self.cur` at the block it ends in.
-    fn bvh_boxes(&mut self, at: NodeAt, kind: V, ray: &Ray, sort: bool) -> [V; 4] {
+    /// `start`: where along the ray a walk asking the hardware begins
+    /// ([`bvh::boxes_from`]); none, its origin.
+    fn bvh_boxes(&mut self, at: NodeAt, kind: V, ray: &Ray, sort: bool, start: Option<V>) -> [V; 4] {
         let head = self.cur;
         let children = self.bvh_node_words(at, None, 0, 4);
         let k5 = self.s.m.i32(5);
@@ -430,7 +595,9 @@ impl<'a> Lower<'a> {
             let enter = self.binary(35, enter, near[2]);
             let leave = self.binary(36, far[0], far[1]);
             let leave = self.binary(36, leave, far[2]);
-            let from = self.binary(35, enter, fzero);
+            // (from the hardware's start when the walk asked it, which is
+            // 0 or more: the same maximum)
+            let from = self.binary(35, enter, start.unwrap_or(fzero));
             // Ordered compares: a NaN anywhere is a miss.
             let through = self.s.m.cmp(c, pred::OGE, leave, from);
             let before = self.s.m.cmp(c, pred::OLT, enter, ray.extent);
@@ -595,5 +762,460 @@ impl<'a> Lower<'a> {
             let f = self.s.m.select(c, hit, out[n], miss[n]);
             self.as_int(f)
         })
+    }
+}
+
+/// The walks that ask the card's ray tracing cores (the module's doc).
+impl<'a> Lower<'a> {
+    /// In the entry block, for a program whose walks ask the hardware: the
+    /// ray query, the slot table, the view-heap slot of the slots'
+    /// structures, and the two values each lane keeps across blocks (its
+    /// last trace's slot, -1, and where its walk begins, 0).
+    pub(super) fn hw_entry(&mut self) {
+        let Some(hw) = self.hw.as_ref() else {
+            return;
+        };
+        if hw.made.is_some() {
+            return;
+        }
+        let check_mode = hw.check;
+        // FORCE_OPAQUE: every triangle is committed as the card finds it,
+        // without a step; only the veto's box is a candidate.
+        let query = self.s.ray_query(ray_flags::FORCE_OPAQUE);
+        let table = self.s.root_srv_handle(SLOT_RT_TABLE);
+        let views = self.host_word(RootType::Other(USER_RT_VIEWS), 0, 0);
+        // (each thread has its own: HLSL's `static`)
+        let none = self.s.m.i32(u32::MAX);
+        let slot = self.s.m.private_global("walk_slot", none);
+        let origin = self.s.m.f32(0);
+        let from = self.s.m.private_global("walk_from", origin);
+        // Check mode: the counts buffer, where this program's counts begin,
+        // and per lane whether its last trace missed (0 until it traces).
+        let check = check_mode.then(|| {
+            let counts = self.s.root_uav_handle(SLOT_RT_COUNTS);
+            let base = self.host_word(RootType::Other(USER_RT_COUNTS), 0, 0);
+            let hit = self.s.m.i32(0);
+            let missed = self.s.m.private_global("walk_missed", hit);
+            HardwareCheck { counts, base, missed }
+        });
+        if let Some(hw) = self.hw.as_mut() {
+            hw.made = Some(HardwareMade {
+                query,
+                table,
+                views,
+                slot,
+                from,
+                check,
+            });
+        }
+    }
+
+    /// At the end of a block a lane leaves to start a walk (the resets of
+    /// [`super::super::walks::Nest`]): no trace of an earlier walk holds
+    /// for it, and its boxes are tested from the ray's origin until it
+    /// traces again.
+    pub(super) fn hw_reset(&mut self) {
+        let Some(made) = self.hw.as_ref().and_then(|h| h.made) else {
+            return;
+        };
+        let c = self.cur;
+        let (none, origin) = (self.s.m.i32(u32::MAX), self.s.m.f32(0));
+        self.s.m.store(c, made.slot, none);
+        self.s.m.store(c, made.from, origin);
+        // (check mode: no trace of this walk has missed yet)
+        if let Some(check) = made.check {
+            let hit = self.s.m.i32(0);
+            self.s.m.store(c, check.missed, hit);
+        }
+    }
+
+    /// For the node test `site` of a walk asking the hardware, under its
+    /// lane guard: where along the ray its box test begins (an `f32`, 0 or
+    /// more). A node in a top level the host mirrors is a test in world
+    /// space, which traces the card's structure of that level when this
+    /// walk has no trace of it with this ray yet ([`Lower::hw_world`]);
+    /// the bottom levels' nodes are tested from where that trace left the
+    /// walk. None: a node test of no such walk (its boxes tested from the
+    /// origin). In check mode the walk traces but begins at the origin.
+    fn hw_bound(&mut self, site: Site, low: V, high: V, ray: &Ray) -> Option<V> {
+        let hw = self.hw.as_ref()?;
+        let nest = *hw.walks.nest_of.get(&site)?;
+        let made = hw.made?;
+        let check = hw.check;
+        // The wave shape's bottom-level test is in a bottom level always:
+        // no row of the table can hold its node.
+        let world = !matches!(hw.walks.nests.get(nest)?.shape, Shape::Wave { bottom, .. } if bottom == site);
+        if world {
+            self.hw_world(made, low, high, ray);
+        }
+        if check {
+            return Some(self.s.m.f32(0));
+        }
+        let c = self.cur;
+        Some(self.s.m.load(c, made.from))
+    }
+
+    /// The world test of a walk asking the hardware: the slot table's row
+    /// holding the node at `low`/`high` (the first, if rows overlapped), and
+    /// when there is one and the lane's last trace in this walk was not of
+    /// that slot with this ray (or missed short of today's extent), a trace
+    /// of the slot's structure. Leaves `self.cur` at the block after.
+    ///
+    /// Outside check mode the rows are read once a walk, at its first node
+    /// test (the top level's root): a lane whose slot is no longer -1 skips
+    /// all of it, whether it traced (its slot 0 or more) or was marked
+    /// [`UNASSISTED`] (no row held the root, or its ray could not be
+    /// traced). Within one walk the world ray stays the same and its extent
+    /// only shortens, so neither the rows nor the query can say anything
+    /// new, and a bottom level's node, tested with the ray in instance
+    /// space, is never matched against the rows; the walk's resets put -1
+    /// back before the next walk. Check mode keeps the whole test at every
+    /// node, to count changes of slot.
+    fn hw_world(&mut self, made: HardwareMade, low: V, high: V, ray: &Ray) {
+        // (Outside check mode: decided in this walk already, nothing to do.)
+        let skip = if made.check.is_none() {
+            let c = self.cur;
+            let none = self.s.m.i32(u32::MAX);
+            let last = self.s.m.load(c, made.slot);
+            let traced = self.s.m.cmp(c, pred::NE, last, none);
+            let (scan, after) = (self.s.m.new_block(), self.s.m.new_block());
+            self.s.m.terminate(c, Term::CondBr(traced, after, scan));
+            self.cur = scan;
+            Some(after)
+        } else {
+            None
+        };
+        let c = self.cur;
+        let (i32t, i64t, i1, res) = (self.s.t.i32, self.s.m.int(64), self.s.t.i1, self.s.t.res_ret);
+        self.s.flags |= flags::INT64;
+        let node = self.join64(low, high);
+        // The rows, last to first so the first that holds the node is kept:
+        // the start, the length and whether it may be traced (a row of
+        // zeros holds nothing; a row being rewritten is not traced until its
+        // last dword is set again).
+        let (undef, all, align) = (self.s.m.undef(i32t), self.s.m.i8(0xF), self.s.m.i32(4));
+        let (zero, none) = (self.s.m.i32(0), self.s.m.i32(u32::MAX));
+        let mut k = none;
+        for r in (0..RT_SLOTS).rev() {
+            let at = self.s.m.i32(r * RT_ROW_BYTES);
+            let row = self.s.op(
+                c,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                res,
+                139,
+                &[made.table, at, undef, all, align],
+            );
+            let words: [V; 4] = std::array::from_fn(|n| {
+                let f = self.s.m.extract(c, row, n as u32);
+                self.as_int(f)
+            });
+            let start = self.join64(words[0], words[1]);
+            let len = self.s.m.cast(c, Cast::ZExt, words[2], i64t);
+            // (node - start) < len, unsigned: inside, past the start
+            let past = self.s.m.bin(c, Bin::Sub, node, start);
+            let inside = self.s.m.cmp(c, pred::IULT, past, len);
+            let traced = self.s.m.cmp(c, pred::NE, words[3], zero);
+            let here = self.s.m.bin(c, Bin::And, inside, traced);
+            let slot = self.s.m.i32(r);
+            k = self.s.m.select(c, here, slot, k);
+        }
+        let mirrored = self.s.m.cmp(c, pred::SGE, k, zero);
+        // Is the query this walk's trace of slot k? Only then is it read:
+        // the lane has traced it, with this ray or another.
+        let last = self.s.m.load(c, made.slot);
+        // A walk whose world test finds no slot before it ever traced runs
+        // as the console's: the lane's slot is then marked with a number no
+        // slot has. Outside check mode its later tests skip the rows (this
+        // was its root); in check mode they are not counted again (and a
+        // slot found later traces, as with -1, and counts as a change of
+        // slot), the walk counted once.
+        let unmirrored = self.s.m.cmp(c, pred::SLT, k, zero);
+        let fresh = self.s.m.cmp(c, pred::EQ, last, none);
+        let unassisted = self.s.m.bin(c, Bin::And, unmirrored, fresh);
+        let marked = self.s.m.i32(UNASSISTED);
+        let slot = self.s.m.select(c, unassisted, marked, last);
+        self.s.m.store(c, made.slot, slot);
+        let c = match made.check {
+            Some(check) => {
+                self.hw_count(check, &[(rt_count::UNASSISTED, unassisted)]);
+                self.cur
+            }
+            None => c,
+        };
+        let same_slot = self.s.m.cmp(c, pred::EQ, k, last);
+        let known = self.s.m.bin(c, Bin::And, mirrored, same_slot);
+        let (ask, decide) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(c, Term::CondBr(known, ask, decide));
+        self.cur = ask;
+        let q = made.query;
+        let on = self.s.m.bool(true);
+        let mut same = on;
+        // (as integers: a driver's fast-math may not fold them; a -0 for a
+        // +0 only traces again)
+        for a in 0..3u8 {
+            for (what, mine) in [
+                (QueryVector::WorldRayOrigin, ray.origin[a as usize]),
+                (QueryVector::WorldRayDirection, ray.direction[a as usize]),
+            ] {
+                let traced = self.s.query_vector(ask, q, what, a);
+                let traced = self.as_int(traced);
+                let mine = self.as_int(mine);
+                let eq = self.s.m.cmp(ask, pred::EQ, traced, mine);
+                same = self.s.m.bin(ask, Bin::And, same, eq);
+            }
+        }
+        // A miss says nothing past the distance it was traced to: a longer
+        // ray traces again.
+        let status = self.s.query(ask, q, Query::CommittedStatus);
+        let t = self.s.query(ask, q, Query::CommittedRayT);
+        let nothing = self.s.m.i32(committed::NOTHING);
+        let missed = self.s.m.cmp(ask, pred::EQ, status, nothing);
+        let longer = self.s.m.cmp(ask, pred::OGT, ray.extent, t);
+        let short = self.s.m.bin(ask, Bin::And, missed, longer);
+        let fresh = self.s.m.bin(ask, Bin::Xor, short, on);
+        let keep = self.s.m.bin(ask, Bin::And, same, fresh);
+        self.s.m.terminate(ask, Term::Br(decide));
+        // Trace again where the node is mirrored and the query is not kept.
+        let off = self.s.m.bool(false);
+        let kept = self.s.m.phi(decide, i1);
+        self.s.m.set_phi(kept, vec![(off, c), (keep, ask)]);
+        let stale = self.s.m.bin(decide, Bin::Xor, kept, on);
+        let retrace = self.s.m.bin(decide, Bin::And, mirrored, stale);
+        let (trace, join) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(decide, Term::CondBr(retrace, trace, join));
+        self.hw_trace(made, k, last, ray, trace, join);
+        self.cur = join;
+        // (Both ways meet past the test.)
+        if let Some(after) = skip {
+            self.s.m.terminate(join, Term::Br(after));
+            self.cur = after;
+        }
+    }
+
+    /// The trace of slot `k`'s structure with the node test's ray, from the
+    /// block `trace` on, every path ending in a branch to `join`: the lane
+    /// then keeps `k` and where its walk begins (below a triangle hit's
+    /// distance, else the origin), or the origin and no slot for a ray the
+    /// card cannot be given (a NaN or an infinity in its origin or
+    /// direction, a direction of zeros, an extent not above 0 or a NaN):
+    /// [`UNASSISTED`] outside check mode, so the walk's later node tests
+    /// skip the rows, and -1 in check mode, which tests at every node.
+    /// `last`: the lane's slot before it (check mode counts a change of
+    /// slot).
+    fn hw_trace(&mut self, made: HardwareMade, k: V, last: V, ray: &Ray, trace: usize, join: usize) {
+        let (none, at_origin) = (self.s.m.i32(u32::MAX), self.s.m.f32(0));
+        let untraced = if made.check.is_some() { none } else { self.s.m.i32(UNASSISTED) };
+        self.cur = trace;
+        // Finite: below the infinities' exponent once the sign is gone (in
+        // integers, as `is_nan_f32`).
+        let (sign, infinity, zero) = (self.s.m.i32(0x7FFF_FFFF), self.s.m.i32(0x7F80_0000), self.s.m.i32(0));
+        let mut fine = self.s.m.bool(true);
+        let mut moving = self.s.m.bool(false);
+        for a in 0..3 {
+            for (x, direction) in [(ray.origin[a], false), (ray.direction[a], true)] {
+                let bits = self.as_int(x);
+                let size = self.s.m.bin(trace, Bin::And, bits, sign);
+                let finite = self.s.m.cmp(trace, pred::IULT, size, infinity);
+                fine = self.s.m.bin(trace, Bin::And, fine, finite);
+                if direction {
+                    let some = self.s.m.cmp(trace, pred::NE, size, zero);
+                    moving = self.s.m.bin(trace, Bin::Or, moving, some);
+                }
+            }
+        }
+        // The extent: above +0, +infinity at most (DXR's TMax may be it).
+        let extent = self.as_int(ray.extent);
+        let positive = self.s.m.cmp(trace, pred::SGT, extent, zero);
+        let number = self.s.m.cmp(trace, pred::IULE, extent, infinity);
+        fine = self.s.m.bin(trace, Bin::And, fine, moving);
+        fine = self.s.m.bin(trace, Bin::And, fine, positive);
+        fine = self.s.m.bin(trace, Bin::And, fine, number);
+        let (cast, refused) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(trace, Term::CondBr(fine, cast, refused));
+        // Not traced: the walk is the title's alone.
+        self.s.m.store(refused, made.slot, untraced);
+
+        self.s.m.store(refused, made.from, at_origin);
+        if let Some(check) = made.check {
+            let hit = self.s.m.i32(0);
+            self.s.m.store(refused, check.missed, hit);
+        }
+        self.s.m.terminate(refused, Term::Br(join));
+        // The trace: every instance (mask 0xFF), no flags of its own beyond
+        // the query's; from 0 to the extent the title tests boxes to.
+        let index = self.s.m.bin(cast, Bin::Add, made.views, k);
+        let structure = self.s.structure_handle(cast, index, true);
+        let (no_flags, every) = (self.s.m.i32(ray_flags::NONE), self.s.m.i32(0xFF));
+        let desc = RayDesc {
+            origin: ray.origin,
+            t_min: at_origin,
+            direction: ray.direction,
+            t_max: ray.extent,
+        };
+        let q = made.query;
+        self.s.trace_ray_inline(cast, q, structure, no_flags, every, &desc);
+        let (step, candidate_block, done) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(cast, Term::Br(step));
+        // Proceed's result only as the branch's condition (`Shader::proceed`).
+        let more = self.s.proceed(step, q);
+        self.s.m.terminate(step, Term::CondBr(more, candidate_block, done));
+        // A candidate: the veto's box (everything may be hit from the
+        // origin: committed at 0, the walk over), or a triangle, which
+        // FORCE_OPAQUE never leaves one but is committed if it is.
+        let kind = self.s.query(candidate_block, q, Query::CandidateType);
+        let procedural = self.s.m.i32(candidate::PROCEDURAL_PRIMITIVE);
+        let is_box = self.s.m.cmp(candidate_block, pred::EQ, kind, procedural);
+        let (veto, triangle) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(candidate_block, Term::CondBr(is_box, veto, triangle));
+        self.s.commit_procedural(veto, q, at_origin);
+        self.s.abort(veto, q);
+        self.s.m.terminate(veto, Term::Br(step));
+        self.s.commit_triangle(triangle, q);
+        self.s.m.terminate(triangle, Term::Br(step));
+        // Done: a triangle hit is a bound; a miss or the veto is none.
+        self.cur = done;
+        let status = self.s.query(done, q, Query::CommittedStatus);
+        let t = self.s.query(done, q, Query::CommittedRayT);
+        let triangle_hit = self.s.m.i32(committed::TRIANGLE_HIT);
+        let hit = self.s.m.cmp(done, pred::EQ, status, triangle_hit);
+        let start = self.hw_start(t);
+        let start = self.s.m.select(done, hit, start, at_origin);
+        self.s.m.store(done, made.slot, k);
+        self.s.m.store(done, made.from, start);
+        // Check mode: the trace counted, how it ended, whether it missed
+        // kept for the title's hits that follow, and a slot other than the
+        // one this walk traced before.
+        if let Some(check) = made.check {
+            let nothing = self.s.m.i32(committed::NOTHING);
+            let missed = self.s.m.cmp(done, pred::EQ, status, nothing);
+            let procedural = self.s.m.i32(committed::PROCEDURAL_PRIMITIVE_HIT);
+            let vetoed = self.s.m.cmp(done, pred::EQ, status, procedural);
+            let (one, hit) = (self.s.m.i32(1), self.s.m.i32(0));
+            let word = self.s.m.select(done, missed, one, hit);
+            self.s.m.store(done, check.missed, word);
+            let had = self.s.m.cmp(done, pred::NE, last, none);
+            let other = self.s.m.cmp(done, pred::NE, last, k);
+            let changed = self.s.m.bin(done, Bin::And, had, other);
+            let traced = self.s.m.bool(true);
+            self.hw_count(
+                check,
+                &[
+                    (rt_count::TRACED, traced),
+                    (rt_count::MISSED, missed),
+                    (rt_count::VETOED, vetoed),
+                    (rt_count::SLOT_CHANGES, changed),
+                ],
+            );
+        }
+        let end = self.cur;
+        self.s.m.terminate(end, Term::Br(join));
+    }
+
+    /// Check mode, in the triangle test's block of a walk asking the
+    /// hardware: the title's own hit (`triangle`, the test's four result
+    /// dwords) counted when it is one, a distance of 0 or more short of the
+    /// extent; and of those, the ones nearer than where the walk's boxes
+    /// would be tested from (the bound passed) and the ones in a walk whose
+    /// trace missed. Leaves `self.cur` at the block after.
+    fn hw_candidates(&mut self, triangle: &[V; 4], ray: &Ray) {
+        let Some(made) = self.hw.as_ref().and_then(|h| h.made) else {
+            return;
+        };
+        let Some(check) = made.check else {
+            return;
+        };
+        let c = self.cur;
+        // A hit: not the miss's numerator (as bits; the miss's is +inf).
+        let miss = self.s.m.i32(bvh::MISS[0].to_bits());
+        let hit = self.s.m.cmp(c, pred::NE, triangle[0], miss);
+        // Its distance, the numerator over the denominator (ordered
+        // compares: a NaN is no candidate).
+        let (num, den) = (self.as_float(triangle[0]), self.as_float(triangle[1]));
+        let t = self.s.m.bin(c, Bin::SDiv, num, den);
+        let fzero = self.s.m.f32(0);
+        let ahead = self.s.m.cmp(c, pred::OGE, t, fzero);
+        let short = self.s.m.cmp(c, pred::OLT, t, ray.extent);
+        let candidate = self.s.m.bin(c, Bin::And, hit, ahead);
+        let candidate = self.s.m.bin(c, Bin::And, candidate, short);
+        // Nearer than the bound (0 when the walk has none: never nearer).
+        let from = self.s.m.load(c, made.from);
+        let near = self.s.m.cmp(c, pred::OLT, t, from);
+        let before = self.s.m.bin(c, Bin::And, candidate, near);
+        // In a walk whose trace missed.
+        let missed = self.s.m.load(c, check.missed);
+        let zero = self.s.m.i32(0);
+        let missed = self.s.m.cmp(c, pred::NE, missed, zero);
+        let on_miss = self.s.m.bin(c, Bin::And, candidate, missed);
+        self.hw_count(
+            check,
+            &[(rt_count::CANDIDATES, candidate), (rt_count::BEFORE_BOUND, before), (rt_count::ON_MISS, on_miss)],
+        );
+    }
+
+    /// Check mode: adds, for each `(count, condition)`, the lanes here where
+    /// the condition holds to the program's count (`shader.rs` `rt_count`):
+    /// summed over the wave, then added by its first lane, one atomic add
+    /// a count, and only when one of them is not 0. A count is 64-bit, its
+    /// low dword added to and the carry, when the add went past it, added
+    /// to the high one. Starts in the current block and leaves `self.cur`
+    /// at the block after.
+    fn hw_count(&mut self, check: HardwareCheck, counts: &[(u32, V)]) {
+        let c = self.cur;
+        let (i32t, i1t) = (self.s.t.i32, self.s.t.i1);
+        let (one, zero) = (self.s.m.i32(1), self.s.m.i32(0));
+        let (sum, unsigned) = (self.s.m.i8(0), self.s.m.i8(1));
+        // Each count over the wave's lanes that are here.
+        let mut totals = Vec::with_capacity(counts.len());
+        let mut any = self.s.m.bool(false);
+        for &(n, holds) in counts {
+            let lane = self.s.m.select(c, holds, one, zero);
+            let total = self.s.op(c, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[lane, sum, unsigned]);
+            let some = self.s.m.cmp(c, pred::NE, total, zero);
+            any = self.s.m.bin(c, Bin::Or, any, some);
+            totals.push((n, total));
+        }
+        let first = self.s.op(c, "waveIsFirstLane", Attr::NoUnwind, i1t, 110, &[]);
+        self.s.flags |= flags::WAVE_OPS;
+        let adding = self.s.m.bin(c, Bin::And, first, any);
+        let (add, carry, join) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(c, Term::CondBr(adding, add, join));
+        // The wave's first lane: each count's low dword, and whether its add
+        // went past 2^32 (what was there is more than all ones less the add).
+        let (iu, code, ones) = (self.s.m.undef(i32t), self.s.m.i32(0), self.s.m.i32(u32::MAX));
+        let mut carries = Vec::with_capacity(totals.len());
+        let mut past = self.s.m.bool(false);
+        for &(n, total) in &totals {
+            let at = self.s.m.i32(n * RT_COUNT_BYTES);
+            let byte = self.s.m.bin(add, Bin::Add, check.base, at);
+            let was = self.s.op(add, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[check.counts, code, byte, iu, iu, total]);
+            let room = self.s.m.bin(add, Bin::Xor, total, ones);
+            let over = self.s.m.cmp(add, pred::IUGT, was, room);
+            past = self.s.m.bin(add, Bin::Or, past, over);
+            carries.push((byte, over));
+        }
+        self.s.m.terminate(add, Term::CondBr(past, carry, join));
+        // A carry (once in 2^32 of a count): the high dwords.
+        let four = self.s.m.i32(4);
+        for (byte, over) in carries {
+            let high = self.s.m.bin(carry, Bin::Add, byte, four);
+            let up = self.s.m.select(carry, over, one, zero);
+            self.s.op(carry, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[check.counts, code, high, iu, iu, up]);
+        }
+        self.s.m.terminate(carry, Term::Br(join));
+        self.cur = join;
+    }
+
+    /// [`bvh::hw_start`] of `t`, in the current block, the same float
+    /// operations in the same order.
+    fn hw_start(&mut self, t: V) -> V {
+        let c = self.cur;
+        let slack = self.s.m.f32(bvh::HW_START_SLACK.to_bits());
+        let near = self.s.m.f32(bvh::HW_START_NEAR.to_bits());
+        let part = self.s.m.bin(c, Bin::Mul, t, slack);
+        let less = self.s.m.bin(c, Bin::Sub, t, part);
+        let less = self.s.m.bin(c, Bin::Sub, less, near);
+        let fzero = self.s.m.f32(0);
+        self.binary(35, less, fzero)
     }
 }

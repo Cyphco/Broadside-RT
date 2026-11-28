@@ -137,6 +137,11 @@ const ITEMS: &[Item] = &[
     // walked by the title's translated programs, in place in the layer's copies on the card. Still untested: no run of
     // fifteen minutes or at 21:9 or 32:9 yet (docs/fork-ray-tracing.md, "The native path").
     Item { var: "VICTORY_RT_NATIVE", label: "RAY TRACING NATIVE (UNTESTED)", values: UNSET_ON, live: false },
+    // The title's walks asking the card's ray tracing cores (`crate::rt`, VICTORY_RT_HW): DXR structures built from the
+    // title's own builder calls, and the walks it recognises bounded by an inline trace of them first. Needs RAY TRACING
+    // NATIVE on and a card of ray tracing tier 1.1; without either the walks stay emulated. CHECK traces as ON does but
+    // keeps the title's full walk, to count what the hardware's answer would have changed.
+    Item { var: "VICTORY_RT_HW", label: "RAY TRACING HARDWARE (RTX)", values: &[("", "OFF"), ("1", "ON"), ("check", "CHECK (SLOW)")], live: false },
     // Reflex by itself (`streamline::reflex`): its sleep and the frame's own markers. Needs DLSS or frame
     // generation on, which load Streamline.
     Item { var: "VICTORY_REFLEX", label: "REFLEX (UNTESTED)", values: &[("", "OFF"), ("on", "ON"), ("boost", "ON + BOOST")], live: false },

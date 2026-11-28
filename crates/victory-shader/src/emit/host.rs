@@ -683,6 +683,7 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
+        ray_tracing: Default::default(),
     }
 }
 
@@ -1087,6 +1088,42 @@ pub enum View<'a> {
     Cbv(&'a [u32]),
     /// A buffer SRV over these dwords.
     Buffer { data: &'a [u32], stride: Stride },
+    /// A DXR top level of these instances, built on the card in the
+    /// dispatch's own list before the dispatch (each instance a bottom level
+    /// of its own), and its RTAS view. Needs raytracing tier 1.1
+    /// ([`Host::inline_ray_tracing`]).
+    Structure(&'a [Instance<'a>]),
+}
+
+/// One instance of a [`View::Structure`]: a bottom level of `geometry`
+/// placed by `transform`.
+#[cfg(test)]
+pub struct Instance<'a> {
+    /// Object to world: three rows of four (DXR's `Transform`).
+    pub transform: [f32; 12],
+    /// `InstanceID` (24 bits).
+    pub id: u32,
+    /// `InstanceMask`.
+    pub mask: u8,
+    /// `D3D12_RAYTRACING_INSTANCE_FLAG_*` (8 bits).
+    pub flags: u32,
+    pub geometry: Geometry<'a>,
+}
+
+#[cfg(test)]
+impl Instance<'_> {
+    /// No transform.
+    pub const IDENTITY: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+}
+
+/// What a bottom level of a [`View::Structure`] holds.
+#[cfg(test)]
+pub enum Geometry<'a> {
+    /// Triangles, three vertices each, not indexed; `opaque`: the
+    /// geometry's OPAQUE flag.
+    Triangles { vertices: &'a [[f32; 3]], opaque: bool },
+    /// Procedural boxes, minimum x y z then maximum x y z.
+    Boxes { boxes: &'a [[f32; 6]], opaque: bool },
 }
 
 /// How [`View::Buffer`] is viewed.
@@ -1114,6 +1151,18 @@ pub struct Dispatch<'a> {
 
 #[cfg(test)]
 impl Host {
+    /// Whether the device traces rays inline (raytracing tier 1.1, which
+    /// [`View::Structure`] and RayQuery need). WARP may not.
+    pub fn inline_ray_tracing(&self) -> bool {
+        let mut o5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+        // SAFETY: the feature query writes the structure of the given size.
+        let asked = unsafe {
+            self.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, (&raw mut o5).cast(), size_of_val(&o5) as u32)
+        }
+        .is_ok();
+        asked && o5.RaytracingTier.0 >= D3D12_RAYTRACING_TIER_1_1.0 && self.device.cast::<ID3D12Device5>().is_ok()
+    }
+
     /// Runs a compute pipeline and returns each UAV's contents in heap
     /// order (texels as float bits, row by row).
     pub fn dispatch(
@@ -1529,6 +1578,153 @@ impl Host {
                         };
                         dev.CreateShaderResourceView(&b, Some(&desc), at);
                         keep.push(b);
+                    }
+                    View::Structure(instances) => {
+                        let dev5: ID3D12Device5 = dev.cast().map_err(err)?;
+                        let list4: ID3D12GraphicsCommandList4 = list.cast().map_err(err)?;
+                        // Memory a build writes: on the card, unordered access.
+                        let card = |bytes: u64, state| {
+                            make(
+                                D3D12_HEAP_TYPE_DEFAULT,
+                                &buffer(bytes.max(256), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                                state,
+                            )
+                        };
+                        let uav_barrier = || D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                            ..Default::default()
+                        };
+                        // One build: its result's memory and its scratch, kept
+                        // until the dispatch is done; returns the result's address.
+                        let build = |inputs: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+                                         keep: &mut Vec<ID3D12Resource>|
+                         -> Result<u64, String> {
+                            let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+                            dev5.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info);
+                            if info.ResultDataMaxSizeInBytes == 0 {
+                                return Err("no size for a structure".into());
+                            }
+                            let result = card(
+                                info.ResultDataMaxSizeInBytes,
+                                D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                            )?;
+                            let scratch = card(info.ScratchDataSizeInBytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
+                            let va = result.GetGPUVirtualAddress();
+                            list4.BuildRaytracingAccelerationStructure(
+                                &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                                    DestAccelerationStructureData: va,
+                                    Inputs: inputs,
+                                    SourceAccelerationStructureData: 0,
+                                    ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
+                                },
+                                None,
+                            );
+                            keep.extend([result, scratch]);
+                            Ok(va)
+                        };
+                        // The bottom levels, one an instance, from upload memory.
+                        let mut records: Vec<u32> = Vec::with_capacity(16 * instances.len());
+                        for instance in instances.iter() {
+                            let (words, desc_of): (Vec<u32>, u32) = match instance.geometry {
+                                Geometry::Triangles { vertices, .. } => {
+                                    (vertices.iter().flatten().map(|x| x.to_bits()).collect(), vertices.len() as u32)
+                                }
+                                Geometry::Boxes { boxes, .. } => {
+                                    (boxes.iter().flatten().map(|x| x.to_bits()).collect(), boxes.len() as u32)
+                                }
+                            };
+                            if words.is_empty() {
+                                return Err("an instance without geometry".into());
+                            }
+                            let data = upload(&words)?;
+                            let at_data = data.GetGPUVirtualAddress();
+                            let geometry = match instance.geometry {
+                                Geometry::Triangles { opaque, .. } => D3D12_RAYTRACING_GEOMETRY_DESC {
+                                    Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+                                    Flags: if opaque {
+                                        D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE
+                                    } else {
+                                        D3D12_RAYTRACING_GEOMETRY_FLAG_NONE
+                                    },
+                                    Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                                        Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                                            Transform3x4: 0,
+                                            IndexFormat: DXGI_FORMAT_UNKNOWN,
+                                            VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                                            IndexCount: 0,
+                                            VertexCount: desc_of,
+                                            IndexBuffer: 0,
+                                            VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                                                StartAddress: at_data,
+                                                StrideInBytes: 12,
+                                            },
+                                        },
+                                    },
+                                },
+                                Geometry::Boxes { opaque, .. } => D3D12_RAYTRACING_GEOMETRY_DESC {
+                                    Type: D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS,
+                                    Flags: if opaque {
+                                        D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE
+                                    } else {
+                                        D3D12_RAYTRACING_GEOMETRY_FLAG_NONE
+                                    },
+                                    Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                                        AABBs: D3D12_RAYTRACING_GEOMETRY_AABBS_DESC {
+                                            AABBCount: u64::from(desc_of),
+                                            AABBs: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                                                StartAddress: at_data,
+                                                StrideInBytes: 24,
+                                            },
+                                        },
+                                    },
+                                },
+                            };
+                            keep.push(data);
+                            let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+                                Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+                                Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
+                                NumDescs: 1,
+                                DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+                                Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+                                    pGeometryDescs: &geometry,
+                                },
+                            };
+                            let bottom = build(inputs, &mut keep)?;
+                            // Its record (D3D12_RAYTRACING_INSTANCE_DESC, 16 dwords): the
+                            // transform, id and mask, contribution and flags, the address.
+                            records.extend(instance.transform.map(f32::to_bits));
+                            records.push(instance.id & 0xFF_FFFF | u32::from(instance.mask) << 24);
+                            records.push((instance.flags & 0xFF) << 24);
+                            records.extend([bottom as u32, (bottom >> 32) as u32]);
+                        }
+                        // The top level reads the bottom levels once they are written.
+                        list.ResourceBarrier(&[uav_barrier()]);
+                        let records_at = upload(&records)?;
+                        let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+                            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+                            Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
+                            NumDescs: instances.len() as u32,
+                            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+                            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+                                InstanceDescs: records_at.GetGPUVirtualAddress(),
+                            },
+                        };
+                        keep.push(records_at);
+                        let top = build(inputs, &mut keep)?;
+                        // And the dispatch reads the top level once it is written.
+                        list.ResourceBarrier(&[uav_barrier()]);
+                        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                            Format: DXGI_FORMAT_UNKNOWN,
+                            ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+                            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV {
+                                    Location: top,
+                                },
+                            },
+                        };
+                        // (an RTAS view names no resource: its address says where)
+                        dev.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at);
                     }
                 }
             }

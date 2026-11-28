@@ -3937,6 +3937,38 @@ impl HostHeap {
         self.keep(index, Some(buffer.clone()));
     }
 
+    /// Makes slot `index` (a dynamic one) a view of the ray tracing
+    /// structure at card address `va`: one of the host's own, in memory it
+    /// keeps for the run (`crate::rt`'s top-level slots), so the slot keeps
+    /// no resource of its own. (Made by `crate::rt::views_base`, which the
+    /// walks' binding at their dispatches asks for.)
+    pub(crate) fn structure_at(&self, index: u32, va: u64) {
+        let Some(host) = host() else { return };
+        if va == 0 {
+            self.null_raw_at(index);
+            return;
+        }
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV { Location: va },
+            },
+        };
+        // SAFETY: a slot of our heap; a structure's view names no resource,
+        // its address is in the description.
+        unsafe {
+            host.device
+                .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), self.at(index))
+        };
+        self.put(index);
+        // (Bound by its index in the run, never read as a buffer.)
+        self.clear_twin(index);
+        self.write_stride(index, 0);
+        self.keep(index, None);
+    }
+
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
     /// zeros.
     pub(crate) fn null_raw_at(&self, index: u32) {

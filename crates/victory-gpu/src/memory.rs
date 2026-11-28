@@ -2475,6 +2475,23 @@ fn fill(entry: *mut u32, n: usize, offset: u64) {
     }
 }
 
+/// The bytes the packed ("dehydrated") bottom level at `address` takes once
+/// it is unpacked in place, off its header in title memory, read through the
+/// kernel ([`packed_len`]): what the title's structure really takes there
+/// (its prebuild size is that of a fresh build, larger). None when the
+/// address is not 256-byte aligned, does not read, or holds no packed
+/// bottom level's header (not streamed in yet, or something else).
+pub fn packed_structure_len(address: u64) -> Option<u64> {
+    if address == 0 || address & 0xFF != 0 {
+        return None;
+    }
+    let mut header = [0u8; 8];
+    if !read_title_memory(address, &mut header) {
+        return None;
+    }
+    packed_len(u64::from_le_bytes(header))
+}
+
 /// The bytes of a packed structure whose first two dwords these are: the
 /// version (6) with the marks of a bottom level and of one that is packed,
 /// and its size unpacked in 64-byte nodes.
@@ -3249,6 +3266,25 @@ mod tests {
         assert_eq!(packed_len(header(0x8102_0007, 5)), None);
         assert_eq!(packed_len(header(0x8102_0006, 0)), None);
         assert_eq!(packed_len(header(0x8102_0006, 1 << 21)), None);
+    }
+
+    /// A static's extent is read off its header where it lies: the bytes
+    /// unpacked, or none for an address unaligned, null or of no packed
+    /// header.
+    #[test]
+    fn a_packed_structures_extent_is_read_where_it_lies() {
+        #[repr(C, align(256))]
+        struct Aligned([u32; 64]);
+        let mut at = Aligned([0; 64]);
+        at.0[0] = 0x8106_0006;
+        at.0[1] = 0x2f;
+        let address = at.0.as_ptr() as u64;
+        assert_eq!(packed_structure_len(address), Some(0x30 * 64));
+        assert_eq!(packed_structure_len(address + 64), None);
+        assert_eq!(packed_structure_len(0), None);
+        // Unpacked: not a packed one's header any more.
+        at.0[0] = 0x8006_0006;
+        assert_eq!(packed_structure_len(std::hint::black_box(&at).0.as_ptr() as u64), None);
     }
 
     #[test]

@@ -14,7 +14,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use victory_pipeline::{Cache, CacheKey, Converter};
-use victory_shader::emit::{HostShader, StaticSampler, UserData};
+use victory_shader::emit::{HostShader, RayTracing, StaticSampler, UserData};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
@@ -388,6 +388,10 @@ fn encode(s: &HostShader) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    // Where its walks of the title's ray tracing structures run (two dwords).
+    for value in s.ray_tracing.words() {
+        word(&mut out, value);
+    }
     out
 }
 
@@ -456,6 +460,8 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
+    // (an entry written before the walks were noted ends here: refused)
+    let ray_tracing = RayTracing::from_words([r.word()?, r.word()?])?;
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -466,6 +472,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_srvs,
         root_uavs,
         root_indexed_views,
+        ray_tracing,
     })
 }
 
@@ -500,6 +507,7 @@ mod tests {
                 byte_offset: 32,
                 shift: 5,
             }],
+            ray_tracing: RayTracing::Emulated(RayTracing::NOT_RECOGNISED),
         }
     }
 

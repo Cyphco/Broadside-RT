@@ -993,6 +993,12 @@ fn create() -> windows::core::Result<Host> {
             let amd = crate::indirect::amd(&device);
             victory_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
         }
+        // Whether the card's ray tracing cores can be reached from the
+        // translated programs (tier 1.1), noted from the device being made;
+        // with `VICTORY_RT_HW` the structures' memory is begun on a worker
+        // here, before the world loads. Given the device, never `host()`:
+        // this runs inside the host's own making.
+        crate::rt::note_device(&device);
         // Every translated shader is SM 6.6: below it each pipeline is refused (E_INVALIDARG),
         // and the title falls over within seconds (Windows 10's own D3D12, 2026-11-27).
         match crate::streamline::device_shader_model(&device) {

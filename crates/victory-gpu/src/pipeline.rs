@@ -60,6 +60,12 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
+    /// The same 8 bytes as a number, read once here and not on every
+    /// dispatch: the key its walking dispatches' card time is added up by
+    /// (`crate::host::call_stamps`). The top bit is cleared (it says a walk
+    /// was helped by the hardware's structures), and it is never 0 (no key).
+    #[cfg(windows)]
+    pub(crate) key: u64,
     container: Vec<u8>,
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
@@ -147,6 +153,8 @@ fn shader_made(stage: &'static str, bytes: std::borrow::Cow<[u8]>, find_program:
         stage,
         hash: full.to_hex()[..16].to_owned(),
         #[cfg(windows)]
+        key: program_key(full.as_bytes()),
+        #[cfg(windows)]
         ambient: (stage == "compute").then(|| crate::ambient::role(&bytes)).flatten(),
         // the hash above stays the container's own: the pipeline library and the shader
         // cache key on it, and a pipeline from pieces must not share a key with a stock one
@@ -169,6 +177,16 @@ fn shader_made(stage: &'static str, bytes: std::borrow::Cow<[u8]>, find_program:
 fn shader_alone(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
     Arc::new(shader_made(stage, std::borrow::Cow::Borrowed(bytes), pieces::asked(), &full))
+}
+
+/// The key of a container whose BLAKE3 begins with `hash`: its first 8
+/// bytes in the order the logged hash writes them, the top bit cleared and
+/// never 0 (see [`Shader::key`]).
+#[cfg(windows)]
+fn program_key(hash: &[u8; 32]) -> u64 {
+    let mut first = [0u8; 8];
+    first.copy_from_slice(&hash[..8]);
+    (u64::from_be_bytes(first) & !crate::host::call_stamps::CALL_STAMP_ASSISTED).max(1)
 }
 
 impl Shader {
@@ -251,6 +269,9 @@ impl Shader {
                         hash = %self.hash,
                         user_data = t.host.user_data.len(),
                         samplers = t.host.samplers.len(),
+                        // where its walks of ray tracing structures run:
+                        // none, hardware with how many, or emulated and why
+                        ray_tracing = %t.host.ray_tracing,
                         "shader translated"
                     ),
                     // a stage from pieces, with refusing on, was translated

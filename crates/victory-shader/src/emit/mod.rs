@@ -89,6 +89,8 @@ mod diff_tests;
 #[cfg(all(test, windows))]
 mod filter3d_tests;
 #[cfg(all(test, windows))]
+mod hw_walks_tests;
+#[cfg(all(test, windows))]
 mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
@@ -105,6 +107,8 @@ pub mod validator;
 #[cfg(all(test, windows))]
 mod probe_tests;
 #[cfg(all(test, windows))]
+mod rayquery_tests;
+#[cfg(all(test, windows))]
 mod size_tests;
 #[cfg(all(test, windows))]
 mod valu_tests;
@@ -113,6 +117,10 @@ mod waterfall_tests;
 #[cfg(all(test, windows))]
 mod wave64_tests;
 mod wave;
+// (found before lowering: the walks that ask the card's ray tracing cores)
+mod walks;
+#[cfg(test)]
+mod walks_tests;
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
@@ -120,12 +128,17 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
+pub use lower::{RAY_QUERY_CHECK, RAY_QUERY_OFF, RAY_QUERY_ON, host_settings, set_host_max_wave, set_host_ray_query, set_host_rdna};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+};
+// The card's ray tracing cores for the title's walks (`VICTORY_RT_HW`).
+pub use shader::{
+    RT_COUNT_BYTES, RT_COUNTS, RT_PROGRAM_BYTES, RT_ROW_BYTES, RT_SLOTS, SLOT_RT_COUNTS, SLOT_RT_TABLE, USER_RT_COUNTS, USER_RT_VIEWS,
+    candidate, committed, ray_flags, rt_count,
 };
 
 /// The loop limit without an override: 2^20.
@@ -385,6 +398,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
     }
     out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
     out.extend_from_slice(&lower::host_rdna().to_le_bytes());
+    out.extend_from_slice(&lower::host_ray_query().to_le_bytes());
     out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
     out.extend_from_slice(&shader::raw_views().to_le_bytes());
     out.extend_from_slice(&loop_limit().to_le_bytes());
@@ -444,9 +458,124 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// Where the program's walks of the title's ray tracing structures run:
+    /// on the card's ray tracing cores or in shader arithmetic, and why.
+    pub ray_tracing: RayTracing,
+}
+
+/// Where a translated program's walks of the title's ray tracing
+/// structures run (the walks: the loops around its
+/// `image_bvh*_intersect_ray` node tests).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RayTracing {
+    /// The program tests no node of a structure.
+    #[default]
+    NoWalks,
+    /// `walks` of its walks ask the card's ray tracing cores first (inline
+    /// RayQuery on the host's DXR mirror, [`SLOT_RT_TABLE`]); the title's
+    /// own node tests settle what the hardware leaves open, so the hits are
+    /// the title's own.
+    Hardware { walks: u32 },
+    /// Its walks are the console's node tests in shader arithmetic alone,
+    /// on the trees the title's builder makes, for this reason (one of
+    /// [`RayTracing::WHY`]).
+    Emulated(&'static str),
+}
+
+impl RayTracing {
+    /// [`RayTracing::Emulated`]: the host's walks are off ([`set_host_ray_query`]).
+    pub const OFF: &'static str = "the hardware walks are off";
+    /// [`RayTracing::Emulated`]: the lowering recognised none of the walks.
+    pub const NOT_RECOGNISED: &'static str = "no walk is recognised";
+    /// [`RayTracing::Emulated`]: the walks were recognised, but the program
+    /// with them asking the hardware did not lower; it is the program
+    /// lowered without them.
+    pub const NOT_LOWERED: &'static str = "the walks asking the hardware do not lower";
+    /// Every reason [`RayTracing::Emulated`] gives, in the order the shader
+    /// cache numbers them by ([`RayTracing::words`]): a new one goes at the
+    /// end. After the two of the host, the reasons the walks of a program are not
+    /// recognised ([`walks::REFUSALS`], in their order).
+    /// ([`RayTracing::NOT_LOWERED`] came after them.)
+    pub const WHY: [&'static str; 11] = [
+        Self::OFF,
+        Self::NOT_RECOGNISED,
+        walks::INDIRECT,
+        walks::IRREDUCIBLE,
+        walks::NOT_HELD,
+        walks::OUTSIDE,
+        walks::TWO,
+        walks::NEITHER,
+        walks::RESOURCE,
+        walks::NO_ENTRY,
+        Self::NOT_LOWERED,
+    ];
+
+    /// What a program's walks are: `sites` its node tests, `hardware` the
+    /// walks the lowering gave the hardware, `mode` the host's
+    /// [`set_host_ray_query`].
+    pub fn of(sites: usize, hardware: u32, mode: u32) -> Self {
+        if sites == 0 {
+            RayTracing::NoWalks
+        } else if hardware > 0 && mode != RAY_QUERY_OFF {
+            RayTracing::Hardware { walks: hardware }
+        } else if mode == RAY_QUERY_OFF {
+            RayTracing::Emulated(Self::OFF)
+        } else {
+            RayTracing::Emulated(Self::NOT_RECOGNISED)
+        }
+    }
+
+    /// Two dwords for the shader cache: 0, 0 no walks; 1 and the count of
+    /// hardware walks; 2 and the reason's place in [`RayTracing::WHY`] (its
+    /// length for a reason not there, which [`RayTracing::from_words`]
+    /// refuses, so such an entry is translated again).
+    pub fn words(self) -> [u32; 2] {
+        match self {
+            RayTracing::NoWalks => [0, 0],
+            RayTracing::Hardware { walks } => [1, walks],
+            RayTracing::Emulated(why) => {
+                let at = Self::WHY.iter().position(|w| *w == why).unwrap_or(Self::WHY.len());
+                [2, at as u32]
+            }
+        }
+    }
+
+    /// [`RayTracing::words`] read back; None for dwords it never writes.
+    pub fn from_words(words: [u32; 2]) -> Option<Self> {
+        match words {
+            [0, 0] => Some(RayTracing::NoWalks),
+            [1, walks] if walks > 0 => Some(RayTracing::Hardware { walks }),
+            [2, at] => Self::WHY.get(at as usize).copied().map(RayTracing::Emulated),
+            _ => None,
+        }
+    }
+
+    /// Whether some walk of the program asks the hardware.
+    pub fn hardware(self) -> bool {
+        matches!(self, RayTracing::Hardware { .. })
+    }
+}
+
+/// As the log says it: "none", "hardware, N walks" or "emulated: why".
+impl std::fmt::Display for RayTracing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            RayTracing::NoWalks => f.write_str("none"),
+            RayTracing::Hardware { walks: 1 } => f.write_str("hardware, 1 walk"),
+            RayTracing::Hardware { walks } => write!(f, "hardware, {walks} walks"),
+            RayTracing::Emulated(why) => write!(f, "emulated: {why}"),
+        }
+    }
 }
 
 impl HostShader {
+    /// Whether the shader reads RTAS views from the view heap: the host
+    /// binds the heap's run of [`RT_SLOTS`] views ([`USER_RT_VIEWS`]) and
+    /// the slot table ([`SLOT_RT_TABLE`]) for it.
+    pub fn rt_views(&self) -> bool {
+        self.user_data.iter().any(|u| u.root == RootType::Other(USER_RT_VIEWS))
+    }
+
     /// Size of the user-data buffer the shader declares, in dwords (a
     /// multiple of 4; 0 when it reads none). Root constants must cover it.
     pub fn user_data_dwords(&self) -> u32 {
@@ -1135,6 +1264,9 @@ fn emit_program_plain(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        // Where its walks run: the walks the lowering gave the card's ray
+        // tracing cores, or why they are emulated.
+        ray_tracing: l.ray_tracing,
     };
     Ok((shader, wave_size))
 }
@@ -2034,6 +2166,7 @@ mod tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            ray_tracing: Default::default(),
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -2046,6 +2179,7 @@ mod tests {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
+                ray_tracing: Default::default(),
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -2655,6 +2789,7 @@ mod tests {
             root_srvs: l.root_srvs,
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
+            ray_tracing: Default::default(),
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // Twelve dwords: the loads below run across the view's end.
@@ -2808,6 +2943,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                ray_tracing: Default::default(),
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -3305,6 +3441,7 @@ mod barycentric_tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            ray_tracing: Default::default(),
         };
         validate(&vs);
         // One triangle covers an 8x8 target, with attribute values 2, 6, 10.

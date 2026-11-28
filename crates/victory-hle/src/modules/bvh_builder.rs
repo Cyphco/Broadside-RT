@@ -21,6 +21,13 @@
 //! staged in between. Without the switch the imports are bound as before and
 //! none of this is reached.
 //!
+//! With the hardware's structures on as well (`VICTORY_RT_HW`,
+//! `victory_gpu::rt_on`), every bottom level the title builds, updates or
+//! unpacks is handed on whole (its geometry descriptions as read here, the
+//! builder's size as its extent) and built a second time through DXR right
+//! after the title's call, in the same list; the title's copies move or
+//! clone ours. The title's own structures and walks are untouched by that.
+//!
 //! The size written early (`VICTORY_BVH_SIZE_EARLY=1`, the prebuild size
 //! stored into the slot at the build call) stays off. Tried in the baseline
 //! runs of the current tree (victory-nvidia-play-20261128-020646-26992 without
@@ -53,6 +60,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
+use victory_gpu::{BottomBuild, GeometryDesc, RtRefused, TopBuild};
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;
 
@@ -199,90 +207,99 @@ const STAMP_COMPACT: usize = 4;
 const STAMP_COPY: usize = 5;
 const STAMP_REHYDRATE: usize = 6;
 // (The eighth is not a call of the builder: the dispatches that walk the
-// structures, which the GPU side stamps where it records them.)
-const STAMP_NAMES: [&str; 8] = ["bottom", "top", "update", "mixed", "compact", "copy", "rehydrate", "trace"];
-const _: () = assert!(STAMP_NAMES.len() <= victory_gpu::CALL_STAMP_KINDS);
-const _: () = assert!(STAMP_NAMES.len() - 1 == victory_gpu::CALL_STAMP_TRACE);
+// structures, which the GPU side stamps where it records them. The last two
+// are the GPU side's own builds of the hardware's structures.)
+const STAMP_NAMES: [&str; 10] = ["bottom", "top", "update", "mixed", "compact", "copy", "rehydrate", "trace", "hw bottom", "hw top"];
+const _: () = assert!(STAMP_NAMES.len() == victory_gpu::CALL_STAMP_KINDS);
+/// Programs whose card time the stats line names, at most.
+const PROGRAMS_SAID: usize = 8;
 
-/// One geometry of a bottom level (`D3D12_RAYTRACING_GEOMETRY_DESC`) as
-/// Direct3D 12 lays it out on the PC: type (0 triangles, 1 procedural boxes)
-/// and flags (1 opaque, 2 any-hit once), then the triangles' description. For
-/// boxes the same bytes hold the box count where `transform` is, and the boxes'
-/// address where `index_format` and `vertex_format` are. A guess: whether the
-/// console's library is handed this layout is what `plausible` and the stats
-/// line check in a run.
-///
-/// The formats `plausible` takes are read off traced calls (20 runs, 766
-/// traced builds): every geometry of those named index format 53 (16-bit
-/// indices, typeless, in Direct3D's numbering), with vertex format 6 and a
-/// stride of 12 or vertex format 16 and a stride of 8. That is the first
-/// builds of each run only, so it stays a guess until the stats line of a
-/// run shows `unread` at zero.
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-struct GeometryDesc {
-    kind: u32,
-    flags: u32,
-    transform: u64,
-    index_format: u32,
-    vertex_format: u32,
-    index_count: u32,
-    vertex_count: u32,
-    indices: u64,
-    vertices: u64,
-    vertex_stride: u64,
+// One geometry of a bottom level is Direct3D's 56 bytes on the PC,
+// `victory_gpu::GeometryDesc`, described once there (with what of it is a
+// guess). What is read off it here, for counting and for the hardware's
+// structures, follows.
+//
+// The formats `plausible` takes are read off traced calls (20 runs, 766
+// traced builds): every geometry of those named index format 53 (16-bit
+// indices, typeless, in Direct3D's numbering), with vertex format 6 and a
+// stride of 12 or vertex format 16 and a stride of 8. That is the first
+// builds of each run only, so it stays a guess until the stats line of a
+// run shows `unread` at zero.
+
+/// Whether the fields of `d` read as Direct3D's (formats it knows, counts
+/// that are possible): a description of the console's own layout fails this.
+fn plausible(d: &GeometryDesc) -> bool {
+    match d.kind {
+        0 => {
+            let indexed = d.index_format != 0;
+            // (Index formats: none, 32 bits, 16 bits typeless, which is
+            // what the title names, and 16 bits unsigned.)
+            d.flags <= 3
+                && matches!(d.index_format, 0 | 42 | 53 | 57)
+                && matches!(d.vertex_format, 6 | 10 | 11 | 13 | 16 | 24 | 28 | 31 | 34 | 35 | 37 | 49 | 51)
+                && d.vertices != 0
+                && (4..=256).contains(&d.vertex_stride)
+                && (1..=1 << 26).contains(&d.vertex_count)
+                && (!indexed || (d.indices != 0 && (3..=1 << 26).contains(&d.index_count) && d.index_count.is_multiple_of(3)))
+        }
+        // (The box address is the qword where the two formats are.)
+        1 => {
+            let boxes = u64::from(d.index_format) | u64::from(d.vertex_format) << 32;
+            d.flags <= 3 && (1..=1 << 26).contains(&d.transform) && boxes != 0
+        }
+        _ => false,
+    }
 }
 
-const _: () = assert!(size_of::<GeometryDesc>() == 56);
-
-impl GeometryDesc {
-    /// Whether the fields read as Direct3D's (formats it knows, counts that
-    /// are possible): a description of the console's own layout fails this.
-    fn plausible(&self) -> bool {
-        match self.kind {
-            0 => {
-                let indexed = self.index_format != 0;
-                // (Index formats: none, 32 bits, 16 bits typeless, which is
-                // what the title names, and 16 bits unsigned.)
-                self.flags <= 3
-                    && matches!(self.index_format, 0 | 42 | 53 | 57)
-                    && matches!(self.vertex_format, 6 | 10 | 11 | 13 | 16 | 24 | 28 | 31 | 34 | 35 | 37 | 49 | 51)
-                    && self.vertices != 0
-                    && (4..=256).contains(&self.vertex_stride)
-                    && (1..=1 << 26).contains(&self.vertex_count)
-                    && (!indexed || (self.indices != 0 && (3..=1 << 26).contains(&self.index_count) && self.index_count % 3 == 0))
-            }
-            // (The box address is the qword where the two formats are.)
-            1 => {
-                let boxes = u64::from(self.index_format) | u64::from(self.vertex_format) << 32;
-                self.flags <= 3 && (1..=1 << 26).contains(&self.transform) && boxes != 0
-            }
-            _ => false,
-        }
+/// Triangles of `d`, if it reads as a triangle geometry; else 0.
+fn triangle_count(d: &GeometryDesc) -> u64 {
+    if d.kind != 0 || !plausible(d) {
+        return 0;
     }
+    u64::from(if d.index_format != 0 { d.index_count } else { d.vertex_count } / 3)
+}
 
-    /// Triangles, if it reads as a triangle geometry; else 0.
-    fn triangles(&self) -> u64 {
-        if self.kind != 0 || !self.plausible() {
-            return 0;
-        }
-        u64::from(if self.index_format != 0 { self.index_count } else { self.vertex_count } / 3)
+/// Procedural boxes of `d`, if it reads as a box geometry; else 0.
+fn box_count(d: &GeometryDesc) -> u64 {
+    if d.kind == 1 && plausible(d) { d.transform } else { 0 }
+}
+
+/// The title memory a triangle geometry `d` reads, as (address, bytes): its
+/// indices (None without) and its vertices, up to the last byte of the
+/// last vertex. None for one that does not read as triangles.
+fn ranges_read(d: &GeometryDesc) -> Option<[Option<(u64, u64)>; 2]> {
+    if d.kind != 0 || !plausible(d) {
+        return None;
     }
+    // Bytes an index takes, by Direct3D's format (none, 32 bits, 16).
+    let index = match d.index_format {
+        0 => None,
+        42 => Some((d.indices, 4 * u64::from(d.index_count))),
+        53 | 57 => Some((d.indices, 2 * u64::from(d.index_count))),
+        _ => return None,
+    };
+    // Bytes a vertex's position takes, by the formats `plausible` takes:
+    // three floats; four halves; two floats; one dword; two bytes.
+    let element = match d.vertex_format {
+        6 => 12,
+        10 | 11 | 13 | 16 => 8,
+        24 | 28 | 31 | 34 | 35 | 37 => 4,
+        49 | 51 => 2,
+        _ => return None,
+    };
+    // (`plausible` holds the count at 1 or more.)
+    let last = u64::from(d.vertex_count.saturating_sub(1)) * d.vertex_stride;
+    Some([index, Some((d.vertices, last + element))])
+}
 
-    /// Procedural boxes, if it reads as a box geometry; else 0.
-    fn boxes(&self) -> u64 {
-        if self.kind == 1 && self.plausible() { self.transform } else { 0 }
-    }
-
-    /// What kind of description it is, for counting: the formats it names.
-    fn key(&self) -> u32 {
-        if !self.plausible() {
-            UNREAD_KEY
-        } else if self.kind == 1 {
-            1 << 24
-        } else {
-            self.vertex_format << 8 | self.index_format & 0xFF
-        }
+/// What kind of description `d` is, for counting: the formats it names.
+fn format_key(d: &GeometryDesc) -> u32 {
+    if !plausible(d) {
+        UNREAD_KEY
+    } else if d.kind == 1 {
+        1 << 24
+    } else {
+        d.vertex_format << 8 | d.index_format & 0xFF
     }
 }
 
@@ -319,6 +336,38 @@ fn geometry(inputs: &Inputs, n: u32) -> Option<GeometryDesc> {
     Some(unsafe { bytes.as_ptr().cast::<GeometryDesc>().read_unaligned() })
 }
 
+/// The geometry descriptions of a bottom level's `inputs`, one for each of
+/// the first [`GEOMETRIES_MOST`], read through the kernel ([`geometry`]):
+/// None for one that cannot be read. Read once a build, for the counts and
+/// for the hardware's structures alike.
+fn read_geometries(inputs: &Inputs) -> Vec<Option<GeometryDesc>> {
+    (0..inputs.count.min(GEOMETRIES_MOST)).map(|g| geometry(inputs, g)).collect()
+}
+
+/// Every geometry description of a bottom level's `inputs`, as the
+/// hardware's structures are built from them, from those `read` of it
+/// ([`read_geometries`]); or why not: a layout that is neither of
+/// Direct3D's, no geometries or more than are read is
+/// [`RtRefused::Layout`], a description that could not be read is
+/// [`RtRefused::Unread`] (a bottom level is built whole or not at all).
+fn geometries_whole(inputs: &Inputs, read: &[Option<GeometryDesc>]) -> Result<Vec<GeometryDesc>, RtRefused> {
+    let laid_out = matches!(inputs.layout, LAYOUT_ARRAY | LAYOUT_POINTERS);
+    if !laid_out || inputs.count == 0 || inputs.count > GEOMETRIES_MOST || read.len() != inputs.count as usize {
+        return Err(RtRefused::Layout);
+    }
+    read.iter().map(|d| d.ok_or(RtRefused::Unread)).collect()
+}
+
+/// A top level of `build` as the hardware's structures are built from it,
+/// `title_len` bytes long (the builder's size): its instance records where
+/// the description says and as many, when they are an array of them;
+/// records laid out as pointers to them are not read
+/// ([`RtRefused::Layout`]), and ours is then the veto alone.
+fn top_build(build: &BuildDesc, title_len: u64) -> TopBuild {
+    let instances = if build.inputs.layout == LAYOUT_ARRAY { Ok((build.inputs.descs, build.inputs.count)) } else { Err(RtRefused::Layout) };
+    TopBuild { dest: build.dest, title_len, flags: build.inputs.flags, instances }
+}
+
 /// What a batch was made of, as far as the call's own descriptions say.
 #[derive(Default)]
 struct Seen {
@@ -328,6 +377,13 @@ struct Seen {
     /// The first size slot written early (`VICTORY_BVH_SIZE_EARLY`) and the
     /// size put there, to be looked at once the title's call is through.
     early: Option<(u64, u64)>,
+    /// With the hardware's structures on (`victory_gpu::rt_on`): the batch's
+    /// bottom levels, built and updated, to be built for the hardware once
+    /// the title's call is recorded.
+    hw: Vec<BottomBuild>,
+    /// And its top levels, built and updated, each to be built into its
+    /// slot then, after the bottom levels.
+    tops: Vec<TopBuild>,
 }
 
 impl Seen {
@@ -371,6 +427,16 @@ struct Made {
     early_undone: AtomicU64,
     /// Copies whose slot still held the early size, and those whose did not.
     early_copies: [AtomicU64; 2],
+    /// The index and vertex ranges of the built geometries, by where they
+    /// lie: in one title buffer, split over buffers, in none ([`Lie`]).
+    ranges: [AtomicU64; 3],
+    /// The unpacked structures (statics, unpacked once as the world comes):
+    /// descriptions, those of bottom levels, their geometries that read as
+    /// Direct3D's and those that do not, and their ranges as [`Made::ranges`].
+    statics: AtomicU64,
+    static_bottom: AtomicU64,
+    static_geometries: [AtomicU64; 2],
+    static_ranges: [AtomicU64; 3],
 }
 
 static MADE: Made = Made {
@@ -388,7 +454,38 @@ static MADE: Made = Made {
     early_refused: AtomicU64::new(0),
     early_undone: AtomicU64::new(0),
     early_copies: [const { AtomicU64::new(0) }; 2],
+    ranges: [const { AtomicU64::new(0) }; 3],
+    statics: AtomicU64::new(0),
+    static_bottom: AtomicU64::new(0),
+    static_geometries: [const { AtomicU64::new(0) }; 2],
+    static_ranges: [const { AtomicU64::new(0) }; 3],
 };
+
+/// Where a geometry's ranges lie, by place in [`Made::ranges`].
+struct Lie;
+
+impl Lie {
+    /// Adds where each range of `d` lies to `into` (one title buffer, split,
+    /// none): what a copy of title memory could hand the card for it. Reads
+    /// the GPU side's map of buffers and makes nothing.
+    fn count(d: &GeometryDesc, into: &mut [u64; 3]) {
+        let Some(ranges) = ranges_read(d) else { return };
+        for (at, len) in ranges.into_iter().flatten() {
+            let place = match victory_gpu::title_range_in_buffers(at, len) {
+                victory_gpu::TitleRange::OneBuffer => 0,
+                victory_gpu::TitleRange::Split => 1,
+                victory_gpu::TitleRange::NoBuffer => 2,
+            };
+            into[place] += 1;
+        }
+    }
+
+    /// The three counts as the line says them, over `frames`, and back to zero.
+    fn take(of: &[AtomicU64; 3], frames: f64) -> String {
+        let [one, split, none] = [0, 1, 2].map(|i| of[i].swap(0, Relaxed) as f64 / frames);
+        format!("in one buffer {one:.1}, split {split:.1}, in none {none:.1}")
+    }
+}
 
 /// The standing counts of [`MADE`] as one report took them: both of its
 /// lines say them, and a count that is taken is zero for whoever takes it
@@ -488,7 +585,7 @@ fn count_format(key: u32, n: u64, first: Option<&GeometryDesc>, inputs: &Inputs)
         indices = format_args!("{:#x}", d.indices),
         vertices = format_args!("{:#x}", d.vertices),
         vertex_stride = d.vertex_stride,
-        plausible = d.plausible(),
+        plausible = plausible(d),
         build_flags = format_args!("{:#x}", inputs.flags),
         geometries = inputs.count,
         layout = inputs.layout,
@@ -511,13 +608,23 @@ fn traced() -> bool {
 
 /// `VICTORY_BVH_STATS=1` (with `VICTORY_RT_NATIVE=1`; off; read once): the
 /// card's time for what each kind of builder call records (timestamps around
-/// the call in the title's list), what the builds are made of per frame (one
-/// line every ten seconds), and one line for the first geometry description of
-/// each kind. Unset: no geometry is read, nothing is recorded, and only the
+/// the call in the title's list), what the builds and the unpackings are made
+/// of (one line every ten seconds, with where their geometries' ranges lie
+/// and the trace time by program), and one line for the first geometry
+/// description of each kind. Unset: no geometry is read, nothing is recorded, and only the
 /// standing line is written.
 fn stats_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_STATS").is_some_and(|v| v == "1"))
+}
+
+/// Whether the card's time is stamped around the builder's calls and the
+/// stats line says it: with `VICTORY_BVH_STATS`, or with the hardware's
+/// structures on (`VICTORY_RT_HW`, `victory_gpu::rt_on`), whose build and
+/// trace times are said there. Geometry is read with the first alone. Asked
+/// each time: the hardware's switch is known once the host's device is made.
+fn stamps_on() -> bool {
+    stats_on() || victory_gpu::rt_on()
 }
 
 /// Calls of each kind logged in full, at most.
@@ -725,9 +832,49 @@ fn report() {
         library as f64 / 1e6 / seconds,
         ours as f64 / 1e6 / seconds,
     );
-    if stats_on() || victory_gpu::structure_sizes_early() {
+    if stamps_on() || victory_gpu::structure_sizes_early() {
         stats_line(frames, &made);
     }
+    // Check mode (`VICTORY_RT_HW=check`): a line a program of what its walks
+    // counted since the last one (nothing is counted otherwise).
+    if victory_gpu::rt_on() {
+        for check in victory_gpu::rt_check_taken() {
+            tracing::info!("{}", check_said(&check));
+        }
+    }
+}
+
+/// A walking program as the stats lines name it: the last 15 digits of its
+/// logged hash (the key's top bit is not the program's), `#other` for key 0,
+/// the programs past those kept apart.
+fn program_name(key: u64) -> String {
+    if key == 0 { "#other".to_string() } else { format!("#{:015x}", key & 0x0FFF_FFFF_FFFF_FFFF) }
+}
+
+/// Check mode's line of one program: the hardware's traces of the slots and
+/// how they ended, the walks that found no slot, the title's own triangle
+/// hits in the walks with those nearer than the bound the walk would have
+/// been given and those in a walk whose trace missed (each also as a part
+/// of the hits), and traces of another slot within one walk. Before the
+/// bound must be 0; on a miss is the card's border misses; slot changes
+/// must be 0 for the walks' resets to hold. Totals since the last line.
+fn check_said(c: &victory_gpu::RtCheck) -> String {
+    let part = |n: u64| n as f64 / c.candidates.max(1) as f64;
+    format!(
+        "ray tracing hardware check {}: traced {} (missed {}, vetoed {}), walks with no slot {}; the title's hits {}, \
+         before the bound {} ({:.1e} of them), on a miss {} ({:.1e} of them); slot changes in a walk {}",
+        program_name(c.key),
+        c.traced,
+        c.missed,
+        c.vetoed,
+        c.unassisted,
+        c.candidates,
+        c.before_bound,
+        part(c.before_bound),
+        c.on_miss,
+        part(c.on_miss),
+        c.slot_changes,
+    )
 }
 
 /// The line of `VICTORY_BVH_STATS` and `VICTORY_BVH_SIZE_EARLY`, per frame
@@ -737,7 +884,9 @@ fn report() {
 /// beside them, and each kind's time is an upper bound: card work that is
 /// still running when a call's first stamp is written counts in that call.
 /// That holds for `trace` as well, which is not a call of the builder but
-/// every dispatch that walks the structures, stamped by the GPU side.
+/// every dispatch that walks the structures, stamped by the GPU side; its
+/// time is also said by program (the walking dispatches' keys), and the
+/// programs' times add up to about the kind's.
 fn stats_line(frames: f64, made: &Taken) {
     let take = |a: &AtomicU64| a.swap(0, Relaxed);
     let per = |a: &AtomicU64| take(a) as f64 / frames;
@@ -758,7 +907,7 @@ fn stats_line(frames: f64, made: &Taken) {
     } else {
         String::new()
     };
-    if !stats_on() {
+    if !stamps_on() {
         tracing::info!("ray tracing (VICTORY_BVH_SIZE_EARLY): {}", early.trim_start_matches("; "));
         return;
     }
@@ -768,14 +917,64 @@ fn stats_line(frames: f64, made: &Taken) {
         .enumerate()
         .map(|(k, name)| format!("{name} {:.2} ({:.1})", card.ms[k] / frames, card.read[k] as f64 / frames))
         .collect();
+    // The programs the trace time is spent in, the most first: the key is
+    // the last 15 digits of the program's logged hash, and its top bit says
+    // whether the walk was helped by the hardware's structures.
+    let programs: Vec<String> = card
+        .by_key
+        .iter()
+        .take(PROGRAMS_SAID)
+        .map(|&(key, ms, read)| {
+            let name = program_name(key);
+            let how = if key & victory_gpu::CALL_STAMP_ASSISTED != 0 { "hardware" } else { "emulated" };
+            format!("{name} {:.2} ({:.1}) {how}", ms / frames, read as f64 / frames)
+        })
+        .collect();
+    let programs = if programs.is_empty() { "none".to_string() } else { format!("{} of {}", programs.join(", "), card.by_key.len()) };
+    // Our own bottom and top levels, with the hardware's structures on: what
+    // was built, updated, unpacked, vetoed and refused, and their card time.
+    let hardware = if victory_gpu::rt_on() {
+        format!(
+            "; hardware: {}; {} (hw bottom {:.2} ms, hw top {:.2} ms)",
+            victory_gpu::rt_bottom_said(frames),
+            victory_gpu::rt_top_said(frames),
+            card.ms[victory_gpu::CALL_STAMP_HW_BOTTOM] / frames,
+            card.ms[victory_gpu::CALL_STAMP_HW_TOP] / frames
+        )
+    } else {
+        String::new()
+    };
+    // With the hardware's structures alone no geometry was read: the card's
+    // times, our own builds' among them, and nothing that would read as zeros.
+    if !stats_on() {
+        tracing::info!(
+            "ray tracing (VICTORY_RT_HW), per frame over {frames:.0}: card ms {}, {} stamps not read; trace by program: {programs}{hardware}{early}",
+            kinds.join(", "),
+            card.lost
+        );
+        return;
+    }
+    // The unpacked structures, as totals since the last line (they come as
+    // the world does, not every frame).
+    let statics = format!(
+        "statics {} unpacked, {} bottom levels: plausible {}, unread {}; ranges {}",
+        take(&MADE.statics),
+        take(&MADE.static_bottom),
+        take(&MADE.static_geometries[0]),
+        take(&MADE.static_geometries[1]),
+        Lie::take(&MADE.static_ranges, 1.0)
+    );
+    let ranges = Lie::take(&MADE.ranges, frames);
     let prebuilt = take(&MADE.prebuilt) as f64 / take(&MADE.prebuilt_triangles).max(1) as f64;
     let copies = made.copies.map(|n| n as f64 / frames);
     let formats = FORMATS.lock().unwrap_or_else(|e| e.into_inner()).take(frames);
     tracing::info!(
         "ray tracing (VICTORY_BVH_STATS), per frame over {frames:.0}: card ms {}, {} stamps not read; \
+         trace by program: {programs}; \
          builds {:.1} bottom, {:.1} top, {:.1} updates; {:.1} geometries, {:.0} triangles, {:.0} boxes, {:.0} instances; \
+         ranges {ranges}; {statics} (since the last line); \
          prebuild {prebuilt:.0} B a triangle; \
-         copies clone {:.1}, compact {:.1}, decode {:.1}, serialise {:.1}, deserialise {:.1}, other {:.1}; descriptions {formats}{early}",
+         copies clone {:.1}, compact {:.1}, decode {:.1}, serialise {:.1}, deserialise {:.1}, other {:.1}; descriptions {formats}{hardware}{early}",
         kinds.join(", "),
         card.lost,
         made.bottom as f64 / frames,
@@ -907,17 +1106,26 @@ extern "system" fn build_batched(this: *mut c_void, list: *mut c_void, count: u3
     // (Timed as ours: the library's size calculation is asked a second time
     // in there, per build, and that call is in no other number.)
     let ours = Instant::now();
-    let seen = extents(this, descs.cast(), count);
+    let mut seen = extents(this, descs.cast(), count);
     OURS_NANOS.fetch_add(nanos(ours.elapsed()), Relaxed);
     // The card's time for the calls the library records here, by what the
     // batch builds (stamps in the title's list, around the call).
-    let stamp = stats_on().then(|| victory_gpu::call_stamp_begin(list.cast_const(), seen.stamp())).flatten();
+    let stamp = stamps_on().then(|| victory_gpu::call_stamp_begin(list.cast_const(), seen.stamp())).flatten();
     let started = Instant::now();
     // SAFETY: the title's own function, with the title's arguments.
     unsafe { std::mem::transmute::<*const (), Build>(f)(this, list, count, descs) };
     let took = started.elapsed();
     if let Some(stamp) = stamp {
         victory_gpu::call_stamp_end(list.cast_const(), stamp);
+    }
+    // With the hardware's structures: ours of the batch's bottom levels,
+    // recorded right after the title's, and statics still waiting for room
+    // before them, so a batch of top levels alone tries those too; then ours
+    // of its top levels, into their slots (timed as ours).
+    if victory_gpu::rt_on() {
+        let ours = Instant::now();
+        victory_gpu::structures_built_hw(list.cast_const(), std::mem::take(&mut seen.hw), std::mem::take(&mut seen.tops));
+        OURS_NANOS.fetch_add(nanos(ours.elapsed()), Relaxed);
     }
     // The size written early must still be there: the call records for the
     // card and should not touch the title's memory.
@@ -1034,7 +1242,9 @@ fn note_slot(slots: &mut std::collections::BTreeMap<u64, u64>, build: &BuildDesc
 /// `VICTORY_BVH_SIZE_EARLY` the prebuild size is also stored into each size
 /// slot here, on the title's thread, before the library's call is recorded;
 /// with `VICTORY_BVH_STATS` the geometry descriptions are read (the library
-/// has just read them itself) and counted.
+/// has just read them itself) and counted. With the hardware's structures
+/// on, each bottom level's descriptions are read the same way, once for
+/// both, and handed back whole for ours ([`Seen::hw`]).
 fn extents(this: *mut c_void, batch: *const BatchedDesc, count: u32) -> Seen {
     let mut seen = Seen::default();
     let Some(sizes) = original(PREBUILD) else {
@@ -1050,9 +1260,11 @@ fn extents(this: *mut c_void, batch: *const BatchedDesc, count: u32) -> Seen {
     // statics once, after the loop.
     let early = victory_gpu::structure_sizes_early();
     let stats = stats_on();
+    let hw = victory_gpu::rt_on();
     let (mut early_written, mut early_refused) = (0u64, 0u64);
     let (mut geometries, mut triangles, mut boxes, mut instances) = (0u64, 0u64, 0u64, 0u64);
     let (mut prebuilt, mut prebuilt_triangles) = (0u64, 0u64);
+    let mut ranges = [0u64; 3];
     for n in 0..count.min(BATCH_MOST) as usize {
         // SAFETY: `count` descriptions at `batch`, as the title says.
         let desc = unsafe { batch.add(n).read_unaligned() };
@@ -1093,6 +1305,11 @@ fn extents(this: *mut c_void, batch: *const BatchedDesc, count: u32) -> Seen {
         if traced() {
             trace_late(&desc);
         }
+        // A top level is built of ours into its slot once the title's call
+        // is recorded (its records are read then, where they lie).
+        if hw && build.inputs.kind == TOP_LEVEL {
+            seen.tops.push(top_build(&build, needs.result));
+        }
         // The prebuild size is never smaller than the compacted size: put
         // it where the title will read the compacted size, now, so that a
         // read before our submission lands finds room to spare.
@@ -1104,44 +1321,61 @@ fn extents(this: *mut c_void, batch: *const BatchedDesc, count: u32) -> Seen {
                 early_refused += 1;
             }
         }
+        // (Only a bottom level's geometry is read, and only for these two.)
+        if (!stats && !hw) || build.inputs.kind != BOTTOM_LEVEL {
+            continue;
+        }
+        // The geometries, one description of each, read once.
+        let descs = read_geometries(&build.inputs);
+        // Ours is built of the same descriptions, the builder's size its
+        // extent, once the title's call is recorded.
+        if hw {
+            seen.hw.push(BottomBuild {
+                dest: build.dest,
+                source: build.source,
+                title_len: needs.result,
+                flags: build.inputs.flags,
+                geometries: geometries_whole(&build.inputs, &descs),
+            });
+        }
         if !stats {
             continue;
         }
-        if build.inputs.kind == BOTTOM_LEVEL {
-            // The geometries, one description of each; a run of the same
-            // kind is counted with one lock.
-            let read = build.inputs.count.min(GEOMETRIES_MOST);
-            let (mut sum, mut every) = (0u64, read > 0);
-            let mut run: Option<(u32, u64, Option<GeometryDesc>)> = None;
-            for g in 0..read {
-                let desc = geometry(&build.inputs, g);
-                let (key, tris) = match &desc {
-                    Some(d) => (d.key(), d.triangles()),
-                    None => (UNREAD_KEY, 0),
-                };
-                sum += tris;
-                boxes += desc.as_ref().map_or(0, GeometryDesc::boxes);
-                every &= tris > 0;
-                if run.as_ref().is_some_and(|r| r.0 == key)
-                    && let Some(r) = run.as_mut()
-                {
-                    r.1 += 1;
-                } else {
-                    if let Some((k, len, first)) = run.take() {
-                        count_format(k, len, first.as_ref(), &build.inputs);
-                    }
-                    run = Some((key, 1, desc));
+        // A run of the same kind is counted with one lock.
+        let read = descs.len() as u64;
+        let (mut sum, mut every) = (0u64, read > 0);
+        let mut run: Option<(u32, u64, Option<GeometryDesc>)> = None;
+        for desc in descs {
+            let (key, tris) = match &desc {
+                Some(d) => (format_key(d), triangle_count(d)),
+                None => (UNREAD_KEY, 0),
+            };
+            sum += tris;
+            boxes += desc.as_ref().map_or(0, box_count);
+            // Where its indices and vertices lie, for a copy to serve.
+            if let Some(d) = &desc {
+                Lie::count(d, &mut ranges);
+            }
+            every &= tris > 0;
+            if run.as_ref().is_some_and(|r| r.0 == key)
+                && let Some(r) = run.as_mut()
+            {
+                r.1 += 1;
+            } else {
+                if let Some((k, len, first)) = run.take() {
+                    count_format(k, len, first.as_ref(), &build.inputs);
                 }
+                run = Some((key, 1, desc));
             }
-            if let Some((k, len, first)) = run {
-                count_format(k, len, first.as_ref(), &build.inputs);
-            }
-            geometries += u64::from(read);
-            triangles += sum;
-            if every && sum > 0 {
-                prebuilt += needs.result;
-                prebuilt_triangles += sum;
-            }
+        }
+        if let Some((k, len, first)) = run {
+            count_format(k, len, first.as_ref(), &build.inputs);
+        }
+        geometries += read;
+        triangles += sum;
+        if every && sum > 0 {
+            prebuilt += needs.result;
+            prebuilt_triangles += sum;
         }
     }
     // The standing counts, of every run: four sums a batch, from inputs that
@@ -1156,6 +1390,9 @@ fn extents(this: *mut c_void, batch: *const BatchedDesc, count: u32) -> Seen {
         MADE.boxes.fetch_add(boxes, Relaxed);
         MADE.prebuilt.fetch_add(prebuilt, Relaxed);
         MADE.prebuilt_triangles.fetch_add(prebuilt_triangles, Relaxed);
+        for (sum, n) in MADE.ranges.iter().zip(ranges) {
+            sum.fetch_add(n, Relaxed);
+        }
     }
     if early {
         MADE.early.fetch_add(early_written, Relaxed);
@@ -1226,7 +1463,7 @@ extern "system" fn copy_structure(this: *mut c_void, list: *mut c_void, dest: u6
         let found = sized.is_some() && sized == victory_gpu::structure_extent_from(source);
         MADE.early_copies[usize::from(!found)].fetch_add(1, Relaxed);
     }
-    let stamp = stats_on()
+    let stamp = stamps_on()
         .then(|| victory_gpu::call_stamp_begin(list.cast_const(), if mode == COPY_COMPACT { STAMP_COMPACT } else { STAMP_COPY }))
         .flatten();
     let started = Instant::now();
@@ -1235,6 +1472,14 @@ extern "system" fn copy_structure(this: *mut c_void, list: *mut c_void, dest: u6
     let took = started.elapsed();
     if let Some(stamp) = stamp {
         victory_gpu::call_stamp_end(list.cast_const(), stamp);
+    }
+    // With the hardware's structures: ours follows the title's copy, moved
+    // by a compaction, cloned by a clone (recorded after the title's), by
+    // the copy's length as looked up above (timed as ours).
+    if victory_gpu::rt_on() {
+        let ours = Instant::now();
+        victory_gpu::structure_copied_hw(list.cast_const(), dest, sized, source, mode);
+        OURS_NANOS.fetch_add(nanos(ours.elapsed()), Relaxed);
     }
     note(COPY, 1, took);
 }
@@ -1298,7 +1543,14 @@ extern "system" fn rehydrate_batched(
             dwords(peek(more.cast(), shown * 8))
         );
     }
-    let stamp = stats_on().then(|| victory_gpu::call_stamp_begin(list.cast_const(), STAMP_REHYDRATE)).flatten();
+    // With `VICTORY_BVH_STATS`: what the unpacked structures are made of, as
+    // far as their descriptions say (timed as ours).
+    if stats_on() {
+        let ours = Instant::now();
+        statics(descs, count);
+        OURS_NANOS.fetch_add(nanos(ours.elapsed()), Relaxed);
+    }
+    let stamp = stamps_on().then(|| victory_gpu::call_stamp_begin(list.cast_const(), STAMP_REHYDRATE)).flatten();
     let started = Instant::now();
     // SAFETY: the title's own function, with the title's arguments.
     let result = unsafe { std::mem::transmute::<*const (), Rehydrate>(f)(this, list, count, descs, more) };
@@ -1309,8 +1561,111 @@ extern "system" fn rehydrate_batched(
     note(REHYDRATE, u64::from(count), took);
     if result < 0 {
         tracing::warn!(result = format_args!("{result:#x}"), count, "ray tracing: the title's builder refused to unpack structures");
+    } else {
+        // With the hardware's structures: ours of the unpacked bottom levels,
+        // built from their geometry right after (timed as ours).
+        let ours = Instant::now();
+        let builds = hw_statics(this, descs, count);
+        if !builds.is_empty() {
+            victory_gpu::structures_static_hw(list.cast_const(), builds);
+        }
+        OURS_NANOS.fetch_add(nanos(ours.elapsed()), Relaxed);
     }
     result
+}
+
+/// The extent a static is keyed by when its packed header does not read
+/// (not streamed in yet when the unpacking is recorded): the alignment of a
+/// structure, so it never reaches over a neighbour, and only a structure
+/// that begins at it or inside it takes its place.
+const STATIC_EXTENT_LEAST: u64 = 256;
+
+/// With the hardware's structures on (`victory_gpu::rt_on`; none without):
+/// the bottom levels of the `count` unpackings at `descs` whose every
+/// geometry reads as Direct3D's ([`plausible`]), each with its extent: the
+/// bytes its packed header says it takes unpacked in place (statics ship
+/// compacted, so they lie closer together than the title's size calculation
+/// for their inputs, a fresh build's, would have them), at most that size,
+/// and [`STATIC_EXTENT_LEAST`] when the header does not read. One that does
+/// not read is handed on with why, so it is counted refused. The title's
+/// size function is only asked of descriptions that read, since it reads
+/// them itself.
+fn hw_statics(this: *mut c_void, descs: *const BuildDesc, count: u32) -> Vec<BottomBuild> {
+    if !victory_gpu::rt_on() || descs.is_null() {
+        return Vec::new();
+    }
+    let Some(sizes) = original(PREBUILD) else {
+        unbound(PREBUILD);
+        return Vec::new();
+    };
+    let mut builds = Vec::new();
+    for n in 0..count.min(BATCH_MOST) as usize {
+        // SAFETY: `count` descriptions at `descs`, as the title says.
+        let desc = unsafe { descs.add(n).read_unaligned() };
+        if desc.inputs.kind != BOTTOM_LEVEL || desc.dest == 0 {
+            continue;
+        }
+        let geometries = geometries_whole(&desc.inputs, &read_geometries(&desc.inputs));
+        // Its extent, of geometry that reads only: what its header says it
+        // takes, never past the builder's size of a fresh build.
+        let title_len = match &geometries {
+            Ok(g) if g.iter().all(plausible) => {
+                let mut needs = PrebuildInfo::default();
+                // SAFETY: the title's own function, as `extents` calls it, on
+                // a copy of the title's inputs whose descriptions all read.
+                unsafe { std::mem::transmute::<*const (), Prebuild>(sizes)(this, &raw const desc.inputs, std::ptr::null(), &raw mut needs) };
+                let packed = victory_gpu::packed_structure_len(desc.dest);
+                // (A builder's size of 0 says nothing: the header alone.)
+                let most = if needs.result == 0 { u64::MAX } else { needs.result };
+                packed.map_or(STATIC_EXTENT_LEAST, |len| len.min(most))
+            }
+            // (Not sized: refused by its geometry when it is planned.)
+            _ => 0,
+        };
+        builds.push(BottomBuild { dest: desc.dest, source: 0, title_len, flags: desc.inputs.flags, geometries });
+    }
+    builds
+}
+
+/// Counts what the `count` unpackings at `descs` say their structures are
+/// made of: the bottom levels' geometry descriptions, read as a build's are
+/// ([`geometry`], through the kernel), as Direct3D's or not, and where each
+/// one's index and vertex ranges lie ([`Lie`]). Whether the statics can be
+/// built again from their geometry rests on these: their packed bytes are
+/// all the title hands the builder otherwise.
+fn statics(descs: *const BuildDesc, count: u32) {
+    if descs.is_null() {
+        return;
+    }
+    let (mut bottom, mut read_as_ours, mut unread) = (0u64, 0u64, 0u64);
+    let mut ranges = [0u64; 3];
+    let count = count.min(BATCH_MOST);
+    for n in 0..count as usize {
+        // SAFETY: `count` descriptions at `descs`, as the title says.
+        let desc = unsafe { descs.add(n).read_unaligned() };
+        if desc.inputs.kind != BOTTOM_LEVEL {
+            continue;
+        }
+        bottom += 1;
+        // Each geometry as a build's is read: through the kernel, bounded.
+        for g in 0..desc.inputs.count.min(GEOMETRIES_MOST) {
+            match geometry(&desc.inputs, g).filter(plausible) {
+                Some(d) => {
+                    read_as_ours += 1;
+                    Lie::count(&d, &mut ranges);
+                }
+                None => unread += 1,
+            }
+        }
+    }
+    // The batch's sums, added once.
+    MADE.statics.fetch_add(u64::from(count), Relaxed);
+    MADE.static_bottom.fetch_add(bottom, Relaxed);
+    MADE.static_geometries[0].fetch_add(read_as_ours, Relaxed);
+    MADE.static_geometries[1].fetch_add(unread, Relaxed);
+    for (sum, n) in MADE.static_ranges.iter().zip(ranges) {
+        sum.fetch_add(n, Relaxed);
+    }
 }
 
 extern "system" fn set_morton(this: *mut c_void, wide: u8) {
@@ -1352,6 +1707,8 @@ mod tests {
         // (The test process has no VICTORY_RT_NATIVE.)
         assert!(!on());
         assert!(!stats_on());
+        // (Nor a device that noted the hardware's tier: nothing is stamped.)
+        assert!(!stamps_on());
         assert!(!victory_gpu::structure_sizes_early());
         for n in NAMES {
             assert_eq!(
@@ -1402,17 +1759,17 @@ mod tests {
     #[test]
     fn a_geometry_description_is_read_as_direct3ds() {
         let descs = [triangles_of(57, 36, 20), triangles_of(0, 0, 9)];
-        assert_eq!(descs[0].triangles(), 12);
-        assert_eq!(descs[1].triangles(), 3);
-        assert_eq!(descs[0].key(), 6 << 8 | 57);
+        assert_eq!(triangle_count(&descs[0]), 12);
+        assert_eq!(triangle_count(&descs[1]), 3);
+        assert_eq!(format_key(&descs[0]), 6 << 8 | 57);
         let array = Inputs { kind: BOTTOM_LEVEL, flags: 0, count: 2, layout: LAYOUT_ARRAY, descs: descs.as_ptr() as u64 };
-        assert_eq!(geometry(&array, 0).map(|d| d.triangles()), Some(12));
-        assert_eq!(geometry(&array, 1).map(|d| d.triangles()), Some(3));
+        assert_eq!(geometry(&array, 0).map(|d| triangle_count(&d)), Some(12));
+        assert_eq!(geometry(&array, 1).map(|d| triangle_count(&d)), Some(3));
         assert!(geometry(&array, 2).is_none());
         // The same through an array of pointers.
         let pointers = [&raw const descs[0] as u64, &raw const descs[1] as u64];
         let by_pointer = Inputs { layout: LAYOUT_POINTERS, descs: pointers.as_ptr() as u64, ..array };
-        assert_eq!(geometry(&by_pointer, 1).map(|d| d.triangles()), Some(3));
+        assert_eq!(geometry(&by_pointer, 1).map(|d| triangle_count(&d)), Some(3));
         assert!(geometry(&by_pointer, 2).is_none());
         // Another layout, a top level and a null address read nothing.
         assert!(geometry(&Inputs { layout: 2, ..array }, 0).is_none());
@@ -1420,25 +1777,166 @@ mod tests {
         assert!(geometry(&Inputs { descs: 0, ..array }, 0).is_none());
         // A stride of 0 or a format Direct3D has no number for: not plausible.
         for bad in [GeometryDesc { vertex_stride: 0, ..descs[0] }, GeometryDesc { vertex_format: 99, ..descs[0] }] {
-            assert!(!bad.plausible());
-            assert_eq!(bad.triangles(), 0);
-            assert_eq!(bad.key(), UNREAD_KEY);
+            assert!(!plausible(&bad));
+            assert_eq!(triangle_count(&bad), 0);
+            assert_eq!(format_key(&bad), UNREAD_KEY);
         }
         // An index count that is no whole number of triangles is not either.
-        assert!(!triangles_of(57, 35, 20).plausible());
+        assert!(!plausible(&triangles_of(57, 35, 20)));
         // 16-bit indices named typeless (53), as the title's builds name
         // theirs, with either of the vertex layouts seen beside them; an
         // index format between the known ones is still not read.
         let typeless = triangles_of(53, 36, 20);
-        assert!(typeless.plausible());
-        assert_eq!((typeless.triangles(), typeless.key()), (12, 6 << 8 | 53));
+        assert!(plausible(&typeless));
+        assert_eq!((triangle_count(&typeless), format_key(&typeless)), (12, 6 << 8 | 53));
         let packed = GeometryDesc { vertex_format: 16, vertex_stride: 8, ..typeless };
-        assert_eq!((packed.triangles(), packed.key()), (12, 16 << 8 | 53));
-        assert_eq!(triangles_of(54, 36, 20).key(), UNREAD_KEY);
+        assert_eq!((triangle_count(&packed), format_key(&packed)), (12, 16 << 8 | 53));
+        assert_eq!(format_key(&triangles_of(54, 36, 20)), UNREAD_KEY);
         // Boxes: the count is where the transform is.
         let boxes = GeometryDesc { kind: 1, transform: 5, index_format: 0x1000, ..descs[0] };
-        assert!(boxes.plausible());
-        assert_eq!((boxes.boxes(), boxes.triangles(), boxes.key()), (5, 0, 1 << 24));
+        assert!(plausible(&boxes));
+        assert_eq!((box_count(&boxes), triangle_count(&boxes), format_key(&boxes)), (5, 0, 1 << 24));
+    }
+
+    /// Check mode's line names the program as the trace line does and says
+    /// every count, the bound's and the misses' as parts of the hits.
+    #[test]
+    fn a_programs_check_counts_are_said_whole() {
+        let c = victory_gpu::RtCheck {
+            key: 0x7123_4567_89ab_cdef,
+            traced: 1000,
+            missed: 40,
+            vetoed: 2,
+            unassisted: 7,
+            candidates: 50_000,
+            before_bound: 0,
+            on_miss: 5,
+            slot_changes: 0,
+        };
+        let said = check_said(&c);
+        assert_eq!(
+            said,
+            "ray tracing hardware check #123456789abcdef: traced 1000 (missed 40, vetoed 2), walks with no slot 7; \
+             the title's hits 50000, before the bound 0 (0.0e0 of them), on a miss 5 (1.0e-4 of them); slot changes in a walk 0"
+        );
+        assert!(check_said(&victory_gpu::RtCheck::default()).starts_with("ray tracing hardware check #other: traced 0"));
+        assert_eq!(program_name(0), "#other");
+    }
+
+    /// The card's kinds are named in the GPU side's order: tracing where it
+    /// stamps it, our own builds after it.
+    #[test]
+    fn the_card_kinds_are_named_in_order() {
+        assert_eq!(STAMP_NAMES[victory_gpu::CALL_STAMP_TRACE], "trace");
+        assert_eq!(STAMP_NAMES[victory_gpu::CALL_STAMP_HW_BOTTOM], "hw bottom");
+        assert_eq!(STAMP_NAMES[victory_gpu::CALL_STAMP_HW_TOP], "hw top");
+        assert_eq!(STAMP_NAMES[STAMP_REHYDRATE], "rehydrate");
+    }
+
+    /// A triangle geometry reads its indices by their format and its
+    /// vertices up to the last byte of the last one; anything else reads
+    /// nothing.
+    #[test]
+    fn a_geometrys_ranges_are_what_it_reads() {
+        let indexed = triangles_of(53, 36, 20);
+        assert_eq!(ranges_read(&indexed), Some([Some((0x1_0000_0000, 72)), Some((0x2_0000_0000, 19 * 12 + 12))]));
+        let wide = triangles_of(42, 36, 20);
+        assert_eq!(ranges_read(&wide).map(|r| r[0]), Some(Some((0x1_0000_0000, 144))));
+        let packed = GeometryDesc { vertex_format: 16, vertex_stride: 8, ..triangles_of(0, 0, 9) };
+        assert_eq!(ranges_read(&packed), Some([None, Some((0x2_0000_0000, 8 * 8 + 8))]));
+        // A stride wider than the position: the last vertex ends at its position.
+        let strided = GeometryDesc { vertex_stride: 32, ..triangles_of(57, 3, 3) };
+        assert_eq!(ranges_read(&strided).map(|r| r[1]), Some(Some((0x2_0000_0000, 2 * 32 + 12))));
+        // Boxes and what does not read as Direct3D's read nothing.
+        let boxes = GeometryDesc { kind: 1, transform: 5, index_format: 0x1000, ..indexed };
+        assert_eq!(ranges_read(&boxes), None);
+        assert_eq!(ranges_read(&GeometryDesc { vertex_stride: 0, ..indexed }), None);
+    }
+
+    /// Unpackings are counted by what their descriptions read as: a bottom
+    /// level's geometries as Direct3D's or not, a top level not at all.
+    #[test]
+    fn unpacked_structures_are_counted_by_their_geometry() {
+        let descs = [triangles_of(57, 36, 20), GeometryDesc { vertex_format: 99, ..triangles_of(57, 36, 20) }];
+        let inputs = Inputs { kind: BOTTOM_LEVEL, flags: 0, count: 2, layout: LAYOUT_ARRAY, descs: descs.as_ptr() as u64 };
+        let unpacked = [
+            BuildDesc { dest: 0x10_0000, inputs, source: 0x20_0000, scratch: 0 },
+            BuildDesc { dest: 0x30_0000, inputs: Inputs { kind: TOP_LEVEL, ..inputs }, source: 0, scratch: 0 },
+        ];
+        let counts = || [&MADE.statics, &MADE.static_bottom, &MADE.static_geometries[0], &MADE.static_geometries[1]].map(|a| a.load(Relaxed));
+        let ranges = || MADE.static_ranges.iter().map(|a| a.load(Relaxed)).sum::<u64>();
+        let (before, ranges_before) = (counts(), ranges());
+        statics(unpacked.as_ptr(), 2);
+        // A null array counts nothing.
+        statics(std::ptr::null(), 2);
+        let after = counts();
+        assert_eq!([0, 1, 2, 3].map(|i| after[i] - before[i]), [2, 1, 1, 1]);
+        // The one plausible geometry has two ranges (indices and vertices).
+        assert_eq!(ranges() - ranges_before, 2);
+    }
+
+    /// A bottom level is handed on for ours whole or not at all: every
+    /// description read, a layout and count that read, or why not.
+    #[test]
+    fn a_bottom_level_is_read_whole_for_the_hardware() {
+        let descs = [triangles_of(53, 36, 20), triangles_of(57, 3, 3)];
+        let inputs = Inputs { kind: BOTTOM_LEVEL, flags: 0x01, count: 2, layout: LAYOUT_ARRAY, descs: descs.as_ptr() as u64 };
+        assert_eq!(geometries_whole(&inputs, &read_geometries(&inputs)), Ok(descs.to_vec()));
+        // One that cannot be read: the bottom level is not built.
+        assert_eq!(geometries_whole(&inputs, &[Some(descs[0]), None]), Err(RtRefused::Unread));
+        // No geometry, more than are read, or a layout that is neither of Direct3D's.
+        for bad in [Inputs { count: 0, ..inputs }, Inputs { count: GEOMETRIES_MOST + 1, ..inputs }, Inputs { layout: 2, ..inputs }] {
+            assert_eq!(geometries_whole(&bad, &read_geometries(&bad)), Err(RtRefused::Layout));
+        }
+        // (What was read has to be all of it.)
+        assert_eq!(geometries_whole(&inputs, &[Some(descs[0])]), Err(RtRefused::Layout));
+    }
+
+    /// A top level is handed over with its records' address and count, as
+    /// the description says, when they are an array; as pointers to records
+    /// they are not read, and ours is the veto alone.
+    #[test]
+    fn a_top_level_is_handed_over_with_its_records() {
+        let inputs = Inputs { kind: TOP_LEVEL, flags: 0x04, count: 1234, layout: LAYOUT_ARRAY, descs: 0x2_4000_0040 };
+        let build = BuildDesc { dest: 0xd_5d19_b300, inputs, source: 0, scratch: 0x9_0000_0000 };
+        let top = top_build(&build, 0x5_0000);
+        assert_eq!(top, TopBuild { dest: 0xd_5d19_b300, title_len: 0x5_0000, flags: 0x04, instances: Ok((0x2_4000_0040, 1234)) });
+        // An update hands the same over (ours is built anew every time).
+        let update = BuildDesc { inputs: Inputs { flags: 0x24, ..inputs }, source: 0xd_5d19_b300, ..build };
+        assert_eq!(top_build(&update, 0x5_0000).instances, Ok((0x2_4000_0040, 1234)));
+        // Pointers to records, or a layout that is neither of Direct3D's.
+        for layout in [LAYOUT_POINTERS, 2] {
+            let other = BuildDesc { inputs: Inputs { layout, ..inputs }, ..build };
+            assert_eq!(top_build(&other, 0x5_0000).instances, Err(RtRefused::Layout));
+        }
+    }
+
+    /// The title's size calculation, as the tests stand it in: a fixed size
+    /// for whatever it is asked.
+    extern "system" fn sizes_in_test(_: *mut c_void, _: *const Inputs, _: *const c_void, info: *mut PrebuildInfo) {
+        if !info.is_null() {
+            // SAFETY: the caller's sizes, on its stack.
+            unsafe { info.write(PrebuildInfo { result: 0x1_0000, scratch: 0x2000, update_scratch: 0x800 }) };
+        }
+    }
+
+    /// With the hardware's structures off (the test process has no device),
+    /// a batch of plausible bottom levels is counted as before and nothing
+    /// is handed on for ours, nor are unpacked statics sized for them.
+    #[test]
+    fn the_switch_off_path_calls_no_hardware_hook() {
+        assert!(!victory_gpu::rt_on());
+        let descs = [triangles_of(53, 36, 20)];
+        let inputs = Inputs { kind: BOTTOM_LEVEL, flags: 0x01, count: 1, layout: LAYOUT_ARRAY, descs: descs.as_ptr() as u64 };
+        let build = BuildDesc { dest: 0x7_0000_0000, inputs, source: 0, scratch: 0 };
+        let batch = [BatchedDesc { build, postbuild_count: 0, unused: 0, postbuild: 0, rest: [0; 2] }];
+        ORIGINALS[PREBUILD].store(sizes_in_test as *const () as usize, Relaxed);
+        let seen = extents(std::ptr::null_mut(), batch.as_ptr(), 1);
+        let statics = hw_statics(std::ptr::null_mut(), &raw const build, 1);
+        ORIGINALS[PREBUILD].store(0, Relaxed);
+        assert_eq!((seen.bottom, seen.top, seen.updates), (1, 0, 0));
+        assert!(seen.hw.is_empty() && seen.tops.is_empty());
+        assert!(statics.is_empty());
     }
 
     /// A slot named by a build stays through an update of the same structure
@@ -1468,7 +1966,7 @@ mod tests {
     /// A batch is filed by what its builds are.
     #[test]
     fn a_batch_is_stamped_by_what_it_builds() {
-        let seen = |bottom, top, updates| Seen { bottom, top, updates, early: None };
+        let seen = |bottom, top, updates| Seen { bottom, top, updates, early: None, hw: Vec::new(), tops: Vec::new() };
         assert_eq!(seen(3, 0, 0).stamp(), STAMP_BOTTOM);
         assert_eq!(seen(0, 2, 0).stamp(), STAMP_TOP);
         assert_eq!(seen(2, 1, 3).stamp(), STAMP_UPDATE);

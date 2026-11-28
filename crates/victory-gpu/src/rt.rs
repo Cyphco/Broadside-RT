@@ -1,0 +1,4769 @@
+//! The hardware's own ray tracing structures beside the title's
+//! (`VICTORY_RT_HW`, with `VICTORY_RT_NATIVE=1`): every bottom and top level
+//! the title's builder is asked for is built a second time through DXR, from
+//! the same descriptions, so the card's ray tracing cores can walk them while
+//! the title's own walk keeps the last word on every hit.
+//!
+//! This file holds what that needs to decide, without the device: which of
+//! the title's build flags and formats DXR takes, which geometry it refuses
+//! and why, which of our structures stands for which title address (and
+//! when one may be let go), the instance records with the title's bottom
+//! levels swapped for ours, the fixed slots the top levels are built into,
+//! and where in our pools a structure lives. The `#[cfg(windows)]` parts
+//! fill Direct3D's descriptions from those decisions, and the device side
+//! (`card`) notes whether the card can at all (tier 1.1), makes our memory
+//! on a worker and records our builds into the title's lists.
+//!
+//! Where the bytes are: nothing here moves any but the instance records.
+//! Geometry is read by the card where the host copies of title memory hold
+//! it; [`patch_instances`] reads the title's records where they lie (the
+//! list's upload memory, written by the title's CPU) and writes them, with
+//! one qword changed, into the memory the top level is built from. That is
+//! the one move, 64 bytes an instance (some 300 KB a frame at the 4,768
+//! instances a frame run F counted).
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock};
+
+/// Frames a thing of ours is kept after the title's last use of it: lists
+/// land up to three frames after the title records them (as
+/// `crate::host::call_stamps` assumes), so a structure, a slot or pool memory
+/// let go this late is named by no list still to run.
+pub(crate) const HOLD: u64 = 8;
+/// Instances a top level holds at most: the capacity the title's own size
+/// calls ask for (run F: 32,768, with flags 0x4 or 0).
+pub(crate) const TOP_CAPACITY: u32 = 32_768;
+/// Slots for top levels ([`TopSlots`]): run F built 5 top levels a frame.
+pub(crate) const TOP_SLOTS: usize = 16;
+/// Bytes of one pool of structure memory ([`Suballocator`]).
+pub(crate) const POOL_BYTES: u64 = 64 << 20;
+/// What DXR wants a structure's start aligned to
+/// (`D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT`).
+pub(crate) const STRUCTURE_ALIGN: u64 = 256;
+/// Refused static builds kept for another try, at most ([`StaticRetry`]).
+pub(crate) const STATIC_RETRY_MOST: usize = 4096;
+/// Structures of ours kept at most ([`StructureMap`]); run F had some 3,000
+/// unpacked statics and a few hundred built ones.
+const STRUCTURES_MOST: usize = 1 << 16;
+/// The largest count of vertices, indices or triangles taken at its word (as
+/// the interposer's `plausible` takes): a larger one is a misread description.
+const COUNT_MOST: u32 = 1 << 26;
+/// The longest vertex stride taken: a stride is bytes between vertices, and
+/// one past this is a misread description (run F's stride 0x8008).
+const STRIDE_MOST: u64 = 4096;
+/// The box of the veto bottom level, min x, y, z then max x, y, z: one
+/// procedural box over everything, so a top level of it alone answers
+/// "something may be hit anywhere" and settles nothing.
+pub(crate) const VETO_BOX: [f32; 6] = [-1e30, -1e30, -1e30, 1e30, 1e30, 1e30];
+
+// ---------------------------------------------------------------------------
+// The switch
+// ---------------------------------------------------------------------------
+
+/// What `VICTORY_RT_HW` asks for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Mode {
+    /// Nothing is built and nothing is bound: the layer as before.
+    Off,
+    /// The hardware's structures are built and the walks use them.
+    On,
+    /// As `On`, and the walks count whether the hardware's answer was ever
+    /// passed by the title's own (it must never be).
+    Check,
+}
+
+/// `VICTORY_RT_HW` (`hw`, unset: None) with `VICTORY_RT_NATIVE=1` (`native`):
+/// `1` or `on` is [`Mode::On`], `check` is [`Mode::Check`], anything else
+/// [`Mode::Off`]. Without the title's ray tracing running there is nothing
+/// to mirror, so it is Off then whatever `hw` says.
+pub(crate) fn parse_mode(hw: Option<&str>, native: bool) -> Mode {
+    // (No native ray tracing: no builder calls, no walks.)
+    if !native {
+        return Mode::Off;
+    }
+    match hw.map(str::trim) {
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("on") => Mode::On,
+        Some(v) if v.eq_ignore_ascii_case("check") => Mode::Check,
+        _ => Mode::Off,
+    }
+}
+
+/// The switch, read once: `VICTORY_RT_HW=1` (or `on`, or `check`) builds the
+/// hardware's structures from the title's build calls and lets the walks use
+/// them; it needs `VICTORY_RT_NATIVE=1`, and says so once when that is
+/// missing. Unset: off, and nothing of this file runs.
+pub(crate) fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let hw = std::env::var("VICTORY_RT_HW").ok();
+        let native = std::env::var_os("VICTORY_RT_NATIVE").is_some_and(|v| v == "1");
+        let mode = parse_mode(hw.as_deref(), native);
+        // (Asked for, but the title's ray tracing is off: said once, here.)
+        if mode == Mode::Off && parse_mode(hw.as_deref(), true) != Mode::Off {
+            tracing::warn!("host ray tracing: VICTORY_RT_HW needs VICTORY_RT_NATIVE=1; the hardware's structures stay off");
+        }
+        mode
+    })
+}
+
+/// What the translator is told of the walks (`victory_shader::emit`
+/// `set_host_ray_query`) for the switch's `mode`, a device that takes
+/// inline ray tracing or not (`inline`), and whether the table of no slots
+/// was made for the walks that cannot have ours (`no_slots`): on or check
+/// only with all three, else off, and the walks are lowered as before.
+fn walks_asked(mode: Mode, inline: bool, no_slots: bool) -> u32 {
+    use victory_shader::emit::{RAY_QUERY_CHECK, RAY_QUERY_OFF, RAY_QUERY_ON};
+    // (No tier, or nothing to bind where ours cannot be: no walk asks.)
+    if !inline || !no_slots {
+        return RAY_QUERY_OFF;
+    }
+    match mode {
+        Mode::Off => RAY_QUERY_OFF,
+        Mode::On => RAY_QUERY_ON,
+        Mode::Check => RAY_QUERY_CHECK,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The descriptions, as the title hands them over
+// ---------------------------------------------------------------------------
+
+/// One geometry of a bottom level (`D3D12_RAYTRACING_GEOMETRY_DESC`) as
+/// Direct3D 12 lays it out on the PC: type (0 triangles, 1 procedural boxes)
+/// and flags (1 opaque, 2 any-hit once), then the triangles' description. For
+/// boxes the same bytes hold the box count where `transform` is, and the boxes'
+/// address where `index_format` and `vertex_format` are. A guess: whether the
+/// console's library is handed this layout is what the interposer's
+/// `plausible` and the stats line check in a run.
+///
+/// The formats seen are read off traced calls (20 runs, 766 traced builds):
+/// every geometry of those named index format 53 (16-bit indices, typeless,
+/// in Direct3D's numbering), with vertex format 6 and a stride of 12 or
+/// vertex format 16 and a stride of 8. Run F's stats line, of all builds:
+/// v6/i53 some 312 a frame, v6/i57 some 47, v16/i53 0.2 (some 30 while
+/// streaming, with a stride of 0x8008, which does not read), geometry flags
+/// 1 (opaque).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GeometryDesc {
+    pub kind: u32,
+    pub flags: u32,
+    pub transform: u64,
+    pub index_format: u32,
+    pub vertex_format: u32,
+    pub index_count: u32,
+    pub vertex_count: u32,
+    pub indices: u64,
+    pub vertices: u64,
+    pub vertex_stride: u64,
+}
+
+const _: () = assert!(size_of::<GeometryDesc>() == 56);
+// (The same bytes as Direct3D's own, so a description is cast, not copied.)
+#[cfg(windows)]
+const _: () = assert!(size_of::<GeometryDesc>() == size_of::<windows::Win32::Graphics::Direct3D12::D3D12_RAYTRACING_GEOMETRY_DESC>());
+
+/// One instance of a top level as the title hands it to a build
+/// (`D3D12_RAYTRACING_INSTANCE_DESC`, 64 bytes), read off run F's traced
+/// dwords:
+///
+/// - dwords 0-11: a 3x4 matrix, rows of four (a matrix of zeros was seen);
+/// - dword 12 (`id_mask`): the instance id in the low 24 bits and the mask in
+///   the high 8 (masks seen 0x08, 0x10 and 0x40, as in 0x08000000,
+///   0x1000001d, 0x40000000);
+/// - dword 13 (`contribution_flags`): the hit-group contribution in the low
+///   24 bits (2 seen) and the instance flags in the high 8 (0x08 force
+///   non-opaque, 0x09 that and culling off, as in 0x09000000, 0x08000002);
+/// - dwords 14-15 (`structure`): the bottom level's title address, a plain
+///   64-bit address (0xd5d19b300 seen), not the console's 256-byte units.
+///
+/// The console's own top level holds 128-byte records of its own; these are
+/// the ones the build is given, before the title's builder converts them.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InstanceRecord {
+    pub transform: [f32; 12],
+    pub id_mask: u32,
+    pub contribution_flags: u32,
+    pub structure: u64,
+}
+
+const _: () = assert!(size_of::<InstanceRecord>() == 64);
+// (The ring the top level is built from is Direct3D's array of these.)
+#[cfg(windows)]
+const _: () = assert!(size_of::<InstanceRecord>() == size_of::<windows::Win32::Graphics::Direct3D12::D3D12_RAYTRACING_INSTANCE_DESC>());
+
+// ---------------------------------------------------------------------------
+// Pure decisions on what DXR is given
+// ---------------------------------------------------------------------------
+
+// Direct3D 12's build flags (`D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS`).
+// (0x02, allow compaction, is never passed on: see `dxr_flags`.)
+const ALLOW_UPDATE: u32 = 0x01;
+const PREFER_FAST_TRACE: u32 = 0x04;
+const PREFER_FAST_BUILD: u32 = 0x08;
+const MINIMIZE_MEMORY: u32 = 0x10;
+const PERFORM_UPDATE: u32 = 0x20;
+
+/// The build flags our DXR build is given for the title's `title` flags:
+/// allow update, prefer fast trace, prefer fast build and minimise memory are
+/// kept; perform update only when `update_ok` (our structure at that address
+/// can be updated: built allowing it, same geometry); compaction and every
+/// bit Direct3D has no meaning for are dropped (our copies are not
+/// compacted, the title's copy only renames ours: [`StructureMap::alias`]).
+/// Fast trace and fast build together are not allowed: fast trace is kept,
+/// since what is built here is only ever traced.
+pub(crate) fn dxr_flags(title: u32, update_ok: bool) -> u32 {
+    let mut flags = title & (ALLOW_UPDATE | PREFER_FAST_TRACE | PREFER_FAST_BUILD | MINIMIZE_MEMORY);
+    // (One of the two preferences, never both.)
+    if flags & PREFER_FAST_TRACE != 0 {
+        flags &= !PREFER_FAST_BUILD;
+    }
+    // An update needs a structure of ours that can take it.
+    if update_ok && title & PERFORM_UPDATE != 0 {
+        flags |= PERFORM_UPDATE;
+    }
+    flags
+}
+
+/// The index format DXR is given for the title's (Direct3D's numbering):
+/// none (0), 32 bits (42) and 16 bits unsigned (57) as they are; 16 bits
+/// typeless (53), which is what the title names, as 16 bits unsigned, which
+/// is how the title's builder reads them. None for any other.
+pub(crate) fn index_format(format: u32) -> Option<u32> {
+    match format {
+        0 | 42 | 57 => Some(format),
+        53 => Some(57),
+        _ => None,
+    }
+}
+
+/// Bytes an index of DXR's `format` ([`index_format`]'s answer) takes.
+fn index_bytes(format: u32) -> Option<u64> {
+    match format {
+        42 => Some(4),
+        57 => Some(2),
+        _ => None,
+    }
+}
+
+/// For a vertex format DXR builds from: the bytes of one component and of
+/// the position it reads. Three floats (6), two floats (16), four halves
+/// (10), four 16-bit signed normalised (13), two halves (34), two 16-bit
+/// signed normalised (37); DXR reads the first three of four.
+fn vertex_bytes(format: u32) -> Option<(u64, u64)> {
+    match format {
+        6 => Some((4, 12)),
+        16 => Some((4, 8)),
+        10 | 13 => Some((2, 8)),
+        34 | 37 => Some((2, 4)),
+        _ => None,
+    }
+}
+
+/// Whether DXR takes vertices of `format` at `stride` bytes apart: one of
+/// the formats it builds from ([`vertex_bytes`]), and a stride that is not
+/// zero, is a whole number of components and is no longer than
+/// [`STRIDE_MOST`] (so run F's 0x8008 is refused).
+pub(crate) fn vertex_ok(format: u32, stride: u64) -> bool {
+    vertex_bytes(format).is_some_and(|(component, _)| stride != 0 && stride.is_multiple_of(component) && stride <= STRIDE_MOST)
+}
+
+/// Why a structure of ours is not built (said by name on the stats line).
+/// Public: the builder's interposer says with it why a bottom level's
+/// descriptions could not be read ([`BottomBuild::geometries`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Refused {
+    /// The description does not read as Direct3D's (kind, flags, counts, a
+    /// null address).
+    Unread,
+    /// Procedural boxes: the title's walks would need its intersection code.
+    Boxes,
+    IndexFormat,
+    VertexFormat,
+    Stride,
+    /// An address DXR wants aligned is not, or a count is not whole triangles.
+    Align,
+    /// Title memory a geometry reads is in no host copy on the card.
+    NoCopy,
+    /// No pool memory, scratch or slot for it (yet).
+    NoRoom,
+    /// An update of a structure whose geometry changed shape.
+    Signature,
+    /// Descriptions laid out as pointers, or more than are read.
+    Layout,
+    /// A top level's instances: too many, or not in the list's upload
+    /// memory (where only the title's CPU, before the call, wrote them).
+    Instances,
+}
+
+impl Refused {
+    /// Every reason, in the order [`Refused::index`] numbers them.
+    pub(crate) const ALL: [Refused; 11] = [
+        Refused::Unread,
+        Refused::Boxes,
+        Refused::IndexFormat,
+        Refused::VertexFormat,
+        Refused::Stride,
+        Refused::Align,
+        Refused::NoCopy,
+        Refused::NoRoom,
+        Refused::Signature,
+        Refused::Layout,
+        Refused::Instances,
+    ];
+
+    /// Its place in [`Refused::ALL`], for counting by reason.
+    pub(crate) fn index(self) -> usize {
+        self as usize
+    }
+
+    /// Its name on the stats line.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Refused::Unread => "unread",
+            Refused::Boxes => "boxes",
+            Refused::IndexFormat => "index format",
+            Refused::VertexFormat => "vertex format",
+            Refused::Stride => "stride",
+            Refused::Align => "align",
+            Refused::NoCopy => "no copy",
+            Refused::NoRoom => "no room",
+            Refused::Signature => "signature",
+            Refused::Layout => "layout",
+            Refused::Instances => "instances",
+        }
+    }
+}
+
+/// What a triangle geometry the hardware can build from reads, and how DXR
+/// is to be told about it ([`geometry_plan`]). Ranges are title memory, as
+/// (address, bytes); the device side finds the host copy of each.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Plan {
+    /// The indices, None without.
+    pub indices: Option<(u64, u64)>,
+    /// The vertices, up to the last byte of the last vertex's position.
+    pub vertices: (u64, u64),
+    /// The 3x4 matrix of floats the vertices are moved by, None without.
+    pub transform: Option<(u64, u64)>,
+    /// DXR's index format ([`index_format`]; 0 without indices).
+    pub index_format: u32,
+    pub vertex_format: u32,
+    pub vertex_stride: u64,
+    /// 0 without indices.
+    pub index_count: u32,
+    pub vertex_count: u32,
+    /// The geometry's flags, as Direct3D's (1 opaque, 2 any-hit once).
+    pub flags: u32,
+}
+
+/// Bytes of a geometry's transform: a 3x4 matrix of floats.
+const TRANSFORM_BYTES: u64 = 48;
+/// What DXR wants a geometry's transform aligned to
+/// (`D3D12_RAYTRACING_TRANSFORM3X4_BYTE_ALIGNMENT`).
+const TRANSFORM_ALIGN: u64 = 16;
+
+/// Whether the addresses a geometry reads are aligned as DXR wants them:
+/// vertices to a component, indices to an index, the transform to 16
+/// bytes. Asked of the title's addresses ([`geometry_plan`]) and again of
+/// the card's, which a host copy only keeps when it is placed so
+/// ([`geometry_fill`]).
+fn aligned(plan: &Plan, indices: u64, vertices: u64, transform: u64) -> bool {
+    // (`geometry_plan` only makes plans of formats that have sizes.)
+    let Some((component, _)) = vertex_bytes(plan.vertex_format) else {
+        return false;
+    };
+    let index_ok = match plan.indices {
+        Some(_) => index_bytes(plan.index_format).is_some_and(|bytes| indices != 0 && indices.is_multiple_of(bytes)),
+        None => true,
+    };
+    let transform_ok = plan.transform.is_none() || (transform != 0 && transform.is_multiple_of(TRANSFORM_ALIGN));
+    vertices != 0 && vertices.is_multiple_of(component) && index_ok && transform_ok
+}
+
+/// What a geometry of the title's reads and how DXR is told about it, or
+/// why it is not built. Only triangles are: boxes are refused, and so is a
+/// description that does not read as Direct3D's, a format DXR does not build
+/// from, an address it wants aligned that is not, or counts that are not
+/// whole triangles.
+pub(crate) fn geometry_plan(g: &GeometryDesc) -> Result<Plan, Refused> {
+    // Triangles only; any other kind is not one Direct3D has.
+    match g.kind {
+        0 => {}
+        1 => return Err(Refused::Boxes),
+        _ => return Err(Refused::Unread),
+    }
+    // (Flags: opaque and any-hit once, nothing else.)
+    if g.flags > 3 || g.vertices == 0 || g.vertex_count == 0 || g.vertex_count > COUNT_MOST {
+        return Err(Refused::Unread);
+    }
+    let format = index_format(g.index_format).ok_or(Refused::IndexFormat)?;
+    let Some((_, position)) = vertex_bytes(g.vertex_format) else {
+        return Err(Refused::VertexFormat);
+    };
+    if !vertex_ok(g.vertex_format, g.vertex_stride) {
+        return Err(Refused::Stride);
+    }
+    // The indices, if there are any: whole triangles of them.
+    let indices = match index_bytes(format) {
+        Some(bytes) => {
+            if g.indices == 0 || g.index_count == 0 || g.index_count > COUNT_MOST {
+                return Err(Refused::Unread);
+            }
+            if !g.index_count.is_multiple_of(3) {
+                return Err(Refused::Align);
+            }
+            Some((g.indices, bytes * u64::from(g.index_count)))
+        }
+        // (Without indices the vertices are the triangles, three each.)
+        None => {
+            if !g.vertex_count.is_multiple_of(3) {
+                return Err(Refused::Align);
+            }
+            None
+        }
+    };
+    // The vertices, up to the last byte of the last one's position.
+    let vertices = (g.vertices, u64::from(g.vertex_count - 1) * g.vertex_stride + position);
+    let transform = (g.transform != 0).then_some((g.transform, TRANSFORM_BYTES));
+    // (A range past the end of the address space is a misread one.)
+    let ends = [indices, Some(vertices), transform].into_iter().flatten().all(|(at, len)| at.checked_add(len).is_some());
+    if !ends {
+        return Err(Refused::Unread);
+    }
+    let plan = Plan {
+        indices,
+        vertices,
+        transform,
+        index_format: if indices.is_some() { format } else { 0 },
+        vertex_format: g.vertex_format,
+        vertex_stride: g.vertex_stride,
+        index_count: if indices.is_some() { g.index_count } else { 0 },
+        vertex_count: g.vertex_count,
+        flags: g.flags,
+    };
+    // The title's own addresses aligned as DXR wants them.
+    if !aligned(&plan, g.indices, g.vertices, g.transform) {
+        return Err(Refused::Align);
+    }
+    Ok(plan)
+}
+
+/// One geometry's shape as far as an update has to keep it ([`Signature`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Shape {
+    kind: u32,
+    flags: u32,
+    /// DXR's index format where it has one (typeless and unsigned 16 bits
+    /// are the same build), else the title's number.
+    index_format: u32,
+    vertex_format: u32,
+    index_count: u32,
+    vertex_count: u32,
+    transform: bool,
+}
+
+/// What a bottom level's geometry has to keep for DXR to update our
+/// structure in place instead of building it again: as many geometries, and
+/// each of the same kind, flags, formats and counts, with or without a
+/// transform alike. Addresses, strides and the vertices' positions may
+/// change. (DXR also wants the indices' values kept; they are not read here,
+/// and the title's builder refits by the same rule.)
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub(crate) struct Signature {
+    shapes: Vec<Shape>,
+}
+
+impl Signature {
+    /// The signature of a bottom level of `geometries`.
+    pub(crate) fn of(geometries: &[GeometryDesc]) -> Signature {
+        let shapes = geometries
+            .iter()
+            .map(|g| Shape {
+                kind: g.kind,
+                flags: g.flags,
+                index_format: index_format(g.index_format).unwrap_or(g.index_format),
+                vertex_format: g.vertex_format,
+                index_count: g.index_count,
+                vertex_count: g.vertex_count,
+                transform: g.transform != 0,
+            })
+            .collect();
+        Signature { shapes }
+    }
+
+    /// Whether a structure built with `self` can be updated to `other`.
+    pub(crate) fn same(&self, other: &Signature) -> bool {
+        !self.shapes.is_empty() && self.shapes == other.shapes
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Which structure of ours stands for which title address
+// ---------------------------------------------------------------------------
+
+/// Pool memory of ours ([`Suballocator`]): the pool, where in it, how much,
+/// and the card address that is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Alloc {
+    pub pool: u32,
+    pub offset: u64,
+    pub size: u64,
+    pub va: u64,
+}
+
+/// A structure of ours, built for the title's structure at its key in
+/// [`StructureMap`].
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct Entry {
+    /// Bytes of title memory the title's structure takes from its start.
+    pub title_len: u64,
+    pub alloc: Alloc,
+    /// What its geometry was built of (whether an update may be done).
+    pub signature: Signature,
+    /// DXR's build flags it was built with ([`dxr_flags`], never perform
+    /// update): an update of it has to name the same ones.
+    pub flags: u32,
+    /// Built allowing update.
+    pub allows_update: bool,
+    /// The frame it was last built or updated in.
+    pub built_frame: u64,
+    /// The last frame a top level named it ([`StructureMap::lookup`]), or
+    /// was built in, if none has yet.
+    pub named_frame: u64,
+    /// Unpacked by the title once (a static): never built by the title again,
+    /// so losing ours is for good.
+    pub static_: bool,
+    /// The first frame a top level may name it ([`StructureMap::lookup`]).
+    /// 0 for one whose memory holds a built structure for every list that
+    /// can name it: built where the title builds its own, ahead of any top
+    /// level of the title's that reads it, or built or updated over ours in
+    /// place. [`HOLD`] frames on for one whose build no title build orders:
+    /// a static from the retry queue, recorded into whatever list makes the
+    /// next call, and one moved to new memory where ours stood before (a
+    /// top level recorded after it on another thread may run before it).
+    /// Until then a top level naming it is short of it, and gets the veto.
+    pub named_from: u64,
+    /// The slots whose top level named it, a bit a slot (set by
+    /// [`StructureMap::lookup`]): when it is built again, moved or written
+    /// over, those slots hold a top level of what is no longer there, and
+    /// are not traced until a build into them is recorded
+    /// ([`TopSlots::stale`]). A bit may outlive its slot's tie; it then only
+    /// keeps that slot untraced until its next recorded build.
+    pub named_by: u16,
+}
+
+impl Entry {
+    /// A structure just built in `frame` with DXR's `flags`, named as of
+    /// then.
+    pub(crate) fn new(title_len: u64, alloc: Alloc, signature: Signature, flags: u32, frame: u64, static_: bool) -> Entry {
+        // (Perform update says how it was built this time, not what it is.)
+        let flags = flags & !PERFORM_UPDATE;
+        let allows_update = flags & ALLOW_UPDATE != 0;
+        Entry { title_len, alloc, signature, flags, allows_update, built_frame: frame, named_frame: frame, static_, named_from: 0, named_by: 0 }
+    }
+}
+
+/// Our structures by the title address of the title's structure they stand
+/// for. The title reuses memory for structures of other sizes, so a
+/// structure put in drops every one its title extent overlaps (as
+/// `crate::memory`'s extents do); what is dropped is handed back to have its
+/// memory freed.
+#[derive(Default, Debug)]
+pub(crate) struct StructureMap {
+    map: BTreeMap<u64, Entry>,
+}
+
+impl StructureMap {
+    /// How many are held.
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// Bytes of pool memory those held take.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.map.values().map(|e| e.alloc.size).sum()
+    }
+
+    /// Ours for the title's structure that begins at `start`.
+    pub(crate) fn get(&self, start: u64) -> Option<&Entry> {
+        self.map.get(&start)
+    }
+
+    /// The card address of ours for the title's structure at `addr`, which a
+    /// top level built in `frame` into `slot` names (so it is in use as of
+    /// `frame`, and `slot` is noted in [`Entry::named_by`]).
+    /// None before its [`Entry::named_from`]: its build may not have run
+    /// when a list still to run builds the top level over it (it is noted as
+    /// in use all the same, so it is not let go for room meanwhile).
+    pub(crate) fn lookup(&mut self, addr: u64, frame: u64, slot: usize) -> Option<u64> {
+        let entry = self.map.get_mut(&addr)?;
+        // (Lists of several threads name it, not always in frame order.)
+        entry.named_frame = entry.named_frame.max(frame);
+        // (Not yet: its memory may still be another structure's, or zeros.)
+        if frame < entry.named_from {
+            return None;
+        }
+        // (A slot past the table's names nothing a walk can trace.)
+        if slot < TOP_SLOTS {
+            entry.named_by |= 1 << slot;
+        }
+        Some(entry.alloc.va)
+    }
+
+    /// Ours for `start` taken out (the title's structure there is gone, or
+    /// its memory is to be reused for the next build).
+    pub(crate) fn remove(&mut self, start: u64) -> Option<Entry> {
+        self.map.remove(&start)
+    }
+
+    /// Puts `entry` in for the title's structure at `start`, dropping every
+    /// one whose extent overlaps it: one that begins inside it (the same
+    /// start too) and one that reaches into it from below. Gives back what
+    /// was dropped, or `entry` itself when it is not taken (no start, no
+    /// length, a length past the address space, or the map full).
+    pub(crate) fn insert(&mut self, start: u64, entry: Entry) -> Result<Vec<Entry>, Entry> {
+        let Some(end) = start.checked_add(entry.title_len).filter(|_| start != 0 && entry.title_len != 0) else {
+            return Err(entry);
+        };
+        let dropped = self.take_overlapping(start, end);
+        // (Full: the new one is not kept; what it overlapped is gone anyway.)
+        if self.map.len() >= STRUCTURES_MOST {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!(STRUCTURES_MOST, "host ray tracing: more structures than are kept; the newest are not built"));
+            return Err(entry);
+        }
+        self.map.insert(start, entry);
+        Ok(dropped)
+    }
+
+    /// Takes out every one whose title extent overlaps `start..end`: one
+    /// that begins inside it (the same start too) and one that reaches into
+    /// it from below.
+    pub(crate) fn take_overlapping(&mut self, start: u64, end: u64) -> Vec<Entry> {
+        // (An empty or upside-down range overlaps nothing, and a range of
+        // the map's would panic on it.)
+        if end <= start {
+            return Vec::new();
+        }
+        // Those that begin inside it.
+        let inside: Vec<u64> = self.map.range(start..end).map(|(&at, _)| at).collect();
+        let mut dropped: Vec<Entry> = inside.into_iter().filter_map(|at| self.map.remove(&at)).collect();
+        // The one below it that reaches into it (at most one: they do not overlap).
+        let below = self.map.range(..start).next_back().filter(|(at, e)| at.saturating_add(e.title_len) > start).map(|(&at, _)| at);
+        if let Some(at) = below.and_then(|at| self.map.remove(&at)) {
+            dropped.push(at);
+        }
+        dropped
+    }
+
+    /// The title copied its structure at `source` to `dest` and took
+    /// `dest_len` bytes there for it (a compaction): ours is not copied but
+    /// moves to `dest` with that extent, and `source` has none from now on
+    /// (its memory is free for the title's next structure, which is built
+    /// anew). Gives back what the move dropped at `dest`; None when there is
+    /// nothing of ours at `source`, or `dest` and `dest_len` do not read.
+    pub(crate) fn alias(&mut self, dest: u64, dest_len: u64, source: u64) -> Option<Vec<Entry>> {
+        if dest == 0 || dest_len == 0 || dest.checked_add(dest_len).is_none() {
+            return None;
+        }
+        let mut entry = self.map.remove(&source)?;
+        entry.title_len = dest_len;
+        // (Taken out first, so the source is never among what is dropped.)
+        match self.insert(dest, entry) {
+            Ok(dropped) => Some(dropped),
+            // (Not kept: given back as dropped, so its memory is freed.)
+            Err(entry) => Some(vec![entry]),
+        }
+    }
+
+    /// Lets go of ours, to make room for `need` bytes: only structures no top
+    /// level has named for [`HOLD`] frames as of `frame`, built ones before
+    /// statics (the title builds those again; a static lost is lost for
+    /// good), the least recently named first, until their memory adds up to
+    /// `need`. A structure named in the last [`HOLD`] frames is never let go,
+    /// static or not. Gives back what was let go.
+    pub(crate) fn evict(&mut self, frame: u64, need: u64) -> Vec<Entry> {
+        // Those that may go, in the order they go in.
+        let mut idle: Vec<(bool, u64, u64)> = self
+            .map
+            .iter()
+            .filter(|(_, e)| frame.saturating_sub(e.named_frame) >= HOLD)
+            .map(|(&at, e)| (e.static_, e.named_frame, at))
+            .collect();
+        idle.sort_unstable();
+        let mut freed = 0u64;
+        let mut gone = Vec::new();
+        for (_, _, at) in idle {
+            if freed >= need {
+                break;
+            }
+            if let Some(entry) = self.map.remove(&at) {
+                freed = freed.saturating_add(entry.alloc.size);
+                gone.push(entry);
+            }
+        }
+        gone
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Instance records
+// ---------------------------------------------------------------------------
+
+/// What [`patch_instances`] found.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) struct Patched {
+    /// Records written.
+    pub records: usize,
+    /// Instances with a mask that name a bottom level we have none for: the
+    /// hardware's top level would miss what the title's finds.
+    pub missing_active: u32,
+    /// Instances that can never be hit: a mask of 0, or no bottom level named.
+    pub inactive: u32,
+}
+
+/// Bytes of one instance record.
+pub(crate) const INSTANCE_BYTES: usize = size_of::<InstanceRecord>();
+
+/// Writes the title's instance records `src` (its bytes where the title put
+/// them, unaligned, whole records only) into `dst`, the memory our top level
+/// is built from, with each record's bottom level swapped for ours by
+/// `lookup` (title address to card address). Only that qword changes: the
+/// matrix, id, mask, contribution and flags go over as they are. A bottom
+/// level `lookup` does not know becomes 0, which DXR takes as an instance
+/// that is never hit, and counts as missing when its mask is not 0.
+///
+/// `dst` is only written, never read: it is upload memory, write-combined.
+pub(crate) fn patch_instances(src: &[u8], dst: &mut [InstanceRecord], mut lookup: impl FnMut(u64) -> Option<u64>) -> Patched {
+    let records = (src.len() / INSTANCE_BYTES).min(dst.len());
+    let mut patched = Patched { records, ..Patched::default() };
+    for (i, out) in dst.iter_mut().take(records).enumerate() {
+        // SAFETY: record i lies inside `src` (i < src.len() / 64); read unaligned, as the title's bytes are.
+        let mut record = unsafe { src.as_ptr().add(i * INSTANCE_BYTES).cast::<InstanceRecord>().read_unaligned() };
+        let active = record.id_mask >> 24 != 0;
+        // (No bottom level named: the title's own walk skips it too.)
+        if record.structure == 0 {
+            patched.inactive += 1;
+        } else {
+            match lookup(record.structure) {
+                Some(va) => {
+                    record.structure = va;
+                    if !active {
+                        patched.inactive += 1;
+                    }
+                }
+                None => {
+                    record.structure = 0;
+                    if active {
+                        patched.missing_active += 1;
+                    } else {
+                        patched.inactive += 1;
+                    }
+                }
+            }
+        }
+        // One 64-byte write into the destination.
+        *out = record;
+    }
+    patched
+}
+
+// ---------------------------------------------------------------------------
+// The top levels' slots
+// ---------------------------------------------------------------------------
+
+/// A slot's [`TopSlot::trusted_from`] while no build into it for its
+/// address has been recorded since it was tied or spoiled.
+const UNTRUSTED: u64 = u64::MAX;
+
+/// One slot of [`TopSlots`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct TopSlot {
+    /// The title address of the top level built into it.
+    start: u64,
+    /// Bytes of title memory that top level takes (its extent).
+    len: u64,
+    /// The last frame the title built it in.
+    built_frame: u64,
+    /// The first frame its row may say it is to be traced: [`HOLD`] frames
+    /// after the first build into it that was recorded for this address
+    /// ([`UNTRUSTED`] until one is). Until then a list still to run may walk
+    /// the title's structure at its address while the slot holds what was
+    /// built into it before (another address's, or nothing of this one's).
+    trusted_from: u64,
+    tied: bool,
+    /// The last build recorded into it was the title's top level whole
+    /// ([`TopAs::Whole`]), not the veto: a trace of it can bound a walk.
+    whole: bool,
+    /// A bottom level of ours its last build named was built again, moved
+    /// or written over since ([`TopSlots::stale`]): its instances name old
+    /// geometry, or bound it by old boxes, and its row is not traced until
+    /// the next build into it is recorded ([`TopSlots::recorded`]).
+    stale: bool,
+}
+
+impl Default for TopSlot {
+    fn default() -> Self {
+        TopSlot { start: 0, len: 0, built_frame: 0, trusted_from: UNTRUSTED, tied: false, whole: false, stale: false }
+    }
+}
+
+/// What [`TopSlots::tie`] did.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Tie {
+    pub slot: usize,
+    /// The slot was tied to this address just now (or its length changed):
+    /// its row in [`TopSlots::table`] is another one from now on.
+    pub changed: bool,
+}
+
+/// Fixed places for the top levels of ours, each tied to one title top-level
+/// address. A walk finds which of ours to trace by matching the node address
+/// it is at against the table of these ([`TopSlots::table`]), however the
+/// program came by that address. A slot is tied when its address is first
+/// built and stays tied while the title builds there; it is tied to another
+/// address only once its own has not been built for [`HOLD`] frames, so no
+/// list still to run sees its entry change under a walk.
+///
+/// A row says "trace this slot" only while what the slot holds is the
+/// title's top level at its address as any list still to run would walk it:
+/// from [`HOLD`] frames after the first build recorded into it for that
+/// address, every build since recorded, and the last one less than
+/// `HOLD - 1` frames ago (the bottom levels that build named may be let go
+/// [`HOLD`] frames after it, so the row is gone before their memory can be
+/// another structure's).
+#[derive(Default, Debug)]
+pub(crate) struct TopSlots {
+    slots: [TopSlot; TOP_SLOTS],
+}
+
+impl TopSlots {
+    /// The slot for the title's top level at `start`, `len` bytes long,
+    /// built in `frame`: the one tied to it (its length brought up to date
+    /// if it changed), else a free one, else the one built longest ago if
+    /// that is [`HOLD`] frames or more. None when all are held, or `start`
+    /// and `len` do not read (the table holds lengths of 32 bits).
+    pub(crate) fn tie(&mut self, start: u64, len: u64, frame: u64) -> Option<Tie> {
+        if start == 0 || len == 0 || len > u64::from(u32::MAX) || start.checked_add(len).is_none() {
+            return None;
+        }
+        // Already tied: built again, perhaps of another length.
+        if let Some(slot) = self.slots.iter().position(|s| s.tied && s.start == start) {
+            let s = &mut self.slots[slot];
+            let changed = s.len != len;
+            s.len = len;
+            s.built_frame = s.built_frame.max(frame);
+            return Some(Tie { slot, changed });
+        }
+        // A free slot, else the one built longest ago, if it is old enough.
+        let slot = self.slots.iter().position(|s| !s.tied).or_else(|| {
+            let (slot, s) = self.slots.iter().enumerate().min_by_key(|(_, s)| s.built_frame)?;
+            (frame.saturating_sub(s.built_frame) >= HOLD).then_some(slot)
+        })?;
+        self.slots[slot] = TopSlot { start, len, built_frame: frame, trusted_from: UNTRUSTED, tied: true, whole: false, stale: false };
+        Some(Tie { slot, changed: true })
+    }
+
+    /// The slot tied to the title's top level at `start`.
+    #[cfg(test)]
+    pub(crate) fn slot_of(&self, start: u64) -> Option<usize> {
+        self.slots.iter().position(|s| s.tied && s.start == start)
+    }
+
+    /// How many slots are tied.
+    pub(crate) fn tied(&self) -> usize {
+        self.slots.iter().filter(|s| s.tied).count()
+    }
+
+    /// A build into `slot` was recorded in `frame`, the title's top level
+    /// `whole` or the veto: the first since it was tied (or spoiled) starts
+    /// the [`HOLD`] frames after which its row is traced.
+    pub(crate) fn recorded(&mut self, slot: usize, frame: u64, whole: bool) {
+        let Some(s) = self.slots.get_mut(slot).filter(|s| s.tied) else { return };
+        s.whole = whole;
+        // (Built again: it names what its bottom levels are now.)
+        s.stale = false;
+        if s.trusted_from == UNTRUSTED {
+            s.trusted_from = frame.saturating_add(HOLD);
+        }
+    }
+
+    /// A build into `slot` was not recorded: it holds an older top level
+    /// than the title's at its address, and is not traced again until a
+    /// build is recorded and [`HOLD`] frames have passed.
+    pub(crate) fn unrecorded(&mut self, slot: usize) {
+        if let Some(s) = self.slots.get_mut(slot) {
+            s.trusted_from = UNTRUSTED;
+            s.whole = false;
+        }
+    }
+
+    /// The title built or copied something other than a top level over
+    /// `start..start + len`: every slot whose address lies in it holds what
+    /// is no longer there, and is not traced until the title builds a top
+    /// level there again (as [`TopSlots::unrecorded`]). How many were.
+    pub(crate) fn spoil(&mut self, start: u64, len: u64) -> usize {
+        self.spoil_but(start, len, None)
+    }
+
+    /// The title builds a top level at `start`, `len` bytes long: every
+    /// other slot whose extent overlaps it holds a top level whose memory
+    /// the title has taken back (spoiled as by [`TopSlots::spoil`]), so a
+    /// walk of the new one never matches an older slot's row. The slot tied
+    /// at `start` itself is kept: built again there, it is the same top
+    /// level, and its trust stands. How many were spoiled.
+    pub(crate) fn spoil_others(&mut self, start: u64, len: u64) -> usize {
+        self.spoil_but(start, len, Some(start))
+    }
+
+    /// [`TopSlots::spoil`] of the slots overlapping `start..start + len`,
+    /// all but the one tied at `but`.
+    fn spoil_but(&mut self, start: u64, len: u64, but: Option<u64>) -> usize {
+        let end = start.saturating_add(len.max(1));
+        let mut spoiled = 0;
+        let overlaps = |s: &TopSlot| s.tied && Some(s.start) != but && s.start < end && s.start.saturating_add(s.len) > start;
+        for s in self.slots.iter_mut().filter(|s| overlaps(s)) {
+            s.trusted_from = UNTRUSTED;
+            spoiled += 1;
+        }
+        spoiled
+    }
+
+    /// A bottom level of ours that the slots in `named_by` (a bit a slot,
+    /// [`Entry::named_by`]) named was built again, moved or written over:
+    /// each of those still tied is not traced until its next recorded build
+    /// (its trust stands; only the build it holds is old). How many were
+    /// marked.
+    pub(crate) fn stale(&mut self, named_by: u16) -> usize {
+        let mut marked = 0;
+        for (n, s) in self.slots.iter_mut().enumerate() {
+            // (Bit n is slot n; a slot no longer tied holds nothing traced.)
+            if s.tied && named_by & (1 << n) != 0 {
+                s.stale = true;
+                marked += 1;
+            }
+        }
+        marked
+    }
+
+    /// The table the walks read in `frame`, a row a slot: the start's low
+    /// and high dwords, the length, and 1, for a slot that is to be traced
+    /// ([`TopSlots`]); zeros for every other.
+    pub(crate) fn table(&self, frame: u64) -> [[u32; 4]; TOP_SLOTS] {
+        let mut table = [[0u32; 4]; TOP_SLOTS];
+        for (row, s) in table.iter_mut().zip(&self.slots) {
+            if s.traced(frame) {
+                // (`tie` keeps the length within 32 bits.)
+                *row = [s.start as u32, (s.start >> 32) as u32, s.len as u32, 1];
+            }
+        }
+        table
+    }
+
+    /// Whether, in `frame`, some row of [`TopSlots::table`] is traced and
+    /// its slot holds the title's top level whole: only then can a walk
+    /// bound to the table be bounded by the card (every other trace misses
+    /// nothing it is not given, or ends on the veto at 0).
+    pub(crate) fn assisting(&self, frame: u64) -> bool {
+        self.slots.iter().any(|s| s.whole && s.traced(frame))
+    }
+}
+
+impl TopSlot {
+    /// Its row says it is traced in `frame` ([`TopSlots`]): tied, held for
+    /// [`HOLD`] frames since its first recorded build, built less than
+    /// `HOLD - 1` frames ago, and no bottom level it names built again
+    /// since (`stale`).
+    fn traced(&self, frame: u64) -> bool {
+        let fresh = frame.saturating_sub(self.built_frame) < HOLD - 1;
+        self.tied && frame >= self.trusted_from && fresh && !self.stale
+    }
+
+}
+
+// ---------------------------------------------------------------------------
+// Pool memory
+// ---------------------------------------------------------------------------
+
+/// One pool: its card address, its bytes, and its free runs (offset,
+/// bytes), in order of offset, none touching another.
+#[derive(Debug)]
+struct Pool {
+    va: u64,
+    bytes: u64,
+    free: Vec<(u64, u64)>,
+}
+
+impl Pool {
+    /// Gives `offset..offset + len` back to the free runs, joined to its
+    /// neighbours. False (and nothing changed) if any of it is free already
+    /// or it is not inside the pool.
+    fn give_back(&mut self, offset: u64, len: u64) -> bool {
+        let Some(end) = offset.checked_add(len).filter(|&end| len != 0 && end <= self.bytes) else {
+            return false;
+        };
+        // Where it goes among the runs, and that it overlaps neither neighbour.
+        let at = self.free.partition_point(|&(o, _)| o < offset);
+        if at > 0 && self.free[at - 1].0 + self.free[at - 1].1 > offset {
+            return false;
+        }
+        if at < self.free.len() && self.free[at].0 < end {
+            return false;
+        }
+        // Joined to the run before and to the one after where they touch.
+        let joins_before = at > 0 && self.free[at - 1].0 + self.free[at - 1].1 == offset;
+        let joins_after = at < self.free.len() && self.free[at].0 == end;
+        match (joins_before, joins_after) {
+            (true, true) => {
+                self.free[at - 1].1 += len + self.free[at].1;
+                self.free.remove(at);
+            }
+            (true, false) => self.free[at - 1].1 += len,
+            (false, true) => self.free[at] = (offset, self.free[at].1 + len),
+            (false, false) => self.free.insert(at, (offset, len)),
+        }
+        true
+    }
+
+    /// The first free run that holds `size` bytes, taken from its front.
+    fn take(&mut self, size: u64) -> Option<u64> {
+        let at = self.free.iter().position(|&(_, len)| len >= size)?;
+        let (offset, len) = self.free[at];
+        if len == size {
+            self.free.remove(at);
+        } else {
+            self.free[at] = (offset + size, len - size);
+        }
+        Some(offset)
+    }
+}
+
+/// What has to be made before [`Suballocator::alloc`] can answer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Short {
+    /// Another pool of [`POOL_BYTES`].
+    Pool,
+    /// A pool of its own of these bytes, for a structure longer than a pool.
+    Dedicated(u64),
+}
+
+/// Our structures' memory: pools of [`POOL_BYTES`] (or one structure's own,
+/// when it is longer) that the device side makes on a worker, handed out
+/// first fit in [`STRUCTURE_ALIGN`]-byte steps. Memory let go is taken again
+/// only [`HOLD`] frames later: a list still to run may build into it or
+/// trace it until then.
+#[derive(Default, Debug)]
+pub(crate) struct Suballocator {
+    pools: Vec<Pool>,
+    /// Let go and not yet free again: the frame it is free from, and what.
+    held: Vec<(u64, Alloc)>,
+}
+
+impl Suballocator {
+    /// Takes a pool the device made, at card address `va`, `bytes` long; its
+    /// number. None when it does not read (no bytes, an address DXR cannot
+    /// build at, past the address space).
+    pub(crate) fn add_pool(&mut self, va: u64, bytes: u64) -> Option<u32> {
+        let bytes = bytes / STRUCTURE_ALIGN * STRUCTURE_ALIGN;
+        if va == 0 || bytes == 0 || !va.is_multiple_of(STRUCTURE_ALIGN) || va.checked_add(bytes).is_none() {
+            return None;
+        }
+        let pool = u32::try_from(self.pools.len()).ok()?;
+        self.pools.push(Pool { va, bytes, free: vec![(0, bytes)] });
+        Some(pool)
+    }
+
+    /// How many pools there are.
+    #[cfg(test)]
+    pub(crate) fn pools(&self) -> usize {
+        self.pools.len()
+    }
+
+    /// Bytes free now, in all pools (not what is held).
+    pub(crate) fn free_bytes(&self) -> u64 {
+        self.pools.iter().flat_map(|p| &p.free).map(|&(_, len)| len).sum()
+    }
+
+    /// Bytes let go and still held.
+    #[cfg(test)]
+    pub(crate) fn held_bytes(&self) -> u64 {
+        self.held.iter().map(|(_, a)| a.size).sum()
+    }
+
+    /// `size` bytes for a structure built in `frame`, or what has to be made
+    /// first: another pool, or one of its own for a structure longer than a
+    /// pool.
+    pub(crate) fn alloc(&mut self, size: u64, frame: u64) -> Result<Alloc, Short> {
+        self.reclaim(frame);
+        // Whole steps, at least one.
+        let size = size.max(1).checked_next_multiple_of(STRUCTURE_ALIGN).unwrap_or(u64::MAX);
+        for (n, pool) in self.pools.iter_mut().enumerate() {
+            if let Some(offset) = pool.take(size) {
+                // (`add_pool` numbers pools in 32 bits.)
+                return Ok(Alloc { pool: n as u32, offset, size, va: pool.va + offset });
+            }
+        }
+        if size > POOL_BYTES { Err(Short::Dedicated(size)) } else { Err(Short::Pool) }
+    }
+
+    /// Lets go of `alloc` in `frame`: free again [`HOLD`] frames later.
+    /// False (and nothing held) for memory that is not one of ours.
+    pub(crate) fn free(&mut self, alloc: Alloc, frame: u64) -> bool {
+        let ours = self.pools.get(alloc.pool as usize).is_some_and(|p| alloc.offset.checked_add(alloc.size).is_some_and(|end| end <= p.bytes));
+        if !ours || alloc.size == 0 {
+            return false;
+        }
+        self.held.push((frame.saturating_add(HOLD), alloc));
+        true
+    }
+
+    /// What was let go [`HOLD`] frames before `frame` is free again.
+    fn reclaim(&mut self, frame: u64) {
+        let pools = &mut self.pools;
+        self.held.retain(|&(from, a)| {
+            if from > frame {
+                return true;
+            }
+            // (Given back twice, or outside its pool: dropped, not freed.)
+            let _ = pools.get_mut(a.pool as usize).is_some_and(|p| p.give_back(a.offset, a.size));
+            false
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Statics waiting for room
+// ---------------------------------------------------------------------------
+
+/// A static bottom level whose build was refused for room: what it is to be
+/// built from, owned (the title's descriptions are not kept by the title).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct StaticBuild {
+    /// The title's structure it stands for, and its extent.
+    pub dest: u64,
+    pub title_len: u64,
+    /// The title's build flags.
+    pub flags: u32,
+    pub geometries: Vec<GeometryDesc>,
+}
+
+/// The statics whose build was refused for room ([`Refused::NoRoom`]): the
+/// title unpacks a static once, so one that is not built when it is unpacked
+/// is built later from here, the oldest first, or never. At most
+/// [`STATIC_RETRY_MOST`]; past that they are counted lost.
+#[derive(Default, Debug)]
+pub(crate) struct StaticRetry {
+    queue: VecDeque<StaticBuild>,
+    lost: u64,
+}
+
+impl StaticRetry {
+    /// How many wait.
+    pub(crate) fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Statics lost since the start: refused with the queue full.
+    pub(crate) fn lost(&self) -> u64 {
+        self.lost
+    }
+
+    /// Keeps `build` for later. One already waiting for the same structure
+    /// is replaced where it waits (the title unpacked it again). False, and
+    /// counted lost, when the queue is full.
+    pub(crate) fn push(&mut self, build: StaticBuild) -> bool {
+        if let Some(waiting) = self.queue.iter_mut().find(|b| b.dest == build.dest) {
+            *waiting = build;
+            return true;
+        }
+        if self.queue.len() >= STATIC_RETRY_MOST {
+            self.lost += 1;
+            return false;
+        }
+        self.queue.push_back(build);
+        true
+    }
+
+    /// Up to `most` of those waiting, the oldest first, to be built now.
+    pub(crate) fn take(&mut self, most: usize) -> Vec<StaticBuild> {
+        let n = most.min(self.queue.len());
+        self.queue.drain(..n).collect()
+    }
+
+    /// Builds taken that still found no room, back at the front in the
+    /// order given (they are still the oldest). Past the most kept, the
+    /// newest at the back are lost.
+    pub(crate) fn give_back(&mut self, builds: Vec<StaticBuild>) {
+        for build in builds.into_iter().rev() {
+            self.queue.push_front(build);
+        }
+        while self.queue.len() > STATIC_RETRY_MOST {
+            self.queue.pop_back();
+            self.lost += 1;
+        }
+    }
+
+    /// Forgets those waiting whose title extent overlaps `start..start +
+    /// len`: the title has built something else there, so the static is
+    /// gone. How many were forgotten.
+    pub(crate) fn forget_overlapping(&mut self, start: u64, len: u64) -> usize {
+        let end = start.saturating_add(len);
+        let before = self.queue.len();
+        self.queue.retain(|b| b.dest.saturating_add(b.title_len) <= start || b.dest >= end);
+        before - self.queue.len()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bottom levels mirrored from the title's calls
+// ---------------------------------------------------------------------------
+
+/// Refused statics taken into one build call at most ([`StaticRetry`]): the
+/// title records its builds 16 to a batch, so a list is never made much
+/// longer by those waiting.
+const RETRIES_A_CALL: usize = 32;
+
+/// One bottom level the title's builder is asked to build, update or unpack,
+/// as the interposer (victory-hle's `bvh_builder`) hands it over: where the
+/// title's structure goes and how many bytes it takes there (the builder's
+/// own size), where an update reads from, the title's build flags, and every
+/// one of its geometry descriptions, read where the title put them, or why
+/// they could not be read ([`Refused::Layout`], [`Refused::Unread`]).
+#[derive(Clone, Debug)]
+pub struct BottomBuild {
+    pub dest: u64,
+    pub source: u64,
+    pub title_len: u64,
+    pub flags: u32,
+    pub geometries: Result<Vec<GeometryDesc>, Refused>,
+}
+
+/// One geometry of a bottom level to be built: its plan, and the copy of
+/// title memory each of its ranges is read from (`C`: on the card, the host
+/// copy, `crate::shadow::Shadow`; in the tests, anything).
+pub(crate) struct Geometry<C> {
+    pub plan: Plan,
+    pub indices: Option<C>,
+    pub vertices: C,
+    pub transform: Option<C>,
+}
+
+/// The geometries of a bottom level planned ([`geometry_plan`]), each range
+/// with the copy `find` has for it (asked by title address and bytes), or
+/// why not: the first geometry refused says why, a range no copy holds is
+/// [`Refused::NoCopy`], and a bottom level of no geometry is
+/// [`Refused::Layout`]. Nothing is kept: a refusal leaves nothing behind.
+pub(crate) fn planned<C>(geometries: &[GeometryDesc], mut find: impl FnMut(u64, u64) -> Option<C>) -> Result<Vec<Geometry<C>>, Refused> {
+    if geometries.is_empty() {
+        return Err(Refused::Layout);
+    }
+    let mut planned = Vec::with_capacity(geometries.len());
+    for g in geometries {
+        let plan = geometry_plan(g)?;
+        // Each range the plan has, from the copy that holds it.
+        let mut copy = |range: Option<(u64, u64)>| -> Result<Option<C>, Refused> {
+            match range {
+                None => Ok(None),
+                Some((at, len)) => find(at, len).map(Some).ok_or(Refused::NoCopy),
+            }
+        };
+        let indices = copy(plan.indices)?;
+        let vertices = copy(Some(plan.vertices))?.ok_or(Refused::NoCopy)?;
+        let transform = copy(plan.transform)?;
+        planned.push(Geometry { plan, indices, vertices, transform });
+    }
+    Ok(planned)
+}
+
+/// How a bottom level of ours is built over what of ours stood at its
+/// address ([`bottom_how`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Over {
+    /// Built anew: nothing of ours stood there, or the title builds anew too.
+    Fresh,
+    /// Updated in place: the title updates its own over itself, and ours was
+    /// built allowing that, with the same flags and of geometry of the same
+    /// shape ([`Signature::same`]).
+    Update,
+    /// Built anew where the title updates: ours could not take the update
+    /// (its geometry changed shape, its flags differ, it was not built
+    /// allowing one, or the title's update goes to another place).
+    Rebuild,
+}
+
+/// How the title's bottom level at `dest`, built with the title's
+/// `title_flags` (an update reads `source`) out of geometry of `signature`,
+/// is built for us, given ours `held` there, and with which of DXR's flags.
+/// A build that is not an update keeps allow update when the title asks for
+/// it, so the title's next update can be one of ours as well.
+pub(crate) fn bottom_how(held: Option<&Entry>, signature: &Signature, title_flags: u32, dest: u64, source: u64) -> (Over, u32) {
+    let built = dxr_flags(title_flags, false);
+    // (Nothing of ours there, or the title builds anew: so do we.)
+    let Some(held) = held.filter(|_| title_flags & PERFORM_UPDATE != 0) else {
+        return (Over::Fresh, built);
+    };
+    // Ours are updated over themselves only: an update into another place
+    // than its source is built anew.
+    let takes_it = source == dest && held.allows_update && held.flags == built && held.signature.same(signature);
+    if takes_it { (Over::Update, dxr_flags(title_flags, true)) } else { (Over::Rebuild, built) }
+}
+
+/// What became of the bottom levels mirrored and the copies of them since
+/// the last line ([`Tally`] adds a call's counts at once).
+struct Mirrored {
+    built: AtomicU64,
+    updated: AtomicU64,
+    rebuilt: AtomicU64,
+    /// Statics built when the title unpacked them, built later from the
+    /// queue, lost (the queue full, or refused for good when tried again),
+    /// and structures of ours let go for room.
+    statics: AtomicU64,
+    retried: AtomicU64,
+    lost: AtomicU64,
+    evicted: AtomicU64,
+    /// By [`Refused::index`].
+    refused: [AtomicU64; Refused::ALL.len()],
+    /// The title's copies: compactions that moved ours, clones built of ours,
+    /// and copies that left nothing of ours at the copy's address.
+    aliased: AtomicU64,
+    cloned: AtomicU64,
+    dropped: AtomicU64,
+}
+
+static MIRRORED: Mirrored = Mirrored {
+    built: AtomicU64::new(0),
+    updated: AtomicU64::new(0),
+    rebuilt: AtomicU64::new(0),
+    statics: AtomicU64::new(0),
+    retried: AtomicU64::new(0),
+    lost: AtomicU64::new(0),
+    evicted: AtomicU64::new(0),
+    refused: [const { AtomicU64::new(0) }; Refused::ALL.len()],
+    aliased: AtomicU64::new(0),
+    cloned: AtomicU64::new(0),
+    dropped: AtomicU64::new(0),
+};
+
+/// One call's counts, added to [`MIRRORED`] once the call's builds are
+/// recorded (a call whose list records nowhere counts its builds refused).
+#[derive(Default, Debug, PartialEq, Eq)]
+struct Tally {
+    built: u64,
+    updated: u64,
+    rebuilt: u64,
+    statics: u64,
+    retried: u64,
+    lost: u64,
+    refused: [u64; Refused::ALL.len()],
+}
+
+impl Tally {
+    /// A bottom level built over what stood there (`over`); a static's
+    /// first build counts as a static, whatever stood there.
+    fn made(&mut self, over: Over, static_: bool) {
+        match (static_, over) {
+            (true, _) => self.statics += 1,
+            (false, Over::Fresh) => self.built += 1,
+            (false, Over::Update) => self.updated += 1,
+            (false, Over::Rebuild) => self.rebuilt += 1,
+        }
+    }
+
+    fn refused(&mut self, why: Refused) {
+        self.refused[why.index()] += 1;
+    }
+
+    /// The builds were not recorded after all: `jobs` of them, refused for
+    /// room (their counts as built are taken back).
+    fn unrecorded(&mut self, jobs: u64) {
+        *self = Tally { lost: self.lost, refused: self.refused, ..Tally::default() };
+        self.refused[Refused::NoRoom.index()] += jobs;
+    }
+
+    /// Added to [`MIRRORED`].
+    fn add(&self) {
+        let m = &MIRRORED;
+        for (sum, n) in [
+            (&m.built, self.built),
+            (&m.updated, self.updated),
+            (&m.rebuilt, self.rebuilt),
+            (&m.statics, self.statics),
+            (&m.retried, self.retried),
+            (&m.lost, self.lost),
+        ] {
+            if n != 0 {
+                sum.fetch_add(n, Relaxed);
+            }
+        }
+        for (sum, &n) in m.refused.iter().zip(&self.refused) {
+            if n != 0 {
+                sum.fetch_add(n, Relaxed);
+            }
+        }
+    }
+}
+
+/// The hardware's clause of the builder's stats line, over the `frames`
+/// since the last one, and the counts back to zero: the bottom levels a
+/// frame (built, updated in place, rebuilt where an update could not be
+/// done), the statics since the last line (built, built later from the
+/// queue, lost, still waiting), the refusals a frame by reason, the copies,
+/// and what is held: `held` structures in `bytes` of pool memory.
+fn mirrored_said(frames: f64, held: usize, bytes: u64, waiting: usize) -> String {
+    let take = |a: &AtomicU64| a.swap(0, Relaxed);
+    let m = &MIRRORED;
+    let frames = frames.max(1.0);
+    let per = |a: &AtomicU64| take(a) as f64 / frames;
+    let refused: Vec<String> = Refused::ALL
+        .iter()
+        .filter_map(|why| {
+            let n = take(&m.refused[why.index()]);
+            (n != 0).then(|| format!("{} {:.1}", why.name(), n as f64 / frames))
+        })
+        .collect();
+    let refused = if refused.is_empty() { "none".to_string() } else { refused.join(", ") };
+    format!(
+        "bottom built {:.1}, updated {:.1}, rebuilt {:.1} a frame; statics built {}, retried {}, lost {}, waiting {waiting};          refused a frame: {refused}; copies aliased {:.1}, cloned {:.1}, dropped {:.1} a frame; let go for room {};          held {held} structures, {:.0} MiB",
+        per(&m.built),
+        per(&m.updated),
+        per(&m.rebuilt),
+        take(&m.statics),
+        take(&m.retried),
+        take(&m.lost),
+        per(&m.aliased),
+        per(&m.cloned),
+        per(&m.dropped),
+        take(&m.evicted),
+        bytes as f64 / f64::from(1u32 << 20),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Top levels mirrored from the title's calls
+// ---------------------------------------------------------------------------
+
+/// DXR's build flags of every top level of ours: built anew each time the
+/// title builds or updates its own (a few thousand instances, a small build
+/// next to the walks that trace it), and only ever traced. The slots are
+/// made as large as DXR says a top level of [`TOP_CAPACITY`] instances
+/// built with these takes.
+pub(crate) const TOP_FLAGS: u32 = PREFER_FAST_TRACE;
+
+/// One top level the title's builder is asked to build or update, as the
+/// interposer (victory-hle's `bvh_builder`) hands it over: where the title's
+/// structure goes and how many bytes it takes there (the builder's own
+/// size), the title's build flags, and where its instance records are and
+/// how many (title address and count), or why they cannot be read
+/// ([`Refused::Layout`]: laid out as pointers to records).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TopBuild {
+    pub dest: u64,
+    pub title_len: u64,
+    pub flags: u32,
+    pub instances: Result<(u64, u32), Refused>,
+}
+
+/// The title's records a top level of ours is built from (title address and
+/// count), or why the veto alone is built instead: records laid out other
+/// than as an array, none, more than a top level of ours holds, or at an
+/// address that does not read.
+pub(crate) fn top_asked(build: &TopBuild) -> Result<(u64, u32), Refused> {
+    let (at, count) = build.instances?;
+    if count == 0 || count > TOP_CAPACITY {
+        return Err(Refused::Instances);
+    }
+    // (Whole records up to the end of the address space.)
+    let bytes = u64::from(count) * INSTANCE_BYTES as u64;
+    if at == 0 || at.checked_add(bytes).is_none() {
+        return Err(Refused::Unread);
+    }
+    Ok((at, count))
+}
+
+/// What a top level of ours is built as.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum TopAs {
+    /// The title's records, this many, with our bottom levels in them.
+    Whole(u32),
+    /// The veto alone, for this reason.
+    Veto(Refused),
+    /// The veto alone: this many instances that can be hit name a bottom
+    /// level we have none for (ours would miss what the title's finds).
+    Missing(u32),
+}
+
+/// What a top level of ours is built as: `asked` is its count of records
+/// ([`top_asked`]) or the refusal met on the way to building it, `patched`
+/// what [`patch_instances`] found in its records (None: not read). The
+/// whole of it only when every record was read and patched and none that
+/// can be hit is missing; else the veto alone, which settles nothing, so the
+/// title's own walk answers as it would without ours.
+pub(crate) fn top_as(asked: Result<u32, Refused>, patched: Option<Patched>) -> TopAs {
+    let count = match asked {
+        Ok(count) => count,
+        Err(why) => return TopAs::Veto(why),
+    };
+    let Some(patched) = patched else {
+        return TopAs::Veto(Refused::Instances);
+    };
+    // (A record short: the ring had less room than the title's records.)
+    if patched.records != count as usize {
+        return TopAs::Veto(Refused::Instances);
+    }
+    if patched.missing_active > 0 {
+        return TopAs::Missing(patched.missing_active);
+    }
+    TopAs::Whole(count)
+}
+
+/// What became of the title's top levels since the last line
+/// ([`TopTally`] adds a call's counts at once).
+struct Topped {
+    /// Top levels of ours whose build was recorded, whole or the veto.
+    built: AtomicU64,
+    whole: AtomicU64,
+    /// Instances of those built whole.
+    instances: AtomicU64,
+    /// Built as the veto alone, by [`Refused::index`], and for missing
+    /// bottom levels (with the instances missing).
+    vetoed: [AtomicU64; Refused::ALL.len()],
+    missing: AtomicU64,
+    missing_instances: AtomicU64,
+    /// Not built: no slot was free, or the list recorded nowhere.
+    unslotted: AtomicU64,
+    unrecorded: AtomicU64,
+    /// Dispatches of programs whose walks ask the hardware, bound to our
+    /// slot table and views, and bound to the table of no slots instead
+    /// ([`walk_bound`]).
+    walks_slotted: AtomicU64,
+    walks_unslotted: AtomicU64,
+}
+
+static TOPPED: Topped = Topped {
+    built: AtomicU64::new(0),
+    whole: AtomicU64::new(0),
+    instances: AtomicU64::new(0),
+    vetoed: [const { AtomicU64::new(0) }; Refused::ALL.len()],
+    missing: AtomicU64::new(0),
+    missing_instances: AtomicU64::new(0),
+    unslotted: AtomicU64::new(0),
+    unrecorded: AtomicU64::new(0),
+    walks_slotted: AtomicU64::new(0),
+    walks_unslotted: AtomicU64::new(0),
+};
+
+/// One dispatch of a program whose walks ask the hardware, as it was
+/// bound: to our slot table and the slots' views (`slotted`), or to the
+/// table of no slots, with which none of its walks traces.
+fn walk_bound(slotted: bool) {
+    let sum = if slotted { &TOPPED.walks_slotted } else { &TOPPED.walks_unslotted };
+    sum.fetch_add(1, Relaxed);
+}
+
+/// One call's counts of top levels, added to [`TOPPED`] once its builds
+/// were recorded or not.
+#[derive(Default, Debug, PartialEq, Eq)]
+struct TopTally {
+    whole: u64,
+    instances: u64,
+    vetoed: [u64; Refused::ALL.len()],
+    missing: u64,
+    missing_instances: u64,
+    unslotted: u64,
+}
+
+impl TopTally {
+    /// A top level of ours made as `as_`, to be recorded.
+    fn made(&mut self, as_: TopAs) {
+        match as_ {
+            TopAs::Whole(count) => {
+                self.whole += 1;
+                self.instances += u64::from(count);
+            }
+            TopAs::Veto(why) => self.vetoed[why.index()] += 1,
+            TopAs::Missing(instances) => {
+                self.missing += 1;
+                self.missing_instances += u64::from(instances);
+            }
+        }
+    }
+
+    /// How many were made to be recorded.
+    fn jobs(&self) -> u64 {
+        self.whole + self.missing + self.vetoed.iter().sum::<u64>()
+    }
+
+    /// Added to [`TOPPED`]: as built when `recorded`, else only as not
+    /// recorded (those that found no slot counted either way).
+    fn add(&self, recorded: bool) {
+        let t = &TOPPED;
+        if self.unslotted != 0 {
+            t.unslotted.fetch_add(self.unslotted, Relaxed);
+        }
+        let jobs = self.jobs();
+        if jobs == 0 {
+            return;
+        }
+        if !recorded {
+            t.unrecorded.fetch_add(jobs, Relaxed);
+            return;
+        }
+        t.built.fetch_add(jobs, Relaxed);
+        let sums = [(&t.whole, self.whole), (&t.instances, self.instances), (&t.missing, self.missing), (&t.missing_instances, self.missing_instances)];
+        for (sum, n) in sums {
+            if n != 0 {
+                sum.fetch_add(n, Relaxed);
+            }
+        }
+        for (sum, &n) in t.vetoed.iter().zip(&self.vetoed) {
+            if n != 0 {
+                sum.fetch_add(n, Relaxed);
+            }
+        }
+    }
+}
+
+/// The top levels' part of the hardware's clause, over the `frames` since
+/// the last one, and the counts back to zero: built a frame (whole, with
+/// their instances, and the veto alone by reason), the slots `tied` now,
+/// and those not built (no slot free, not recorded); then the dispatches
+/// of walks asking the hardware, bound to the slots or to none.
+fn topped_said(frames: f64, tied: usize) -> String {
+    let take = |a: &AtomicU64| a.swap(0, Relaxed);
+    let t = &TOPPED;
+    let frames = frames.max(1.0);
+    let per = |n: u64| n as f64 / frames;
+    let whole = take(&t.whole);
+    let instances = take(&t.instances);
+    let missing = take(&t.missing);
+    let missing_instances = take(&t.missing_instances);
+    // The veto's reasons, the bottom levels missing first.
+    let mut vetoed = Vec::new();
+    let mut vetoes = missing;
+    if missing != 0 {
+        vetoed.push(format!("bottom levels missing {:.1} ({:.0} instances each)", per(missing), missing_instances as f64 / missing as f64));
+    }
+    for why in Refused::ALL {
+        let n = take(&t.vetoed[why.index()]);
+        vetoes += n;
+        if n != 0 {
+            vetoed.push(format!("{} {:.1}", why.name(), per(n)));
+        }
+    }
+    let vetoed = if vetoed.is_empty() { "none".to_string() } else { vetoed.join(", ") };
+    format!(
+        "top built {:.1} a frame, whole {:.1} ({:.0} instances each), vetoed {:.1} ({vetoed}); slots tied {tied} of {TOP_SLOTS}, none free {:.1} a frame, not recorded {}; walk dispatches bound to the slots {:.1}, to none {:.1} a frame",
+        per(take(&t.built)),
+        per(whole),
+        instances as f64 / whole.max(1) as f64,
+        per(vetoes),
+        per(take(&t.unslotted)),
+        take(&t.unrecorded),
+        per(take(&t.walks_slotted)),
+        per(take(&t.walks_unslotted)),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Check mode's counts
+// ---------------------------------------------------------------------------
+
+/// Counts a program keeps in check mode (`victory_shader::emit::rt_count`).
+const COUNTS: usize = victory_shader::emit::RT_COUNTS as usize;
+
+/// Programs whose check counts are kept apart (`VICTORY_RT_HW=check`): the
+/// title walks in some 64; any past these share place 0 with key 0.
+pub(crate) const CHECK_PROGRAMS: usize = 256;
+
+/// Bytes of the check counts on the card: every place's 64-bit counts.
+const CHECK_BYTES: u64 = CHECK_PROGRAMS as u64 * victory_shader::emit::RT_PROGRAM_BYTES as u64;
+
+/// What one program's walks counted in check mode since the last look
+/// (`rt_check_taken`), for the builder's stats line: how the traces of
+/// the slots went, and the title's own hits against the bound its walks
+/// would have been given. `before_bound` must be 0: a hit of the title's
+/// nearer than where the bound would have its boxes tested from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RtCheck {
+    /// The program's key (the walking dispatches' stamp key without
+    /// `CALL_STAMP_ASSISTED`), 0 for the programs past [`CHECK_PROGRAMS`].
+    pub key: u64,
+    /// Traces of a top-level slot, and of those the misses and the vetoed.
+    pub traced: u64,
+    pub missed: u64,
+    pub vetoed: u64,
+    /// Walks that found no slot holding their nodes (run as the console's).
+    pub unassisted: u64,
+    /// The title's triangle hits in those walks, those nearer than the
+    /// bound, and those in a walk whose trace missed.
+    pub candidates: u64,
+    pub before_bound: u64,
+    pub on_miss: u64,
+    /// Traces of another slot within one walk (the resets missed a start).
+    pub slot_changes: u64,
+}
+
+impl RtCheck {
+    /// A program's counts as the card keeps them (`rt_count`'s order).
+    fn of(key: u64, counts: &[u64; COUNTS]) -> RtCheck {
+        use victory_shader::emit::rt_count::*;
+        let at = |n: u32| counts[n as usize];
+        RtCheck {
+            key,
+            traced: at(TRACED),
+            missed: at(MISSED),
+            vetoed: at(VETOED),
+            unassisted: at(UNASSISTED),
+            candidates: at(CANDIDATES),
+            before_bound: at(BEFORE_BOUND),
+            on_miss: at(ON_MISS),
+            slot_changes: at(SLOT_CHANGES),
+        }
+    }
+}
+
+/// The programs' places among the check counts, by key, handed out in the
+/// order they are first bound and kept for the run (the counts are added
+/// to for the run, never moved). Place 0 is key 0's: a key past the most
+/// kept is counted there.
+#[derive(Debug)]
+struct CheckPlaces {
+    keys: Vec<u64>,
+    by_key: std::collections::HashMap<u64, u32>,
+}
+
+impl Default for CheckPlaces {
+    fn default() -> Self {
+        CheckPlaces { keys: vec![0], by_key: std::collections::HashMap::new() }
+    }
+}
+
+impl CheckPlaces {
+    /// The place of `key`'s counts: its own, given on its first ask while
+    /// there is one free, else 0.
+    fn place(&mut self, key: u64) -> u32 {
+        if key == 0 {
+            return 0;
+        }
+        if let Some(&at) = self.by_key.get(&key) {
+            return at;
+        }
+        if self.keys.len() >= CHECK_PROGRAMS {
+            return 0;
+        }
+        let at = self.keys.len() as u32;
+        self.keys.push(key);
+        self.by_key.insert(key, at);
+        at
+    }
+}
+
+/// A 64-bit count from its high dword, its low dword and its high dword
+/// again, read in that order while the card may be adding to it: None when
+/// the high dword changed between (read it again).
+fn joined(high: u32, low: u32, again: u32) -> Option<u64> {
+    (high == again).then_some(u64::from(high) << 32 | u64::from(low))
+}
+
+/// What a count rose by since `last`, which then becomes `now`. A count
+/// that reads lower has had its low dword's add go past 2^32 and its carry
+/// not yet added: nothing now, and it is read again next time.
+fn risen(now: u64, last: &mut u64) -> u64 {
+    if now < *last {
+        return 0;
+    }
+    let by = now - *last;
+    *last = now;
+    by
+}
+
+/// The places handed out, and by place the counts as last read.
+#[derive(Debug)]
+struct Check {
+    places: CheckPlaces,
+    last: Vec<[u64; COUNTS]>,
+}
+
+static CHECK: LazyLock<Mutex<Check>> =
+    LazyLock::new(|| Mutex::new(Check { places: CheckPlaces::default(), last: vec![[0; COUNTS]; CHECK_PROGRAMS] }));
+
+/// Ours by title address, the statics waiting for room, the top levels'
+/// slots, and the slot table as it was last written for the walks.
+#[derive(Default, Debug)]
+struct Mirror {
+    map: StructureMap,
+    retry: StaticRetry,
+    slots: TopSlots,
+    table: [[u32; 4]; TOP_SLOTS],
+}
+
+static MIRROR: LazyLock<Mutex<Mirror>> = LazyLock::new(Default::default);
+
+/// [`TopSlots::assisting`] as of the slot table last published: a walk
+/// bound to the table can be bounded by the card (the stats line's
+/// `hardware` for its program, `walk_binding`'s `slotted`). Read at every
+/// walking dispatch, so kept apart from the mirror's lock.
+static ASSISTING: AtomicBool = AtomicBool::new(false);
+
+/// The mirror's state, locked (held for map work only, never across a call
+/// of the driver's).
+fn mirror() -> MutexGuard<'static, Mirror> {
+    MIRROR.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// ---------------------------------------------------------------------------
+// Direct3D's descriptions
+// ---------------------------------------------------------------------------
+
+/// Where on the card a geometry's ranges ([`Plan`]) are: card addresses of
+/// the host copies at the title's bytes (0 for a range the plan has none of).
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) struct Placed {
+    pub indices: u64,
+    pub vertices: u64,
+    pub transform: u64,
+}
+
+/// DXR's description of a planned geometry at the card addresses `at`, or
+/// [`Refused::Align`] when a host copy is not placed so that they are
+/// aligned as DXR wants them (the title's own were: [`geometry_plan`]).
+#[cfg(windows)]
+pub(crate) fn geometry_fill(plan: &Plan, at: Placed) -> Result<windows::Win32::Graphics::Direct3D12::D3D12_RAYTRACING_GEOMETRY_DESC, Refused> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+    if !aligned(plan, at.indices, at.vertices, at.transform) {
+        return Err(Refused::Align);
+    }
+    // (Formats and flags are small numbers Direct3D holds as i32.)
+    let triangles = D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+        Transform3x4: if plan.transform.is_some() { at.transform } else { 0 },
+        IndexFormat: DXGI_FORMAT(plan.index_format as i32),
+        VertexFormat: DXGI_FORMAT(plan.vertex_format as i32),
+        IndexCount: plan.index_count,
+        VertexCount: plan.vertex_count,
+        IndexBuffer: if plan.indices.is_some() { at.indices } else { 0 },
+        VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: at.vertices, StrideInBytes: plan.vertex_stride },
+    };
+    Ok(D3D12_RAYTRACING_GEOMETRY_DESC {
+        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+        Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(plan.flags as i32),
+        Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 { Triangles: triangles },
+    })
+}
+
+/// The veto bottom level's one box ([`VETO_BOX`]) as Direct3D's.
+#[cfg(windows)]
+pub(crate) fn veto_box() -> windows::Win32::Graphics::Direct3D12::D3D12_RAYTRACING_AABB {
+    let [min_x, min_y, min_z, max_x, max_y, max_z] = VETO_BOX;
+    windows::Win32::Graphics::Direct3D12::D3D12_RAYTRACING_AABB { MinX: min_x, MinY: min_y, MinZ: min_z, MaxX: max_x, MaxY: max_y, MaxZ: max_z }
+}
+
+// ---------------------------------------------------------------------------
+// The device side, what it decides without the device
+// ---------------------------------------------------------------------------
+
+/// Pools made as soon as the device is ([`POOL_BYTES`] each), so they are
+/// there before the world loads and the title unpacks its statics.
+const POOLS_FIRST: usize = 4;
+/// Another pool is asked for once less than this is free in all of them.
+const POOL_LOW: u64 = 32 << 20;
+/// Pool memory made at most, dedicated pools with it.
+const POOLS_MOST: u64 = 8 << 30;
+/// Bytes of one region of the scratch ring to begin with; a region that
+/// runs out is made again twice as large, up to [`SCRATCH_MOST`].
+const SCRATCH_FIRST: u64 = 8 << 20;
+const SCRATCH_MOST: u64 = 1 << 30;
+/// Bytes of one region of the instance ring: 65,536 records, two whole top
+/// levels of [`TOP_CAPACITY`] (run F: 4,768 instances a frame).
+const INSTANCES_BYTES: u64 = 4 << 20;
+/// What DXR wants instance records aligned to
+/// (`D3D12_RAYTRACING_INSTANCE_DESCS_BYTE_ALIGNMENT`).
+const INSTANCE_ALIGN: u64 = 16;
+/// Regions of each ring: one a frame, used again [`HOLD`] frames later.
+const RING: usize = HOLD as usize;
+
+/// Whether the device takes inline ray tracing (DXR tier 1.1, and the
+/// interface that builds), noted once from the device being made
+/// (`note_device`). Unset before that, and on a PC without Direct3D.
+static TIER: OnceLock<bool> = OnceLock::new();
+
+/// Whether the hardware's structures are on for the run: `VICTORY_RT_HW`
+/// ([`mode`]) and a device with tier 1.1. False until the device is made,
+/// so it is asked each time and never kept by a caller. (Whether the memory
+/// is ready, and nothing failed since, is `working`'s question.)
+pub fn on() -> bool {
+    TIER.get() == Some(&true) && mode() != Mode::Off
+}
+
+/// Direct3D's ray tracing tier as it is said: "none" for 0, "1.1" for 11.
+fn tier_name(raw: i32) -> String {
+    if raw <= 0 { "none".to_string() } else { format!("{}.{}", raw / 10, raw % 10) }
+}
+
+/// One region of a ring, handed out in order within a frame: its first take
+/// in a frame other than its last starts it again from the front. A region
+/// is the ring's for frame `n % RING`, so what it handed out is reused
+/// [`HOLD`] frames later at the soonest.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct Bump {
+    frame: u64,
+    used: u64,
+    bytes: u64,
+}
+
+impl Bump {
+    /// The offset of `want` bytes (at least one), `align`ed, taken in
+    /// `frame`; None when the region does not hold them.
+    fn take(&mut self, frame: u64, want: u64, align: u64) -> Option<u64> {
+        if frame != self.frame {
+            self.frame = frame;
+            self.used = 0;
+        }
+        let at = self.used.checked_next_multiple_of(align.max(1))?;
+        let end = at.checked_add(want.max(1))?;
+        if end > self.bytes {
+            return None;
+        }
+        self.used = end;
+        Some(at)
+    }
+}
+
+/// The bytes a scratch region of `now` bytes that could not give `want` is
+/// made again with: twice as large, or as large as `want` if that is more.
+/// None past [`SCRATCH_MOST`]: a build that wants more is refused.
+fn grown(now: u64, want: u64) -> Option<u64> {
+    let want = want.max(1).checked_next_multiple_of(STRUCTURE_ALIGN)?;
+    let bytes = now.saturating_mul(2).max(want).max(SCRATCH_FIRST);
+    (bytes <= SCRATCH_MOST).then_some(bytes)
+}
+
+/// What pool to ask the worker for, if any: after an allocation that found
+/// room (`short` None), another pool once less than [`POOL_LOW`] is free;
+/// after one that did not, the pool it was short of. Never while one is
+/// asked for (`asked`), and never past [`POOLS_MOST`] made in all.
+fn pool_ask(free: u64, made: u64, asked: bool, short: Option<Short>) -> Option<u64> {
+    if asked {
+        return None;
+    }
+    let bytes = match short {
+        None if free < POOL_LOW => POOL_BYTES,
+        None => return None,
+        Some(Short::Pool) => POOL_BYTES,
+        Some(Short::Dedicated(bytes)) => bytes,
+    };
+    (made.checked_add(bytes)? <= POOLS_MOST).then_some(bytes)
+}
+
+// ---------------------------------------------------------------------------
+// The device side
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+pub(crate) use card::*;
+/// Check mode's counts by program, for the builder's stats line.
+#[cfg(windows)]
+pub use card::rt_check_taken;
+
+/// Our structures' memory on the card, the rings builds take scratch and
+/// instance records from, the veto, and the recording of builds into the
+/// title's lists.
+///
+/// Where the bytes are: geometry is read in place from the host copies of
+/// title memory, on the card where the copy is (`crate::shadow`); nothing is
+/// staged for a build. What a build writes, our structure and its scratch,
+/// is made on the card and stays there. Only the 64-byte instance records
+/// move, once: from where the title wrote them (the list's upload block)
+/// into the instance ring, an upload heap mapped once, some 300 KB a frame
+/// at run F's 4,768 instances ([`patch_instances`] writes the ring and never
+/// reads it, since it is write-combined). The veto's one record and box, 88
+/// bytes, are written once; the slot table, 16 bytes a slot, is written
+/// where a row changes, a few times a run. A top level that cannot be
+/// mirrored whole is the veto cloned on the card into its slot, nothing
+/// moved by the CPU.
+///
+/// Threads: `note_device` runs while the host is made (inside its
+/// `OnceLock`, so nothing here may ask for the host); the memory is made on
+/// a worker of its own, which the title's threads only ask, never wait for;
+/// the rest is called on the title's recording threads, and the recording
+/// closure runs where the list's calls are translated.
+#[cfg(windows)]
+mod card {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering::{Acquire, Relaxed, Release, SeqCst}, fence};
+    use std::sync::{Arc, Mutex, OnceLock, mpsc};
+
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    use windows::core::Interface;
+
+    use super::{
+        Alloc, Bump, Geometry, HOLD, INSTANCE_ALIGN, INSTANCE_BYTES, INSTANCES_BYTES, InstanceRecord, PERFORM_UPDATE, POOL_BYTES,
+        POOLS_FIRST, POOLS_MOST, PREFER_FAST_TRACE, Placed, RING, Refused, SCRATCH_FIRST, STRUCTURE_ALIGN, Suballocator, TIER,
+        TOP_CAPACITY, TOP_FLAGS, TOP_SLOTS, geometry_fill, grown, on, pool_ask, tier_name, veto_box, walk_bound, walks_asked,
+    };
+    use super::{CHECK, CHECK_BYTES, CHECK_PROGRAMS, COUNTS, Check, RtCheck, joined, risen};
+    use crate::host::HostList;
+    use crate::host::call_stamps::{CALL_STAMP_HW_BOTTOM, CALL_STAMP_HW_TOP, stamp_done, stamp_here_keyed};
+    use crate::shadow::Shadow;
+
+    /// Where in the veto's upload memory its box is (its instance record is
+    /// at 0, 16-aligned; a box wants 8).
+    const VETO_BOX_AT: usize = INSTANCE_BYTES;
+
+    /// What the worker is asked to make.
+    enum Ask {
+        /// A pool of these bytes.
+        Pool(u64),
+        /// Scratch region `at` again, of these bytes.
+        Scratch { at: usize, bytes: u64 },
+    }
+
+    /// The pools and what of them is handed out.
+    #[derive(Default)]
+    struct Memory {
+        alloc: Suballocator,
+        /// The pools' buffers, by the number the suballocator gave each.
+        pools: Vec<ID3D12Resource>,
+        /// Bytes of all pools made.
+        made: u64,
+        /// A pool is asked for and not made yet, or one could not be made
+        /// (then none is asked for again).
+        asked: bool,
+        /// A pool could not be made: no more will be.
+        failed: bool,
+    }
+
+    /// One region of a ring: its buffer, the card address and the mapping
+    /// (0 for card memory) of its start, and what of it is handed out.
+    #[derive(Default)]
+    struct Region {
+        buffer: Option<ID3D12Resource>,
+        va: u64,
+        data: usize,
+        bump: Bump,
+        /// It is asked to be made larger (scratch only).
+        asked: bool,
+    }
+
+    /// The veto: one box over everything as a bottom level, and a top level
+    /// of that alone (what a walk is bound to when the title's top level
+    /// could not be mirrored), in pool memory for the run.
+    struct Veto {
+        _bottom: Alloc,
+        top: Alloc,
+    }
+
+    /// The top levels' slots ([`super::TopSlots`]): one buffer of
+    /// [`TOP_SLOTS`] structures `stride` bytes apart, each as large as a top
+    /// level of [`TOP_CAPACITY`] instances, made for the run so a slot never
+    /// moves (a list that runs before or after the build into it names the
+    /// same memory); and the slot table the walks read, an upload buffer of
+    /// a row a slot, mapped once and written only where a row changes.
+    struct Tops {
+        buffer: ID3D12Resource,
+        va: u64,
+        stride: u64,
+        // (The table's buffer, held for the run: the walks are bound to its
+        // card address at their dispatches, `walk_binding`.)
+        #[allow(dead_code)]
+        table: ID3D12Resource,
+        table_va: u64,
+        /// The table's mapping, written, never read (write-combined).
+        table_data: usize,
+    }
+
+    /// Everything of the device side, made once with the device.
+    struct Hw {
+        device: ID3D12Device5,
+        asks: mpsc::Sender<Ask>,
+        memory: Mutex<Memory>,
+        scratch: [Mutex<Region>; RING],
+        instances: [Mutex<Region>; RING],
+        veto: OnceLock<Veto>,
+        tops: OnceLock<Tops>,
+        /// The pools, the rings and the veto are made: builds may be asked.
+        ready: AtomicBool,
+        /// Turned off for the run by a failure ([`turn_off`]).
+        off: AtomicBool,
+    }
+
+    static HW: OnceLock<Hw> = OnceLock::new();
+
+    /// The table of no slots: [`TOP_SLOTS`] rows of zeros in an upload
+    /// buffer of ours, its card address, made once with the device. What a
+    /// walk asking the hardware is bound to while ours cannot be had (the
+    /// memory not made yet, turned off, or no run of the slots' views free
+    /// in the dispatch's heap): no row is traced, so it walks as the
+    /// console does. Without it no program is translated to ask.
+    struct NoSlots {
+        // (Held for the run: walks are bound to its card address.)
+        _table: ID3D12Resource,
+        va: u64,
+    }
+
+    static NO_SLOTS: OnceLock<NoSlots> = OnceLock::new();
+
+    /// Notes whether `device` takes inline ray tracing (tier 1.1, and
+    /// `ID3D12Device5` to build with) and says so once; with
+    /// `VICTORY_RT_HW` on and the tier there, starts the worker that makes
+    /// the structures' memory. Called once while the host is made, with its
+    /// device: it must not ask for the host, whose `OnceLock` is being
+    /// filled on this very thread.
+    pub(crate) fn note_device(device: &ID3D12Device) {
+        let mut o5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+        // SAFETY: writes `o5`, of the size given.
+        let asked = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, (&raw mut o5).cast(), size_of_val(&o5) as u32) }.is_ok();
+        let tier = if asked { o5.RaytracingTier.0 } else { 0 };
+        let device5 = device.cast::<ID3D12Device5>().ok();
+        let inline = tier >= D3D12_RAYTRACING_TIER_1_1.0 && device5.is_some();
+        // (Noted once: a second device made later finds it set.)
+        if TIER.set(inline).is_err() {
+            return;
+        }
+        let walks = on();
+        tracing::info!("host ray tracing: tier {}, hardware walks {walks}", tier_name(tier));
+        // Asked for, and the card cannot: said, and the walks stay emulated.
+        if !inline && super::mode() != super::Mode::Off {
+            tracing::warn!("host ray tracing: VICTORY_RT_HW needs ray tracing tier 1.1; the walks stay emulated");
+        }
+        // The translator's host fact, set here before any program is
+        // translated (the shader cache keys on it): the walks ask the card
+        // only with the switch and the tier, and only once there is a table
+        // of no slots to bind where ours cannot be had.
+        let no_slots = inline
+            && super::mode() != super::Mode::Off
+            && match make_no_slots(device) {
+                Ok(()) => true,
+                Err(why) => {
+                    tracing::warn!("host ray tracing: {why}; the walks stay emulated");
+                    false
+                }
+            };
+        victory_shader::emit::set_host_ray_query(walks_asked(super::mode(), inline, no_slots));
+        if let (true, Some(device5)) = (walks, device5) {
+            start(device5);
+        }
+    }
+
+    /// Makes [`NO_SLOTS`]: zeros written once through a mapping let go at
+    /// once, and waited for until the card has the buffer mapped (made with
+    /// the device, as the host is: nothing here asks for the host).
+    fn make_no_slots(device: &ID3D12Device) -> Result<(), String> {
+        let rows = (TOP_SLOTS * size_of::<[u32; 4]>()) as u64;
+        let table = committed(device, D3D12_HEAP_TYPE_UPLOAD, rows, D3D12_RESOURCE_STATE_GENERIC_READ, false)
+            .map_err(|e| format!("no memory for the table of no slots ({e})"))?;
+        crate::host::name(&table, || "ray tracing table of no slots".into());
+        let mut data = std::ptr::null_mut();
+        // SAFETY: an upload buffer of ours, mapped once to be zeroed.
+        unsafe { table.Map(0, Some(&D3D12_RANGE::default()), Some(&mut data)) }.map_err(|e| format!("the table of no slots is not mapped ({e})"))?;
+        if data.is_null() {
+            return Err("the table of no slots is not mapped".into());
+        }
+        // SAFETY: `rows` mapped bytes of ours, written before anything names
+        // the buffer; the mapping is let go after.
+        unsafe {
+            data.cast::<u8>().write_bytes(0, rows as usize);
+            table.Unmap(0, None);
+        }
+        crate::host::mapped(device).map_err(|e| format!("the table of no slots is not mapped ({e})"))?;
+        // SAFETY: a live buffer.
+        let va = unsafe { table.GetGPUVirtualAddress() };
+        if va == 0 {
+            return Err("the table of no slots has no card address".into());
+        }
+        // (Noted once: a second device made later finds it set.)
+        let _ = NO_SLOTS.set(NoSlots { _table: table, va });
+        Ok(())
+    }
+
+    /// Makes the shared state and starts the worker, which makes the first
+    /// pools, the rings and the veto at once and then waits for asks.
+    fn start(device: ID3D12Device5) {
+        let (asks, wait) = mpsc::channel();
+        let hw = Hw {
+            device,
+            asks,
+            memory: Mutex::new(Memory::default()),
+            scratch: std::array::from_fn(|_| Mutex::new(Region::default())),
+            instances: std::array::from_fn(|_| Mutex::new(Region::default())),
+            veto: OnceLock::new(),
+            tops: OnceLock::new(),
+            ready: AtomicBool::new(false),
+            off: AtomicBool::new(false),
+        };
+        if HW.set(hw).is_err() {
+            return;
+        }
+        if std::thread::Builder::new().name("victory-rt-memory".into()).spawn(move || worker(wait)).is_err() {
+            turn_off("no worker thread for the structures' memory");
+        }
+    }
+
+    /// Turns the hardware's structures off for the run, saying why once:
+    /// nothing more is built, and every walk stays emulated (the slot table
+    /// is cleared, so no walk still to run traces a slot that is built into
+    /// no more).
+    fn turn_off(why: &str) {
+        if let Some(hw) = HW.get()
+            && !hw.off.swap(true, Relaxed)
+        {
+            if let Some(tops) = hw.tops.get() {
+                // (After `off`, under the table's lock: a write of rows that
+                // looked before `off` was set is done by now, and cleared
+                // here; one that looks after finds it set and writes none.)
+                let _writing = TABLE_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+                let rows = tops.table_data as *mut [u32; 4];
+                for n in 0..TOP_SLOTS {
+                    // SAFETY: row n of the mapped table, only written; the
+                    // dword that says it is traced first.
+                    unsafe { rows.add(n).cast::<u32>().add(3).write_volatile(0) };
+                }
+                // (Write-combined: the cleared marks drained to the card
+                // before the warning says the walks stay emulated.)
+                fence(SeqCst);
+            }
+            tracing::warn!("host ray tracing: {why}; the hardware's structures are off for the run, the walks stay emulated");
+        }
+    }
+
+    /// The state, when builds may be asked of it: on, made and not failed.
+    fn hw() -> Option<&'static Hw> {
+        HW.get().filter(|hw| hw.ready.load(Acquire) && !hw.off.load(Relaxed))
+    }
+
+    /// Whether builds may be recorded now ([`structures_hw`]): the switch,
+    /// the tier, the memory made and nothing failed since. Until then every
+    /// build is refused for room, and statics wait to be built later.
+    pub(crate) fn working() -> bool {
+        hw().is_some()
+    }
+
+    // -- the worker -------------------------------------------------------
+
+    /// The worker: the first pools, both rings and the veto, then the pools
+    /// and larger scratch regions the title's threads ask for. A failure in
+    /// the first part turns the whole off.
+    fn worker(wait: mpsc::Receiver<Ask>) {
+        let Some(hw) = HW.get() else { return };
+        let started = std::time::Instant::now();
+        if let Err(why) = first(hw) {
+            turn_off(&why);
+            return;
+        }
+        hw.ready.store(true, Release);
+        tracing::info!(
+            "host ray tracing: the hardware's structures can be built: {POOLS_FIRST} pools of {} MiB, scratch {RING} x {} MiB, \
+             instances {RING} x {} MiB, {TOP_SLOTS} top-level slots of {:.1} MiB and the veto made in {:.1} ms",
+            POOL_BYTES >> 20,
+            SCRATCH_FIRST >> 20,
+            INSTANCES_BYTES >> 20,
+            hw.tops.get().map_or(0.0, |t| t.stride as f64 / f64::from(1u32 << 20)),
+            started.elapsed().as_secs_f64() * 1e3
+        );
+        // (The sender lives in the shared state for the run: this waits for
+        // asks until the process ends.)
+        while let Ok(ask) = wait.recv() {
+            match ask {
+                Ask::Pool(bytes) => {
+                    if let Err(why) = add_pool(hw, bytes) {
+                        // (The ask stays up: no further pool is asked for,
+                        // and room is made by letting ours go.)
+                        hw.memory.lock().unwrap_or_else(|e| e.into_inner()).failed = true;
+                        tracing::warn!("host ray tracing: {why}; no further pools are made, builds that find no room are refused");
+                    }
+                }
+                Ask::Scratch { at, bytes } => {
+                    if let Err(why) = scratch_region(hw, at, bytes) {
+                        tracing::warn!("host ray tracing: {why}; builds that want more scratch are refused");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The first part of the worker's work: [`POOLS_FIRST`] pools, the
+    /// scratch ring, the instance ring, the top levels' slots and their
+    /// table, then the veto built (and cloned into every slot) and waited
+    /// for.
+    fn first(hw: &Hw) -> Result<(), String> {
+        for _ in 0..POOLS_FIRST {
+            add_pool(hw, POOL_BYTES)?;
+        }
+        for at in 0..RING {
+            scratch_region(hw, at, SCRATCH_FIRST)?;
+        }
+        for region in &hw.instances {
+            let buffer = committed(&hw.device, D3D12_HEAP_TYPE_UPLOAD, INSTANCES_BYTES, D3D12_RESOURCE_STATE_GENERIC_READ, false)
+                .map_err(|e| format!("no instance ring ({e})"))?;
+            crate::host::name(&buffer, || "ray tracing instance ring".into());
+            let mut data = std::ptr::null_mut();
+            // SAFETY: an upload buffer of ours, mapped once for the run and only written.
+            unsafe { buffer.Map(0, Some(&D3D12_RANGE::default()), Some(&mut data)) }.map_err(|e| format!("the instance ring is not mapped ({e})"))?;
+            if data.is_null() {
+                return Err("the instance ring is not mapped".into());
+            }
+            let mut r = region.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: a live buffer.
+            r.va = unsafe { buffer.GetGPUVirtualAddress() };
+            r.data = data as usize;
+            r.bump = Bump { bytes: INSTANCES_BYTES, ..Bump::default() };
+            r.buffer = Some(buffer);
+        }
+        let tops = make_tops(hw)?;
+        crate::host::mapped(&hw.device).map_err(|e| format!("the structures' memory is not mapped ({e})"))?;
+        let veto = build_veto(hw, &tops)?;
+        let _ = hw.veto.set(veto);
+        let _ = hw.tops.set(tops);
+        Ok(())
+    }
+
+    /// The top levels' slots, as large as DXR says a top level of
+    /// [`TOP_CAPACITY`] instances built with [`TOP_FLAGS`] takes, in one
+    /// buffer in the structures' state, and the slot table, zeros (no slot
+    /// is traced) until a row is written.
+    fn make_tops(hw: &Hw) -> Result<Tops, String> {
+        let Some(sizes) = prebuild(&hw.device, &top_inputs(0, TOP_CAPACITY, TOP_FLAGS)) else {
+            return Err("the top levels' sizes are not given".into());
+        };
+        let stride = sizes.result.checked_next_multiple_of(STRUCTURE_ALIGN).ok_or("the top levels' sizes do not read")?;
+        let bytes = stride.checked_mul(TOP_SLOTS as u64).ok_or("the top levels' sizes do not read")?;
+        let buffer = committed(&hw.device, D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, true)
+            .map_err(|e| format!("no memory for the top levels' slots ({e})"))?;
+        crate::host::name(&buffer, || "ray tracing top-level slots".into());
+        let rows = (TOP_SLOTS * size_of::<[u32; 4]>()) as u64;
+        let table = committed(&hw.device, D3D12_HEAP_TYPE_UPLOAD, rows, D3D12_RESOURCE_STATE_GENERIC_READ, false)
+            .map_err(|e| format!("no memory for the slot table ({e})"))?;
+        crate::host::name(&table, || "ray tracing slot table".into());
+        let mut data = std::ptr::null_mut();
+        // SAFETY: an upload buffer of ours, mapped once for the run and only written.
+        unsafe { table.Map(0, Some(&D3D12_RANGE::default()), Some(&mut data)) }.map_err(|e| format!("the slot table is not mapped ({e})"))?;
+        if data.is_null() {
+            return Err("the slot table is not mapped".into());
+        }
+        // SAFETY: `rows` mapped bytes of ours; no slot is traced until its row is written.
+        unsafe { data.cast::<u8>().write_bytes(0, rows as usize) };
+        // SAFETY: live buffers.
+        let (va, table_va) = unsafe { (buffer.GetGPUVirtualAddress(), table.GetGPUVirtualAddress()) };
+        Ok(Tops { buffer, va, stride, table, table_va, table_data: data as usize })
+    }
+
+    /// A buffer of ours: `bytes` in a heap of `kind`, in `state`, writable
+    /// by the card if `writable`, made resident (the caller waits for it to
+    /// be mapped, `crate::host::mapped`, before anything names it).
+    fn committed(device: &ID3D12Device, kind: D3D12_HEAP_TYPE, bytes: u64, state: D3D12_RESOURCE_STATES, writable: bool) -> windows::core::Result<ID3D12Resource> {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: bytes.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: if writable { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE },
+            ..Default::default()
+        };
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a buffer with a valid description.
+        unsafe {
+            device.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() }, crate::host::not_resident(), &desc, state, None, &mut made)?;
+        }
+        let made = made.ok_or_else(windows::core::Error::empty)?;
+        crate::host::resident(device, &made)?;
+        Ok(made)
+    }
+
+    /// A pool of `bytes` made, waited for until the card has it mapped, and
+    /// given to the suballocator. Made here and not by the host's
+    /// `uav_buffer`: a structure's memory has to be made in the state it is
+    /// always in, which a buffer of the common state is never moved to.
+    fn add_pool(hw: &Hw, bytes: u64) -> Result<(), String> {
+        let pool = committed(&hw.device, D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, true)
+            .and_then(|pool| crate::host::mapped(&hw.device).map(|()| pool))
+            .map_err(|e| format!("no pool of {} MiB for the structures ({e})", bytes >> 20))?;
+        // SAFETY: a live buffer.
+        let va = unsafe { pool.GetGPUVirtualAddress() };
+        let mut m = hw.memory.lock().unwrap_or_else(|e| e.into_inner());
+        crate::host::name(&pool, || format!("ray tracing structures, pool {}", m.pools.len()));
+        // (Numbered by the suballocator in the order added, as `pools` is.)
+        if m.alloc.add_pool(va, bytes).is_none() {
+            return Err(format!("a pool at {va:#x} of {bytes} bytes is not one the structures can be built in"));
+        }
+        m.pools.push(pool);
+        m.made += bytes;
+        m.asked = false;
+        Ok(())
+    }
+
+    /// Scratch region `at` made (again) with `bytes`: what an old buffer
+    /// handed out this frame stays in it, kept by the lists that name it.
+    fn scratch_region(hw: &Hw, at: usize, bytes: u64) -> Result<(), String> {
+        let Some(region) = hw.scratch.get(at) else { return Ok(()) };
+        let buffer = committed(&hw.device, D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_STATE_COMMON, true)
+            .and_then(|buffer| crate::host::mapped(&hw.device).map(|()| buffer))
+            .map_err(|e| format!("no scratch region of {} MiB ({e})", bytes >> 20))?;
+        crate::host::name(&buffer, || format!("ray tracing scratch {at}"));
+        let mut r = region.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: a live buffer.
+        r.va = unsafe { buffer.GetGPUVirtualAddress() };
+        r.bump = Bump { frame: r.bump.frame, used: 0, bytes };
+        r.buffer = Some(buffer);
+        r.asked = false;
+        Ok(())
+    }
+
+    /// The veto's bottom level (one box, [`super::VETO_BOX`]) and its top
+    /// level (one instance of it, every mask bit, no transform), built once
+    /// on a queue of the worker's own and waited for, then cloned into every
+    /// slot of `tops`, so a slot holds a structure the card can walk before
+    /// anything is built into it. Its record and box are written into an
+    /// upload buffer that goes when the build is done; the two structures
+    /// stay in pool memory for the run.
+    fn build_veto(hw: &Hw, tops: &Tops) -> Result<Veto, String> {
+        let device = &hw.device;
+        let upload = committed(device, D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ, false).map_err(|e| format!("no memory for the veto ({e})"))?;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: an upload buffer of ours, only written.
+        unsafe { upload.Map(0, Some(&D3D12_RANGE::default()), Some(&mut data)) }.map_err(|e| format!("the veto's memory is not mapped ({e})"))?;
+        if data.is_null() {
+            return Err("the veto's memory is not mapped".into());
+        }
+        // SAFETY: a live buffer.
+        let va = unsafe { upload.GetGPUVirtualAddress() };
+        let aabb = D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS,
+            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_NONE,
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                AABBs: D3D12_RAYTRACING_GEOMETRY_AABBS_DESC {
+                    AABBCount: 1,
+                    AABBs: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                        StartAddress: va + VETO_BOX_AT as u64,
+                        StrideInBytes: size_of::<D3D12_RAYTRACING_AABB>() as u64,
+                    },
+                },
+            },
+        };
+        let bottom_in = bottom_inputs(std::slice::from_ref(&aabb), PREFER_FAST_TRACE);
+        let top_in = top_inputs(va, 1, PREFER_FAST_TRACE);
+        let (Some(b), Some(t)) = (prebuild(device, &bottom_in), prebuild(device, &top_in)) else {
+            return Err("the veto's sizes are not given".into());
+        };
+        // Its memory, the first of the pools'.
+        let (bottom, top) = {
+            let frame = crate::frame::current();
+            let mut m = hw.memory.lock().unwrap_or_else(|e| e.into_inner());
+            let bottom = m.alloc.alloc(b.result, frame).map_err(|_| "no room for the veto")?;
+            let top = m.alloc.alloc(t.result, frame).map_err(|_| "no room for the veto")?;
+            (bottom, top)
+        };
+        // The one record, then the box, written once.
+        let record = InstanceRecord {
+            transform: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            id_mask: 0xFF00_0000,
+            contribution_flags: 0,
+            structure: bottom.va,
+        };
+        // SAFETY: 256 mapped bytes: the record at 0 (64 bytes, 16-aligned), the box at 64 (24 bytes).
+        unsafe {
+            data.cast::<InstanceRecord>().write(record);
+            data.cast::<u8>().add(VETO_BOX_AT).cast::<D3D12_RAYTRACING_AABB>().write_unaligned(veto_box());
+        }
+        let scratch = committed(device, D3D12_HEAP_TYPE_DEFAULT, b.scratch.max(t.scratch), D3D12_RESOURCE_STATE_COMMON, true)
+            .and_then(|s| crate::host::mapped(device).map(|()| s))
+            .map_err(|e| format!("no scratch for the veto ({e})"))?;
+        // SAFETY: plain object creation and one list recorded, sent and waited
+        // for; everything it names lives until the wait is over.
+        let built = unsafe {
+            (|| -> windows::core::Result<()> {
+                let scratch_va = scratch.GetGPUVirtualAddress();
+                let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })?;
+                let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                let list: ID3D12GraphicsCommandList4 = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                let build = |dest: u64, inputs: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS| D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                    DestAccelerationStructureData: dest,
+                    Inputs: inputs,
+                    SourceAccelerationStructureData: 0,
+                    ScratchAccelerationStructureData: scratch_va,
+                };
+                // The bottom level, then the top level, which reads it (and
+                // shares its scratch).
+                list.BuildRaytracingAccelerationStructure(&build(bottom.va, bottom_in), None);
+                list.ResourceBarrier(&[uav_barrier()]);
+                list.BuildRaytracingAccelerationStructure(&build(top.va, top_in), None);
+                list.ResourceBarrier(&[uav_barrier()]);
+                // Every slot a clone of it (they write apart: no barriers between).
+                for slot in 0..TOP_SLOTS as u64 {
+                    list.CopyRaytracingAccelerationStructure(tops.va + slot * tops.stride, top.va, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE);
+                }
+                list.Close()?;
+                queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
+                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+                queue.Signal(&fence, 1)?;
+                // (No event: returns once the card has done it.)
+                fence.SetEventOnCompletion(1, HANDLE::default())
+            })()
+        };
+        built.map_err(|e| format!("the veto is not built ({e})"))?;
+        Ok(Veto { _bottom: bottom, top })
+    }
+
+    /// A barrier between any two writes and reads of unordered-access
+    /// memory, ours and the title's alike: builds before and after it are
+    /// ordered.
+    fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
+        D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }
+    }
+
+    // -- memory for one build, on the title's threads ---------------------
+
+    /// What DXR says a build takes: our structure's bytes, and its scratch
+    /// for a build and for an update.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) struct Sizes {
+        pub result: u64,
+        pub scratch: u64,
+        pub update_scratch: u64,
+    }
+
+    /// DXR's sizes for `inputs` (a call of the driver's, on the CPU); None
+    /// when it gives none.
+    fn prebuild(device: &ID3D12Device5, inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS) -> Option<Sizes> {
+        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        // SAFETY: inputs whose descriptions live for the call; writes `info`.
+        unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(inputs, &mut info) };
+        (info.ResultDataMaxSizeInBytes != 0).then_some(Sizes {
+            result: info.ResultDataMaxSizeInBytes,
+            scratch: info.ScratchDataSizeInBytes,
+            update_scratch: info.UpdateScratchDataSizeInBytes,
+        })
+    }
+
+    /// The inputs of a bottom level of `descs` with DXR's `flags`.
+    fn bottom_inputs(descs: &[D3D12_RAYTRACING_GEOMETRY_DESC], flags: u32) -> D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+            // (Flags are small numbers Direct3D holds as i32.)
+            Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(flags as i32),
+            NumDescs: descs.len() as u32,
+            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: descs.as_ptr() },
+        }
+    }
+
+    /// The inputs of a top level of `count` records at card address
+    /// `instances` with DXR's `flags`.
+    fn top_inputs(instances: u64, count: u32, flags: u32) -> D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+            Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(flags as i32),
+            NumDescs: count,
+            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { InstanceDescs: instances },
+        }
+    }
+
+    /// DXR's sizes for a bottom level of `descs` ([`place`]) with DXR's
+    /// `flags` ([`super::dxr_flags`]).
+    pub(crate) fn sizes_bottom(descs: &[D3D12_RAYTRACING_GEOMETRY_DESC], flags: u32) -> Option<Sizes> {
+        if descs.is_empty() {
+            return None;
+        }
+        prebuild(&hw()?.device, &bottom_inputs(descs, flags))
+    }
+
+    /// DXR's sizes for a top level of `count` instances with DXR's `flags`
+    /// (the records' address is not read for the sizes).
+    pub(crate) fn sizes_top(count: u32, flags: u32) -> Option<Sizes> {
+        if count == 0 || count > TOP_CAPACITY {
+            return None;
+        }
+        prebuild(&hw()?.device, &top_inputs(0, count, flags))
+    }
+
+    /// Pool memory for a structure of `size` bytes built in this frame, and
+    /// the pool's buffer (for the list to keep); [`Refused::NoRoom`] until
+    /// the memory is ready and while the pool it needs is being made. A pool
+    /// is asked for when one runs short, and ahead of that once less than
+    /// 32 MiB is free; the title's thread never waits for it.
+    pub(crate) fn structure_memory(size: u64) -> Result<(Alloc, ID3D12Resource), Refused> {
+        let hw = hw().ok_or(Refused::NoRoom)?;
+        let frame = crate::frame::current();
+        let (got, ask) = {
+            let mut m = hw.memory.lock().unwrap_or_else(|e| e.into_inner());
+            let got = m.alloc.alloc(size, frame);
+            let ask = pool_ask(m.alloc.free_bytes(), m.made, m.asked, got.err());
+            m.asked |= ask.is_some();
+            let got = got.ok().and_then(|a| m.pools.get(a.pool as usize).map(|pool| (a, pool.clone())));
+            (got, ask)
+        };
+        if let Some(bytes) = ask {
+            let _ = hw.asks.send(Ask::Pool(bytes));
+        }
+        got.ok_or(Refused::NoRoom)
+    }
+
+    /// The buffer of pool `pool` (for a list that builds into memory of ours
+    /// it already has to keep it).
+    pub(crate) fn pool_buffer(pool: u32) -> Option<ID3D12Resource> {
+        hw()?.memory.lock().unwrap_or_else(|e| e.into_inner()).pools.get(pool as usize).cloned()
+    }
+
+    /// Whether more pool memory can still come: none failed to be made and
+    /// another pool stays within the most made. When it cannot, room is made
+    /// by letting go of structures no top level names.
+    pub(crate) fn growing() -> bool {
+        let Some(hw) = HW.get() else { return false };
+        let m = hw.memory.lock().unwrap_or_else(|e| e.into_inner());
+        !m.failed && m.made.saturating_add(POOL_BYTES) <= POOLS_MOST
+    }
+
+    /// Lets go of pool memory [`structure_memory`] gave: free again
+    /// [`HOLD`] frames from now. False for memory that is not ours.
+    pub(crate) fn structure_free(alloc: Alloc) -> bool {
+        let Some(hw) = HW.get() else { return false };
+        hw.memory.lock().unwrap_or_else(|e| e.into_inner()).alloc.free(alloc, crate::frame::current())
+    }
+
+    /// `size` bytes of scratch for a build in this frame: the card address
+    /// and the region's buffer. [`Refused::NoRoom`] when this frame's region
+    /// is used up; the region is then asked to be made twice as large.
+    pub(crate) fn scratch(size: u64) -> Result<(u64, ID3D12Resource), Refused> {
+        let hw = hw().ok_or(Refused::NoRoom)?;
+        let frame = crate::frame::current();
+        let at = (frame % HOLD) as usize;
+        let ask = {
+            let mut r = hw.scratch[at].lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(buffer) = r.buffer.clone()
+                && let Some(offset) = r.bump.take(frame, size, STRUCTURE_ALIGN)
+            {
+                return Ok((r.va + offset, buffer));
+            }
+            // Short: asked once to be made larger.
+            let bytes = if r.asked { None } else { grown(r.bump.bytes, size) };
+            r.asked |= bytes.is_some();
+            bytes
+        };
+        if let Some(bytes) = ask {
+            let _ = hw.asks.send(Ask::Scratch { at, bytes });
+        }
+        Err(Refused::NoRoom)
+    }
+
+    /// Room for a top level's `count` instance records in this frame's
+    /// region of the instance ring, written once ([`super::patch_instances`])
+    /// and read by the card when the build runs.
+    pub(crate) struct InstanceSpace {
+        pub va: u64,
+        pub buffer: ID3D12Resource,
+        /// The records, in write-combined memory: written, never read.
+        pub records: &'static mut [InstanceRecord],
+    }
+
+    /// Room for `count` instance records in this frame
+    /// ([`InstanceSpace`]); [`Refused::Instances`] for none or more than a
+    /// top level holds, [`Refused::NoRoom`] when the region is used up.
+    pub(crate) fn instance_space(count: u32) -> Result<InstanceSpace, Refused> {
+        if count == 0 || count > TOP_CAPACITY {
+            return Err(Refused::Instances);
+        }
+        let hw = hw().ok_or(Refused::NoRoom)?;
+        let frame = crate::frame::current();
+        let mut r = hw.instances[(frame % HOLD) as usize].lock().unwrap_or_else(|e| e.into_inner());
+        let Some(buffer) = r.buffer.clone().filter(|_| r.data != 0) else { return Err(Refused::NoRoom) };
+        let offset = r.bump.take(frame, u64::from(count) * INSTANCE_BYTES as u64, INSTANCE_ALIGN).ok_or(Refused::NoRoom)?;
+        // SAFETY: inside the region's mapping, which lives for the run (the
+        // ring's buffers are never replaced); 16-aligned, where a record
+        // wants 8; handed out once in this frame and again HOLD frames later
+        // at the soonest, when the lists that read it have run.
+        let records = unsafe { std::slice::from_raw_parts_mut((r.data + offset as usize) as *mut InstanceRecord, count as usize) };
+        Ok(InstanceSpace { va: r.va + offset, buffer, records })
+    }
+
+    // -- the top levels' slots, on the title's threads ---------------------
+
+    /// Slot `slot`'s card address and the slots' buffer (for the list to
+    /// keep), once they are made.
+    pub(crate) fn slot(slot: usize) -> Option<(u64, ID3D12Resource)> {
+        if slot >= TOP_SLOTS {
+            return None;
+        }
+        let tops = hw()?.tops.get()?;
+        Some((tops.va + slot as u64 * tops.stride, tops.buffer.clone()))
+    }
+
+    /// Bytes of one slot: the most a top level of ours may take.
+    pub(crate) fn slot_bytes() -> u64 {
+        hw().and_then(|hw| hw.tops.get()).map_or(0, |t| t.stride)
+    }
+
+    /// The job that clones the veto's top level into ours at `dest` (a
+    /// slot, kept with `slots`): what a slot holds when the title's top
+    /// level cannot be mirrored whole. None until the veto is built.
+    pub(crate) fn veto_job(dest: u64, slots: ID3D12Resource) -> Option<Job> {
+        let veto = hw()?.veto.get()?;
+        let pool = pool_buffer(veto.top.pool)?;
+        Some(Job { dest, flags: 0, scratch: 0, of: Of::Clone { source: veto.top.va }, keep: vec![slots, pool] })
+    }
+
+    /// Held while the slot table's mapped rows are written ([`write_table`])
+    /// or cleared ([`turn_off`]), and for nothing else: the two never
+    /// interleave. (Taken last, inside the mirror's lock or none.)
+    static TABLE_WRITE: Mutex<()> = Mutex::new(());
+
+    /// Writes the slot table's rows `now` where they differ from `was` (what
+    /// the walks read: [`super::TopSlots::table`]). A row's last dword, the
+    /// one that says it is traced, is cleared first and set last, so a walk
+    /// that reads the row while it is written finds it not traced. False
+    /// until the table is made (nothing written).
+    pub(crate) fn write_table(now: &[[u32; 4]; TOP_SLOTS], was: &[[u32; 4]; TOP_SLOTS]) -> bool {
+        // Whether the structures are on is looked at under the table's lock,
+        // which `turn_off` takes to clear the rows: a row is never set again
+        // after they were turned off and cleared.
+        let _writing = TABLE_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(tops) = hw().and_then(|hw| hw.tops.get()) else { return false };
+        let rows = tops.table_data as *mut [u32; 4];
+        for (n, (row, _)) in now.iter().zip(was).enumerate().filter(|(_, (row, old))| row != old) {
+            // SAFETY: row n of the mapped table (TOP_SLOTS rows of 16 bytes),
+            // written dword by dword, never read.
+            unsafe {
+                let words = rows.add(n).cast::<u32>();
+                words.add(3).write_volatile(0);
+                // The table is write-combined: its stores leave in no set
+                // order unless drained, so each phase is fenced (an mfence,
+                // which empties the write-combining buffers) before the
+                // next. The cleared mark reaches the card before the row's
+                // new words, and those before the mark is set again.
+                fence(SeqCst);
+                for (w, &word) in row.iter().enumerate().take(3) {
+                    words.add(w).write_volatile(word);
+                }
+                fence(SeqCst);
+                words.add(3).write_volatile(row[3]);
+            }
+        }
+        // (The last mark out before the lock is let go.)
+        fence(SeqCst);
+        true
+    }
+
+    /// The card address of the slot table the walks read: [`TOP_SLOTS`]
+    /// rows of the title's top-level start (low and high dwords), its
+    /// length, and 1 for a slot that is to be traced. None while the
+    /// memory is not made, or is off. (Its buffer is held for the run, so a
+    /// list need not keep it.)
+    fn slot_table() -> Option<u64> {
+        Some(hw()?.tops.get()?.table_va)
+    }
+
+    /// Heaps a run of slot views is held in at most: one run a title view
+    /// heap, and the title makes a handful.
+    const VIEW_HEAPS_MOST: usize = 4096;
+
+    /// By the host heap's identity, the first of its run of [`TOP_SLOTS`]
+    /// views of the slots ([`views_base`]).
+    static VIEWS: std::sync::LazyLock<std::sync::RwLock<std::collections::HashMap<u64, u32>>> = std::sync::LazyLock::new(Default::default);
+
+    /// The first of `heap`'s [`TOP_SLOTS`] views of the slots, a view of
+    /// slot n at its index plus n: a run of its dynamic slots held for the
+    /// heap's life (not given back with a list's), written once, since a
+    /// slot never moves; the walks bound to `heap` name ours through it.
+    /// None until the slots are made, or when the heap has no such run free.
+    /// (Asked for by the walks' binding at their dispatches, [`walk_binding`].)
+    fn views_base(heap: &crate::descriptor::host::HostHeap) -> Option<u32> {
+        let tops = hw()?.tops.get()?;
+        let id = heap.id();
+        if let Some(&base) = VIEWS.read().unwrap_or_else(|e| e.into_inner()).get(&id) {
+            return Some(base);
+        }
+        let mut views = VIEWS.write().unwrap_or_else(|e| e.into_inner());
+        // (Made by another thread meanwhile.)
+        if let Some(&base) = views.get(&id) {
+            return Some(base);
+        }
+        if views.len() >= VIEW_HEAPS_MOST {
+            return None;
+        }
+        let base = heap.dynamic(TOP_SLOTS as u32)?;
+        for slot in 0..TOP_SLOTS as u32 {
+            heap.structure_at(base + slot, tops.va + u64::from(slot) * tops.stride);
+        }
+        views.insert(id, base);
+        Some(base)
+    }
+
+    /// How a dispatch of a program whose walks ask the hardware is bound
+    /// ([`walk_binding`]).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct WalkBinding {
+        /// The card address of the slot table its root view (`t251`) names.
+        pub table: u64,
+        /// The view-heap slot of slot 0's structure, its `USER_RT_VIEWS`
+        /// word (0 with the table of no slots, which never reads it).
+        pub views: u32,
+        /// Bound to ours while some traced row holds a whole build
+        /// ([`super::TopSlots::assisting`]): its walks can be bounded by the
+        /// card (the stamp key's `CALL_STAMP_ASSISTED`, `hardware` on the
+        /// stats line). False with the table of no slots, and with ours while
+        /// every row is held, stale or the veto.
+        pub slotted: bool,
+        /// In check mode, where the program's counts go (`u251` and its
+        /// `USER_RT_COUNTS` word, [`check_counts`]); set by the binding of a
+        /// program that declares them, none otherwise.
+        pub counts: Option<CountsAt>,
+    }
+
+    /// Where a program translated in check mode adds its counts: the card
+    /// address of the counts buffer (its root view `u251`) and the byte its
+    /// own begin at (its `USER_RT_COUNTS` word).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct CountsAt {
+        pub va: u64,
+        pub byte: u32,
+    }
+
+    /// The check counts' buffer: in the card's own memory the CPU maps
+    /// where the system offers it (the walks add to it once a wave, and a
+    /// read of the mapping every ten seconds crosses the bus a dword at a
+    /// time), else in PC memory the card writes. Held for the run, so no
+    /// list need keep it; zeroed once, before anything is bound to it.
+    struct CheckMemory {
+        _buffer: ID3D12Resource,
+        /// The mapping, as an address (read with volatile loads only).
+        data: usize,
+        va: u64,
+    }
+
+    static CHECK_MEMORY: OnceLock<Option<CheckMemory>> = OnceLock::new();
+
+    /// [`CHECK_MEMORY`], made on the first program bound in check mode (one
+    /// small buffer, on the thread that binds it). None when it cannot be
+    /// made: kept, and every such program's draws are dropped.
+    fn check_memory() -> Option<&'static CheckMemory> {
+        if let Some(made) = CHECK_MEMORY.get() {
+            return made.as_ref();
+        }
+        // (No host yet is asked again by the next bind; only a failed
+        // creation is kept.)
+        let host = crate::host::host()?;
+        CHECK_MEMORY
+            .get_or_init(|| {
+                let made = host.mapped_card_buffer(CHECK_BYTES, true).or_else(|| host.shared_buffer_now(CHECK_BYTES));
+                let Some((buffer, data)) = made.filter(|(_, data)| !data.is_null()) else {
+                    tracing::warn!("host ray tracing: no memory for the check counts; the programs that count are not run");
+                    return None;
+                };
+                crate::host::name(&buffer, || "ray tracing check counts".into());
+                // SAFETY: `CHECK_BYTES` mapped bytes of ours, written before
+                // anything is bound to the buffer.
+                unsafe { data.write_bytes(0, CHECK_BYTES as usize) };
+                // SAFETY: a live buffer.
+                let va = unsafe { buffer.GetGPUVirtualAddress() };
+                if va == 0 {
+                    tracing::warn!("host ray tracing: the check counts have no card address; the programs that count are not run");
+                    return None;
+                }
+                tracing::info!("host ray tracing: check mode counts the walks of {CHECK_PROGRAMS} programs at most");
+                Some(CheckMemory { _buffer: buffer, data: data as usize, va })
+            })
+            .as_ref()
+    }
+
+    /// Where the program keyed `key` (`crate::pipeline::Shader`'s key) adds
+    /// its check counts: its own place, given on its first bind, or place 0
+    /// once [`CHECK_PROGRAMS`] are given. None when the counts' buffer
+    /// cannot be had, and the draw must be dropped: its program adds to
+    /// `u251` whatever it is bound to.
+    pub(crate) fn check_counts(key: u64) -> Option<CountsAt> {
+        let memory = check_memory()?;
+        let at = CHECK.lock().unwrap_or_else(|e| e.into_inner()).places.place(key);
+        Some(CountsAt { va: memory.va, byte: at * victory_shader::emit::RT_PROGRAM_BYTES })
+    }
+
+    /// What each program's walks counted in check mode since the last call,
+    /// the programs that counted anything, the most traces first. The
+    /// counts are read where they are, as the card has added to them so far
+    /// (what lists still running add is in the next look), and the last
+    /// read is taken away. Empty when nothing was bound in check mode.
+    pub fn rt_check_taken() -> Vec<RtCheck> {
+        let Some(memory) = CHECK_MEMORY.get().and_then(Option::as_ref) else {
+            return Vec::new();
+        };
+        let mut check = CHECK.lock().unwrap_or_else(|e| e.into_inner());
+        let Check { places, last } = &mut *check;
+        let words = memory.data as *const u32;
+        // Dword `w` of the mapping.
+        let read = |w: usize| {
+            // SAFETY: inside the mapping (a place below CHECK_PROGRAMS and a
+            // count below COUNTS, two dwords each); the card writes whole
+            // dwords.
+            unsafe { words.add(w).read_volatile() }
+        };
+        let mut taken = Vec::new();
+        for (at, &key) in places.keys.iter().enumerate() {
+            let Some(last) = last.get_mut(at) else { break };
+            let mut by = [0u64; COUNTS];
+            for (n, was) in last.iter_mut().enumerate() {
+                // The count's low dword, then its high one.
+                let low = (at * COUNTS + n) * 2;
+                // (A few tries: the card's carry may land between reads.)
+                let now = (0..4).find_map(|_| joined(read(low + 1), read(low), read(low + 1)));
+                if let Some(now) = now {
+                    by[n] = risen(now, was);
+                }
+            }
+            if by.iter().any(|&n| n != 0) {
+                taken.push(RtCheck::of(key, &by));
+            }
+        }
+        taken.sort_by(|a, b| b.traced.cmp(&a.traced).then(b.candidates.cmp(&a.candidates)));
+        taken
+    }
+
+    /// The binding of a dispatch whose walks ask the hardware, with `heap`
+    /// the host heap of its bound view heap: our slot table and the heap's
+    /// run of the slots' views while the memory works and the heap has the
+    /// run, else the table of no slots, with which no walk traces, so the
+    /// title's walk runs as the console's; counted either way for the stats
+    /// line. Never one without the other: the table is ours only with the
+    /// views. None only when not even the table of no slots was made, which
+    /// no program translated to ask the hardware runs without.
+    pub(crate) fn walk_binding(heap: Option<&crate::descriptor::host::HostHeap>) -> Option<WalkBinding> {
+        // Ours: the table, then the heap's run of views (made on first ask).
+        let ours = slot_table().and_then(|table| Some((table, views_base(heap?)?)));
+        // (Given ours, it is `slotted` only while a traced row holds a whole
+        // build: else every trace misses or ends on the veto, and the walk
+        // is the console's.)
+        let binding = match ours {
+            Some((table, views)) => WalkBinding { table, views, slotted: super::ASSISTING.load(Relaxed), counts: None },
+            None => WalkBinding { table: NO_SLOTS.get()?.va, views: 0, slotted: false, counts: None },
+        };
+        walk_bound(binding.slotted);
+        Some(binding)
+    }
+
+    // -- recording --------------------------------------------------------
+
+    /// A bottom level's geometries as DXR is given them, at the card
+    /// addresses of the host copies, and the title ranges those copies are
+    /// brought up to date over when the list is submitted.
+    pub(crate) struct Placement {
+        pub descs: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
+        reads: Vec<(Arc<Shadow>, u64, u64)>,
+    }
+
+    /// Where `range` is on the card in `copy`, noted in `reads`: 0 for no
+    /// range, [`Refused::NoCopy`] for a range the copy does not hold whole.
+    fn card_at(range: Option<(u64, u64)>, copy: Option<Arc<Shadow>>, reads: &mut Vec<(Arc<Shadow>, u64, u64)>) -> Result<u64, Refused> {
+        let Some((at, len)) = range else { return Ok(0) };
+        let copy = copy.filter(|c| c.offset_in(at).is_some() && c.left(at) >= len).ok_or(Refused::NoCopy)?;
+        let va = copy.gpu(at);
+        reads.push((copy, at, len));
+        Ok(va)
+    }
+
+    /// `geometries` placed for DXR, or why one cannot be: a range its copy
+    /// does not hold whole, or a copy not placed so that DXR's alignment
+    /// holds. On the title's thread, before anything is noted as built: a
+    /// refusal here leaves nothing behind.
+    pub(crate) fn place(geometries: Vec<Geometry<Arc<Shadow>>>) -> Result<Placement, Refused> {
+        let mut placement = Placement { descs: Vec::with_capacity(geometries.len()), reads: Vec::with_capacity(2 * geometries.len()) };
+        for g in geometries {
+            let reads = &mut placement.reads;
+            let at = Placed {
+                indices: card_at(g.plan.indices, g.indices, reads)?,
+                vertices: card_at(Some(g.plan.vertices), Some(g.vertices), reads)?,
+                transform: card_at(g.plan.transform, g.transform, reads)?,
+            };
+            placement.descs.push(geometry_fill(&g.plan, at)?);
+        }
+        Ok(placement)
+    }
+
+    /// What one build is of.
+    pub(crate) enum Of {
+        /// A bottom level of these geometries.
+        Bottom(Placement),
+        /// A top level of `count` records at card address `instances` (the
+        /// instance ring, [`instance_space`]).
+        Top { instances: u64, count: u32 },
+        /// A top level cloned from ours at card address `source` (the veto's,
+        /// [`veto_job`]): no records, no scratch.
+        Clone { source: u64 },
+    }
+
+    /// One build of ours, owning all it names: into `dest` (pool memory,
+    /// [`structure_memory`]) with DXR's `flags` ([`super::dxr_flags`]; with
+    /// perform update it is updated over itself), with `scratch` (a card
+    /// address of [`scratch`]), and the buffers it names, kept until the
+    /// list is reset (the pool's, the scratch region's, the instance ring's).
+    pub(crate) struct Job {
+        pub dest: u64,
+        pub flags: u32,
+        pub scratch: u64,
+        pub of: Of,
+        pub keep: Vec<ID3D12Resource>,
+    }
+
+    impl Job {
+        fn bottom(&self) -> bool {
+            matches!(self.of, Of::Bottom(_))
+        }
+
+        /// Its inputs, pointing into the job (alive while it is); None for a
+        /// clone, which is not built.
+        fn inputs(&self) -> Option<D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS> {
+            match &self.of {
+                Of::Bottom(p) => Some(bottom_inputs(&p.descs, self.flags)),
+                Of::Top { instances, count } => Some(top_inputs(*instances, *count, self.flags)),
+                Of::Clone { .. } => None,
+            }
+        }
+    }
+
+    /// Records `jobs` at this place of title list `list`: now, or with
+    /// `VICTORY_THIN=1` where its calls are translated, in their order. The
+    /// bottom levels go first and the top levels after a barrier (a top
+    /// level may name a bottom level built here), each kind between card
+    /// stamps of its own when they are on; a barrier before orders the
+    /// builds after the title's own work, one after orders the walks after
+    /// them. False, and nothing recorded, when builds are not working or
+    /// the list records nowhere. A build changes no pipeline or root state,
+    /// so nothing of the title's is set again.
+    pub(crate) fn structures_hw(list: *const c_void, jobs: Vec<Job>) -> bool {
+        if list.is_null() || jobs.is_empty() || !working() {
+            return false;
+        }
+        crate::list::external(
+            list.cast(),
+            Box::new(move |host| {
+                record(host, &jobs);
+                false
+            }),
+        )
+    }
+
+    /// Records a clone of our structure at card address `source` into ours
+    /// at `dest` at this place of title list `list` (the title's clone of
+    /// its own, `CopyRaytracingAccelerationStructure` with mode clone),
+    /// between barriers, timed with our bottom levels, keeping `keep` (both
+    /// pools' buffers) until the list is reset. False, and nothing recorded,
+    /// as [`structures_hw`].
+    pub(crate) fn clone_hw(list: *const c_void, dest: u64, source: u64, keep: Vec<ID3D12Resource>) -> bool {
+        if list.is_null() || dest == 0 || source == 0 || !working() {
+            return false;
+        }
+        crate::list::external(
+            list.cast(),
+            Box::new(move |host| {
+                let Ok(list) = host.list.cast::<ID3D12GraphicsCommandList4>() else {
+                    turn_off("the host's command list cannot copy structures (no ID3D12GraphicsCommandList4)");
+                    return false;
+                };
+                for buffer in &keep {
+                    host.keep(buffer);
+                }
+                let stamp = if crate::host::call_stamps::on() { stamp_here_keyed(host, CALL_STAMP_HW_BOTTOM, 0) } else { None };
+                // SAFETY: a list being recorded; both structures are pool
+                // memory of ours, kept above, in the structures' state.
+                unsafe {
+                    host.list.ResourceBarrier(&[uav_barrier()]);
+                    list.CopyRaytracingAccelerationStructure(dest, source, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE);
+                }
+                if let Some(stamp) = stamp {
+                    stamp_done(host, stamp);
+                }
+                // SAFETY: as above.
+                unsafe { host.list.ResourceBarrier(&[uav_barrier()]) };
+                false
+            }),
+        )
+    }
+
+    /// [`structures_hw`]'s work on the host list.
+    fn record(host: &HostList, jobs: &[Job]) {
+        let Ok(list) = host.list.cast::<ID3D12GraphicsCommandList4>() else {
+            turn_off("the host's command list cannot build structures (no ID3D12GraphicsCommandList4)");
+            return;
+        };
+        // What the builds read is brought up to date when the list is
+        // submitted, and what they name lives until it is reset.
+        for job in jobs {
+            if let Of::Bottom(p) = &job.of {
+                for (copy, at, len) in &p.reads {
+                    copy.refresh(host, *at, *len);
+                }
+            }
+            for buffer in &job.keep {
+                host.keep(buffer);
+            }
+        }
+        let stamped = crate::host::call_stamps::on();
+        // SAFETY: a list being recorded; a global barrier names no resource.
+        unsafe { host.list.ResourceBarrier(&[uav_barrier()]) };
+        for (kind, bottom) in [(CALL_STAMP_HW_BOTTOM, true), (CALL_STAMP_HW_TOP, false)] {
+            if !jobs.iter().any(|j| j.bottom() == bottom) {
+                continue;
+            }
+            let stamp = if stamped { stamp_here_keyed(host, kind, 0) } else { None };
+            for job in jobs.iter().filter(|j| j.bottom() == bottom) {
+                // A clone of ours (the veto into a top level's slot).
+                let Some(inputs) = job.inputs() else {
+                    if let Of::Clone { source } = job.of {
+                        // SAFETY: both structures are memory of ours, kept
+                        // above, in the structures' state.
+                        unsafe { list.CopyRaytracingAccelerationStructure(job.dest, source, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE) };
+                    }
+                    continue;
+                };
+                let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                    DestAccelerationStructureData: job.dest,
+                    Inputs: inputs,
+                    SourceAccelerationStructureData: if job.flags & PERFORM_UPDATE != 0 { job.dest } else { 0 },
+                    ScratchAccelerationStructureData: job.scratch,
+                };
+                // SAFETY: pool memory, scratch and records of ours, and host
+                // copies refreshed and kept above; the inputs point into `job`,
+                // alive for the call.
+                unsafe { list.BuildRaytracingAccelerationStructure(&desc, None) };
+            }
+            if let Some(stamp) = stamp {
+                stamp_done(host, stamp);
+            }
+            // SAFETY: as above.
+            unsafe { host.list.ResourceBarrier(&[uav_barrier()]) };
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use mirror::{rt_bottom_said, rt_top_said, structure_copied_hw, structures_built_hw, structures_static_hw};
+
+/// The bottom levels of ours, built, updated, unpacked statics built and
+/// built again from the queue, and moved or cloned with the title's copies,
+/// and the top levels of ours built into their slots, on the title's
+/// recording threads, as the interposer hands each call over.
+///
+/// Every refusal leaves nothing of ours at the title's address: what stood
+/// there is let go (its memory free again [`HOLD`] frames later), so a top
+/// level never names a structure of ours that is stale or was not built.
+/// Ours is put in the map only once its build is placed, sized and has its
+/// memory, and taken out again if the list records nowhere. A top level of
+/// the title's that cannot be mirrored whole still gets one build into its
+/// slot: the veto's, which settles nothing.
+#[cfg(windows)]
+mod mirror {
+    use std::ffi::c_void;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+
+    use super::card::{
+        Job, Of, clone_hw, growing, instance_space, place, pool_buffer, scratch, sizes_bottom, sizes_top, slot, slot_bytes, structure_free,
+        structure_memory, structures_hw, veto_job, working, write_table,
+    };
+    use super::{
+        BottomBuild, Entry, GeometryDesc, INSTANCE_BYTES, MIRRORED, Mirror, Over, PERFORM_UPDATE, Patched, RETRIES_A_CALL, Refused, Signature,
+        StaticBuild, TOP_FLAGS, Tally, TopAs, TopBuild, TopTally, bottom_how, mirror, mirrored_said, on, patch_instances, planned, top_as, top_asked,
+        topped_said,
+    };
+
+    // Direct3D's copy modes the title's copies name.
+    const COPY_CLONE: i32 = 0;
+    const COPY_COMPACT: i32 = 1;
+
+    /// One bottom level of ours to be built for the title's at `dest`.
+    struct Want<'a> {
+        dest: u64,
+        source: u64,
+        title_len: u64,
+        flags: u32,
+        geometries: Result<&'a [GeometryDesc], Refused>,
+        static_: bool,
+        /// Taken from the retry queue: no build of the title's orders it
+        /// ahead of the top levels that name it ([`Entry::named_from`]).
+        retried: bool,
+    }
+
+    /// Lets go of every structure of ours in `gone`.
+    fn let_go(gone: impl IntoIterator<Item = Entry>) {
+        for entry in gone {
+            structure_free(entry.alloc);
+        }
+    }
+
+    /// Ours at the title's address `start` let go (the title's structure
+    /// there is gone or something else is there now); whether one was.
+    fn drop_at(start: u64) -> bool {
+        let gone = mirror().map.remove(start);
+        let was = gone.is_some();
+        let_go(gone);
+        was
+    }
+
+    /// Room for `need` bytes made, once no more pool memory can come: ours
+    /// that no top level named for [`super::HOLD`] frames let go, built ones
+    /// first. (Free again that much later, so the build that found no room
+    /// is still refused.)
+    fn make_room(frame: u64, need: u64) {
+        let gone = mirror().map.evict(frame, need);
+        MIRRORED.evicted.fetch_add(gone.len() as u64, Relaxed);
+        let_go(gone);
+    }
+
+    /// The job that builds ours for `want`, and how it is built over what
+    /// stood there; ours is in the map from now on. Or why not, and nothing
+    /// of ours is left at `dest`.
+    fn bottom_job(want: &Want<'_>) -> Result<(Job, Over), Refused> {
+        if want.dest == 0 {
+            return Err(Refused::Unread);
+        }
+        // What of ours stood there is taken out: whatever becomes of this
+        // build, the title's structure there is replaced.
+        let frame = crate::frame::current();
+        let held = {
+            let mut m = mirror();
+            // (The title builds over statics still waiting: they are gone.)
+            if !want.static_ {
+                m.retry.forget_overlapping(want.dest, want.title_len);
+            }
+            let held = m.map.remove(want.dest);
+            // (A top level's slot whose address this is holds what is no
+            // longer there: not traced from now on. Those whose top level
+            // named ours here name old geometry, or bound it by old boxes:
+            // not traced until a build into them is recorded.)
+            let spoiled = m.slots.spoil(want.dest, want.title_len);
+            let marked = held.as_ref().map_or(0, |e| m.slots.stale(e.named_by));
+            if spoiled + marked != 0 {
+                publish(&mut m, frame);
+            }
+            held
+        };
+        let (job, entry, over) = made(want, held, frame)?;
+        // Noted only now that it is to be built (what it overlapped is gone,
+        // and the slots that named that are not traced until built again).
+        let kept = {
+            let mut m = mirror();
+            let kept = m.map.insert(want.dest, entry);
+            let named_by = kept.as_ref().map_or(0, |dropped| dropped.iter().fold(0u16, |bits, e| bits | e.named_by));
+            if m.slots.stale(named_by) != 0 {
+                publish(&mut m, frame);
+            }
+            kept
+        };
+        match kept {
+            Ok(dropped) => {
+                let_go(dropped);
+                Ok((job, over))
+            }
+            // (The map is full or the title's length does not read.)
+            Err(entry) => {
+                let_go([entry]);
+                Err(Refused::NoRoom)
+            }
+        }
+    }
+
+    /// [`bottom_job`]'s build: planned with the host copies of what it
+    /// reads (`crate::shadow::find_any`, which makes the copy of a buffer on
+    /// first use), placed, sized by DXR, its memory (ours that stood there,
+    /// when it is updated or still fits; else new) and scratch. `held` is
+    /// taken: kept in what is built, or let go.
+    fn made(want: &Want<'_>, held: Option<Entry>, frame: u64) -> Result<(Job, Entry, Over), Refused> {
+        // (A refusal lets go of what stood there.)
+        let refuse = |held: Option<Entry>, why: Refused| -> Result<(Job, Entry, Over), Refused> {
+            let_go(held);
+            Err(why)
+        };
+        let geometries = match want.geometries {
+            Ok(g) => g,
+            Err(why) => return refuse(held, why),
+        };
+        let placement = match planned(geometries, crate::shadow::find_any).and_then(place) {
+            Ok(p) => p,
+            Err(why) => return refuse(held, why),
+        };
+        // (No extent of the title's to key ours by: after the geometry, so
+        // a refusal says the geometry's reason first.)
+        if want.title_len == 0 {
+            return refuse(held, Refused::Unread);
+        }
+        let signature = Signature::of(geometries);
+        let (mut over, mut flags) = bottom_how(held.as_ref(), &signature, want.flags, want.dest, want.source);
+        // DXR's sizes of the build (an update's are its structure's).
+        let Some(sizes) = sizes_bottom(&placement.descs, flags & !PERFORM_UPDATE) else {
+            return refuse(held, Refused::NoRoom);
+        };
+        // The memory: ours that stood there while it holds the build, else
+        // new. (An update's always does, its shape being the same; one that
+        // would not is built anew in new memory, never past ours.) Never
+        // ours whose own build may not have run yet (before its
+        // `Entry::named_from`: a retried static, or one moved): an update
+        // would read memory that is not a built structure, and a build there
+        // could be written over by that one when it runs. It is built anew in
+        // new memory, and held back from the top levels as one moved.
+        let reused = held.as_ref().filter(|e| frame >= e.named_from).map(|e| e.alloc).filter(|a| a.size >= sizes.result);
+        if over == Over::Update && reused.is_none() {
+            over = Over::Rebuild;
+            flags &= !PERFORM_UPDATE;
+        }
+        // Named only once its build has surely run, for one retried or moved
+        // to new memory from ours that stood there (`Entry::named_from`).
+        let moved = held.is_some() && reused.is_none();
+        let named_from = if want.retried || moved { frame.saturating_add(super::HOLD) } else { 0 };
+        let (alloc, pool) = match reused {
+            Some(alloc) => match pool_buffer(alloc.pool) {
+                Some(pool) => (alloc, pool),
+                None => return refuse(held, Refused::NoRoom),
+            },
+            None => {
+                let_go(held);
+                match structure_memory(sizes.result) {
+                    Ok(got) => got,
+                    Err(why) => {
+                        // (No more memory can come: room for the next one.)
+                        if !growing() {
+                            make_room(frame, sizes.result);
+                        }
+                        return Err(why);
+                    }
+                }
+            }
+        };
+        // Scratch of this frame's region, an update's own size for one.
+        let need = if over == Over::Update { sizes.update_scratch } else { sizes.scratch };
+        let (scratch_va, scratch_buffer) = match scratch(need) {
+            Ok(got) => got,
+            Err(why) => {
+                structure_free(alloc);
+                return Err(why);
+            }
+        };
+        let job = Job { dest: alloc.va, flags, scratch: scratch_va, of: Of::Bottom(placement), keep: vec![pool, scratch_buffer] };
+        let mut entry = Entry::new(want.title_len, alloc, signature, flags, frame, want.static_);
+        entry.named_from = named_from;
+        Ok((job, entry, over))
+    }
+
+    /// Up to [`RETRIES_A_CALL`] statics refused for room tried again, the
+    /// oldest first, into `jobs` (and `noted`, by title address with what
+    /// they are built of). Each is planned again: one whose copy is gone,
+    /// or refused for anything but room, is lost for good; one that still
+    /// finds no room goes back to the front.
+    fn retries(tally: &mut Tally, jobs: &mut Vec<Job>, noted: &mut Vec<(u64, Option<StaticBuild>)>) {
+        let taken = mirror().retry.take(RETRIES_A_CALL);
+        if taken.is_empty() {
+            return;
+        }
+        let mut back = Vec::new();
+        for build in taken {
+            let want = Want {
+                dest: build.dest,
+                source: 0,
+                title_len: build.title_len,
+                flags: build.flags,
+                geometries: Ok(&build.geometries),
+                static_: true,
+                retried: true,
+            };
+            let made = bottom_job(&want);
+            match made {
+                Ok((job, _)) => {
+                    tally.retried += 1;
+                    jobs.push(job);
+                    noted.push((build.dest, Some(build)));
+                }
+                Err(Refused::NoRoom) => back.push(build),
+                Err(why) => {
+                    tally.refused(why);
+                    tally.lost += 1;
+                }
+            }
+        }
+        if !back.is_empty() {
+            let mut m = mirror();
+            let before = m.retry.lost();
+            m.retry.give_back(back);
+            tally.lost += m.retry.lost() - before;
+        }
+    }
+
+    /// `builds` waiting for room again (the list they were to be built in
+    /// records nowhere, or they found none); those past the most kept are
+    /// counted lost.
+    fn wait(tally: &mut Tally, builds: impl IntoIterator<Item = StaticBuild>) {
+        let mut m = mirror();
+        for build in builds {
+            if !m.retry.push(build) {
+                tally.lost += 1;
+            }
+        }
+    }
+
+    /// `jobs` recorded into title list `list`, and the counts of the call
+    /// added (`tally` of its bottom levels, `topped` of its top levels). If
+    /// the list records nowhere, ours noted for the bottom levels are taken
+    /// out again and the statics among them wait for another try. The top
+    /// levels' `slots` are noted as built into, or not (then they are not
+    /// traced until a build into them is), and the slot table is written
+    /// where that changed it.
+    fn record(list: *const c_void, jobs: Vec<Job>, noted: Vec<(u64, Option<StaticBuild>)>, mut tally: Tally, slots: Vec<(usize, bool)>, topped: TopTally) {
+        let bottoms = jobs.iter().filter(|j| matches!(j.of, Of::Bottom(_))).count() as u64;
+        let recorded = jobs.is_empty() || structures_hw(list, jobs);
+        if !recorded {
+            let mut statics = Vec::new();
+            for (dest, build) in noted {
+                drop_at(dest);
+                statics.extend(build);
+            }
+            tally.unrecorded(bottoms);
+            wait(&mut tally, statics);
+        }
+        tally.add();
+        topped.add(recorded);
+        if slots.is_empty() {
+            return;
+        }
+        let frame = crate::frame::current();
+        let mut m = mirror();
+        for (slot, whole) in slots {
+            if recorded {
+                m.slots.recorded(slot, frame, whole);
+            } else {
+                m.slots.unrecorded(slot);
+            }
+        }
+        publish(&mut m, frame);
+    }
+
+    /// The slot table written again as of `frame` where a row changed (a
+    /// slot tied, spoiled, trusted after its hold, or built too long ago to
+    /// be traced: [`super::TopSlots::table`]), with the mirror locked as
+    /// `m`. Not written until the table is made; then written whole.
+    fn publish(m: &mut Mirror, frame: u64) {
+        let now = m.slots.table(frame);
+        if now != m.table && write_table(&now, &m.table) {
+            m.table = now;
+        }
+        // (Whether a traced row holds a whole build: it changes with what is
+        // built into a slot as well as with the rows.)
+        let assisting = m.table == now && m.slots.assisting(frame);
+        super::ASSISTING.store(assisting, Relaxed);
+    }
+
+    /// [`publish`] as of this frame, first thing in every call: a slot
+    /// built too long ago stops being traced before any memory of ours its
+    /// top level names can be let go and taken again in the call.
+    fn slots_now() {
+        let frame = crate::frame::current();
+        publish(&mut mirror(), frame);
+    }
+
+    /// One top level of ours for the title's `top` built in `frame`: its
+    /// slot, the job that builds it there, and what it is built as (the
+    /// whole of it, or the veto alone). Ours that stood at its address (the
+    /// title has had bottom levels in that memory) are let go first, and
+    /// statics waiting there forgotten. Err(None): no slot is free (nothing
+    /// is built; no walk finds it in the table); Err(Some(slot)): not even
+    /// the veto could be had for its slot.
+    fn top_job(top: &TopBuild, frame: u64) -> Result<(usize, Job, TopAs), Option<usize>> {
+        let len = top.title_len.max(1);
+        let (tie, gone) = {
+            let mut m = mirror();
+            let gone = m.map.take_overlapping(top.dest, top.dest.saturating_add(len));
+            m.retry.forget_overlapping(top.dest, len);
+            // Other slots whose top level stood in this memory hold what the
+            // title no longer has: not traced from now on, so a walk of this
+            // one never matches an older row (the walks keep the first row
+            // that holds their node). Slots whose top level named ours just
+            // taken out name what is gone: not traced until built again.
+            let named_by = gone.iter().fold(0u16, |bits, e| bits | e.named_by);
+            let changed = m.slots.spoil_others(top.dest, len) + m.slots.stale(named_by);
+            let tie = m.slots.tie(top.dest, top.title_len, frame);
+            if changed != 0 {
+                publish(&mut m, frame);
+            }
+            (tie, gone)
+        };
+        let_go(gone);
+        let tie = tie.ok_or(None)?;
+        let Some((dest, slots)) = slot(tie.slot) else { return Err(Some(tie.slot)) };
+        // The whole of it, when its records read and every bottom level they
+        // name that can be hit is ours.
+        let made =
+            top_asked(top).and_then(|(at, count)| whole(at, count, frame, tie.slot, dest, &slots).map(|(job, patched)| (job, count, patched)));
+        let (as_, job) = match made {
+            Ok((job, count, patched)) => (top_as(Ok(count), Some(patched)), Some(job)),
+            Err(why) => (top_as(Err(why), None), None),
+        };
+        // Else the veto into its slot: one build for every one of the title's.
+        let job = match (as_, job) {
+            (TopAs::Whole(_), Some(job)) => job,
+            _ => veto_job(dest, slots).ok_or(Some(tie.slot))?,
+        };
+        Ok((tie.slot, job, as_))
+    }
+
+    /// The build of a top level of ours into slot `slot` at `dest` (kept
+    /// with `slots`) from the title's `count` records at `at`, in `frame`: DXR's
+    /// sizes, which a slot holds, scratch, and room in this frame's region
+    /// of the instance ring, which the records are patched into in one move
+    /// ([`patch_instances`], each bottom level named swapped for ours, its
+    /// use noted as of `frame`). What patching found comes back with it.
+    ///
+    /// The records are read where they lie, and only when the list's upload
+    /// memory holds them whole: the title's CPU wrote them there before it
+    /// recorded the build, as `crate::memory`'s scan of the same memory
+    /// assumes, so they are what the title's build reads. Records anywhere
+    /// else are refused ([`Refused::Instances`]): shaders of a list not yet
+    /// submitted, or the title's CPU after the call, may still write them,
+    /// and records older than the title's would bound a walk past a hit it
+    /// has now.
+    fn whole(at: u64, count: u32, frame: u64, slot: usize, dest: u64, slots: &ID3D12Resource) -> Result<(Job, Patched), Refused> {
+        let bytes = count as usize * INSTANCE_BYTES;
+        // (`top_asked` checked that the records end inside the address space.)
+        let in_upload = crate::upload::block(at as usize)
+            .is_some_and(|(from, len)| at as usize >= from && (at as usize).checked_add(bytes).is_some_and(|e| e <= from + len));
+        if !in_upload {
+            return Err(Refused::Instances);
+        }
+        // DXR's sizes (a slot holds the most a top level may take), scratch,
+        // and the records' room.
+        let sizes = sizes_top(count, TOP_FLAGS).ok_or(Refused::NoRoom)?;
+        if sizes.result > slot_bytes() {
+            return Err(Refused::NoRoom);
+        }
+        let (scratch_va, scratch_buffer) = scratch(sizes.scratch)?;
+        let space = instance_space(count)?;
+        // The one move, with the map locked for the lookups.
+        let patched = {
+            let mut m = mirror();
+            // SAFETY: an allocation of the list's upload memory that holds
+            // the `bytes` from `at` (its arena stays mapped for the process's
+            // life), written by the title before the build call.
+            let src: &[u8] = unsafe { std::slice::from_raw_parts(at as *const u8, bytes) };
+            patch_instances(src, space.records, |structure| m.map.lookup(structure, frame, slot))
+        };
+        let job = Job {
+            dest,
+            flags: TOP_FLAGS,
+            scratch: scratch_va,
+            of: Of::Top { instances: space.va, count },
+            keep: vec![slots.clone(), space.buffer, scratch_buffer],
+        };
+        Ok((job, patched))
+    }
+
+    /// The title's builder records `builds` and `tops` (its bottom and top
+    /// levels of one batch call, built or updated) into title list `list`,
+    /// and ours are recorded right after them: first statics still waiting
+    /// for room, then one of ours for each of the title's bottom levels,
+    /// updated in place where ours can take the title's update and built
+    /// anew otherwise, then one build into its slot for each of its top
+    /// levels (after the bottom levels, which they may name), whole or the
+    /// veto alone. Nothing with the hardware's structures off.
+    pub fn structures_built_hw(list: *const c_void, builds: Vec<BottomBuild>, tops: Vec<TopBuild>) {
+        if !on() {
+            return;
+        }
+        slots_now();
+        let mut tally = Tally::default();
+        let mut jobs = Vec::with_capacity(builds.len());
+        let mut noted = Vec::with_capacity(builds.len());
+        // (Pools and larger scratch come on the worker: tried while it serves.)
+        if working() {
+            // Statics waiting where this batch builds are gone first: one
+            // retried now would be built into the same memory of ours as the
+            // batch's build there, both in the bottom pass with no barrier
+            // between them.
+            {
+                let mut m = mirror();
+                for build in &builds {
+                    m.retry.forget_overlapping(build.dest, build.title_len);
+                }
+                for top in &tops {
+                    m.retry.forget_overlapping(top.dest, top.title_len.max(1));
+                }
+            }
+            retries(&mut tally, &mut jobs, &mut noted);
+        }
+        for build in &builds {
+            let want = Want {
+                dest: build.dest,
+                source: build.source,
+                title_len: build.title_len,
+                flags: build.flags,
+                geometries: build.geometries.as_deref().map_err(|why| *why),
+                static_: false,
+                retried: false,
+            };
+            match bottom_job(&want) {
+                Ok((job, over)) => {
+                    tally.made(over, false);
+                    jobs.push(job);
+                    noted.push((build.dest, None));
+                }
+                Err(why) => tally.refused(why),
+            }
+        }
+        // The top levels, each into its slot (with the memory not made yet,
+        // none: no slot is tied, and the walks stay emulated).
+        let mut topped = TopTally::default();
+        let mut slots = Vec::with_capacity(tops.len());
+        if working() {
+            let frame = crate::frame::current();
+            for top in &tops {
+                match top_job(top, frame) {
+                    Ok((slot, job, as_)) => {
+                        topped.made(as_);
+                        jobs.push(job);
+                        slots.push((slot, matches!(as_, TopAs::Whole(_))));
+                    }
+                    Err(None) => topped.unslotted += 1,
+                    // (Its slot is not traced until a build into it is
+                    // recorded: said to the walks at once.)
+                    Err(Some(slot)) => {
+                        let mut m = mirror();
+                        m.slots.unrecorded(slot);
+                        publish(&mut m, frame);
+                    }
+                }
+            }
+        }
+        record(list, jobs, noted, tally, slots, topped);
+    }
+
+    /// The title's builder unpacked `builds` (its statics' bottom levels,
+    /// packed once and never built by the title again) into title list
+    /// `list`: ours are built from their geometry right after, each as a
+    /// full build (the title's flags as DXR takes them, never an update).
+    /// One refused for room waits for another try, with its descriptions
+    /// owned; one refused for anything else is never built. Nothing with the
+    /// hardware's structures off.
+    pub fn structures_static_hw(list: *const c_void, builds: Vec<BottomBuild>) {
+        if !on() {
+            return;
+        }
+        slots_now();
+        let mut tally = Tally::default();
+        let mut jobs = Vec::with_capacity(builds.len());
+        let mut noted = Vec::with_capacity(builds.len());
+        let mut later = Vec::new();
+        // What a static is built of, owned, for the queue.
+        let owned = |b: BottomBuild| {
+            b.geometries.ok().map(|geometries| StaticBuild { dest: b.dest, title_len: b.title_len, flags: b.flags & !PERFORM_UPDATE, geometries })
+        };
+        for build in builds {
+            let want = Want {
+                dest: build.dest,
+                source: 0,
+                title_len: build.title_len,
+                flags: build.flags & !PERFORM_UPDATE,
+                geometries: build.geometries.as_deref().map_err(|why| *why),
+                static_: true,
+                retried: false,
+            };
+            let made = bottom_job(&want);
+            match made {
+                Ok((job, over)) => {
+                    tally.made(over, true);
+                    jobs.push(job);
+                    noted.push((build.dest, owned(build)));
+                }
+                Err(Refused::NoRoom) => {
+                    tally.refused(Refused::NoRoom);
+                    later.extend(owned(build));
+                }
+                Err(why) => tally.refused(why),
+            }
+        }
+        wait(&mut tally, later);
+        record(list, jobs, noted, tally, Vec::new(), TopTally::default());
+    }
+
+    /// The title copies its structure at `source` to `dest` with `mode`,
+    /// `dest_len` bytes there when known (a compaction's from the size its
+    /// build stored, a clone's its source's), recorded on title list `list`.
+    /// A compaction moves ours to `dest` (ours are not compacted); a clone
+    /// clones ours into new memory of ours; any other mode, or a copy of
+    /// nothing of ours, leaves nothing of ours at `dest`. Nothing with the
+    /// hardware's structures off.
+    pub fn structure_copied_hw(list: *const c_void, dest: u64, dest_len: Option<u64>, source: u64, mode: i32) {
+        if !on() {
+            return;
+        }
+        let dest_len = dest_len.filter(|&len| len != 0);
+        // (A slot whose address the copy writes over holds what is no longer
+        // there: not traced from now on.)
+        {
+            let frame = crate::frame::current();
+            let mut m = mirror();
+            m.slots.spoil(dest, dest_len.unwrap_or(1));
+            // (Slots whose top level named ours at `dest` name what the copy
+            // writes over; a compaction's at `source` as well, the title's
+            // memory there being free for its next structure: not traced
+            // until a build into them is recorded.)
+            let mut named_by = m.map.get(dest).map_or(0, |e| e.named_by);
+            if mode == COPY_COMPACT {
+                named_by |= m.map.get(source).map_or(0, |e| e.named_by);
+            }
+            m.slots.stale(named_by);
+            publish(&mut m, frame);
+        }
+        match (mode, dest_len) {
+            (COPY_COMPACT, Some(len)) => {
+                let moved = mirror().map.alias(dest, len, source);
+                match moved {
+                    Some(dropped) => {
+                        let_go(dropped);
+                        MIRRORED.aliased.fetch_add(1, Relaxed);
+                    }
+                    // (Nothing of ours to move: what stood at `dest` is stale.)
+                    None => dropped([dest]),
+                }
+            }
+            (COPY_CLONE, _) => clone(list, dest, dest_len, source),
+            // A compaction of an unknown length, or a mode that writes
+            // another layout: ours at both ends are let go.
+            (COPY_COMPACT, None) => dropped([dest, source]),
+            _ => dropped([dest]),
+        }
+    }
+
+    /// Ours at each of `starts` let go, counted as dropped if one was.
+    fn dropped<const N: usize>(starts: [u64; N]) {
+        let any = starts.into_iter().fold(false, |any, start| drop_at(start) | any);
+        if any {
+            MIRRORED.dropped.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// [`structure_copied_hw`]'s clone: ours at `source` cloned into new
+    /// pool memory, noted for `dest` as long as `dest_len` (else as ours at
+    /// `source` is), recorded into `list`.
+    fn clone(list: *const c_void, dest: u64, dest_len: Option<u64>, source: u64) {
+        let frame = crate::frame::current();
+        // (Not ours whose build may not have run yet, before its
+        // `Entry::named_from`: a clone takes its size from the source's
+        // header, and would copy what is not a built structure yet past the
+        // memory it is given. The title's clone stays the title's alone.)
+        let from = mirror().map.get(source).filter(|f| frame >= f.named_from).cloned();
+
+        let Some((from, from_pool)) = from.and_then(|f| pool_buffer(f.alloc.pool).map(|pool| (f, pool))) else {
+            dropped([dest]);
+            return;
+        };
+        // (As large as ours at the source: a clone is its source's size.)
+        let (alloc, pool) = match structure_memory(from.alloc.size) {
+            Ok(got) => got,
+            Err(why) => {
+                if !growing() {
+                    make_room(frame, from.alloc.size);
+                }
+                MIRRORED.refused[why.index()].fetch_add(1, Relaxed);
+                dropped([dest]);
+                return;
+            }
+        };
+        let entry = Entry::new(dest_len.unwrap_or(from.title_len), alloc, from.signature.clone(), from.flags, frame, from.static_);
+        let kept = mirror().map.insert(dest, entry);
+        match kept {
+            Ok(gone) => let_go(gone),
+            Err(entry) => {
+                let_go([entry]);
+                MIRRORED.refused[Refused::NoRoom.index()].fetch_add(1, Relaxed);
+                return;
+            }
+        }
+        if clone_hw(list, alloc.va, from.alloc.va, vec![pool, from_pool]) {
+            MIRRORED.cloned.fetch_add(1, Relaxed);
+        } else {
+            drop_at(dest);
+            MIRRORED.refused[Refused::NoRoom.index()].fetch_add(1, Relaxed);
+        }
+    }
+
+    /// The hardware's clause of the builder's stats line over `frames`
+    /// (bottom levels, statics, refusals by reason, copies, what is held),
+    /// and its counts back to zero.
+    pub fn rt_bottom_said(frames: f64) -> String {
+        let (held, bytes, waiting) = {
+            let m = mirror();
+            (m.map.len(), m.map.bytes(), m.retry.len())
+        };
+        mirrored_said(frames, held, bytes, waiting)
+    }
+
+    /// The top levels' part of the builder's stats line over `frames`
+    /// (built whole or as the veto, by reason, the slots tied, those not
+    /// built), and its counts back to zero.
+    pub fn rt_top_said(frames: f64) -> String {
+        let tied = mirror().slots.tied();
+        topped_said(frames, tied)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A triangle geometry as run F's builds named them: three floats a
+    /// vertex, 16-bit typeless indices, opaque.
+    fn triangles() -> GeometryDesc {
+        GeometryDesc {
+            kind: 0,
+            flags: 1,
+            transform: 0,
+            index_format: 53,
+            vertex_format: 6,
+            index_count: 300,
+            vertex_count: 120,
+            indices: 0x2_0000_1000,
+            vertices: 0x2_0010_0000,
+            vertex_stride: 12,
+        }
+    }
+
+    /// Pool memory at `va`, `size` bytes, for map entries.
+    fn alloc(va: u64, size: u64) -> Alloc {
+        Alloc { pool: 0, offset: va - 0x1_0000_0000, size, va }
+    }
+
+    /// A built structure of `len` title bytes, built and named in `frame`.
+    fn entry(len: u64, frame: u64, static_: bool) -> Entry {
+        Entry::new(len, alloc(0x1_0000_0000 + len, 0x1000), Signature::of(&[triangles()]), ALLOW_UPDATE, frame, static_)
+    }
+
+    /// The switch is off without the title's ray tracing, whatever it says,
+    /// and reads 1, on and check otherwise.
+    #[test]
+    fn the_switch_needs_native_ray_tracing() {
+        assert_eq!(parse_mode(Some("1"), true), Mode::On);
+        assert_eq!(parse_mode(Some("on"), true), Mode::On);
+        assert_eq!(parse_mode(Some("ON"), true), Mode::On);
+        assert_eq!(parse_mode(Some("check"), true), Mode::Check);
+        assert_eq!(parse_mode(Some("0"), true), Mode::Off);
+        assert_eq!(parse_mode(Some("yes"), true), Mode::Off);
+        assert_eq!(parse_mode(None, true), Mode::Off);
+        assert_eq!(parse_mode(Some("1"), false), Mode::Off);
+        assert_eq!(parse_mode(Some("check"), false), Mode::Off);
+        // (The test process sets neither variable.)
+        assert_eq!(mode(), Mode::Off);
+    }
+
+    /// The translator is told on or check only with the switch, the tier
+    /// and the table of no slots made; anything less lowers as before.
+    #[test]
+    fn the_walks_ask_the_hardware_only_with_the_tier_and_a_table_of_no_slots() {
+        use victory_shader::emit::{RAY_QUERY_CHECK, RAY_QUERY_OFF, RAY_QUERY_ON};
+        assert_eq!(walks_asked(Mode::On, true, true), RAY_QUERY_ON);
+        assert_eq!(walks_asked(Mode::Check, true, true), RAY_QUERY_CHECK);
+        assert_eq!(walks_asked(Mode::Off, true, true), RAY_QUERY_OFF);
+        for mode in [Mode::Off, Mode::On, Mode::Check] {
+            assert_eq!(walks_asked(mode, false, true), RAY_QUERY_OFF);
+            assert_eq!(walks_asked(mode, true, false), RAY_QUERY_OFF);
+            assert_eq!(walks_asked(mode, false, false), RAY_QUERY_OFF);
+        }
+    }
+
+    /// The title's build flags as DXR takes them: compaction and unknown
+    /// bits dropped, update only when ours can take one.
+    #[test]
+    fn build_flags_keep_what_dxr_takes() {
+        assert_eq!(dxr_flags(0x0a, false), 0x08);
+        assert_eq!(dxr_flags(0x0b, false), 0x09);
+        assert_eq!(dxr_flags(0x06, false), 0x04);
+        assert_eq!(dxr_flags(0x07, false), 0x05);
+        assert_eq!(dxr_flags(0x2b, true), 0x29);
+        assert_eq!(dxr_flags(0x2b, false), 0x09);
+        assert_eq!(dxr_flags(0x14, false), 0x14);
+        assert_eq!(dxr_flags(0x4, false), 0x4);
+        assert_eq!(dxr_flags(0, false), 0);
+        assert_eq!(dxr_flags(0, true), 0);
+        // Both preferences: fast trace kept; bits past Direct3D's dropped.
+        assert_eq!(dxr_flags(0x0c, false), 0x04);
+        assert_eq!(dxr_flags(0xffff_ff40, true), 0);
+    }
+
+    /// Index formats: typeless 16 bits as unsigned, the known ones as they
+    /// are; vertex formats and strides DXR builds from.
+    #[test]
+    fn formats_and_strides_dxr_builds_from() {
+        assert_eq!(index_format(53), Some(57));
+        assert_eq!(index_format(0), Some(0));
+        assert_eq!(index_format(42), Some(42));
+        assert_eq!(index_format(57), Some(57));
+        for bad in [1, 41, 54, 56, 58, 0xFFFF] {
+            assert_eq!(index_format(bad), None);
+        }
+        for (format, stride) in [(6, 12), (6, 16), (16, 8), (10, 8), (34, 4), (13, 10), (37, 6), (6, 4096)] {
+            assert!(vertex_ok(format, stride), "{format} {stride}");
+        }
+        // Run F's v16 with 0x8008; no stride; part of a component; too long; unknown formats.
+        for (format, stride) in [(16, 0x8008), (6, 0), (6, 14), (34, 3), (6, 4100), (11, 8), (24, 4), (99, 12)] {
+            assert!(!vertex_ok(format, stride), "{format} {stride}");
+        }
+    }
+
+    /// A plan's ranges are what the geometry reads; boxes and descriptions
+    /// that do not read are refused, each for its reason.
+    #[test]
+    fn a_geometrys_plan_is_what_it_reads() {
+        let g = triangles();
+        let plan = geometry_plan(&g).unwrap();
+        assert_eq!(plan.indices, Some((0x2_0000_1000, 600)));
+        assert_eq!(plan.vertices, (0x2_0010_0000, 119 * 12 + 12));
+        assert_eq!(plan.transform, None);
+        assert_eq!((plan.index_format, plan.index_count, plan.vertex_count, plan.flags), (57, 300, 120, 1));
+        // With a transform, without indices, two floats with a longer stride.
+        let plain = GeometryDesc { transform: 0x3_0000_0040, index_format: 0, index_count: 7, indices: 0, vertex_count: 9, vertex_format: 16, vertex_stride: 24, ..g };
+        let plan = geometry_plan(&plain).unwrap();
+        assert_eq!(plan.indices, None);
+        assert_eq!((plan.index_format, plan.index_count), (0, 0));
+        assert_eq!(plan.vertices, (0x2_0010_0000, 8 * 24 + 8));
+        assert_eq!(plan.transform, Some((0x3_0000_0040, 48)));
+        // Each refusal for its own reason.
+        let refused = [
+            (GeometryDesc { kind: 1, ..g }, Refused::Boxes),
+            (GeometryDesc { kind: 2, ..g }, Refused::Unread),
+            (GeometryDesc { flags: 4, ..g }, Refused::Unread),
+            (GeometryDesc { vertices: 0, ..g }, Refused::Unread),
+            (GeometryDesc { vertex_count: 0, ..g }, Refused::Unread),
+            (GeometryDesc { indices: 0, ..g }, Refused::Unread),
+            (GeometryDesc { index_count: 0, ..g }, Refused::Unread),
+            (GeometryDesc { index_count: (1 << 26) + 3, ..g }, Refused::Unread),
+            (GeometryDesc { index_format: 54, ..g }, Refused::IndexFormat),
+            (GeometryDesc { vertex_format: 11, ..g }, Refused::VertexFormat),
+            (GeometryDesc { vertex_format: 16, vertex_stride: 0x8008, ..g }, Refused::Stride),
+            (GeometryDesc { vertices: u64::MAX - 3, ..g }, Refused::Unread),
+        ];
+        for (desc, why) in refused {
+            assert_eq!(geometry_plan(&desc), Err(why), "{desc:?}");
+        }
+    }
+
+    /// Addresses DXR wants aligned, and counts of whole triangles.
+    #[test]
+    fn misaligned_geometry_is_refused() {
+        let g = triangles();
+        let refused = [
+            // Vertices: four bytes for floats, two for halves.
+            GeometryDesc { vertices: 0x2_0010_0002, ..g },
+            GeometryDesc { vertex_format: 34, vertex_stride: 4, vertices: 0x2_0010_0001, ..g },
+            // Indices: an index's bytes.
+            GeometryDesc { indices: 0x2_0000_1001, ..g },
+            GeometryDesc { index_format: 42, indices: 0x2_0000_1002, ..g },
+            // The transform: 16 bytes.
+            GeometryDesc { transform: 0x3_0000_0008, ..g },
+            // Whole triangles: indices, or vertices without.
+            GeometryDesc { index_count: 301, ..g },
+            GeometryDesc { index_format: 0, indices: 0, vertex_count: 121, ..g },
+        ];
+        for desc in refused {
+            assert_eq!(geometry_plan(&desc), Err(Refused::Align), "{desc:?}");
+        }
+        // Halves at two bytes and 32-bit indices at four are aligned.
+        assert!(geometry_plan(&GeometryDesc { vertex_format: 34, vertex_stride: 4, vertices: 0x2_0010_0002, ..g }).is_ok());
+        assert!(geometry_plan(&GeometryDesc { index_format: 42, indices: 0x2_0000_1004, ..g }).is_ok());
+    }
+
+    /// Every reason has a name of its own and its place in `ALL`.
+    #[test]
+    fn refusals_are_named_in_order() {
+        for (n, why) in Refused::ALL.iter().enumerate() {
+            assert_eq!(why.index(), n);
+            assert!(!why.name().is_empty());
+        }
+        let mut names: Vec<&str> = Refused::ALL.iter().map(|r| r.name()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), Refused::ALL.len());
+    }
+
+    /// An update keeps the shape: positions and addresses may change,
+    /// counts, formats, flags and the transform's presence may not; typeless
+    /// and unsigned 16-bit indices are the same build.
+    #[test]
+    fn a_signature_says_when_an_update_may_be_done() {
+        let g = triangles();
+        let base = Signature::of(&[g, g]);
+        let moved = Signature::of(&[GeometryDesc { vertices: 0x5_0000_0000, indices: 0x5_1000_0000, vertex_stride: 16, ..g }, g]);
+        assert!(base.same(&moved));
+        assert!(base.same(&Signature::of(&[GeometryDesc { index_format: 57, ..g }, g])));
+        for changed in [
+            Signature::of(&[g]),
+            Signature::of(&[g, g, g]),
+            Signature::of(&[GeometryDesc { vertex_count: 121, ..g }, g]),
+            Signature::of(&[g, GeometryDesc { index_count: 303, ..g }]),
+            Signature::of(&[g, GeometryDesc { flags: 0, ..g }]),
+            Signature::of(&[g, GeometryDesc { vertex_format: 16, ..g }]),
+            Signature::of(&[g, GeometryDesc { transform: 0x3_0000_0040, ..g }]),
+        ] {
+            assert!(!base.same(&changed), "{changed:?}");
+        }
+        // (No geometry: nothing to update.)
+        assert!(!Signature::of(&[]).same(&Signature::of(&[])));
+    }
+
+    /// A structure put in drops those its extent overlaps, from inside and
+    /// from below, and none it only touches.
+    #[test]
+    fn the_map_drops_what_a_structure_overlaps() {
+        let mut map = StructureMap::default();
+        assert_eq!(map.insert(0x1000, entry(0x100, 1, false)), Ok(vec![]));
+        assert_eq!(map.insert(0x1100, entry(0x100, 1, false)), Ok(vec![]));
+        assert_eq!(map.insert(0x1200, entry(0x200, 1, false)), Ok(vec![]));
+        assert_eq!(map.insert(0x2000, entry(0x100, 1, false)), Ok(vec![]));
+        // Over the second (from inside) and the third (it reaches into it from below).
+        let dropped = map.insert(0x1180, entry(0x100, 2, false)).unwrap();
+        assert_eq!(dropped.iter().map(|e| e.title_len).collect::<Vec<_>>(), vec![0x200, 0x100]);
+        assert!(map.get(0x1000).is_some() && map.get(0x2000).is_some() && map.get(0x1180).is_some());
+        assert_eq!(map.len(), 3);
+        // The same start again replaces it.
+        assert_eq!(map.insert(0x2000, entry(0x80, 3, false)).unwrap().len(), 1);
+        assert_eq!(map.get(0x2000).unwrap().title_len, 0x80);
+        // No start or no length: not taken, given back.
+        assert!(map.insert(0, entry(0x100, 3, false)).is_err());
+        assert!(map.insert(0x9000, entry(0, 3, false)).is_err());
+        assert!(map.insert(u64::MAX - 8, entry(0x100, 3, false)).is_err());
+        assert_eq!(map.len(), 3);
+        // Taken out: gone, and once only.
+        assert_eq!(map.remove(0x1000).map(|e| e.title_len), Some(0x100));
+        assert!(map.remove(0x1000).is_none() && map.get(0x1000).is_none());
+    }
+
+    /// A compaction moves ours to the copy with the copy's extent; the source
+    /// has none after it, and what the copy lands on is dropped.
+    #[test]
+    fn a_compaction_moves_ours_to_the_copy() {
+        let mut map = StructureMap::default();
+        map.insert(0x1000, entry(0x400, 1, false)).unwrap();
+        map.insert(0x8000, entry(0x100, 1, false)).unwrap();
+        let va = map.get(0x1000).unwrap().alloc.va;
+        let dropped = map.alias(0x8000, 0x200, 0x1000).unwrap();
+        assert_eq!(dropped.len(), 1);
+        assert!(map.get(0x1000).is_none());
+        let moved = map.get(0x8000).unwrap();
+        assert_eq!((moved.title_len, moved.alloc.va), (0x200, va));
+        // Nothing of ours at the source, or a copy that does not read.
+        assert_eq!(map.alias(0x9000, 0x100, 0x1000), None);
+        assert_eq!(map.alias(0, 0x100, 0x8000), None);
+        assert_eq!(map.alias(0x9000, 0, 0x8000), None);
+        // In place (a compaction into its own start): just shorter.
+        assert_eq!(map.alias(0x8000, 0x180, 0x8000), Some(vec![]));
+        assert_eq!(map.get(0x8000).unwrap().title_len, 0x180);
+    }
+
+    /// Only what no top level named for `HOLD` frames goes, built ones before
+    /// statics and the least recently named first, until there is room; a
+    /// static named lately never goes.
+    #[test]
+    fn the_map_lets_go_by_use_and_keeps_named_statics() {
+        let mut map = StructureMap::default();
+        map.insert(0x1000, entry(0x100, 0, true)).unwrap();
+        map.insert(0x2000, entry(0x100, 0, true)).unwrap();
+        map.insert(0x3000, entry(0x100, 0, false)).unwrap();
+        map.insert(0x4000, entry(0x100, 0, false)).unwrap();
+        // Named lately: the first static, and the second built one.
+        assert!(map.lookup(0x1000, 95, 0).is_some());
+        assert!(map.lookup(0x4000, 96, 0).is_some());
+        // (An older frame from another thread does not move it back.)
+        assert!(map.lookup(0x1000, 50, 0).is_some());
+        assert_eq!(map.get(0x1000).unwrap().named_frame, 95);
+        assert_eq!(map.lookup(0x5000, 96, 0), None);
+        // One structure's room: the idle built one goes, not the idle static.
+        let gone = map.evict(100, 1);
+        assert_eq!(gone.len(), 1);
+        assert!(!gone[0].static_);
+        assert!(map.get(0x3000).is_none() && map.get(0x2000).is_some());
+        // All the room there is: the idle static goes too; the named ones stay.
+        let gone = map.evict(100, u64::MAX);
+        assert_eq!(gone.len(), 1);
+        assert!(gone[0].static_);
+        assert!(map.get(0x1000).is_some() && map.get(0x4000).is_some());
+        assert!(map.evict(102, u64::MAX).is_empty());
+        // `HOLD` frames after its last naming the static may go.
+        assert_eq!(map.evict(95 + HOLD, u64::MAX).len(), 1);
+        assert!(map.get(0x1000).is_none());
+    }
+
+    /// A structure whose build no title build orders is named only from its
+    /// `named_from` frame on (noted as in use before, so it is not let go
+    /// for room); every other is named at once.
+    #[test]
+    fn a_structure_is_named_only_from_its_first_frame() {
+        let mut map = StructureMap::default();
+        let mut retried = entry(0x1000, 100, true);
+        retried.named_from = 100 + HOLD;
+        assert!(map.insert(0x1000, retried).is_ok());
+        // Before its frame: none, though noted as named.
+        assert_eq!(map.lookup(0x1000, 100 + HOLD - 1, 0), None);
+        assert_eq!(map.get(0x1000).map(|e| e.named_frame), Some(100 + HOLD - 1));
+        assert!(map.evict(100 + HOLD, u64::MAX).is_empty());
+        // From it on: its card address.
+        assert_eq!(map.lookup(0x1000, 100 + HOLD, 0), Some(0x1_0000_1000));
+        // One built where the title builds is named in its own frame.
+        assert!(map.insert(0x4000, entry(0x1000, 100, false)).is_ok());
+        assert_eq!(map.lookup(0x4000, 100, 0), Some(0x1_0000_1000));
+    }
+
+    /// A top level that names ours notes its slot on it: only once ours may
+    /// be named, and only a slot of the table's.
+    #[test]
+    fn a_structure_notes_the_slots_that_name_it() {
+        let mut map = StructureMap::default();
+        let mut retried = entry(0x1000, 100, true);
+        retried.named_from = 100 + HOLD;
+        map.insert(0x1000, retried).unwrap();
+        // Not to be named yet: no slot noted.
+        assert_eq!(map.lookup(0x1000, 100, 3), None);
+        assert_eq!(map.get(0x1000).unwrap().named_by, 0);
+        // Named by slots 3 and 0; one past the table's notes nothing.
+        assert!(map.lookup(0x1000, 100 + HOLD, 3).is_some());
+        assert!(map.lookup(0x1000, 100 + HOLD, 0).is_some());
+        assert!(map.lookup(0x1000, 100 + HOLD, TOP_SLOTS).is_some());
+        assert_eq!(map.get(0x1000).unwrap().named_by, 0b1001);
+    }
+
+    /// Run F's records: only the bottom level's qword changes; an unknown one
+    /// becomes 0 and counts as missing only with a mask.
+    #[test]
+    fn instances_get_our_bottom_levels_and_nothing_else_changes() {
+        let identity = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let records = [
+            InstanceRecord { transform: identity, id_mask: 0x0800_0000, contribution_flags: 0x0900_0000, structure: 0xd_5d19_b300 },
+            InstanceRecord { transform: [0.0; 12], id_mask: 0x1000_001d, contribution_flags: 0x0800_0002, structure: 0xd_5d19_b300 },
+            InstanceRecord { transform: identity, id_mask: 0x4000_0000, contribution_flags: 0x0900_0000, structure: 0xd_0000_0100 },
+            InstanceRecord { transform: identity, id_mask: 0x0000_0007, contribution_flags: 0x0800_0002, structure: 0xd_0000_0200 },
+            InstanceRecord { transform: identity, id_mask: 0x1000_0000, contribution_flags: 0, structure: 0 },
+            InstanceRecord { transform: identity, id_mask: 0x0000_0001, contribution_flags: 0, structure: 0xd_5d19_b300 },
+        ];
+        // The title's bytes, one byte off alignment, as upload memory may be.
+        let mut bytes = vec![0u8; 1 + records.len() * INSTANCE_BYTES];
+        for (i, r) in records.iter().enumerate() {
+            // SAFETY: record i lies inside `bytes` after its first byte.
+            unsafe { bytes.as_mut_ptr().add(1 + i * INSTANCE_BYTES).cast::<InstanceRecord>().write_unaligned(*r) };
+        }
+        let ours = |title: u64| (title == 0xd_5d19_b300).then_some(0x7_0000_0400u64);
+        let mut dst = [InstanceRecord { transform: [9.0; 12], id_mask: 9, contribution_flags: 9, structure: 9 }; 8];
+        let patched = patch_instances(&bytes[1..], &mut dst, ours);
+        assert_eq!(patched, Patched { records: 6, missing_active: 1, inactive: 3 });
+        for (got, title) in dst.iter().zip(&records) {
+            assert_eq!(got.transform, title.transform);
+            assert_eq!((got.id_mask, got.contribution_flags), (title.id_mask, title.contribution_flags));
+        }
+        assert_eq!(dst.iter().take(6).map(|r| r.structure).collect::<Vec<_>>(), vec![0x7_0000_0400, 0x7_0000_0400, 0, 0, 0, 0x7_0000_0400]);
+        // (Past the records: untouched.)
+        assert_eq!(dst[6].structure, 9);
+        // Fewer places than records, and a part record: whole ones only.
+        let mut two = [dst[7]; 2];
+        assert_eq!(patch_instances(&bytes[1..], &mut two, ours).records, 2);
+        assert_eq!(patch_instances(&bytes[1..1 + INSTANCE_BYTES + 10], &mut dst, ours).records, 1);
+        // (A whole top level's records fit a 2 MiB region of the ring.)
+        assert_eq!(TOP_CAPACITY as usize * INSTANCE_BYTES, 2 << 20);
+    }
+
+    /// A slot is tied on its address's first build, kept while it is built,
+    /// tied again only after `HOLD` frames without a build, and the 17th
+    /// address finds none while all are held.
+    #[test]
+    fn top_levels_tie_to_slots_and_hold_them() {
+        let mut slots = TopSlots::default();
+        for n in 0..TOP_SLOTS as u64 {
+            assert_eq!(slots.tie(0x10_0000 + n * 0x1_0000, 0x4000, 10), Some(Tie { slot: n as usize, changed: true }));
+        }
+        // Built again: the same slot, nothing to write; another length: written.
+        assert_eq!(slots.tie(0x10_0000, 0x4000, 11), Some(Tie { slot: 0, changed: false }));
+        assert_eq!(slots.tie(0x10_0000, 0x5000, 12), Some(Tie { slot: 0, changed: true }));
+        // The 17th address, while all are held: none.
+        assert_eq!(slots.tie(0x90_0000, 0x4000, 12), None);
+        assert_eq!(slots.tie(0x90_0000, 0x4000, 10 + HOLD - 1), None);
+        // `HOLD` frames on, the slot built longest ago (slot 1) is tied anew.
+        assert_eq!(slots.tie(0x90_0000, 0x4000, 10 + HOLD), Some(Tie { slot: 1, changed: true }));
+        assert_eq!(slots.slot_of(0x90_0000), Some(1));
+        assert_eq!(slots.slot_of(0x11_0000), None);
+        assert_eq!(slots.tied(), TOP_SLOTS);
+        // The table: nothing traced before a build into a slot is recorded
+        // and `HOLD` frames have passed.
+        let at = 10 + HOLD;
+        assert_eq!(slots.table(at), [[0; 4]; TOP_SLOTS]);
+        slots.recorded(1, at, true);
+        assert_eq!(slots.tie(0x90_0000, 0x4000, at + HOLD), Some(Tie { slot: 1, changed: false }));
+        // Then its row: start low and high, length, traced; the others zeros.
+        let table = slots.table(at + HOLD);
+        assert_eq!(table[1], [0x90_0000, 0, 0x4000, 1]);
+        assert_eq!(table[0], [0; 4]);
+        // Addresses and lengths that do not read.
+        assert_eq!(slots.tie(0, 0x4000, 30), None);
+        assert_eq!(slots.tie(0x20_0000, 0, 30), None);
+        assert_eq!(slots.tie(0x20_0000, 1 << 32, 30), None);
+        // A high address keeps its high dword.
+        let mut fresh = TopSlots::default();
+        fresh.tie(0xd_5d19_b300, 0x100, 0).unwrap();
+        fresh.recorded(0, 0, true);
+        fresh.tie(0xd_5d19_b300, 0x100, HOLD).unwrap();
+        assert_eq!(fresh.table(HOLD)[0], [0x5d19_b300, 0xd, 0x100, 1]);
+        assert_eq!(fresh.table(HOLD)[1], [0; 4]);
+    }
+
+    /// A slot's row says it is traced only from `HOLD` frames after the
+    /// first build into it was recorded, while it was built less than
+    /// `HOLD - 1` frames ago; a build not recorded, or something else built
+    /// over its address, stops that until a build is recorded again and
+    /// `HOLD` frames have passed.
+    #[test]
+    fn a_slots_row_is_traced_only_once_held_and_while_built() {
+        let mut slots = TopSlots::default();
+        let (start, len) = (0x10_0000, 0x4000);
+        let row = [0x10_0000, 0, 0x4000, 1];
+        let tie = slots.tie(start, len, 100).unwrap();
+        assert_eq!((tie.slot, tie.changed), (0, true));
+        assert_eq!(slots.table(100)[0], [0; 4]);
+        // Recorded in frame 100: the hold counts from there, not from later builds.
+        slots.recorded(0, 100, true);
+        for frame in 101..100 + HOLD {
+            slots.tie(start, len, frame).unwrap();
+            slots.recorded(0, frame, true);
+            assert_eq!(slots.table(frame)[0], [0; 4], "{frame}");
+        }
+        slots.tie(start, len, 100 + HOLD).unwrap();
+        assert_eq!(slots.table(100 + HOLD)[0], row);
+        // Not built again: traced up to `HOLD - 2` frames on, not after (the
+        // bottom levels its build named may be let go at `HOLD`).
+        assert_eq!(slots.table(100 + 2 * HOLD - 2)[0], row);
+        assert_eq!(slots.table(100 + 2 * HOLD - 1)[0], [0; 4]);
+        // A build into it not recorded: not traced until one is, then the hold.
+        let frame = 100 + 2 * HOLD;
+        slots.tie(start, len, frame).unwrap();
+        slots.unrecorded(0);
+        assert_eq!(slots.table(frame)[0], [0; 4]);
+        slots.tie(start, len, frame + 1).unwrap();
+        slots.recorded(0, frame + 1, true);
+        assert_eq!(slots.table(frame + HOLD)[0], [0; 4]);
+        slots.tie(start, len, frame + 1 + HOLD).unwrap();
+        assert_eq!(slots.table(frame + 1 + HOLD)[0], row);
+        // Something else built over its address spoils it; beside it, not.
+        assert_eq!(slots.spoil(0x10_4000, 0x100), 0);
+        assert_eq!(slots.spoil(0xF_F000, 0x1000), 0);
+        assert_eq!(slots.table(frame + 1 + HOLD)[0], row);
+        assert_eq!(slots.spoil(0x10_3000, 0x2000), 1);
+        assert_eq!(slots.table(frame + 1 + HOLD)[0], [0; 4]);
+        // (Still tied to its address: built there again, it is the same slot.)
+        assert_eq!(slots.tie(start, len, frame + 2 + HOLD), Some(Tie { slot: 0, changed: false }));
+        assert_eq!(slots.tied(), 1);
+        // (Out of range: nothing.)
+        slots.recorded(TOP_SLOTS, 0, true);
+        slots.unrecorded(TOP_SLOTS);
+    }
+
+    /// A top level built where another slot's stood spoils that slot (its
+    /// row reads zeros at once); a top level built again at its own start
+    /// keeps its trust, and one beside it touches nothing.
+    #[test]
+    fn a_top_level_over_another_slots_memory_spoils_that_slot() {
+        let mut slots = TopSlots::default();
+        let (a, b, len) = (0x10_0000u64, 0x10_2000u64, 0x4000u64);
+        let row_a = [0x10_0000, 0, 0x4000, 1];
+        assert_eq!(slots.tie(a, len, 100).unwrap().slot, 0);
+        slots.recorded(0, 100, true);
+        let at = 100 + HOLD;
+        slots.tie(a, len, at).unwrap();
+        assert_eq!(slots.table(at)[0], row_a);
+        // Built again at its own start, or something beside it: kept.
+        assert_eq!(slots.spoil_others(a, len), 0);
+        assert_eq!(slots.spoil_others(0x10_4000, 0x1000), 0);
+        assert_eq!(slots.table(at)[0], row_a);
+        // A top level at b, inside a's extent: a's row is zeros from now on.
+        assert_eq!(slots.spoil_others(b, len), 1);
+        assert_eq!(slots.tie(b, len, at).unwrap().slot, 1);
+        assert_eq!(slots.table(at)[0], [0; 4]);
+        assert_eq!(slots.table(at)[1], [0; 4]);
+        // b is traced once held; a is not, though built again in the hold.
+        slots.recorded(1, at, true);
+        slots.tie(a, len, at + 1).unwrap();
+        slots.tie(b, len, at + HOLD).unwrap();
+        assert_eq!(slots.table(at + 1)[0], [0; 4]);
+        assert_eq!(slots.table(at + HOLD)[1], [0x10_2000, 0, 0x4000, 1]);
+    }
+
+    /// A slot whose top level named a bottom level of ours built again,
+    /// moved or written over since is not traced until its next recorded
+    /// build, which keeps its trust (traced again at once, with no hold).
+    #[test]
+    fn a_slot_naming_a_rebuilt_bottom_level_waits_for_its_next_build() {
+        let mut slots = TopSlots::default();
+        let (start, len) = (0x10_0000, 0x4000);
+        let row = [0x10_0000, 0, 0x4000, 1];
+        slots.tie(start, len, 100).unwrap();
+        slots.recorded(0, 100, true);
+        let at = 100 + HOLD;
+        slots.tie(start, len, at).unwrap();
+        assert_eq!(slots.table(at)[0], row);
+        assert!(slots.assisting(at));
+        // Another slot's bit, one not tied: nothing.
+        assert_eq!(slots.stale(0b10), 0);
+        assert_eq!(slots.table(at)[0], row);
+        // Its own: untraced at once, and no longer assisting.
+        assert_eq!(slots.stale(0b11), 1);
+        assert_eq!(slots.table(at)[0], [0; 4]);
+        assert!(!slots.assisting(at));
+        // Its next recorded build: traced again in the same frame.
+        slots.tie(start, len, at).unwrap();
+        slots.recorded(0, at, true);
+        assert_eq!(slots.table(at)[0], row);
+        assert!(slots.assisting(at));
+    }
+
+    /// The table assists the walks only while a traced row's slot holds a
+
+    /// whole build: held, stale, not recorded or the veto's, it bounds
+    /// nothing.
+    #[test]
+    fn the_slots_assist_only_with_a_whole_build_traced() {
+        let mut slots = TopSlots::default();
+        let (start, len) = (0x10_0000, 0x4000);
+        slots.tie(start, len, 100).unwrap();
+        slots.recorded(0, 100, true);
+        // Held: not yet.
+        assert!(!slots.assisting(100 + HOLD - 1));
+        slots.tie(start, len, 100 + HOLD).unwrap();
+        assert!(slots.assisting(100 + HOLD));
+        // The veto built into it: still traced, but it bounds nothing.
+        slots.recorded(0, 100 + HOLD, false);
+        assert!(!slots.assisting(100 + HOLD));
+        assert_eq!(slots.table(100 + HOLD)[0], [0x10_0000, 0, 0x4000, 1]);
+        // Whole again: it assists; built too long ago: not.
+        slots.recorded(0, 100 + HOLD, true);
+        assert!(slots.assisting(100 + HOLD));
+        assert!(!slots.assisting(100 + 2 * HOLD - 1));
+        // A build not recorded: not.
+        slots.unrecorded(0);
+        assert!(!slots.assisting(100 + HOLD));
+        // (Nothing tied: never.)
+        assert!(!TopSlots::default().assisting(0));
+    }
+
+    /// A top level is built whole only when its records are an array the
+    /// size of a top level of ours, read whole, and every one that can be
+    /// hit names a bottom level of ours; else as the veto alone, by reason.
+    #[test]
+    fn top_levels_are_built_whole_or_as_the_veto() {
+        let top = TopBuild { dest: 0xd_5d19_b300, title_len: 0x5_0000, flags: 0x04, instances: Ok((0x2_4000_0040, 3)) };
+        assert_eq!(top_asked(&top), Ok((0x2_4000_0040, 3)));
+        assert_eq!(top_asked(&TopBuild { instances: Ok((0x2_4000_0040, TOP_CAPACITY)), ..top }), Ok((0x2_4000_0040, TOP_CAPACITY)));
+        // Refused before anything is read, each for its reason.
+        assert_eq!(top_asked(&TopBuild { instances: Err(Refused::Layout), ..top }), Err(Refused::Layout));
+        for count in [0, TOP_CAPACITY + 1] {
+            assert_eq!(top_asked(&TopBuild { instances: Ok((0x2_4000_0040, count)), ..top }), Err(Refused::Instances));
+        }
+        for at in [0, u64::MAX - 100] {
+            assert_eq!(top_asked(&TopBuild { instances: Ok((at, 3)), ..top }), Err(Refused::Unread));
+        }
+        // The title's three records: two name bottom levels of ours.
+        let identity = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let records = [
+            InstanceRecord { transform: identity, id_mask: 0x0800_0000, contribution_flags: 0x0900_0000, structure: 0xd_0000_0100 },
+            InstanceRecord { transform: identity, id_mask: 0x1000_001d, contribution_flags: 0x0800_0002, structure: 0xd_0000_0200 },
+            InstanceRecord { transform: identity, id_mask: 0x4000_0000, contribution_flags: 0x0900_0000, structure: 0xd_0000_0300 },
+        ];
+        let mut bytes = vec![0u8; records.len() * INSTANCE_BYTES];
+        for (i, r) in records.iter().enumerate() {
+            // SAFETY: record i lies inside `bytes`.
+            unsafe { bytes.as_mut_ptr().add(i * INSTANCE_BYTES).cast::<InstanceRecord>().write_unaligned(*r) };
+        }
+        let mut ring = [InstanceRecord { transform: [0.0; 12], id_mask: 0, contribution_flags: 0, structure: 0 }; 3];
+        // Every one ours: the whole of it, three instances.
+        let all = |title: u64| Some(title + 0x7_0000_0000);
+        let patched = patch_instances(&bytes, &mut ring, all);
+        assert_eq!(top_as(top_asked(&top).map(|(_, count)| count), Some(patched)), TopAs::Whole(3));
+        assert_eq!(ring[2].structure, 0xd_0000_0300 + 0x7_0000_0000);
+        // One that can be hit is not ours: the veto, for what is missing.
+        let two = |title: u64| (title != 0xd_0000_0200).then_some(title + 0x7_0000_0000);
+        let patched = patch_instances(&bytes, &mut ring, two);
+        assert_eq!(top_as(Ok(3), Some(patched)), TopAs::Missing(1));
+        // One that cannot be hit missing is no matter.
+        let masked = InstanceRecord { id_mask: 0x0000_001d, ..records[1] };
+        // SAFETY: record 1 lies inside `bytes`.
+        unsafe { bytes.as_mut_ptr().add(INSTANCE_BYTES).cast::<InstanceRecord>().write_unaligned(masked) };
+        let patched = patch_instances(&bytes, &mut ring, two);
+        assert_eq!(top_as(Ok(3), Some(patched)), TopAs::Whole(3));
+        // A record short, none read, or a refusal on the way: the veto.
+        let short = patch_instances(&bytes[..2 * INSTANCE_BYTES], &mut ring, all);
+        assert_eq!(top_as(Ok(3), Some(short)), TopAs::Veto(Refused::Instances));
+        assert_eq!(top_as(Ok(3), None), TopAs::Veto(Refused::Instances));
+        for why in Refused::ALL {
+            assert_eq!(top_as(Err(why), Some(patched)), TopAs::Veto(why));
+        }
+    }
+
+    /// A call's top levels are counted as built (whole, or the veto by
+    /// reason) only when recorded, said a frame, and taken back.
+    #[test]
+    fn top_counts_are_said_and_taken_back() {
+        let mut tally = TopTally::default();
+        tally.made(TopAs::Whole(1000));
+        tally.made(TopAs::Whole(3000));
+        tally.made(TopAs::Veto(Refused::NoRoom));
+        tally.made(TopAs::Missing(4));
+        tally.unslotted = 1;
+        assert_eq!(tally.jobs(), 4);
+        tally.add(true);
+        // Not recorded: counted as that alone.
+        TopTally { whole: 1, instances: 5, ..TopTally::default() }.add(false);
+        // Three walk dispatches bound to the slots, one to none.
+        for slotted in [true, false, true, true] {
+            walk_bound(slotted);
+        }
+        let said = topped_said(2.0, 3);
+        assert!(
+            said.contains("top built 2.0 a frame, whole 1.0 (2000 instances each), vetoed 1.0 (bottom levels missing 0.5 (4 instances each), no room 0.5)"),
+            "{said}"
+        );
+        assert!(said.contains("slots tied 3 of 16, none free 0.5 a frame, not recorded 1"), "{said}");
+        assert!(said.contains("walk dispatches bound to the slots 1.5, to none 0.5 a frame"), "{said}");
+        let again = topped_said(1.0, 0);
+        assert!(again.contains("top built 0.0 a frame, whole 0.0 (0 instances each), vetoed 0.0 (none)"), "{again}");
+        assert!(again.contains("none free 0.0 a frame, not recorded 0"), "{again}");
+        assert!(again.contains("walk dispatches bound to the slots 0.0, to none 0.0 a frame"), "{again}");
+    }
+
+    /// A structure of ours under a top level the title builds is taken out
+    /// with every other its extent overlaps; nothing for an empty range.
+    #[test]
+    fn what_a_top_level_is_built_over_is_taken_out() {
+        let mut map = StructureMap::default();
+        for (start, len) in [(0x1000, 0x800), (0x2000, 0x1000), (0x4000, 0x100)] {
+            assert!(map.insert(start, entry(len, 0, false)).unwrap().is_empty());
+        }
+        assert!(map.take_overlapping(0x3000, 0x3000).is_empty());
+        assert!(map.take_overlapping(0x3000, 0x2000).is_empty());
+        let gone = map.take_overlapping(0x1400, 0x2800);
+        assert_eq!(gone.iter().map(|e| e.title_len).collect::<Vec<_>>(), vec![0x1000, 0x800]);
+        assert_eq!((map.len(), map.get(0x4000).map(|e| e.title_len)), (1, Some(0x100)));
+    }
+
+    /// First fit in aligned steps; memory let go is taken again only `HOLD`
+    /// frames later, joined to its neighbours; one longer than a pool asks
+    /// for a pool of its own.
+    #[test]
+    fn pool_memory_is_reused_only_after_the_hold() {
+        let mut pools = Suballocator::default();
+        assert_eq!(pools.alloc(100, 0), Err(Short::Pool));
+        assert_eq!(pools.add_pool(0, POOL_BYTES), None);
+        assert_eq!(pools.add_pool(0x1_0000_0080, POOL_BYTES), None);
+        assert_eq!(pools.add_pool(0x1_0000_0000, POOL_BYTES), Some(0));
+        let a = pools.alloc(100, 0).unwrap();
+        let b = pools.alloc(256, 0).unwrap();
+        let c = pools.alloc(257, 0).unwrap();
+        assert_eq!((a.offset, a.size, a.va), (0, 256, 0x1_0000_0000));
+        assert_eq!((b.offset, b.size), (256, 256));
+        assert_eq!((c.offset, c.size), (512, 512));
+        // Let go in frame 3: still held until frame 3 + HOLD.
+        assert!(pools.free(a, 3));
+        assert!(pools.free(b, 3));
+        assert_eq!(pools.held_bytes(), 512);
+        assert_eq!(pools.alloc(512, 3 + HOLD - 1).unwrap().offset, 1024);
+        // Then free again, the two joined into one run at the front.
+        assert_eq!(pools.alloc(512, 3 + HOLD).unwrap().offset, 0);
+        assert_eq!(pools.held_bytes(), 0);
+        // Memory that is not ours is not taken.
+        assert!(!pools.free(Alloc { pool: 5, offset: 0, size: 256, va: 0 }, 20));
+        assert!(!pools.free(Alloc { pool: 0, offset: POOL_BYTES, size: 256, va: 0 }, 20));
+        // A pool's worth and more: a pool of its own; once made, taken from it.
+        assert_eq!(pools.alloc(POOL_BYTES + 1, 20), Err(Short::Dedicated(POOL_BYTES + 256)));
+        assert_eq!(pools.add_pool(0x2_0000_0000, POOL_BYTES + 256), Some(1));
+        let big = pools.alloc(POOL_BYTES + 1, 20).unwrap();
+        assert_eq!((big.pool, big.va), (1, 0x2_0000_0000));
+        // The first pool full: another is asked for.
+        let rest = pools.free_bytes();
+        assert!(pools.alloc(rest, 20).is_ok());
+        assert_eq!(pools.alloc(256, 20), Err(Short::Pool));
+        assert_eq!(pools.pools(), 2);
+    }
+
+    /// Runs given back join where they touch and are refused where they
+    /// overlap what is free already.
+    #[test]
+    fn free_runs_join_and_refuse_overlaps() {
+        let mut pool = Pool { va: 0x1000_0000, bytes: 0x1000, free: vec![] };
+        assert!(pool.give_back(0x200, 0x100));
+        assert!(pool.give_back(0x400, 0x100));
+        assert!(pool.give_back(0x300, 0x100));
+        assert_eq!(pool.free, vec![(0x200, 0x300)]);
+        assert!(!pool.give_back(0x250, 0x10));
+        assert!(!pool.give_back(0x100, 0x101));
+        assert!(!pool.give_back(0xF00, 0x200));
+        assert!(!pool.give_back(0x600, 0));
+        assert!(pool.give_back(0x100, 0x100));
+        assert_eq!(pool.free, vec![(0x100, 0x400)]);
+        assert_eq!(pool.take(0x400), Some(0x100));
+        assert!(pool.free.is_empty());
+    }
+
+    /// Statics wait the oldest first, are replaced where they wait, are
+    /// counted lost past the most kept, and are forgotten where the title
+    /// built over them.
+    #[test]
+    fn refused_statics_wait_their_turn() {
+        let build = |dest: u64| StaticBuild { dest, title_len: 0x100, flags: 0x14, geometries: vec![triangles()] };
+        let mut retry = StaticRetry::default();
+        for n in 0..STATIC_RETRY_MOST as u64 {
+            assert!(retry.push(build(0x1000 + n * 0x100)));
+        }
+        assert!(!retry.push(build(0x90_0000)));
+        assert_eq!((retry.len(), retry.lost()), (STATIC_RETRY_MOST, 1));
+        // The same structure again: replaced where it waits, nothing lost.
+        assert!(retry.push(StaticBuild { flags: 0x04, ..build(0x1100) }));
+        assert_eq!(retry.len(), STATIC_RETRY_MOST);
+        // The oldest first.
+        let taken = retry.take(2);
+        assert_eq!(taken.iter().map(|b| (b.dest, b.flags)).collect::<Vec<_>>(), vec![(0x1000, 0x14), (0x1100, 0x04)]);
+        // Still no room: back at the front, in order.
+        retry.give_back(taken);
+        assert_eq!(retry.take(1)[0].dest, 0x1000);
+        // The title built over two of them (one from below): forgotten.
+        assert_eq!(retry.forget_overlapping(0x1180, 0x100), 2);
+        assert_eq!(retry.take(1)[0].dest, 0x1300);
+        assert_eq!(retry.forget_overlapping(0x1400, 0), 0);
+        assert!(retry.take(usize::MAX).len() < STATIC_RETRY_MOST);
+        assert_eq!(retry.len(), 0);
+    }
+
+    /// Direct3D's description of a plan at the card's addresses, refused
+    /// where a copy is not placed aligned.
+    #[cfg(windows)]
+    #[test]
+    fn a_plan_fills_dxrs_description() {
+        let plan = geometry_plan(&GeometryDesc { transform: 0x3_0000_0040, ..triangles() }).unwrap();
+        let at = Placed { indices: 0x9_0000_0002, vertices: 0x9_1000_0004, transform: 0x9_2000_0010 };
+        let desc = geometry_fill(&plan, at).unwrap();
+        // SAFETY: a triangle description fills the union's triangles.
+        let t = unsafe { desc.Anonymous.Triangles };
+        assert_eq!((desc.Type.0, desc.Flags.0), (0, 1));
+        assert_eq!((t.IndexFormat.0, t.VertexFormat.0, t.IndexCount, t.VertexCount), (57, 6, 300, 120));
+        assert_eq!((t.IndexBuffer, t.VertexBuffer.StartAddress, t.VertexBuffer.StrideInBytes, t.Transform3x4), (0x9_0000_0002, 0x9_1000_0004, 12, 0x9_2000_0010));
+        for bad in [Placed { indices: 0x9_0000_0001, ..at }, Placed { vertices: 0x9_1000_0002, ..at }, Placed { transform: 0x9_2000_0008, ..at }, Placed { vertices: 0, ..at }] {
+            assert!(matches!(geometry_fill(&plan, bad), Err(Refused::Align)));
+        }
+        let veto = veto_box();
+        assert!(veto.MinX < -1e29 && veto.MaxZ > 1e29);
+    }
+
+    /// The tier is said as Direct3D numbers it, and nothing is on before a
+    /// device noted one (the test process makes none and sets no switch).
+    #[test]
+    fn the_tier_is_said_and_nothing_is_on_without_a_device() {
+        assert_eq!(tier_name(0), "none");
+        assert_eq!(tier_name(-3), "none");
+        assert_eq!(tier_name(10), "1.0");
+        assert_eq!(tier_name(11), "1.1");
+        assert!(!on());
+    }
+
+    /// A ring region hands out in order within its frame, aligned, starts
+    /// from the front in another frame, and says when it is used up.
+    #[test]
+    fn a_ring_region_hands_out_in_order_and_starts_again_each_frame() {
+        let mut bump = Bump { frame: 0, used: 0, bytes: 1024 };
+        assert_eq!(bump.take(5, 100, 256), Some(0));
+        assert_eq!(bump.take(5, 100, 256), Some(256));
+        assert_eq!(bump.take(5, 0, 16), Some(368));
+        // (369 used: the next 256-aligned is 512, and 600 more do not fit.)
+        assert_eq!(bump.take(5, 600, 256), None);
+        assert_eq!(bump.take(5, 512, 256), Some(512));
+        assert_eq!(bump.take(5, 1, 1), None);
+        // The region's frame comes round again: from the front.
+        assert_eq!(bump.take(13, 1024, 256), Some(0));
+        assert_eq!(bump.take(13, 1, 1), None);
+        assert_eq!(bump.take(21, 1025, 256), None);
+        // (Nothing past the address space; an align of 0 is one of 1.)
+        let mut huge = Bump { frame: 1, used: u64::MAX - 4, bytes: u64::MAX };
+        assert_eq!(huge.take(1, 16, 256), None);
+        assert_eq!(Bump { frame: 1, used: 3, bytes: 8 }.take(1, 2, 0), Some(3));
+    }
+
+    /// A scratch region that ran short is made twice as large, or as large
+    /// as the build wanted, never below the first size and never past the
+    /// most.
+    #[test]
+    fn a_short_scratch_region_grows_to_twice_or_to_what_was_wanted() {
+        assert_eq!(grown(SCRATCH_FIRST, 1), Some(2 * SCRATCH_FIRST));
+        assert_eq!(grown(SCRATCH_FIRST, 3 * SCRATCH_FIRST + 1), Some(3 * SCRATCH_FIRST + STRUCTURE_ALIGN));
+        assert_eq!(grown(0, 1), Some(SCRATCH_FIRST));
+        assert_eq!(grown(SCRATCH_MOST / 2, 1), Some(SCRATCH_MOST));
+        assert_eq!(grown(SCRATCH_MOST, 1), None);
+        assert_eq!(grown(SCRATCH_FIRST, SCRATCH_MOST + 1), None);
+        assert_eq!(grown(SCRATCH_FIRST, u64::MAX), None);
+    }
+
+    /// Pools are asked for when one runs short and ahead of that when free
+    /// memory runs low, one at a time and never past the most made.
+    #[test]
+    fn pools_are_asked_for_short_or_low_one_at_a_time_up_to_the_most() {
+        let plenty = POOL_LOW;
+        assert_eq!(pool_ask(plenty, 0, false, None), None);
+        assert_eq!(pool_ask(POOL_LOW - 1, 0, false, None), Some(POOL_BYTES));
+        assert_eq!(pool_ask(plenty, 0, false, Some(Short::Pool)), Some(POOL_BYTES));
+        assert_eq!(pool_ask(plenty, 0, false, Some(Short::Dedicated(3 * POOL_BYTES))), Some(3 * POOL_BYTES));
+        // One asked for already: no second.
+        assert_eq!(pool_ask(0, 0, true, Some(Short::Pool)), None);
+        // At the most: none, low or short, and no dedicated one past it.
+        assert_eq!(pool_ask(0, POOLS_MOST, false, None), None);
+        assert_eq!(pool_ask(0, POOLS_MOST - POOL_BYTES, false, Some(Short::Pool)), Some(POOL_BYTES));
+        assert_eq!(pool_ask(0, POOLS_MOST - POOL_BYTES, false, Some(Short::Dedicated(POOL_BYTES + 256))), None);
+        assert_eq!(pool_ask(0, u64::MAX, false, Some(Short::Dedicated(1))), None);
+    }
+
+    /// A bottom level's geometries are planned with the copy of each range,
+    /// whole or not at all: a range no copy holds, a geometry refused, or
+    /// no geometry says why.
+    #[test]
+    fn a_bottom_levels_geometry_is_planned_with_its_copies() {
+        let moved = GeometryDesc { transform: 0x3_0000_0040, index_format: 0, index_count: 0, vertex_count: 6, ..triangles() };
+        let geometries = [triangles(), moved];
+        // Every range has a copy: the copies are what `find` was asked, in order.
+        let mut asked = Vec::new();
+        let got = planned(&geometries, |at, len| {
+            asked.push((at, len));
+            Some(at)
+        })
+        .unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!((got[0].indices, got[0].vertices, got[0].transform), (Some(0x2_0000_1000), 0x2_0010_0000, None));
+        assert_eq!((got[1].indices, got[1].transform), (None, Some(0x3_0000_0040)));
+        assert_eq!(asked, vec![(0x2_0000_1000, 600), (0x2_0010_0000, 119 * 12 + 12), (0x2_0010_0000, 5 * 12 + 12), (0x3_0000_0040, 48)]);
+        // A range no copy holds: none of the level is built.
+        assert_eq!(planned(&geometries, |at, _| (at != 0x3_0000_0040).then_some(at)).err(), Some(Refused::NoCopy));
+        assert_eq!(planned(&geometries, |at, _| (at != 0x2_0010_0000).then_some(at)).err(), Some(Refused::NoCopy));
+        // A geometry refused says its own reason; no geometry is the layout's.
+        let boxes = GeometryDesc { kind: 1, ..triangles() };
+        assert_eq!(planned(&[triangles(), boxes], |at, _| Some(at)).err(), Some(Refused::Boxes));
+        assert_eq!(planned(&[], |at, _| Some(at)).err(), Some(Refused::Layout));
+    }
+
+    /// The title's update is ours only over ours of the same flags and
+    /// shape, built allowing it, in place; otherwise it is built anew,
+    /// keeping allow update.
+    #[test]
+    fn an_update_is_done_only_over_ours_of_the_same_shape() {
+        let shape = Signature::of(&[triangles()]);
+        let held = |flags: u32| Entry::new(0x100, alloc(0x1_0000_1000, 0x1000), shape.clone(), flags, 0, false);
+        // (Perform update is not kept as what ours is.)
+        assert_eq!(held(0x21).flags, 0x01);
+        assert!(held(0x21).allows_update);
+        assert!(!held(0x04).allows_update);
+        let at = 0x5000;
+        // Nothing of ours there, or the title builds anew: built, allowing update as the title asks.
+        assert_eq!(bottom_how(None, &shape, 0x21, at, at), (Over::Fresh, 0x01));
+        assert_eq!(bottom_how(Some(&held(0x01)), &shape, 0x01, at, at), (Over::Fresh, 0x01));
+        // Ours takes it: updated over itself.
+        assert_eq!(bottom_how(Some(&held(0x01)), &shape, 0x21, at, at), (Over::Update, 0x21));
+        assert_eq!(bottom_how(Some(&held(0x05)), &shape, 0x25, at, at), (Over::Update, 0x25));
+        // Another shape, other flags, not allowing it, into another place: built anew.
+        let other = Signature::of(&[GeometryDesc { vertex_count: 121, ..triangles() }]);
+        assert_eq!(bottom_how(Some(&held(0x01)), &other, 0x21, at, at), (Over::Rebuild, 0x01));
+        assert_eq!(bottom_how(Some(&held(0x05)), &shape, 0x21, at, at), (Over::Rebuild, 0x01));
+        assert_eq!(bottom_how(Some(&held(0x04)), &shape, 0x24, at, at), (Over::Rebuild, 0x04));
+        assert_eq!(bottom_how(Some(&held(0x01)), &shape, 0x21, at, at + 0x100), (Over::Rebuild, 0x01));
+        // (The title's build allowed compaction, which ours never keeps: its
+        // update is still ours.)
+        assert_eq!(bottom_how(Some(&held(dxr_flags(0x03, false))), &shape, 0x23, at, at), (Over::Update, 0x21));
+    }
+
+    /// Statics refused for room are taken oldest first, a call's worth at a
+    /// time, and planned again: one whose copy is gone is refused for good,
+    /// the rest are built from what they owned.
+    #[test]
+    fn the_retry_queue_is_taken_oldest_first_and_replanned() {
+        let mut retry = StaticRetry::default();
+        for n in 0..RETRIES_A_CALL as u64 + 3 {
+            let geometry = GeometryDesc { vertices: 0x2_0010_0000 + n * 0x1_0000, ..triangles() };
+            assert!(retry.push(StaticBuild { dest: 0x10_0000 + n * 0x1000, title_len: 0x800, flags: 0x14, geometries: vec![geometry] }));
+        }
+        let taken = retry.take(RETRIES_A_CALL);
+        assert_eq!(taken.len(), RETRIES_A_CALL);
+        assert_eq!((taken[0].dest, taken[RETRIES_A_CALL - 1].dest), (0x10_0000, 0x10_0000 + (RETRIES_A_CALL as u64 - 1) * 0x1000));
+        assert_eq!(retry.len(), 3);
+        // The second's vertices have no copy any more: refused for good.
+        let gone = 0x2_0011_0000;
+        let replanned: Vec<Result<usize, Refused>> =
+            taken.iter().map(|b| planned(&b.geometries, |at, _| (at != gone).then_some(at)).map(|g| g.len())).collect();
+        assert_eq!(replanned[0], Ok(1));
+        assert_eq!(replanned[1], Err(Refused::NoCopy));
+        assert!(replanned[2..].iter().all(|r| *r == Ok(1)));
+        // Those still without room go back in front of the three left.
+        retry.give_back(taken.into_iter().skip(2).collect());
+        assert_eq!(retry.take(1)[0].dest, 0x10_2000);
+        assert_eq!(retry.len(), RETRIES_A_CALL - 3 + 3);
+    }
+
+    /// Check mode's places: each program its own on its first bind and the
+    /// same after, key 0 and the programs past the most kept at place 0;
+    /// the counts read whole only when the high dword held still, and taken
+    /// as what they rose by (a count that reads lower is read again later).
+    #[test]
+    fn check_counts_have_a_place_a_program_and_are_taken_as_they_rise() {
+        let mut places = CheckPlaces::default();
+        assert_eq!(places.place(0), 0);
+        assert_eq!(places.place(0xabc), 1);
+        assert_eq!(places.place(0xdef), 2);
+        assert_eq!(places.place(0xabc), 1);
+        for key in 3..CHECK_PROGRAMS as u64 {
+            assert_eq!(places.place(0x1000 + key), key as u32);
+        }
+        // Full: a new key counts at 0, a kept one still at its own.
+        assert_eq!(places.place(0x9999), 0);
+        assert_eq!(places.place(0xdef), 2);
+        assert_eq!(places.keys.len(), CHECK_PROGRAMS);
+        // The whole buffer is every place's counts.
+        assert_eq!(CHECK_BYTES, (CHECK_PROGRAMS * COUNTS * 8) as u64);
+        assert_eq!(joined(1, 5, 1), Some((1 << 32) + 5));
+        assert_eq!(joined(1, 5, 2), None);
+        let mut last = 0;
+        assert_eq!(risen(10, &mut last), 10);
+        assert_eq!(risen(25, &mut last), 15);
+        // (a carry not yet in the high dword: nothing, and 25 stays the last)
+        assert_eq!(risen(3, &mut last), 0);
+        assert_eq!(last, 25);
+        assert_eq!(risen((1 << 32) + 3, &mut last), (1 << 32) + 3 - 25);
+        // The card's order of counts.
+        let counts: [u64; COUNTS] = std::array::from_fn(|n| n as u64 + 1);
+        let c = RtCheck::of(7, &counts);
+        assert_eq!(
+            [c.traced, c.missed, c.vetoed, c.candidates, c.before_bound, c.on_miss, c.unassisted, c.slot_changes],
+            [1, 2, 3, 4, 5, 6, 7, 8]
+        );
+        assert_eq!(c.key, 7);
+    }
+
+    /// A call's counts: what was built counts by how, a call recorded
+    /// nowhere counts its builds refused for room, and the clause says it
+    /// all a frame and takes it back.
+    #[test]
+    fn a_calls_counts_are_said_and_taken_back() {
+        let mut tally = Tally::default();
+        tally.made(Over::Fresh, false);
+        tally.made(Over::Update, false);
+        tally.made(Over::Update, false);
+        tally.made(Over::Rebuild, false);
+        tally.made(Over::Fresh, true);
+        tally.refused(Refused::NoCopy);
+        assert_eq!((tally.built, tally.updated, tally.rebuilt, tally.statics), (1, 2, 1, 1));
+        let mut nowhere = Tally { lost: 2, ..Tally::default() };
+        nowhere.made(Over::Fresh, false);
+        nowhere.unrecorded(1);
+        assert_eq!((nowhere.built, nowhere.lost, nowhere.refused[Refused::NoRoom.index()]), (0, 2, 1));
+        tally.add();
+        nowhere.add();
+        let said = mirrored_said(2.0, 3, 5 << 20, 4);
+        assert!(said.starts_with("bottom built 0.5, updated 1.0, rebuilt 0.5 a frame; statics built 1, retried 0, lost 2, waiting 4"), "{said}");
+        assert!(said.contains("refused a frame: no copy 0.5, no room 0.5;"), "{said}");
+        assert!(said.ends_with("held 3 structures, 5 MiB"), "{said}");
+        // Taken: the next says nothing happened.
+        assert!(mirrored_said(1.0, 0, 0, 0).contains("bottom built 0.0, updated 0.0, rebuilt 0.0 a frame; statics built 0, retried 0, lost 0"));
+    }
+}

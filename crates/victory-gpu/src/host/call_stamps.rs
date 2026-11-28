@@ -4,7 +4,7 @@
 //! before the call and one after it, through `crate::list::external`, so
 //! `VICTORY_THIN=1` keeps their order with the title's own calls. The
 //! dispatches that walk the structures are stamped the same way where they are
-//! recorded (`crate::draw`, [`stamp_here`]): there the host list is in hand
+//! recorded (`crate::draw`, [`stamp_here_keyed`]): there the host list is in hand
 //! and the place in it is the dispatch's own.
 //!
 //! Where the bytes are: a pair is resolved right after its second stamp into
@@ -18,9 +18,15 @@
 //! since a list runs up to three frames after the title records it. Work the
 //! card has recorded before a call and still runs when the first stamp is
 //! written counts in that call: each kind is therefore an upper bound.
+//!
+//! A pair can carry a key ([`stamp_here_keyed`]): the walking dispatches are
+//! keyed by their program (`crate::pipeline::Shader`'s key), so the line can
+//! say which programs the trace time is spent in. Keyed pairs are added by
+//! key as well as by kind; past [`KEYS_MOST`] keys the rest go under key 0.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -28,12 +34,23 @@ use windows::Win32::Graphics::Direct3D12::*;
 use super::{Host, HostList, host};
 
 /// Kinds of call that are told apart in the sums.
-pub const CALL_STAMP_KINDS: usize = 8;
+pub const CALL_STAMP_KINDS: usize = 10;
 /// The kind of a dispatch that walks the structures (the title's ray tracing
 /// itself, not the builder's calls, which the interposer numbers from 0):
-/// stamped by this crate where the dispatch is recorded ([`stamp_here`]).
+/// stamped by this crate where the dispatch is recorded ([`stamp_here_keyed`]).
 pub const CALL_STAMP_TRACE: usize = 7;
 const _: () = assert!(CALL_STAMP_TRACE < CALL_STAMP_KINDS);
+/// The kinds of our own builds on the card, beside the title's: bottom
+/// levels and top levels of the hardware's structures (`VICTORY_RT_HW`).
+pub const CALL_STAMP_HW_BOTTOM: usize = 8;
+pub const CALL_STAMP_HW_TOP: usize = 9;
+const _: () = assert!(CALL_STAMP_TRACE < CALL_STAMP_HW_BOTTOM && CALL_STAMP_HW_TOP < CALL_STAMP_KINDS);
+/// The bit of a key that says the dispatch's walk was helped by the
+/// hardware's structures; the rest of the key names the program.
+pub const CALL_STAMP_ASSISTED: u64 = 1 << 63;
+/// Keys added up apart, at most; the pairs of any further key are added
+/// under key 0 (a run has some 64 walking programs).
+const KEYS_MOST: usize = 256;
 /// Pairs of stamps kept before the oldest are read and used again (about
 /// twenty frames of calls at 200 a frame, an estimate).
 const PAIRS: usize = 4096;
@@ -62,6 +79,10 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 /// By pair: the kind of its call (`NONE` once read), and the frame it was recorded in.
 static KIND_AT: [AtomicU8; PAIRS] = [const { AtomicU8::new(NONE) }; PAIRS];
 static FRAME_AT: [AtomicU64; PAIRS] = [const { AtomicU64::new(0) }; PAIRS];
+/// By pair: the key of its call (0: none), stored before its kind.
+static KEY_AT: [AtomicU64; PAIRS] = [const { AtomicU64::new(0) }; PAIRS];
+/// By key since the last look: card ticks and pairs read ([`add_keyed`]).
+static BY_KEY: Mutex<Option<HashMap<u64, (u64, u64)>>> = Mutex::new(None);
 /// By kind since the last look: card ticks and pairs read.
 static TICKS: [AtomicU64; CALL_STAMP_KINDS] = [const { AtomicU64::new(0) }; CALL_STAMP_KINDS];
 static READ: [AtomicU64; CALL_STAMP_KINDS] = [const { AtomicU64::new(0) }; CALL_STAMP_KINDS];
@@ -82,6 +103,9 @@ pub struct CallStampSums {
     pub read: [u64; CALL_STAMP_KINDS],
     /// Pairs that were not written.
     pub lost: u64,
+    /// The keyed pairs by key: the key, card milliseconds and pairs read,
+    /// the most milliseconds first. Key 0 holds the keys past the most kept.
+    pub by_key: Vec<(u64, f64, u64)>,
 }
 
 impl Host {
@@ -145,10 +169,22 @@ fn old_enough(taken: u64, now: u64) -> bool {
     now >= taken.saturating_add(AGE)
 }
 
+/// Adds `ticks` of one pair to `key`'s sums in `map`: a key that is not
+/// there yet is added under 0 once [`KEYS_MOST`] keys are, so the map stays
+/// bounded whatever keys come.
+fn add_keyed(map: &mut HashMap<u64, (u64, u64)>, key: u64, ticks: u64) {
+    let key = if map.contains_key(&key) || map.len() < KEYS_MOST { key } else { 0 };
+    let sums = map.entry(key).or_default();
+    sums.0 = sums.0.saturating_add(ticks);
+    sums.1 += 1;
+}
+
 /// Reads pair `at` and clears it; the swap of its kind makes the read
 /// exclusive, so two threads never count one pair twice.
 fn take(ring: &Ring, at: usize) {
     let kind = KIND_AT[at].swap(NONE, Acquire);
+    // (Acquire above: the key stored before the kind is this pair's.)
+    let key = KEY_AT[at].load(Relaxed);
     // SAFETY: inside the mapping (`at < PAIRS`); the card writes whole words, and only the one who swapped the kind out reads or clears them.
     let (start, end) = unsafe {
         let p = (ring.data as *mut u64).add(2 * at);
@@ -165,6 +201,12 @@ fn take(ring: &Ring, at: usize) {
         Some(ticks) => {
             TICKS[kind].fetch_add(ticks, Relaxed);
             READ[kind].fetch_add(1, Relaxed);
+            // A keyed pair is added by its key too (one short lock; only the
+            // walking dispatches carry keys).
+            if key != 0 {
+                let mut by_key = BY_KEY.lock().unwrap_or_else(|e| e.into_inner());
+                add_keyed(by_key.get_or_insert_with(HashMap::new), key, ticks);
+            }
         }
         None => {
             LOST.fetch_add(1, Relaxed);
@@ -172,21 +214,23 @@ fn take(ring: &Ring, at: usize) {
     }
 }
 
-/// `VICTORY_BVH_STATS=1` with `VICTORY_RT_NATIVE=1` (off; read once), for the
-/// stamps this crate records itself ([`stamp_here`]). The interposer in
-/// victory-hle reads the same two for its own stamps and for the line that
-/// takes the sums; this crate cannot ask it, and without the second variable
-/// nobody would read what is stamped here.
+/// `VICTORY_BVH_STATS=1` with `VICTORY_RT_NATIVE=1` (off; read once), or the
+/// hardware's structures on (`VICTORY_RT_HW`, `crate::rt::on`), for the
+/// stamps this crate records itself ([`stamp_here_keyed`]). The interposer in
+/// victory-hle reads the same for its own stamps and for the line that takes
+/// the sums; this crate cannot ask it, and without the title's ray tracing
+/// nobody would read what is stamped here. The hardware's half is asked each
+/// time, not kept: it is known only once the device is made.
 pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
+    static STATS: OnceLock<bool> = OnceLock::new();
+    *STATS.get_or_init(|| {
         ["VICTORY_BVH_STATS", "VICTORY_RT_NATIVE"].iter().all(|name| std::env::var_os(name).is_some_and(|v| v == "1"))
-    })
+    }) || crate::rt::on()
 }
 
-/// Takes the next pair for a call of `kind`, recorded in this frame. None if
-/// the timestamps cannot be had (no such kind, no heap).
-fn pair_for(kind: usize) -> Option<usize> {
+/// Takes the next pair for a call of `kind` keyed `key` (0: none), recorded
+/// in this frame. None if the timestamps cannot be had (no such kind, no heap).
+fn pair_for(kind: usize, key: u64) -> Option<usize> {
     if kind >= CALL_STAMP_KINDS {
         return None;
     }
@@ -195,7 +239,8 @@ fn pair_for(kind: usize) -> Option<usize> {
     // (The pair's last user is long done, or its numbers are lost.)
     take(ring, at);
     FRAME_AT[at].store(crate::frame::current(), Relaxed);
-    // (Release: whoever sees the kind sees this frame, not the pair's last one.)
+    KEY_AT[at].store(key, Relaxed);
+    // (Release: whoever sees the kind sees this frame and key, not the pair's last ones.)
     KIND_AT[at].store(kind as u8, Release);
     Some(at)
 }
@@ -237,7 +282,7 @@ pub fn call_stamp_begin(list: *const c_void, kind: usize) -> Option<CallStamp> {
     if list.is_null() {
         return None;
     }
-    let at = pair_for(kind)?;
+    let at = pair_for(kind, 0)?;
     let asked = crate::list::external(
         list.cast(),
         Box::new(move |host| {
@@ -275,9 +320,10 @@ pub fn call_stamp_end(list: *const c_void, stamp: CallStamp) {
 /// timestamps cannot be had; the call is then not measured. On whichever
 /// thread records the host list (the title's, or with `VICTORY_THIN=1` one
 /// that translates its calls), so the order with the list's other calls is
-/// the caller's own.
-pub(crate) fn stamp_here(list: &HostList, kind: usize) -> Option<CallStamp> {
-    let at = pair_for(kind)?;
+/// the caller's own. The call is also added up by `key` (a walking dispatch
+/// by its program's key; 0: by kind alone).
+pub(crate) fn stamp_here_keyed(list: &HostList, kind: usize, key: u64) -> Option<CallStamp> {
+    let at = pair_for(kind, key)?;
     first_stamp(list, at);
     Some(CallStamp(at))
 }
@@ -307,23 +353,30 @@ pub fn call_stamps_taken() -> CallStampSums {
         sums.read[k] = READ[k].swap(0, Relaxed);
     }
     sums.lost = LOST.swap(0, Relaxed);
+    // The keys' sums are swapped out whole (one lock), then sorted here.
+    let by_key = BY_KEY.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    sums.by_key = by_key.into_iter().map(|(key, (ticks, read))| (key, ticks as f64 / ring.ticks_per_ms, read)).collect();
+    sums.by_key.sort_by(|a, b| b.1.total_cmp(&a.1));
     sums
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{AGE, CALL_STAMP_KINDS, CALL_STAMP_TRACE, old_enough, on, pair_for, pair_ticks};
+    use std::collections::HashMap;
+
+    use super::{AGE, CALL_STAMP_HW_BOTTOM, CALL_STAMP_KINDS, CALL_STAMP_TRACE, KEYS_MOST, add_keyed, old_enough, on, pair_for, pair_ticks};
 
     /// Without the switches nothing of ours is stamped, and a kind there is
     /// no sum for takes no pair (asked before the heap is, so no host is
-    /// needed to say so); tracing is the last kind there is a sum for.
+    /// needed to say so); tracing comes before our own builds' kinds.
     #[test]
     fn nothing_is_stamped_without_the_switch_or_for_no_kind() {
-        // (The test process has neither VICTORY_BVH_STATS nor VICTORY_RT_NATIVE.)
+        // (The test process has neither VICTORY_BVH_STATS nor VICTORY_RT_NATIVE,
+        // and no device noted a tier.)
         assert!(!on());
-        assert!(pair_for(CALL_STAMP_KINDS).is_none());
-        assert!(pair_for(usize::MAX).is_none());
-        assert_eq!(CALL_STAMP_TRACE, CALL_STAMP_KINDS - 1);
+        assert!(pair_for(CALL_STAMP_KINDS, 0).is_none());
+        assert!(pair_for(usize::MAX, 7).is_none());
+        assert!(CALL_STAMP_TRACE < CALL_STAMP_HW_BOTTOM);
     }
 
     /// A pair counts only when the card wrote both stamps, in order.
@@ -336,5 +389,29 @@ mod tests {
         assert!(!old_enough(10, 10 + AGE - 1));
         assert!(old_enough(10, 10 + AGE));
         assert!(!old_enough(u64::MAX, 5));
+    }
+
+    /// Keyed pairs add up by key; once the most keys are kept, a new key's
+    /// pairs go under key 0 and a kept key still adds to its own.
+    #[test]
+    fn keyed_pairs_add_up_by_key_and_overflow_to_none() {
+        let mut map = HashMap::new();
+        add_keyed(&mut map, 0xabc, 10);
+        add_keyed(&mut map, 0xabc, 5);
+        add_keyed(&mut map, 0xdef, u64::MAX);
+        add_keyed(&mut map, 0xdef, 1);
+        assert_eq!(map[&0xabc], (15, 2));
+        assert_eq!(map[&0xdef], (u64::MAX, 2));
+        // Two keys are kept already: the last two of these go under 0.
+        for key in 1..=KEYS_MOST as u64 {
+            add_keyed(&mut map, 0x1000 + key, 1);
+        }
+        assert_eq!(map.len(), KEYS_MOST + 1);
+        assert_eq!(map[&0], (2, 2));
+        add_keyed(&mut map, 0xabc, 1);
+        assert_eq!(map[&0xabc], (16, 3));
+        add_keyed(&mut map, 0x9999_9999, 4);
+        assert_eq!(map[&0], (6, 3));
+        assert_eq!(map.len(), KEYS_MOST + 1);
     }
 }

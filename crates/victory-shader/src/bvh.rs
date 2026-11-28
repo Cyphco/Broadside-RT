@@ -48,6 +48,22 @@
 //! keeps fewer triangles in a node uses the bytes of the unused vertices
 //! for its own data.
 //!
+//! The title's trees keep one triangle or a pair in a node: its trace
+//! programs name kinds 0 and 1 only, whose vertices are 0-3, and read
+//! vertex 4's bytes 48-59 as their own. As read from listings of those
+//! programs (not yet checked against a dump of a structure):
+//!
+//! - dword 12: the geometry index in bits 31:8 and flags in the low byte,
+//!   bit 0 opaque and bit 7 a pair; after triangle 0 of a pair the walk
+//!   tests `pointer | 1`, the node's triangle 1 (the flags' meanings a
+//!   guess from how the walks use them);
+//! - dwords 13 and 14: the primitive index of triangle 0 and of triangle 1;
+//! - dword 15: each triangle's byte of the vertices the barycentrics weigh,
+//!   as above.
+//!
+//! After a hit the shading reads the vertex positions from the node
+//! itself, at the bytes those selections name.
+//!
 //! With the descriptor's triangle return mode set (bit 120) the result is
 //! the hit distance's numerator, its denominator, and the numerators of I
 //! and J over the same denominator, as floats. The denominator is positive
@@ -178,6 +194,38 @@ pub fn triangle_vertices(words: &[u32; 28], k: u32) -> [[f32; 3]; 3] {
 /// the others; sorted by entry distance when `sort`, in child order
 /// otherwise.
 pub fn boxes(children: &[u32; 4], boxes: &[[f32; 6]; 4], ray: &Ray, sort: bool) -> [u32; 4] {
+    boxes_from(children, boxes, ray, sort, 0.0)
+}
+
+/// How much nearer than the card's own hit distance a walk that asked the
+/// card's ray tracing cores begins: this fraction of the distance
+/// ([`hw_start`]). The card's distance was at most 1.8e-7 of it past the
+/// console's nearest hit (`emit/rayquery_tests.rs`); the box tests' own
+/// rounding is a few ulps, and an instance's ray worked out again in its
+/// own space by the title moves the distance by about as much.
+pub const HW_START_SLACK: f32 = 1.0 / 4096.0;
+/// [`hw_start`]'s distance besides [`HW_START_SLACK`]: near the ray's
+/// origin a fraction of the distance is no slack at all.
+pub const HW_START_NEAR: f32 = 1.0 / 1024.0;
+
+/// Where the title's own walk may begin once the card has said its nearest
+/// hit is at `t` along the same ray: `t - t * HW_START_SLACK -
+/// HW_START_NEAR`, never below 0. Every hit of the title's at `t` or past
+/// it is past this, so the boxes it lies in still meet the ray from here
+/// on ([`boxes_from`]). (A multiply by a power of two, two subtractions
+/// and DXIL's FMax, in this order: `emit/intersect.rs` writes the same.)
+pub fn hw_start(t: f32) -> f32 {
+    let less = t - t * HW_START_SLACK;
+    (less - HW_START_NEAR).max(0.0)
+}
+
+/// [`boxes`] with the ray beginning at `from` (0 or more) instead of its
+/// origin: a box is entered when the ray is still in it at `from` or past
+/// it, before its extent. Nothing else changes: the entry distances, so
+/// the order of the children kept, are the ones [`boxes`] sorts by (a
+/// child left out moves to the end, as a missed one does). With `from` 0
+/// it is [`boxes`] exactly.
+pub fn boxes_from(children: &[u32; 4], boxes: &[[f32; 6]; 4], ray: &Ray, sort: bool, from: f32) -> [u32; 4] {
     // An infinite inverse (a direction component of 0) would turn an
     // origin exactly on a box's face into a NaN. (Maximum then minimum, as
     // the emitted code: a NaN becomes the lower bound, where `clamp` would
@@ -200,7 +248,7 @@ pub fn boxes(children: &[u32; 4], boxes: &[[f32; 6]; 4], ray: &Ray, sort: bool) 
         // there may have inverted infinite bounds, which every ray enters at
         // minus infinity: it would be first of the sorted children and end
         // the walk before them (DexNom/VIctory bc3cd4b0).
-        if children[n] != NONE && !b[0].is_nan() && leave >= enter.max(0.0) && enter < ray.extent {
+        if children[n] != NONE && !b[0].is_nan() && leave >= enter.max(from) && enter < ray.extent {
             ids[n] = children[n];
             distances[n] = enter;
         }
@@ -706,5 +754,104 @@ pub(crate) mod tests {
                 assert_eq!(h.3, base.3, "facing, axis {axis} flip {flip}");
             }
         }
+    }
+
+    /// Repeatable numbers for the bound's tests.
+    struct Draw(u64);
+
+    impl Draw {
+        /// A float in [lo, hi).
+        fn float(&mut self, lo: f32, hi: f32) -> f32 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let unit = (self.0 >> 40) as f32 / (1u64 << 24) as f32;
+            lo + (hi - lo) * unit
+        }
+    }
+
+    #[test]
+    fn the_hardware_start_is_below_the_distance_and_never_negative() {
+        assert_eq!(hw_start(0.0), 0.0);
+        assert_eq!(hw_start(HW_START_NEAR / 2.0), 0.0, "near the origin the walk begins at it");
+        for t in [0.01f32, 0.5, 1.0, 3.0, 100.0, 12_345.0, 1.0e7] {
+            let s = hw_start(t);
+            assert!(s >= 0.0 && s < t, "{t}: {s}");
+            // (at least the slack's fraction below, less a rounding of t)
+            assert!(s <= t - t * HW_START_SLACK + t * f32::EPSILON, "{t}: {s}");
+            // the card's distance as much as 1.8e-7 past the console's nearest
+            let card = t * (1.0 + 1.8e-7);
+            assert!(hw_start(card) < t, "{t}");
+        }
+    }
+
+    #[test]
+    fn a_walk_from_zero_is_the_box_test_itself() {
+        let mut d = Draw(7);
+        let children = [8, 16, NONE, 32];
+        for _ in 0..2000 {
+            let bounds: [[f32; 6]; 4] = std::array::from_fn(|_| {
+                let lo: [f32; 3] = std::array::from_fn(|_| d.float(-10.0, 10.0));
+                std::array::from_fn(|k| if k < 3 { lo[k] } else { lo[k - 3] + d.float(0.0, 5.0) })
+            });
+            let ray = Ray::new(
+                std::array::from_fn(|_| d.float(-12.0, 12.0)),
+                std::array::from_fn(|_| d.float(-1.0, 1.0)),
+                d.float(0.0, 40.0),
+            );
+            for sort in [false, true] {
+                assert_eq!(boxes_from(&children, &bounds, &ray, sort, 0.0), boxes(&children, &bounds, &ray, sort));
+            }
+        }
+    }
+
+    /// The bound's promise: a box holding a point the ray reaches at `t` is
+    /// still entered from [`hw_start`] of the card's distance to that point
+    /// (as much as 1.8e-7 of it farther), and the children kept come in the
+    /// order the box test without a bound gives them.
+    #[test]
+    fn every_box_the_ray_meets_from_the_hardware_start_is_kept() {
+        let mut d = Draw(11);
+        let children = [8, 16, 24, 32];
+        let mut kept_by_bound = 0;
+        let mut left_out = 0;
+        for _ in 0..20_000 {
+            let bounds: [[f32; 6]; 4] = std::array::from_fn(|_| {
+                let lo: [f32; 3] = std::array::from_fn(|_| d.float(-50.0, 50.0));
+                std::array::from_fn(|k| if k < 3 { lo[k] } else { lo[k - 3] + d.float(0.01, 20.0) })
+            });
+            // A point in box `n` and a ray from far off that reaches it at
+            // t = 1 / scale.
+            let n = (d.float(0.0, 4.0) as usize).min(3);
+            let b = bounds[n];
+            // (inside, off its faces: the rounding of the ray's own
+            // arithmetic must not take the point out of it)
+            let point: [f32; 3] = std::array::from_fn(|a| b[a] + (b[3 + a] - b[a]) * d.float(0.05, 0.95));
+            let origin: [f32; 3] = std::array::from_fn(|_| d.float(-200.0, 200.0));
+            let scale = d.float(0.05, 4.0);
+            let direction: [f32; 3] = std::array::from_fn(|a| (point[a] - origin[a]) * scale);
+            let t = 1.0 / scale;
+            let ray = Ray::new(origin, direction, t * d.float(1.0, 3.0) + 1.0);
+            let from = hw_start(t * (1.0 + 1.8e-7));
+            for sort in [false, true] {
+                let all = boxes(&children, &bounds, &ray, sort);
+                let bound = boxes_from(&children, &bounds, &ray, sort, from);
+                assert!(all.contains(&children[n]), "the box test keeps the box the point is in");
+                assert!(bound.contains(&children[n]), "box {n} of {bounds:?}, ray {ray:?}, from {from}");
+                // The children kept are those of the test without a bound,
+                // in its order: sorted, the others moved to the end; in
+                // child order, each where it was.
+                let kept: Vec<u32> = bound.iter().copied().filter(|&c| c != NONE).collect();
+                let order: Vec<u32> = all.iter().copied().filter(|c| kept.contains(c)).collect();
+                assert_eq!(kept, order, "{bounds:?} {ray:?} {from}");
+                if sort {
+                    assert!(bound[kept.len()..].iter().all(|&c| c == NONE));
+                } else {
+                    assert!((0..4).all(|i| bound[i] == all[i] || bound[i] == NONE));
+                }
+                left_out += all.iter().filter(|&&c| c != NONE).count() - kept.len();
+                kept_by_bound += kept.len();
+            }
+        }
+        // (the bound leaves boxes out, or it would be worth nothing)
+        assert!(left_out > 500, "left out {left_out}, kept {kept_by_bound}");
     }
 }

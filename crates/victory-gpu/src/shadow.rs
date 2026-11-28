@@ -6019,6 +6019,42 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
     lookup(address, len, true)
 }
 
+/// Where a range of title memory lies among the title's buffers
+/// ([`title_range_in_buffers`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TitleRange {
+    /// Inside one buffer, whole: one copy holds it ([`find_any`] makes that
+    /// copy when it is first asked for).
+    OneBuffer,
+    /// Begun in a buffer that ends before it does.
+    Split,
+    /// Begun in no buffer: only a window of loose memory or the by-address
+    /// memory's pages would hold it.
+    NoBuffer,
+}
+
+/// Where `[address, address + len)` lies among the title's buffers, as
+/// [`find_any`] would look for it, but nothing is made: no copy, no window,
+/// and nothing is noted as asked for. For counts of what a copy could serve
+/// (`VICTORY_BVH_STATS`, the structure builder's geometry), on the title's
+/// thread; one shared lock of the buffer map.
+pub fn title_range_in_buffers(address: u64, len: u64) -> TitleRange {
+    let Some(end) = address.checked_add(len.max(1)) else {
+        return TitleRange::NoBuffer;
+    };
+    // The buffers that begin at or below the range, the nearest first (as
+    // `lookup` looks, at most 64 of them).
+    let map = buffers_read();
+    let mut holds_start = false;
+    for (_, entry) in map.range(..=(address, usize::MAX)).rev().take(64) {
+        if entry.end >= end {
+            return TitleRange::OneBuffer;
+        }
+        holds_start |= entry.end > address;
+    }
+    if holds_start { TitleRange::Split } else { TitleRange::NoBuffer }
+}
+
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
 pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;

@@ -87,6 +87,8 @@ pub(crate) struct Usage {
     pub heap_samplers: bool,
     /// A 64-bit atomic.
     pub atomic64: bool,
+    /// A ray query (inline ray tracing).
+    pub ray_query: bool,
 }
 
 /// What makes two instructions without an effect the same value.
@@ -713,7 +715,7 @@ impl Module {
                     _ => *p,
                 };
                 match base {
-                    V::Global(g) if self.globals[g as usize].init.is_some() => Effect::Pure,
+                    V::Global(g) if self.globals[g as usize].constant => Effect::Pure,
                     _ => Effect::Reads,
                 }
             }
@@ -1103,6 +1105,8 @@ impl Module {
                     u.rovs |= annotation(V::Inst(i)).is_some_and(|(kind, _)| kind & 0x2000 != 0);
                 } else if name.starts_with("atomic") && name.ends_with(".i64") {
                     u.atomic64 = true;
+                } else if name == "allocateRayQuery" || name.starts_with("rayQuery_") {
+                    u.ray_query = true;
                 } else if name.starts_with("textureLoad") || name.starts_with("bufferLoad") {
                     u.typed_uav_loads |= args.get(1).and_then(|&h| annotation(h)).is_none_or(
                         |(kind, components)| kind & 0x1000 != 0 && components >> 8 & 0xff > 1,
@@ -1111,6 +1115,24 @@ impl Module {
             }
         }
         u
+    }
+
+    /// How many calls of `dx.op.<name>` the reached blocks hold (for tests
+    /// of what the passes keep).
+    #[cfg(test)]
+    pub(crate) fn calls_to(&self, name: &str) -> usize {
+        let reached = self.reached();
+        let mut n = 0;
+        for (_, blk) in self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]) {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                if let Op::Call(f, _) = &self.insts[i as usize].op
+                    && self.funcs[*f as usize].name.strip_prefix("dx.op.") == Some(name)
+                {
+                    n += 1;
+                }
+            }
+        }
+        n
     }
 
     /// A constant table no remaining load reads leaves the module (the

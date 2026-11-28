@@ -92,8 +92,11 @@ ever created on this PC, which takes much longer.
   2560x1440 on an RTX 5090 (59.4-70.9 ms a frame against 39.0 without it, measured with the card stamps of
   `VICTORY_BVH_STATS=1` on, against an off run that drew fewer draws; the switch alone is still to be measured);
   fifteen-minute, 21:9 and 32:9 runs are still to come. Of its ray-tracing work the card spends 18 ms a frame on the title's traces, 2.5 on the builds.
+  `VICTORY_RT_HW=1` (F1: RAY TRACING HARDWARE (RTX)) puts the RTX cores in front of the title's walks: DXR structures
+  built from the title's own builder calls, an inline trace per ray, and the title's own walk starting just short of
+  the card's nearest hit. Built, not yet run in the game.
   Next: compacted sizes known on the CPU at the call (the race behind the lost accesses), from a builder of our own;
-  then DLSS Ray Reconstruction. Shadow rays on RayQuery would save at most about 1.6 ms a frame.
+  whole walks on RayQuery; then DLSS Ray Reconstruction. Shadow rays on RayQuery would save at most about 1.6 ms a frame.
   Details: `docs/fork-ray-tracing.md`.
 
 ## How the frame pipeline was rebuilt

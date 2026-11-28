@@ -595,6 +595,10 @@ pub(crate) struct State {
     /// The targets bound before the last [`State::set_targets`], to tell
     /// whether it bound the same ones (its buffer, kept for the next call).
     targets_before: Vec<usize>,
+    /// The last bind gave walks that ask the card's ray tracing cores our
+    /// slot table and views (`crate::rt::walk_binding`), so they may trace:
+    /// its dispatch's stamp key says so (`CALL_STAMP_ASSISTED`).
+    rt_slotted: bool,
 }
 
 impl Drop for State {
@@ -1841,7 +1845,9 @@ impl State {
     }
 
     /// A user-data dword the host computes for a translated shader
-    /// (`victory_shader::emit::USER_MEMORY_BASE`, `USER_VIEW_ADDRESS`).
+    /// (`victory_shader::emit::USER_MEMORY_BASE`, `USER_VIEW_ADDRESS`; with
+    /// `walks`, the binding of walks that ask the card's ray tracing cores,
+    /// `USER_RT_VIEWS`, and in check mode `USER_RT_COUNTS`).
     fn host_word(
         &self,
         compute: bool,
@@ -1849,10 +1855,21 @@ impl State {
         slot: u8,
         dword: u32,
         memory: Option<&crate::memory::Ready>,
+        walks: Option<crate::rt::WalkBinding>,
     ) -> u32 {
-        use victory_shader::emit::{USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS};
+        use victory_shader::emit::{USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_RT_COUNTS, USER_RT_VIEWS, USER_VIEW_ADDRESS, USER_VIEW_BIAS};
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
+        }
+        // The view-heap slot of the first of the slots' structures (0 with
+        // the table of no slots, which no walk reads it with).
+        if kind == USER_RT_VIEWS {
+            return walks.map_or(0, |w| w.views);
+        }
+        // Where the program's check counts begin (its place among them; a
+        // program that declares none never reads this).
+        if kind == USER_RT_COUNTS {
+            return walks.and_then(|w| w.counts).map_or(0, |c| c.byte);
         }
         // All of every group, unless the dispatch says otherwise.
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
@@ -2187,6 +2204,8 @@ impl State {
             0
         };
         TESTED_DEPTH.set((tested, false));
+        // (Set again below by a stage whose walks are given our slots.)
+        self.rt_slotted = false;
         let root = p.root.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
             // SAFETY: an open list and a live root signature.
@@ -2248,6 +2267,36 @@ impl State {
             } else {
                 None
             };
+            // Walks that ask the card's ray tracing cores (`crate::rt`): our
+            // slot table and the bound view heap's run of the slots' views,
+            // or the table of no slots, with which they walk as the
+            // console's. (The root view is never left unset.)
+            let walks = if t.host.root_srvs.contains(&victory_shader::emit::SLOT_RT_TABLE) {
+                let heap = self
+                    .heaps
+                    .iter()
+                    .filter(|&&h| h != 0)
+                    .map(|&h| crate::descriptor::heap(h as This))
+                    .find(|h| !h.samplers())
+                    .and_then(|h| h.host());
+                let Some(mut walks) = crate::rt::walk_binding(heap) else {
+                    once!("a shader whose walks ask the card's ray tracing cores has no slot table to read: the draw is dropped");
+                    return false;
+                };
+                // Check mode: where the program adds its counts (its root
+                // view u251 is never left unset).
+                if t.host.root_uavs.contains(&victory_shader::emit::SLOT_RT_COUNTS) {
+                    let Some(counts) = crate::rt::check_counts(stage.shader.key) else {
+                        once!("a shader whose walks count in check mode has no counts to add to: the draw is dropped");
+                        return false;
+                    };
+                    walks.counts = Some(counts);
+                }
+                self.rt_slotted |= walks.slotted;
+                Some(walks)
+            } else {
+                None
+            };
             if let Some((param, dwords)) = stage.user_data {
                 // (A root signature holds 64 dwords.)
                 let mut room = [0u32; 64];
@@ -2262,7 +2311,7 @@ impl State {
                 for u in &t.host.user_data {
                     if let RootType::Other(kind) = u.root {
                         values[u.index as usize] =
-                            self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
+                            self.host_word(compute, kind, u.slot, u.dword, memory.as_ref(), walks);
                         continue;
                     }
                     let fresh = made
@@ -2289,6 +2338,22 @@ impl State {
             }
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
+                    if srv && slot == victory_shader::emit::SLOT_RT_TABLE {
+                        // Ours: the slot table the walks match node
+                        // addresses against (held for the run).
+                        if let Some(w) = &walks {
+                            // SAFETY: an open list; the table lives as long
+                            // as the process.
+                            unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, w.table);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, w.table);
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
                         if let Some(m) = &memory {
@@ -2371,6 +2436,7 @@ impl State {
                             slot,
                             0,
                             None,
+                            None,
                         ));
                     }
                     // SAFETY: an open list; the address is in live memory.
@@ -2385,6 +2451,24 @@ impl State {
                 }
             }
             for &(slot, param) in &stage.root_uavs {
+                if slot == victory_shader::emit::SLOT_RT_COUNTS {
+                    // Ours: the check counts the walks add to (held for the
+                    // run). Never left unset: without them the draw goes.
+                    let Some(counts) = walks.and_then(|w| w.counts) else {
+                        once!("a shader whose walks count in check mode has no slot table bound: the draw is dropped");
+                        return false;
+                    };
+                    // SAFETY: an open list; the buffer lives as long as the
+                    // process.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRootUnorderedAccessView(param, counts.va);
+                        } else {
+                            l.SetGraphicsRootUnorderedAccessView(param, counts.va);
+                        }
+                    }
+                    continue;
+                }
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
                     if let Some(m) = &memory {
@@ -4098,12 +4182,10 @@ impl State {
         }
         // With `VICTORY_BVH_STATS`: the card's time for a dispatch that walks
         // the structures, two timestamps around it in this list (16 bytes a
-        // pair come back; nothing else moves). An indirect dispatch of such
-        // a program is stamped where it is recorded (`execute_indirect`).
-        let stamp = self
-            .walk_stamped(p)
-            .then(|| crate::host::call_stamps::stamp_here(list, crate::host::call_stamps::CALL_STAMP_TRACE))
-            .flatten();
+        // pair come back; nothing else moves), added up by its program too.
+        // An indirect dispatch of such a program is stamped where it is
+        // recorded (`execute_indirect`).
+        let stamp = self.walk_stamped(p).then(|| walk_stamp(list, p, self.rt_slotted)).flatten();
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         if let Some(stamp) = stamp {
@@ -4478,7 +4560,7 @@ impl State {
             let _ = write!(text, " | {}:", stage.shader.hash);
             for u in &t.host.user_data {
                 let v = match u.root {
-                    RootType::Other(kind) => self.host_word(compute, kind, u.slot, u.dword, None),
+                    RootType::Other(kind) => self.host_word(compute, kind, u.slot, u.dword, None, None),
                     _ => self.user_value(compute, u.slot, u.root, u.dword),
                 };
                 let _ = write!(text, " u{}={v:#x}", u.index);
@@ -5993,9 +6075,7 @@ impl State {
                 // here: with `VICTORY_INDIRECT_MERGE=1` an execution held
                 // back is recorded later and a joined one has no call of
                 // its own, so those are in no stamp.
-                let stamp = (kind == DISPATCH && self.walk_stamped(p))
-                    .then(|| crate::host::call_stamps::stamp_here(list, crate::host::call_stamps::CALL_STAMP_TRACE))
-                    .flatten();
+                let stamp = (kind == DISPATCH && self.walk_stamped(p)).then(|| walk_stamp(list, p, self.rt_slotted)).flatten();
                 // SAFETY: an open list with everything set; the scratch buffer and
                 // host copies are kept alive by the list, and the signature is cached.
                 unsafe {
@@ -6101,6 +6181,19 @@ fn thread_dimensions() -> bool {
 /// The groups of `size` threads that hold `threads`.
 fn dispatch_groups(threads: [u32; 3], size: [u32; 3]) -> [u32; 3] {
     std::array::from_fn(|i| threads[i].div_ceil(size[i]))
+}
+
+/// The first stamp of a dispatch of `p` that walks the structures, at this
+/// place of `list`: of the trace kind, keyed by its program (the compute
+/// stage's key, read once when its container came; 0, by kind alone, if the
+/// pipeline has no stage), with `CALL_STAMP_ASSISTED` when its walks were
+/// given the hardware's slots (`slotted`). None if the timestamps cannot be
+/// had.
+fn walk_stamp(list: &HostList, p: &HostPipeline, slotted: bool) -> Option<crate::host::call_stamps::CallStamp> {
+    let key = p.stages.first().map_or(0, |s| s.shader.key);
+    // (A key of 0 stays 0: by kind alone, never a program's.)
+    let key = if slotted && key != 0 { key | crate::host::call_stamps::CALL_STAMP_ASSISTED } else { key };
+    crate::host::call_stamps::stamp_here_keyed(list, crate::host::call_stamps::CALL_STAMP_TRACE, key)
 }
 
 /// Where a compute pipeline's user data has a word the host computes: the
