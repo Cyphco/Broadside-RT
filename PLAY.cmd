@@ -44,6 +44,10 @@ set "C_HDRW=203"
 set "C_FPS=1000"
 set "C_FAST=1"
 set "C_RT=0"
+rem the RTX cores in front of the title's walks (VICTORY_RT_HW), passed only with C_RT=1:
+rem 1 guided walks (the default), bound the bound alone, empty emulated (F1's OFF);
+rem check and check-guided come from F1
+set "C_RTHW=1"
 set "C_UI=band"
 set "C_WIN=full"
 set "C_REFLEX=boost"
@@ -226,12 +230,14 @@ cls
 echo 10/10  Speed settings
 echo   1. Fast: pipelines from pieces, parallel submitting thread   (recommended)
 echo   2. Plain: only the sampler tables, none of the fast switches
-echo   3. Fast + the game's own ray tracing   (EXPERIMENTAL: 14-17 fps at 1440p on an RTX 5090, card stamps on)
+echo   3. Fast + the game's own ray tracing on the RTX cores   (EXPERIMENTAL)
+echo   4. Fast + ray tracing on the RTX cores, bound only   (EXPERIMENTAL, the older RTX mode, to compare with 3)
 set "A="
 set /p A=Choice [1]:
-set "C_FAST=1" & set "C_RT=0"
+set "C_FAST=1" & set "C_RT=0" & set "C_RTHW=1"
 if "%A%"=="2" set "C_FAST=0"
 if "%A%"=="3" set "C_RT=1"
+if "%A%"=="4" (set "C_RT=1" & set "C_RTHW=bound")
 
 rem a typed width or cap is checked before it is saved or started
 call :valid
@@ -253,6 +259,7 @@ if not exist "%HOME_V%" mkdir "%HOME_V%" >nul 2>nul
   echo set "C_FPS=%C_FPS%"
   echo set "C_FAST=%C_FAST%"
   echo set "C_RT=%C_RT%"
+  echo set "C_RTHW=%C_RTHW%"
   echo set "C_UI=%C_UI%"
   echo set "C_WIN=%C_WIN%"
   echo set "C_REFLEX=%C_REFLEX%"
@@ -276,6 +283,7 @@ if "%C_UI%"=="stretch" set "ARGS=!ARGS! --set VICTORY_UI_LETTERBOX=0"
 if not "%C_REFLEX%"=="off" set "ARGS=!ARGS! --set VICTORY_REFLEX=%C_REFLEX%"
 if "%C_WIN%"=="full" set "ARGS=!ARGS! --set VICTORY_FULLSCREEN=1"
 if "%C_RT%"=="1" set "ARGS=!ARGS! --set VICTORY_RT_NATIVE=1"
+if "%C_RT%"=="1" if defined C_RTHW set "ARGS=!ARGS! --set VICTORY_RT_HW=!C_RTHW!"
 rem the stages' samplers as tables, so every pipeline can be kept in and
 rem loaded from the pipeline library: this fork's loading fix, always
 set "ARGS=!ARGS! --set VICTORY_PIPELINE_SAMPLER_TABLE=1"
@@ -286,7 +294,7 @@ rem launcher's own above, so they are dropped from the file here: the
 rem arguments are then the one source of them at a start, and a restart from
 rem F1 carries them. Every other F1 choice is kept and applies as saved.
 if exist "%SETS%" (
-  findstr /v /b /i /c:"VICTORY_MENU_RES=" /c:"VICTORY_MENU_DLSS=" /c:"VICTORY_DLSS_RR=" /c:"VICTORY_MENU_FRAMEGEN=" /c:"VICTORY_MENU_FPS=" /c:"VICTORY_MENU_CONSOLE=" /c:"VICTORY_HDR=" /c:"VICTORY_HDR_WHITE=" /c:"VICTORY_DISPLAY_WIDE=" /c:"VICTORY_RT_NATIVE=" /c:"VICTORY_UI_LETTERBOX=" /c:"VICTORY_FULLSCREEN=" /c:"VICTORY_REFLEX=" "%SETS%" > "%SETS%.tmp" 2>nul
+  findstr /v /b /i /c:"VICTORY_MENU_RES=" /c:"VICTORY_MENU_DLSS=" /c:"VICTORY_DLSS_RR=" /c:"VICTORY_MENU_FRAMEGEN=" /c:"VICTORY_MENU_FPS=" /c:"VICTORY_MENU_CONSOLE=" /c:"VICTORY_HDR=" /c:"VICTORY_HDR_WHITE=" /c:"VICTORY_DISPLAY_WIDE=" /c:"VICTORY_RT_NATIVE=" /c:"VICTORY_RT_HW=" /c:"VICTORY_UI_LETTERBOX=" /c:"VICTORY_FULLSCREEN=" /c:"VICTORY_REFLEX=" "%SETS%" > "%SETS%.tmp" 2>nul
   if exist "%SETS%.tmp" move /y "%SETS%.tmp" "%SETS%" >nul
 )
 
@@ -388,7 +396,11 @@ if "%C_RR%"=="1" set "S_RR=on, experimental"
 set "S_SPEED=plain"
 if "%C_FAST%"=="1" set "S_SPEED=fast"
 rem RT NATIVE taken over from F1 on a plain start stays plain
-if "%C_RT%"=="1" set "S_SPEED=!S_SPEED! + ray tracing (experimental)"
+if "%C_RT%"=="1" set "S_SPEED=!S_SPEED! + ray tracing emulated (experimental)"
+if "%C_RT%"=="1" if "!C_RTHW!"=="1" set "S_SPEED=!S_SPEED:emulated=on the RTX cores, guided!"
+if "%C_RT%"=="1" if /i "!C_RTHW!"=="bound" set "S_SPEED=!S_SPEED:emulated=on the RTX cores, bound only!"
+if "%C_RT%"=="1" if /i "!C_RTHW!"=="check" set "S_SPEED=!S_SPEED:emulated=on the RTX cores, check (slow)!"
+if "%C_RT%"=="1" if /i "!C_RTHW!"=="check-guided" set "S_SPEED=!S_SPEED:emulated=on the RTX cores, check guided (slow)!"
 set "S_WIN=fullscreen, no border"
 if "%C_WIN%"=="window" set "S_WIN=in a window"
 set "S_UI=16:9 in the middle"
@@ -529,6 +541,12 @@ if /i "!F_K!"=="VICTORY_RT_NATIVE" (
   if "!F_V!"=="1" set "C_RT=1"
   if "!F_V!"=="" set "C_RT=0"
 )
+rem the RTX cores' row: its own values, empty OFF; on is the same as 1
+if /i "!F_K!"=="VICTORY_RT_HW" (
+  for %%H in (1 bound check check-guided) do if /i "!F_V!"=="%%H" set "C_RTHW=%%H"
+  if /i "!F_V!"=="on" set "C_RTHW=1"
+  if "!F_V!"=="" set "C_RTHW="
+)
 if /i "!F_K!"=="VICTORY_REFLEX" (
   if /i "!F_V!"=="on" set "C_REFLEX=on"
   if /i "!F_V!"=="boost" set "C_REFLEX=boost"
@@ -550,6 +568,14 @@ set "V_SAID="
 rem Ray Reconstruction takes Super Resolution's place: with DLSS off (F1's
 rem rows can save that pair) it is off, as the DLSS question leaves it
 if /i "!C_DLSS!"=="off" set "C_RR=0"
+rem the RTX cores' mode is passed only with the title's ray tracing on (C_RT=1)
+rem and kept while it is off; a value no build takes is the default, guided
+if defined C_RTHW (
+  set "V_HW=1"
+  for %%H in (1 bound check check-guided) do if /i "!C_RTHW!"=="%%H" set "V_HW=%%H"
+  set "C_RTHW=!V_HW!"
+  set "V_HW="
+)
 rem older launchers saved the two sizes with a name of their own as widths
 if /i "!C_WIDE!"=="3440x1440" (set "C_RES=ultrawide" & set "C_WIDE=")
 if /i "!C_WIDE!"=="5120x1440" (set "C_RES=wide" & set "C_WIDE=")

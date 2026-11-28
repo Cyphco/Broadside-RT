@@ -99,7 +99,9 @@ ever created on this PC, which takes much longer.
   the title's own triangle test answers. Wave walks that hit, and every walk the guide cannot take, run bounded: the
   title's own walk starting just short of the card's nearest hit. `VICTORY_RT_HW=bound` (BOUND ONLY) is that bound
   alone, as ON first shipped, kept to measure ON against; `check` and `check-guided` (CHECK, CHECK GUIDED) count the
-  bound's and the guided walk's answers against the title's whole walk. Built, not yet measured in the game.
+  bound's and the guided walk's answers against the title's whole walk. Built, not yet measured in the game. The
+  launcher's ray tracing choice (speed screen, 3) starts it on the RTX cores (ON); 4 is BOUND ONLY. F1's OFF on that
+  row is the walks emulated, and is kept.
   Next: compacted sizes known on the CPU at the call (the race behind the lost accesses), from a builder of our own;
   then DLSS Ray Reconstruction. Shadow rays on RayQuery would save at most about 1.6 ms a frame.
   Details: `docs/fork-ray-tracing.md`.
