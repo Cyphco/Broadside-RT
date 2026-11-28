@@ -243,14 +243,53 @@ impl Pending {
     fn make(&self) {
         self.made.get_or_init(|| {
             let began = Instant::now();
-            let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
-            super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
-            made
+            // A panic in the translation or in the driver's compile is kept
+            // here: let through, it ended the worker (or unwound into the
+            // recording thread that made it itself), `made` stayed unset so
+            // every later use waited or tried again, and the worker's
+            // `WAITING` and `slow_now` were never given back, so the line was
+            // never seen empty. Caught, the pipeline is what a refused one
+            // is, and the bookkeeping after `make` runs as for any other.
+            match contained(|| HostPipeline::new(&self.shaders, self.graphics.as_deref())) {
+                Ok(made) => {
+                    super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
+                    made
+                }
+                Err(why) => {
+                    // (Once per pipeline: `made` is set by this and the
+                    // initializer does not run for it again.)
+                    tracing::error!(
+                        key = %self.key,
+                        shaders = %hashes(self),
+                        why = %why,
+                        "making a host pipeline panicked: its draws and dispatches go without it, as a refused one's do"
+                    );
+                    None
+                }
+            }
         });
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
     }
+}
+
+/// Runs `make`, and gives the panic's message instead if it panicked (the
+/// text when the payload is a `&str` or a `String`, as `panic!` makes them).
+/// The panic hook has already written it to the run's log by then ("panic
+/// on thread"); this is for the line that says which pipeline it was.
+fn contained<T>(make: impl FnOnce() -> T) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).map_err(|payload| {
+        // A formatted panic carries a `String`, a plain one a `&str`;
+        // anything else (`panic_any`) has no text to give.
+        if let Some(text) = payload.downcast_ref::<&str>() {
+            (*text).to_owned()
+        } else if let Some(text) = payload.downcast_ref::<String>() {
+            text.clone()
+        } else {
+            "a panic with no message".to_owned()
+        }
+    })
 }
 
 /// Why a pipeline has no host pipeline (diagnostics): left out on purpose
@@ -1011,6 +1050,22 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(matches!(p.made.get(), Some(None)));
+    }
+
+    /// A panic while a pipeline is made comes back as its message, the
+    /// text of a formatted or a plain one alike, and a call that does not
+    /// panic gives its own answer; nothing unwinds past `contained`, so the
+    /// worker that made it goes on to its bookkeeping.
+    #[test]
+    fn a_panic_while_making_is_kept_and_named() {
+        let formatted = contained(|| -> Option<u32> { panic!("stage {} refused", 3) });
+        assert_eq!(formatted, Err("stage 3 refused".to_owned()));
+        let plain = contained(|| -> Option<u32> { panic!("no root signature") });
+        assert_eq!(plain, Err("no root signature".to_owned()));
+        let other = contained(|| -> Option<u32> { std::panic::panic_any(7u32) });
+        assert_eq!(other, Err("a panic with no message".to_owned()));
+        assert_eq!(contained(|| Some(5u32)), Ok(Some(5)));
+        assert_eq!(contained(|| None::<u32>), Ok(None));
     }
 
     /// A pipeline left out on purpose (a ray-tracing resolve without the structure builder)

@@ -166,7 +166,8 @@ thread_local! {
 /// by index takes before a shader that picks by index has asked for it
 /// (`VICTORY_EARLY_TEXTURES_MS`, 12; 0: never, as before), and the
 /// milliseconds it may take just before a draw of the title's decoration
-/// bake (`VICTORY_BAKE_TEXTURES_MS`, 1500; 0: nothing special).
+/// bake (`VICTORY_BAKE_TEXTURES_MS`, 1500; 0: no pass, the bake's own
+/// sources only while [`bake_sources_on`], else nothing special).
 ///
 /// The pass ran only from the first world frame on, where it met some
 /// 24,000 slots at once and needed 60-80 frames for them. The title bakes
@@ -175,6 +176,17 @@ thread_local! {
 /// that picks its sources by index: whatever was not on the card then was
 /// baked as nothing, once, for the run. On the console a texture is there
 /// when its bytes are.
+///
+/// Why 0 is there to try: on the owner's PC 3,413 such passes took 41.5 s
+/// over the kept logs (the worst 5 s window 1,046 ms in 28 passes; 107
+/// windows of 100 ms or more), while [`State::bring_bake_sources`] said
+/// failed=0 in all 4,963 of its lines and still had sources to bring up to
+/// date after the pass had run. With 0 a bake draw still takes the bake
+/// path (the flush, its own sources, the synchronous execute and the
+/// publishing), only without the pass over the whole queue. Not proven: a
+/// draw taken for a bake by its shape alone ([`State::is_bake_draw`]) then
+/// gets only what [`State::bake_sources`] finds in its constants and
+/// records, and nothing else the pass would have uploaded first.
 fn early_budgets() -> (u64, u64) {
     static MS: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
     *MS.get_or_init(|| {
@@ -183,6 +195,15 @@ fn early_budgets() -> (u64, u64) {
         };
         (ms("VICTORY_EARLY_TEXTURES_MS", 12), ms("VICTORY_BAKE_TEXTURES_MS", 1500))
     })
+}
+
+/// Whether a draw of the title's bake brings the slots it picks from up to
+/// date first ([`State::bring_bake_sources`]; `VICTORY_BAKE_SOURCES=0`: not).
+/// Read once, by the bake path and by [`State::early_textures`], which
+/// keeps the bake path for a 0 bake budget while this is on.
+fn bake_sources_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_SOURCES").is_none_or(|v| v != "0"))
 }
 
 /// Whether a draw of the title's bake finds the textures it picks by index
@@ -730,8 +751,25 @@ fn heap_spread() -> bool {
 
 /// The host copy and range the buffer view of each of a heap's slots reads
 /// ([`State::heap_buffers`]), by slot.
-#[derive(Default)]
-struct HeapRanges<T>(Vec<Option<(T, u64, u64)>>);
+///
+/// The ranges are packed in `dense`, so a pass walks only the slots that
+/// hold one: a table of slots by number had the pass step over every empty
+/// slot as well, 1.5-2.0 ms for 83,000 views in a large table against
+/// 0.2-0.4 ms packed (the reader's bench of upstream #448). `index` finds a
+/// slot's entry for a write or a forget.
+struct HeapRanges<T> {
+    /// Per slot, where its entry is in `dense` ([`HeapRanges::EMPTY`]: none).
+    index: Vec<u32>,
+    /// The slot and range of each slot that holds one, in no order.
+    dense: Vec<(u32, (T, u64, u64))>,
+}
+
+// By hand: the derive would ask `T: Default`, which a host copy is not.
+impl<T> Default for HeapRanges<T> {
+    fn default() -> Self {
+        Self { index: Vec::new(), dense: Vec::new() }
+    }
+}
 
 /// Descriptor-derived references belong to the heap that produced them.
 pub(crate) struct BufferSweep {
@@ -739,34 +777,105 @@ pub(crate) struct BufferSweep {
     ranges: HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
+    // Copies the last pass found spans for: the next pass's map is made
+    // that large at once instead of growing through its sizes.
+    last_spans: usize,
 }
 
 impl Default for BufferSweep {
     fn default() -> Self {
-        Self { passes: 0, ranges: HeapRanges(Vec::new()), unwatched: Default::default() }
+        Self { passes: 0, ranges: HeapRanges::default(), unwatched: Default::default(), last_spans: 0 }
     }
 }
 
 impl<T> HeapRanges<T> {
-    fn set(&mut self, slot: u32, range: Option<(T, u64, u64)>) {
-        let slot = slot as usize;
-        if range.is_none() && slot >= self.0.len() {
+    /// An `index` entry of a slot without a range.
+    const EMPTY: u32 = u32::MAX;
+
+    /// Forgets every slot (a pass that looks at all of them again). The
+    /// index is cut to nothing as the table of slots was; its room stays.
+    fn clear(&mut self) {
+        self.index.clear();
+        self.dense.clear();
+    }
+
+    /// Forgets the range of `slot`. The last packed entry takes its place,
+    /// and its slot is pointed at where it went.
+    fn remove(&mut self, slot: usize) {
+        let Some(at) = self.index.get_mut(slot) else {
+            return;
+        };
+        let was = std::mem::replace(at, Self::EMPTY);
+        if was == Self::EMPTY {
             return;
         }
-        if slot >= self.0.len() {
-            self.0.resize_with(slot + 1, || None);
+        let was = was as usize;
+        // An entry that points past the packed ranges holds nothing to
+        // take out: the slot is only marked empty.
+        if was >= self.dense.len() {
+            return;
         }
-        self.0[slot] = range;
+        self.dense.swap_remove(was);
+        if let Some(&(moved, _)) = self.dense.get(was)
+            && let Some(points) = self.index.get_mut(moved as usize)
+        {
+            *points = was as u32;
+        }
+    }
+
+    fn set(&mut self, slot: u32, range: Option<(T, u64, u64)>) {
+        // No range: forgotten; past the table there was nothing to forget.
+        let Some(range) = range else {
+            self.remove(slot as usize);
+            return;
+        };
+        let at = slot as usize;
+        if at >= self.index.len() {
+            self.index.resize(at + 1, Self::EMPTY);
+        }
+        match self.index[at] {
+            // A slot written again keeps its place.
+            was if (was as usize) < self.dense.len() => self.dense[was as usize].1 = range,
+            _ => {
+                // The place must fit in an entry without being taken for
+                // an empty one (never with a title's heap: it would hold
+                // four billion slots).
+                let Ok(place) = u32::try_from(self.dense.len()) else {
+                    return;
+                };
+                if place == Self::EMPTY {
+                    return;
+                }
+                self.index[at] = place;
+                self.dense.push((slot, range));
+            }
+        }
     }
 
     /// Forgets the slots of one of `parts` parts
-    /// (`HostHeap::buffer_slots_of`).
+    /// (`HostHeap::buffer_slots_of`): the same slots as ever, one each
+    /// `parts` from `part`, each taken out of the packed ranges.
     fn forget_part(&mut self, part: u32, parts: u32) {
-        self.0.iter_mut().skip(part as usize).step_by(parts as usize).for_each(|r| *r = None);
+        // No parts would be a step of nothing.
+        if parts == 0 {
+            return;
+        }
+        for slot in (part as usize..self.index.len()).step_by(parts as usize) {
+            self.remove(slot);
+        }
     }
 
+    /// The ranges held, in packed order rather than by slot: the one reader
+    /// folds them into the span of each copy in a map whose order is by
+    /// hash anyway, so the order of the slots never showed.
     fn ranges(&self) -> impl Iterator<Item = &(T, u64, u64)> {
-        self.0.iter().flatten()
+        self.dense.iter().map(|(_, range)| range)
+    }
+
+    /// Whether `slot` holds no range.
+    #[cfg(test)]
+    fn is_none(&self, slot: u32) -> bool {
+        self.index.get(slot as usize).is_none_or(|&at| at == Self::EMPTY)
     }
 }
 
@@ -774,12 +883,29 @@ impl<T> HeapRanges<T> {
 mod heap_range_tests {
     use super::{HEAP_ROUND, HeapRanges};
 
+    /// That the slot index and the packed ranges agree: every packed entry's
+    /// slot points back at it, and every slot that points somewhere points
+    /// at an entry of its own. Gives the number of slots that hold a range.
+    fn agree<T>(ranges: &HeapRanges<T>) -> usize {
+        for (at, &(slot, _)) in ranges.dense.iter().enumerate() {
+            assert_eq!(ranges.index.get(slot as usize), Some(&(at as u32)), "entry {at} of slot {slot} not pointed at");
+        }
+        let held = ranges.index.iter().enumerate().filter(|&(_, &at)| at != HeapRanges::<T>::EMPTY);
+        let mut count = 0;
+        for (slot, &at) in held {
+            assert_eq!(ranges.dense.get(at as usize).map(|e| e.0 as usize), Some(slot), "slot {slot} points at {at}");
+            count += 1;
+        }
+        assert_eq!(count, ranges.dense.len());
+        count
+    }
+
     /// Round by round every slot is looked at again once, whatever was
     /// written between, and what a slot holds is what was found last.
     #[test]
     fn every_slot_is_looked_at_again_in_a_round() {
         const SLOTS: u32 = 1000;
-        let mut ranges = HeapRanges(Vec::new());
+        let mut ranges = HeapRanges::default();
         ranges.set(7, None);
         assert_eq!(ranges.ranges().count(), 0);
         for slot in (0..SLOTS).step_by(3) {
@@ -789,15 +915,53 @@ mod heap_range_tests {
         for pass in 1..=HEAP_ROUND {
             let part = (pass % HEAP_ROUND) as u32;
             ranges.forget_part(part, parts);
+            let forgotten = (0..SLOTS).step_by(3).filter(|slot| slot % parts == part).count();
+            assert_eq!(agree(&ranges), SLOTS.div_ceil(3) as usize - forgotten, "pass {pass}: forgotten");
             for slot in (0..SLOTS).step_by(3).filter(|slot| slot % parts == part) {
-                assert!(ranges.0[slot as usize].is_none(), "slot {slot} not forgotten");
+                assert!(ranges.is_none(slot), "slot {slot} not forgotten");
                 ranges.set(slot, Some(((), pass, pass)));
             }
+            assert_eq!(agree(&ranges), SLOTS.div_ceil(3) as usize, "pass {pass}: set again");
             assert_eq!(ranges.ranges().count(), SLOTS.div_ceil(3) as usize);
         }
         assert!(ranges.ranges().all(|r| r.1 != 0), "a slot not looked at in a round");
         ranges.set(3, None);
         assert_eq!(ranges.ranges().count(), SLOTS.div_ceil(3) as usize - 1);
+        assert_eq!(agree(&ranges), SLOTS.div_ceil(3) as usize - 1);
+        // A slot written again keeps one entry, with what was found last.
+        ranges.set(6, Some(((), 99, 100)));
+        assert_eq!(agree(&ranges), SLOTS.div_ceil(3) as usize - 1);
+        assert_eq!(ranges.ranges().filter(|r| r.1 == 99).count(), 1);
+        ranges.clear();
+        assert_eq!((agree(&ranges), ranges.ranges().count()), (0, 0));
+    }
+
+    /// Forgetting what is not there, or with no parts, changes nothing and
+    /// does not panic; a slot forgotten past the table does not grow it.
+    #[test]
+    fn heap_ranges_refuse_what_lies_outside_them() {
+        let mut ranges = HeapRanges::default();
+        ranges.set(5, None);
+        assert!(ranges.index.is_empty(), "forgetting past the table grew it");
+        ranges.set(2, Some(((), 1, 2)));
+        ranges.set(9, Some(((), 3, 4)));
+        ranges.remove(usize::MAX);
+        ranges.remove(4);
+        ranges.forget_part(0, 0);
+        ranges.forget_part(u32::MAX, 16);
+        ranges.set(u32::MAX - 1, None);
+        assert_eq!(agree(&ranges), 2);
+        assert_eq!(ranges.index.len(), 10);
+        // An entry pointing past the packed ranges is only marked empty.
+        ranges.index[4] = 7;
+        ranges.remove(4);
+        assert!(ranges.is_none(4));
+        assert_eq!(agree(&ranges), 2);
+        // Taking out the first entry moves the last one into its place.
+        ranges.set(2, None);
+        assert!(ranges.is_none(2) && !ranges.is_none(9));
+        assert_eq!(agree(&ranges), 1);
+        assert_eq!(ranges.ranges().next().map(|r| r.1), Some(3));
     }
 
     /// The spans of 4,400 copies from the ranges of 72,000 slots, as a pass
@@ -809,7 +973,7 @@ mod heap_range_tests {
         use std::collections::HashMap;
         use std::sync::Arc;
         let copies: Vec<Arc<u64>> = (0..4400).map(Arc::new).collect();
-        let (mut table, mut slots) = (HashMap::new(), HeapRanges(Vec::new()));
+        let (mut table, mut slots) = (HashMap::new(), HeapRanges::default());
         for slot in 0..72_000u32 {
             let copy = &copies[slot as usize * 7919 % 4400];
             table.insert(slot, (copy.clone(), u64::from(slot), u64::from(slot) + 64));
@@ -1184,11 +1348,11 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // released resource goes stale without a write, and a slot written
     // before its memory had a host copy is only made then.
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
-    let BufferSweep { passes, ranges, unwatched } = &mut *kept;
+    let BufferSweep { passes, ranges, unwatched, last_spans } = &mut *kept;
     let changed = host.buffer_changes();
     let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
     let slots = if all {
-        ranges.0.clear();
+        ranges.clear();
         host.buffer_slots()
     } else if heap_spread() {
         // The written ones, and this pass's part of the others.
@@ -1270,8 +1434,10 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     }
     #[cfg(feature = "diagnostics")]
     let looked = std::time::Instant::now();
-    // Per host copy, the span its picked views cover.
-    let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = Default::default();
+    // Per host copy, the span its picked views cover (as many copies as the
+    // last pass had, so the map is made once).
+    let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> =
+        crate::host::ByCopy::with_capacity_and_hasher(*last_spans, Default::default());
     let mut views = 0u32;
     for (shadow, from, to) in ranges.ranges() {
         views += 1;
@@ -1280,6 +1446,8 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         span.1 = span.1.min(*from);
         span.2 = span.2.max(*to);
     }
+    let copies = spans.len();
+    *last_spans = copies;
     let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
     // Memory that is not write-watched is copied whole by every refresh.
     // It was once refreshed only every 120 frames (unmapped pages read
@@ -1292,20 +1460,23 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let every = *EVERY.get_or_init(|| {
         std::env::var("VICTORY_UNWATCHED_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
     });
-    let mut found = Vec::with_capacity(spans.len());
+    let mut found = Vec::with_capacity(copies);
     let mut next_unwatched = std::collections::HashMap::new();
-    for (shadow, from, to) in spans.values() {
+    // The spans are taken, not looked at: each copy's handle moves into
+    // its refresh instead of being cloned and the map's dropped.
+    for (shadow, from, to) in spans.into_values() {
         if every > 1 && shadow.unwatched() {
             let id = shadow.id();
             if let Some(&(last, low, high)) = unwatched.get(&id)
-                && frame >= last && frame - last < every && low <= *from && *to <= high
+                && frame >= last && frame - last < every && low <= from && to <= high
             {
                 next_unwatched.insert(id, (last, low, high));
                 continue;
             }
-            next_unwatched.insert(id, (frame, *from, *to));
+            next_unwatched.insert(id, (frame, from, to));
         }
-        found.push((shadow.clone(), *from, (*to).min(*from + shadow.left(*from))));
+        let end = to.min(from + shadow.left(from));
+        found.push((shadow, from, end));
     }
     *unwatched = next_unwatched;
     drop(kept);
@@ -1324,7 +1495,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         tracing::info!(
             slots = slots.len(),
             views,
-            copies = spans.len(),
+            copies,
             mb = bytes >> 20,
             ms = started.elapsed().as_millis(),
             "buffer views of the heap made ready for shaders that pick them by index"
@@ -2819,8 +2990,7 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         sync: &mut BakeSync,
     ) -> Option<[u64; BAKE_SOURCE_COUNTS]> {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_SOURCES").is_none_or(|v| v != "0")) {
+        if !bake_sources_on() {
             return None;
         }
         let mut n = [0u64; BAKE_SOURCE_COUNTS];
@@ -2932,10 +3102,14 @@ impl State {
     /// never submit a bake draw ahead of its texture uploads.
     fn early_textures(&self, list: &HostList, p: &HostPipeline, compute: bool) {
         let (early_ms, bake_ms) = early_budgets();
-        if compute || (early_ms == 0 && bake_ms == 0) {
+        // A bake draw takes the bake path while it has a budget for the
+        // pass or brings its own sources: with a 0 budget the pass is left
+        // out below (`left` is 0) and only its own sources are uploaded.
+        let bake_active = bake_ms > 0 || bake_sources_on();
+        if compute || (early_ms == 0 && !bake_active) {
             return;
         }
-        let is_bake = bake_ms > 0 && self.is_bake_draw(p);
+        let is_bake = bake_active && self.is_bake_draw(p);
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         // The milliseconds this frame's bake draws have taken so far: a
         // frame has several, and together they get `bake_ms`.

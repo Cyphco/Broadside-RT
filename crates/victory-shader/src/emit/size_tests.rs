@@ -225,6 +225,41 @@ fn the_record_count_of_a_structured_buffer_read_by_index() {
     }
 }
 
+/// As [`the_record_count_of_a_structured_buffer_read_by_index`], translated
+/// for an AMD RDNA host: the size is asked through a handle of its own
+/// (`Lower::size_handle`), so the program differs from the other hosts' and
+/// still counts the same records and reads the same value, on the host GPU
+/// and on WARP.
+#[test]
+fn the_record_count_asked_through_a_handle_of_its_own_on_rdna() {
+    let load = [
+        0x7E06_0280, // v_mov_b32 v3, 0
+        0xE030_2000, // buffer_load_dword v5, v3, s[8:11], 0 idxen
+        0x8002_0503,
+        0x7E0A_0505, // v_readfirstlane_b32 s5, v5
+    ];
+    let words = [TABLE, COUNT, &load, STORE].concat();
+    let other = build(&words, (4, 16)).expect("translates");
+    lower::TEST_RDNA.set(Some(super::rdna::ALL));
+    let rdna = build(&words, (4, 16));
+    lower::TEST_RDNA.set(None);
+    let rdna = rdna.expect("translates for an RDNA host");
+    assert_ne!(rdna.dxil, other.dxil, "an RDNA host gets the size handle of its own");
+    let (mut data, texel) = ([0u32; 12], [[0.0; 4]; 1]);
+    data[0] = 77;
+    let views = [
+        View::Buffer {
+            data: &data,
+            stride: Stride::Raw,
+        },
+        View::Texture(1, 1, &texel),
+        View::RawUav(2),
+    ];
+    for (label, got) in run(&rdna, &views) {
+        assert_eq!(got[..2], [3, 77], "{label}");
+    }
+}
+
 /// An upscaler counts its groups in a texture with atomics and sets the
 /// counter back with a store of one channel, 16 bits wide.
 #[test]

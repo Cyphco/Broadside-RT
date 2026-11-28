@@ -2409,6 +2409,87 @@ fn scalar_pack_takes_low_halves_and_keeps_scc() {
     });
 }
 
+/// The three scalar packs put the first source's half in the low half of the
+/// result and the second's in the high half: both low halves (ll), the first's
+/// low and the second's high (lh), both high halves (hh).
+#[test]
+fn scalar_pack_joins_two_halves() {
+    let cases = [
+        [0x1234_5678, 0x9ABC_DEF0, 0, 0],
+        [u32::MAX, 0, 0, 0],
+        [0, u32::MAX, 0, 0],
+        [0xDEAD_BEEF, 0xCAFE_F00D, 0, 0],
+        [0x8000_0001, 0x0001_8000, 0, 0],
+    ];
+    // opcode and what it gives for s16, s0, s1
+    type Pack = fn(u32, u32) -> u32;
+    let packs: [(u8, &str, Pack); 3] = [
+        (0x32, "s_pack_ll_b32_b16", |a, b| a & 0xFFFF | b << 16),
+        (0x33, "s_pack_lh_b32_b16", |a, b| a & 0xFFFF | b & 0xFFFF_0000),
+        (0x34, "s_pack_hh_b32_b16", |a, b| a >> 16 | b & 0xFFFF_0000),
+    ];
+    for (opcode, label, want) in packs {
+        let shader = build_valu_cs(&[
+            sop2(opcode, 16, 0, 1), // s_pack_xx_b32_b16 s16, s0, s1
+            vop1(1, 0, sgpr(16)),   // v_mov_b32 v0, s16
+        ]);
+        run_cases(&shader, &cases, |backend, i, inputs, got| {
+            let want = want(inputs[0], inputs[1]);
+            assert_eq!(got, want, "{backend}, {label}, case {i} {inputs:x?}");
+        });
+    }
+}
+
+/// `s_bitreplicate_b64_b32` and `s_bfm_b64` read single dwords and fill both
+/// dwords of their pair; each dword is read back by itself.
+#[test]
+fn scalar_wide_bit_operations_fill_both_dwords() {
+    let cases = [
+        [0, 0, 0, 0],
+        [0x8000_0001, 3, 0, 0],
+        [0xDEAD_BEEF, 0x0000_0045, 0, 0],
+        [u32::MAX, 63, 0, 0],
+        [12, 35, 0, 0],
+        // shift counts of 0, 32 and 63 for the mask, its width and its place
+        [32, 0, 0, 0],
+        [0, 32, 0, 0],
+        [63, 0, 0, 0],
+        [0, 63, 0, 0],
+        [32, 32, 0, 0],
+        [63, 1, 0, 0],
+        [1, 63, 0, 0],
+        // only the low six bits of a count are used
+        [0xFFFF_FF60, 0x0000_0120, 0, 0],
+    ];
+    // bit i of the source is bits 2i and 2i+1 of the pair
+    let replicate = |x: u32| {
+        (0..32)
+            .filter(|i| x >> i & 1 == 1)
+            .fold(0u64, |r, i| r | 3 << (2 * i))
+    };
+    // a mask of src0[5:0] bits starting at bit src1[5:0]
+    let mask = |a: u32, b: u32| (1u64 << (a & 63)).wrapping_sub(1) << (b & 63);
+    for half in 0..2u8 {
+        let take = move |v: u64| (v >> (32 * half)) as u32;
+        let shader = build_valu_cs(&[
+            0xBE90_3B00,                 // s_bitreplicate_b64_b32 s[16:17], s0
+            vop1(1, 0, sgpr(16 + half)), // v_mov_b32 v0, s16 (s17)
+        ]);
+        run_cases(&shader, &cases, |backend, i, inputs, got| {
+            let want = take(replicate(inputs[0]));
+            assert_eq!(got, want, "{backend}, bitreplicate dword {half}, case {i} {inputs:x?}");
+        });
+        let shader = build_valu_cs(&[
+            sop2(0x25, 16, 0, 1),        // s_bfm_b64 s[16:17], s0, s1
+            vop1(1, 0, sgpr(16 + half)), // v_mov_b32 v0, s16 (s17)
+        ]);
+        run_cases(&shader, &cases, |backend, i, inputs, got| {
+            let want = take(mask(inputs[0], inputs[1]));
+            assert_eq!(got, want, "{backend}, bfm dword {half}, case {i} {inputs:x?}");
+        });
+    }
+}
+
 /// A typed store that names fewer than four channels writes the others as
 /// zero, as the console does, whatever the element held before.
 #[test]

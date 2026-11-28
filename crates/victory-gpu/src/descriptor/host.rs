@@ -174,8 +174,9 @@ pub(crate) struct HostHeap {
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
     /// Where the search for free dynamic slots starts, and which are taken
-    /// (by lists not yet reset).
-    next: Mutex<(u32, Vec<bool>)>,
+    /// (by lists not yet reset): a bit for each slot, 64 to a word
+    /// ([`free_words`]).
+    next: Mutex<(u32, Vec<u64>)>,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a table needs, the search is not made. Once the world
     /// had taken them all, every later table of the frame searched every
@@ -1843,7 +1844,14 @@ pub(crate) fn slot_story(slot: u32) -> String {
         let mut text = if index < host.count {
             format!("title slot {index}, made from {}", host.describe_slot(index).unwrap_or_default())
         } else {
-            let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).1.get((index - host.count) as usize).copied();
+            // The slot's bit in its word; none for a slot past the ring
+            // (the last word's bits past it are set and are no slots).
+            let taken = {
+                let guard = host.next.lock().unwrap_or_else(|e| e.into_inner());
+                let bit = (index - host.count) as usize;
+                let word = guard.1.get(bit / 64).filter(|_| bit < host.dynamic as usize);
+                word.map(|w| (w >> (bit % 64)) & 1 != 0)
+            };
             format!("dynamic slot {} (taken {taken:?})", index - host.count)
         };
         if twin {
@@ -2026,6 +2034,169 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
     null.saturating_sub(count).min(most).max(DYNAMIC)
 }
 
+/// The table of the taken slots of a ring of `slots` dynamic slots, none
+/// of them taken: a bit for each slot, 64 to a word from the word's lowest
+/// bit, set while the slot is taken. The bits of the last word past the
+/// ring are set and stay so, so that a word read whole never shows a free
+/// slot where there is none.
+fn free_words(slots: usize) -> Vec<u64> {
+    let mut words = vec![0u64; slots.div_ceil(64)];
+    let past = slots % 64;
+    if past != 0
+        && let Some(last) = words.last_mut()
+    {
+        *last = !0u64 << past;
+    }
+    words
+}
+
+/// The first run of `n` free slots that lies whole within slots `lo` to
+/// `hi` (the one past the last) of `words` ([`free_words`]): its first
+/// slot. `None`: there is no such run, or none could be looked for (no
+/// slots asked, an empty range, a range that reaches past the table).
+///
+/// A word at a time: one wholly taken or wholly free is one comparison,
+/// and a mixed one is walked by its runs of free bits, not by its slots.
+/// The search this replaces read a `bool` for each slot, under the one
+/// lock every recording thread takes for each table it makes (16,000 to
+/// 35,000 tables a frame in the world). It finds the same run: the lowest
+/// in the range. Upstream PR #444. The ignored test
+/// `dynamic_slots_walked_and_by_words` built alone with `rustc -O` on the
+/// owner's machine: 39 ns a table walked, 12 ns by words, for 30,000
+/// tables of 1 to 16 slots a frame (44 and 15 for 35,000 of 1 to 32, 31
+/// and 15 for 16,000 of 1 to 8). What it gains in a run was not measured.
+fn find_free_run(words: &[u64], lo: usize, hi: usize, n: usize) -> Option<usize> {
+    if n == 0 || lo >= hi || hi - lo < n || hi > words.len().saturating_mul(64) {
+        return None;
+    }
+    let first_word = lo / 64;
+    let last_word = (hi - 1) / 64;
+    // The free slots that end the words before this one: a run going on.
+    let mut run = 0usize;
+    for (w, &raw) in words.iter().enumerate().take(last_word + 1).skip(first_word) {
+        // Slots outside the range are as good as taken: no run starts
+        // before `lo`, and none goes on past `hi`.
+        let mut taken = raw;
+        if w == first_word && !lo.is_multiple_of(64) {
+            taken |= (1u64 << (lo % 64)) - 1;
+        }
+        if w == last_word && !hi.is_multiple_of(64) {
+            taken |= !0u64 << (hi % 64);
+        }
+        if taken == u64::MAX {
+            run = 0;
+            continue;
+        }
+        if taken == 0 {
+            // All 64 free. With what came before that is enough for any
+            // table of 64 slots or fewer; a longer one counts on.
+            if n <= 64 {
+                return Some(w * 64 - run);
+            }
+            run += 64;
+            if run >= n {
+                return Some((w + 1) * 64 - run);
+            }
+            continue;
+        }
+        let mut free = !taken;
+        if run > 0 {
+            // The run going on ends with this word's first taken slot (it
+            // has one: `prefix` is under 64). Too short, it goes, and with
+            // it the free slots it had at the start of this word.
+            let prefix = taken.trailing_zeros() as usize;
+            if run + prefix >= n {
+                return Some(w * 64 - run);
+            }
+            if prefix > 0 {
+                free &= !((1u64 << prefix) - 1);
+            }
+            run = 0;
+        }
+        // Each run of free slots in the word, from the lowest.
+        while free != 0 {
+            let b = free.trailing_zeros() as usize;
+            let len = (free >> b).trailing_ones() as usize;
+            if len >= n {
+                return Some(w * 64 + b);
+            }
+            if b + len == 64 {
+                // It reaches the end of the word: the next may go on.
+                run = len;
+                break;
+            }
+            // (`len` is under 64 here: the run stopped short of the end.)
+            free &= !(((1u64 << len) - 1) << b);
+        }
+    }
+    None
+}
+
+/// The first run of `n` free slots in the ring of `end` slots in `words`,
+/// looked for from slot `cursor` on and then from the start: its first
+/// slot. The second stretch goes on `n - 1` slots past `cursor`, so that a
+/// run lying across it is not missed. Each stretch is searched by itself:
+/// a run cannot wrap past the end.
+fn free_run_from(words: &[u64], cursor: usize, end: usize, n: usize) -> Option<usize> {
+    let second_end = cursor.saturating_add(n.saturating_sub(1)).min(end);
+    find_free_run(words, cursor, end, n).or_else(|| find_free_run(words, 0, second_end, n))
+}
+
+/// For slots `start` to `end` (the one past the last) of a table of `len`
+/// words: the first and the last word they lie in, and the bits of each of
+/// the two that are slots of the range (in one word, the bits in both).
+/// `None`: the range is empty or reaches past the table, and there is
+/// nothing to index.
+fn word_span(len: usize, start: usize, end: usize) -> Option<(usize, usize, u64, u64)> {
+    if start >= end || end > len.saturating_mul(64) {
+        return None;
+    }
+    let low = !0u64 << (start % 64);
+    let high = if end.is_multiple_of(64) { !0u64 } else { (1u64 << (end % 64)) - 1 };
+    Some((start / 64, (end - 1) / 64, low, high))
+}
+
+/// Marks the `n` slots from `first` taken in `words` ([`free_words`]).
+/// Nothing is marked when there are none, or when they reach past the
+/// table.
+fn set_bits(words: &mut [u64], first: usize, n: usize) {
+    let Some((a, b, low, high)) = first.checked_add(n).and_then(|end| word_span(words.len(), first, end)) else {
+        return;
+    };
+    if a == b {
+        words[a] |= low & high;
+    } else {
+        words[a] |= low;
+        words[a + 1..b].fill(!0u64);
+        words[b] |= high;
+    }
+}
+
+/// Marks slots `start` to `end` (the one past the last) free in `words`
+/// ([`free_words`]): how many of them were taken. Nothing is freed, and
+/// the count is 0, for an empty range and for one that reaches past the
+/// table.
+fn clear_and_count_bits(words: &mut [u64], start: usize, end: usize) -> u32 {
+    let Some((a, b, low, high)) = word_span(words.len(), start, end) else {
+        return 0;
+    };
+    if a == b {
+        let mask = low & high;
+        let given = (words[a] & mask).count_ones();
+        words[a] &= !mask;
+        return given;
+    }
+    let mut given = (words[a] & low).count_ones();
+    words[a] &= !low;
+    for word in &mut words[a + 1..b] {
+        given += word.count_ones();
+        *word = 0;
+    }
+    given += (words[b] & high).count_ones();
+    words[b] &= !high;
+    given
+}
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
@@ -2154,7 +2325,7 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
-            next: Mutex::new((0, vec![false; extra as usize])),
+            next: Mutex::new((0, free_words(extra as usize))),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
@@ -2358,23 +2529,7 @@ impl HostHeap {
         // n - 1 so contiguous runs crossing the cursor are not missed).
         let cursor = *next as usize;
         let end = self.dynamic as usize;
-        let second_end = cursor.saturating_add(n.saturating_sub(1)).min(end);
-        let starts = (cursor..end).chain(0..second_end);
-        let mut run = 0;
-        let mut found = None;
-        let mut last = usize::MAX;
-        for at in starts.take(if enough { usize::MAX } else { 0 }) {
-            // A run cannot wrap past the end.
-            if at != last.wrapping_add(1) {
-                run = 0;
-            }
-            last = at;
-            run = if taken[at] { 0 } else { run + 1 };
-            if run == n {
-                found = Some(at + 1 - n);
-                break;
-            }
-        }
+        let found = if enough { free_run_from(taken, cursor, end, n) } else { None };
         let Some(first) = found else {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
@@ -2395,7 +2550,7 @@ impl HostHeap {
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        taken[first..first + n].fill(true);
+        set_bits(taken, first, n);
         self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
         *next = ((first + n) % end) as u32;
         Some(self.count + first as u32)
@@ -3593,12 +3748,14 @@ impl HostHeap {
             return;
         };
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let start = at as usize;
         let end = (at + n).min(self.dynamic) as usize;
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32;
+        // (No slots from a place in the ring, `start == end`, gives none
+        // back and lets the long tables search again, as it always did.)
+        if start <= end {
+            let given = clear_and_count_bits(&mut guard.1, start, end);
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-            slots.fill(false);
         }
     }
 
@@ -6977,6 +7134,269 @@ mod tests {
         let last = first + heap.dynamic - 1;
         heap.release(heap.id(), last, 1);
         assert_eq!(heap.dynamic(2), None);
+    }
+
+    /// The search for free dynamic slots as it was, a `bool` for each slot:
+    /// the loop [`HostHeap::dynamic`] had, as it stood. What the words are
+    /// held against below.
+    fn walked_free_run(taken: &[bool], cursor: usize, end: usize, n: usize) -> Option<usize> {
+        let second_end = cursor.saturating_add(n.saturating_sub(1)).min(end);
+        let starts = (cursor..end).chain(0..second_end);
+        let mut run = 0;
+        let mut found = None;
+        let mut last = usize::MAX;
+        for at in starts {
+            // A run cannot wrap past the end.
+            if at != last.wrapping_add(1) {
+                run = 0;
+            }
+            last = at;
+            run = if taken[at] { 0 } else { run + 1 };
+            if run == n {
+                found = Some(at + 1 - n);
+                break;
+            }
+        }
+        found
+    }
+
+    /// Slots given back as they were, a `bool` for each: the lines
+    /// [`HostHeap::release`] had, as they stood. How many were taken.
+    fn walked_give_back(taken: &mut [bool], at: usize, end: usize) -> u32 {
+        let Some(slots) = taken.get_mut(at..end) else {
+            return 0;
+        };
+        let given = slots.iter().filter(|taken| **taken).count() as u32;
+        slots.fill(false);
+        given
+    }
+
+    /// The table of taken dynamic slots kept in words answers as the one of
+    /// `bool`s did: the same run found from the same place, the same slots
+    /// taken and freed, the same count given back. On rings that end inside
+    /// a word and on ones that fill whole words, with tables up to the
+    /// ring's length and past it, and slots given back that were partly
+    /// free already or reach past the end (cut there, as
+    /// [`HostHeap::release`] cuts them).
+    #[test]
+    fn dynamic_slots_in_words_answer_as_the_bools_did() {
+        let mut seed = 5u64;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        // The words a table of `bool`s comes to.
+        let words_of = |bools: &[bool]| {
+            let mut words = free_words(bools.len());
+            for (at, _) in bools.iter().enumerate().filter(|(_, taken)| **taken) {
+                words[at / 64] |= 1 << (at % 64);
+            }
+            words
+        };
+        // How often each kind of case came up: one that never did was not
+        // tested, whatever the count of operations says.
+        let (mut made, mut refused, mut wrapped, mut across, mut at_the_end, mut long) = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
+        let (mut given_back, mut partly, mut cut) = (0u32, 0u32, 0u32);
+        // A search from `cursor` for `n` slots, held against the walk.
+        let mut search = |bools: &[bool], words: &[u64], cursor: usize, n: usize| {
+            let end = bools.len();
+            let found = free_run_from(words, cursor, end, n);
+            assert_eq!(found, walked_free_run(bools, cursor, end, n), "ring of {end}, from {cursor}, {n} slots");
+            match found {
+                None => refused += 1,
+                Some(first) => {
+                    made += 1;
+                    wrapped += u32::from(first < cursor);
+                    across += u32::from(first < cursor && first + n > cursor);
+                    at_the_end += u32::from(first + n == end);
+                    long += u32::from(n > 64);
+                }
+            }
+            found
+        };
+        let mut operations = 0u32;
+        for round in 0..2200 {
+            let end = [1usize, 63, 64, 65, 100, 127, 128, 129, 777, 1000, 4096][round % 11];
+            let mut bools = vec![false; end];
+            let mut words = free_words(end);
+            // Some rounds start on a ring partly taken, in blocks anywhere
+            // (the search only ever takes a free run: this takes over what
+            // is taken, and across many words).
+            for _ in 0..next(3) * next(24) {
+                let first = next(end);
+                let n = 1 + next((end - first).min(200));
+                bools[first..first + n].fill(true);
+                set_bits(&mut words, first, n);
+            }
+            assert_eq!(words, words_of(&bools), "ring of {end}, round {round}, the blocks");
+            let mut cursor = 0usize;
+            for _ in 0..150 {
+                operations += 1;
+                if next(8) < 5 {
+                    // A table is made: short ones mostly, now and then one
+                    // of any length up to the ring's and two past it.
+                    let n = 1 + if next(16) == 0 { next(end + 2) } else { next(end.min(24)) };
+                    if let Some(first) = search(&bools, &words, cursor, n) {
+                        bools[first..first + n].fill(true);
+                        set_bits(&mut words, first, n);
+                        cursor = (first + n) % end;
+                    }
+                } else {
+                    // Slots are given back, from any slot and from the one
+                    // past the last: none, a few, or more than are left.
+                    let at = next(end + 1);
+                    let n = next(end.min(40) + 2);
+                    let stop = (at + n).min(end);
+                    let was = walked_give_back(&mut bools, at, stop);
+                    assert_eq!(clear_and_count_bits(&mut words, at, stop), was, "ring of {end}, {n} slots given back from {at}");
+                    given_back += 1;
+                    partly += u32::from(was > 0 && (was as usize) < stop - at);
+                    cut += u32::from(at + n > end);
+                }
+                // A short ring's table is looked at whole after each step.
+                if end <= 129 {
+                    assert_eq!(words, words_of(&bools), "ring of {end}, round {round}");
+                }
+            }
+            assert_eq!(words, words_of(&bools), "ring of {end}, round {round}");
+            // Searches from any place, for any length, that take nothing.
+            for _ in 0..8 {
+                operations += 1;
+                let (cursor, n) = (next(end), 1 + next(end + 2));
+                search(&bools, &words, cursor, n);
+            }
+        }
+        assert!(operations > 300_000, "{operations} operations");
+        for (count, what) in [
+            (made, "a run found"),
+            (refused, "no run found"),
+            (wrapped, "a run found before the place the search began at"),
+            (across, "a run found across the place the search began at"),
+            (at_the_end, "a run that reaches the end of the ring"),
+            (long, "a run of more than a word"),
+            (given_back, "slots given back"),
+            (partly, "slots given back that were partly free"),
+            (cut, "slots given back past the end of the ring"),
+        ] {
+            assert!(count > 100, "{what} came up {count} times: not tested");
+        }
+    }
+
+    /// What lies outside the table of taken slots is refused whole, and
+    /// nothing is indexed for it.
+    #[test]
+    fn the_table_of_taken_slots_refuses_what_lies_outside_it() {
+        assert!(free_words(0).is_empty());
+        let mut words = free_words(100);
+        // 100 slots: a word, and 36 slots of the next; its other bits set.
+        let fresh = vec![0u64, !0u64 << 36];
+        assert_eq!(words, fresh);
+
+        assert_eq!(find_free_run(&words, 0, 100, 0), None, "no slots asked");
+        assert_eq!(find_free_run(&words, 40, 40, 1), None, "an empty range");
+        assert_eq!(find_free_run(&words, 60, 40, 1), None, "a range that ends before it starts");
+        assert_eq!(find_free_run(&words, 0, 129, 1), None, "a range past the table");
+        assert_eq!(find_free_run(&words, 0, usize::MAX, 1), None, "a range far past the table");
+        assert_eq!(find_free_run(&[], 0, 1, 1), None, "no table");
+        assert_eq!(find_free_run(&words, 0, 100, usize::MAX), None, "more slots than the range has");
+        assert_eq!(find_free_run(&words, 0, 128, 101), None, "the bits past the ring are not free slots");
+        assert_eq!(find_free_run(&words, 0, 100, 100), Some(0), "the whole ring");
+        assert_eq!(free_run_from(&words, 100, 100, 1), Some(0), "a search begun past the ring looks from the start");
+        assert_eq!(free_run_from(&words, usize::MAX, 100, usize::MAX), None);
+        assert_eq!(free_run_from(&[], 0, 0, 1), None, "a ring of no slots");
+
+        set_bits(&mut words, 10, 0);
+        set_bits(&mut words, 120, 20);
+        set_bits(&mut words, 5, usize::MAX);
+        set_bits(&mut words, usize::MAX, 1);
+        set_bits(&mut [], 0, 1);
+        assert_eq!(words, fresh, "nothing was taken");
+        set_bits(&mut words, 0, 100);
+        assert_eq!(words, [!0u64, !0u64], "the whole ring taken");
+
+        assert_eq!(clear_and_count_bits(&mut words, 50, 50), 0, "an empty range");
+        assert_eq!(clear_and_count_bits(&mut words, 60, 40), 0, "a range that ends before it starts");
+        assert_eq!(clear_and_count_bits(&mut words, 100, 129), 0, "a range past the table");
+        assert_eq!(clear_and_count_bits(&mut words, 0, usize::MAX), 0, "a range far past the table");
+        assert_eq!(clear_and_count_bits(&mut [], 0, 1), 0, "no table");
+        assert_eq!(words, [!0u64, !0u64], "nothing was freed");
+        assert_eq!(clear_and_count_bits(&mut words, 0, 100), 100);
+        assert_eq!(words, fresh, "the bits past the ring stay set");
+    }
+
+    /// What a frame's tables cost to make and give back, the slots walked
+    /// as `bool`s as they were and searched by words as they are: a ring
+    /// of 2^20 slots, each frame giving back the tables of the frame
+    /// `hold` before it and then making its own, as lists do. The count of
+    /// free slots is kept as [`HostHeap::dynamic`] keeps it, so a table the
+    /// ring has no room for is refused without a search either way.
+    #[test]
+    #[ignore]
+    fn dynamic_slots_walked_and_by_words() {
+        const END: usize = 1 << 20;
+        const FRAMES: usize = 60;
+        // The first frames fill the ring: they are not timed.
+        const WARM: usize = 10;
+        for (tables, most, hold) in [(30_000usize, 16usize, 2usize), (35_000, 32, 2), (16_000, 8, 3)] {
+            let mut took = [0u128; 2];
+            let mut refused = [0u32; 2];
+            for by_words in [false, true] {
+                let mut seed = 12345u64;
+                let mut next = |n: usize| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    (seed >> 33) as usize % n
+                };
+                let mut bools = vec![false; END];
+                let mut words = free_words(END);
+                let (mut cursor, mut free) = (0usize, END as u32);
+                let mut held = std::collections::VecDeque::<Vec<(usize, usize)>>::new();
+                for frame in 0..FRAMES {
+                    let mut mine = Vec::with_capacity(tables);
+                    let started = std::time::Instant::now();
+                    if held.len() >= hold {
+                        for (first, n) in held.pop_front().unwrap_or_default() {
+                            free += if by_words {
+                                clear_and_count_bits(&mut words, first, first + n)
+                            } else {
+                                walked_give_back(&mut bools, first, first + n)
+                            };
+                        }
+                    }
+                    for _ in 0..tables {
+                        let n = 1 + next(most);
+                        let found = match (free as usize >= n, by_words) {
+                            (false, _) => None,
+                            (true, true) => free_run_from(&words, cursor, END, n),
+                            (true, false) => walked_free_run(&bools, cursor, END, n),
+                        };
+                        let Some(first) = found else {
+                            refused[usize::from(by_words)] += 1;
+                            continue;
+                        };
+                        if by_words {
+                            set_bits(&mut words, first, n);
+                        } else {
+                            bools[first..first + n].fill(true);
+                        }
+                        free -= n as u32;
+                        cursor = (first + n) % END;
+                        mine.push((first, n));
+                    }
+                    if frame >= WARM {
+                        took[usize::from(by_words)] += started.elapsed().as_nanos();
+                    }
+                    held.push_back(mine);
+                }
+            }
+            assert_eq!(refused[0], refused[1], "both ways refuse the same tables");
+            let each = |ns: u128| ns as f64 / ((FRAMES - WARM) * tables) as f64;
+            eprintln!(
+                "{tables} tables of 1 to {most} slots a frame, held {hold} frames ({} refused): {:.1} ns a table walked, {:.1} ns by words",
+                refused[0],
+                each(took[0]),
+                each(took[1]),
+            );
+        }
     }
 
     #[test]

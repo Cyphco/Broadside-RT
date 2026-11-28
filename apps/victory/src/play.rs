@@ -132,7 +132,13 @@ const SETTINGS: &[(&str, &str)] = &[
 /// folder for everything of ours, among them); every other `VICTORY_...`
 /// variable is cleared before the settings are put in (a restart from the
 /// menu inherits the last run's).
+///
+/// `VICTORY_ADAPTER` is read again after the clearing too: the card the host
+/// device is made on, in the game and in the restart the F1 menu or the
+/// warm-up starts (which inherits this environment). Cleared, a named card
+/// was passed over for the one with the most memory (upstream PR 511 by Sorcky1).
 const KEPT: &[&str] = &[
+    "VICTORY_ADAPTER",
     "VICTORY_CONFIG",
     "VICTORY_GAME_DIR",
     // The cache and data folders are worked out from it after `prepare`
@@ -148,6 +154,13 @@ const KEPT: &[&str] = &[
     "VICTORY_FIDELITYFX_DIR",
     "VICTORY_LOG",
 ];
+
+/// A switch `prepare` clears: ours and not kept. Windows' variable names
+/// are not case sensitive, but `vars_os` gives them as they were stored, so
+/// a kept name is compared without case.
+fn stale_switch(name: &str) -> bool {
+    name.starts_with("VICTORY_") && !KEPT.iter().any(|kept| name.eq_ignore_ascii_case(kept))
+}
 
 const FG_TYPES: [&str; 3] = ["auto", "dlss", "fsr"];
 
@@ -842,12 +855,10 @@ fn mfg_home() -> Result<PathBuf> {
 }
 
 /// A GeForce RTX of the 20 or 30 series ("NVIDIA GeForce RTX 3080", "... RTX 2060 SUPER"): DLSS
-/// runs, DLSS Frame Generation only with MFG Unlocker.
+/// runs, DLSS Frame Generation only with MFG Unlocker. Not the workstation cards: an "RTX 2000
+/// Ada Generation" runs DLSS Frame Generation itself (upstream issue 312).
 fn older_rtx(name: &str) -> bool {
-    let name = name.to_ascii_uppercase();
-    let Some(at) = name.find("RTX") else { return false };
-    let model: String = name[at + 3..].trim_start().chars().take_while(char::is_ascii_digit).collect();
-    model.len() == 4 && (model.starts_with("20") || model.starts_with("30"))
+    victory_hle::streamline::rtx_generation(name).is_some_and(|(series, workstation)| !workstation && matches!(series, 20 | 30))
 }
 
 /// Runs the fetcher: MFG Unlocker from its author's GitHub release into `to`.
@@ -955,10 +966,10 @@ fn d3d12_dir() -> Result<PathBuf> {
 /// our own (`victory shader-model`: a process keeps the first Direct3D 12
 /// runtime it loads, and this one is yet to choose). `None`: no answer.
 ///
-/// `adapter`: the `VICTORY_ADAPTER` the game is given (the start's settings),
-/// handed to the probe in place of this process's own: the launcher's
-/// environment is cleared of it before the game starts, and a `--set` one is
-/// put in only then, so either way the probe judged a card the game did not run on.
+/// `adapter`: the `VICTORY_ADAPTER` the game is given (the start's settings,
+/// else the launcher's, which is kept), handed to the probe in place of this
+/// process's own: a `--set` or menu one is put in only before the game
+/// starts, so the probe judged a card the game did not run on.
 fn shader_model(adapter: Option<&str>) -> Option<(u32, u32)> {
     let program = std::env::current_exe().ok()?;
     let mut probe = std::process::Command::new(program);
@@ -1160,12 +1171,13 @@ fn title(named: Option<&Path>, here: &Path) -> Result<PathBuf> {
 }
 
 /// Puts a start's settings into the environment: every `VICTORY_...`
-/// variable but the paths in `KEPT` is cleared first, then `s` is set.
-/// Called first thing, before any thread of ours is started.
+/// variable but those in `KEPT` (compared without case, [`stale_switch`]) is
+/// cleared first, then `s` is set. Called first thing, before any thread of
+/// ours is started.
 fn put(s: &BTreeMap<String, String>) {
     let leftover: Vec<String> = std::env::vars_os()
         .filter_map(|(k, _)| k.into_string().ok())
-        .filter(|k| k.starts_with("VICTORY_") && !KEPT.contains(&k.as_str()))
+        .filter(|k| stale_switch(k))
         .collect();
     // SAFETY: the first thing this process does: no other thread of ours runs yet.
     unsafe {
@@ -1245,8 +1257,9 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
     // The shader model of the card the game will run on, before anything is offered for
     // download: a PC that cannot run the game is told so first. Asked with the start's own
-    // VICTORY_ADAPTER (the launcher's is cleared below, and a `--set` one reaches only the game).
-    check_shader_model(adapter_asked(o, &menu).as_deref())?;
+    // VICTORY_ADAPTER (a `--set` or menu one reaches only the game), else the launcher's,
+    // which is kept (`KEPT`) when the settings name none.
+    check_shader_model(adapter_asked(o, &menu).or_else(|| std::env::var("VICTORY_ADAPTER").ok()).as_deref())?;
     let wants_dlss = menu
         .iter()
         .rev()
@@ -1316,6 +1329,14 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     }
     s.insert("VICTORY_MENU_FILE".to_owned(), menu_file.to_string_lossy().into_owned());
     s.insert("VICTORY_MENU_PLAY".to_owned(), program.to_string_lossy().into_owned());
+    // The restart's console starts in the folder this start was made in (menu.rs, `restart`),
+    // not the one the title may move to (`SetCurrentDirectoryA`): a relative `VICTORY_CONFIG`
+    // is read from there again (upstream PR 563 by ghptc). No folder to name (it was removed
+    // under us): the new console starts in the game process's folder, as before.
+    match std::env::current_dir() {
+        Ok(cwd) => drop(s.insert("VICTORY_MENU_CWD".to_owned(), cwd.to_string_lossy().into_owned())),
+        Err(_) => drop(s.remove("VICTORY_MENU_CWD")),
+    }
     // The picture this start resolved, handed on as the restart's `--res`, and the menu's
     // lines `--set` went over, as the restart's `--menu-had`.
     let res = s.get("VICTORY_MENU_RES").cloned().unwrap_or_else(|| o.res.clone());
@@ -1339,7 +1360,39 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     s.insert("VICTORY_LOG_FILE".to_owned(), log.to_string_lossy().into_owned());
 
     put(&s);
+    note_left_behind(&home);
     Ok(Ready { exe, series_s })
+}
+
+/// With `VICTORY_HOME` set: what starts from before it was kept wrote to
+/// `%LOCALAPPDATA%\victory`, said once here (nothing is moved). The saves
+/// there are read while the home has none of its own (`Config::resolve`);
+/// the caches are not, since a home elsewhere is for a full C: drive.
+/// Read after the environment is the title's, so it is what `run` sees.
+fn note_left_behind(home: &Path) {
+    let Ok(cfg) = victory_core::Config::load() else {
+        // `run` says what is wrong with the config file.
+        return;
+    };
+    if let Some(before) = victory_core::config::left_behind("data")
+        && cfg.data_dir == before
+    {
+        println!(
+            "Saves: read from {} (written there before VICTORY_HOME was kept); moving that folder to {} makes {} complete.",
+            before.display(),
+            home.join("data").display(),
+            home.display()
+        );
+    }
+    if let Some(before) = victory_core::config::left_behind("cache")
+        && cfg.cache_dir == home.join("cache")
+    {
+        println!(
+            "Caches: {} is no longer read with VICTORY_HOME set; moving it to {} saves translating the shaders again.",
+            before.display(),
+            cfg.cache_dir.display()
+        );
+    }
 }
 
 /// After a start that went wrong in a window of its own (a double click):
@@ -1521,6 +1574,25 @@ mod tests {
         assert!(fg("NVIDIA GeForce RTX 5070") && fg("NVIDIA GeForce RTX 4070 SUPER") && fg("NVIDIA GeForce RTX 5090 Laptop GPU"));
         assert!(!fg("NVIDIA GeForce RTX 3080 Ti") && !fg("NVIDIA GeForce RTX 2060") && !fg("NVIDIA GeForce GTX 1080"));
         assert!(!fg("AMD Radeon RX 7900 XTX") && !fg("Intel(R) Arc(TM) A770 Graphics") && !fg(""));
+        // Workstation cards: the name says the generation, not the number (upstream issue 312).
+        assert!(fg("NVIDIA RTX PRO 4000 Blackwell SFF Edition") && fg("NVIDIA RTX PRO 6000 Blackwell Workstation Edition"));
+        assert!(fg("NVIDIA RTX 2000 Ada Generation") && fg("NVIDIA RTX 6000 Ada Generation") && fg("NVIDIA RTX 3500 Ada Generation Laptop GPU"));
+        assert!(!fg("Quadro RTX 5000") && !fg("NVIDIA Quadro RTX 4000") && !fg("NVIDIA RTX A4500") && !fg("NVIDIA RTX A500 Laptop GPU"));
+        assert!(fg("NVIDIA GeForce RTX4070") && !fg("NVIDIA GeForce RTX3080"));
+    }
+
+    #[test]
+    fn rtx_generations_from_names() {
+        use victory_hle::streamline::rtx_generation as rg;
+        assert_eq!(rg("NVIDIA GeForce RTX 3070"), Some((30, false)));
+        assert_eq!(rg("NVIDIA GeForce RTX 5090 Laptop GPU"), Some((50, false)));
+        assert_eq!(rg("NVIDIA RTX PRO 4000 Blackwell SFF Edition"), Some((50, true)));
+        assert_eq!(rg("NVIDIA RTX 2000E Ada Generation"), Some((40, true)));
+        assert_eq!(rg("NVIDIA RTX A2000 12GB"), Some((30, true)));
+        assert_eq!(rg("Quadro RTX 8000"), Some((20, true)));
+        // Written with no space after RTX: still the number after it.
+        assert_eq!((rg("NVIDIA GeForce RTX4090"), rg("NVIDIA GEFORCE RTX3060-TI")), (Some((40, false)), Some((30, false))));
+        assert_eq!((rg("NVIDIA GeForce GTX 1080"), rg("AMD Radeon RX 7900 XTX"), rg("")), (None, None, None));
     }
 
     /// MFG Unlocker is offered only to RTX 20 and 30 cards.
@@ -1529,6 +1601,20 @@ mod tests {
         assert!(older_rtx("NVIDIA GeForce RTX 3080 Ti") && older_rtx("NVIDIA GeForce RTX 2060 SUPER") && older_rtx("NVIDIA GeForce RTX 3050 Laptop GPU"));
         assert!(!older_rtx("NVIDIA GeForce RTX 5070") && !older_rtx("NVIDIA GeForce RTX 4090") && !older_rtx("NVIDIA GeForce GTX 1080"));
         assert!(!older_rtx("NVIDIA RTX A2000") && !older_rtx("AMD Radeon RX 7900 XTX") && !older_rtx(""));
+        assert!(!older_rtx("NVIDIA RTX 2000 Ada Generation") && !older_rtx("NVIDIA RTX 3500 Ada Generation Laptop GPU"));
+        assert!(!older_rtx("NVIDIA RTX PRO 2000 Blackwell") && !older_rtx("Quadro RTX 5000"));
+        assert!(older_rtx("NVIDIA GeForce RTX3080") && !older_rtx("NVIDIA GeForce RTX4070"));
+    }
+
+    /// A kept name is kept however its case was stored; other switches go.
+    #[test]
+    fn play_keeps_the_storage_paths_when_resetting_switches() {
+        for name in ["VICTORY_HOME", "VICTORY_Home", "VICTORY_CACHE_DIR", "VICTORY_DATA_DIR", "VICTORY_adapter"] {
+            assert!(!stale_switch(name), "{name}");
+        }
+        assert!(stale_switch("VICTORY_PRELOAD"));
+        assert!(stale_switch("VICTORY_LOG_FILE"));
+        assert!(!stale_switch("PATH") && !stale_switch("victory_preload"));
     }
 
     #[test]
@@ -1577,9 +1663,10 @@ mod tests {
     /// `VICTORY_HOME` stays in the environment like the two folders it stands
     /// in for. Cleared with the rest, a player who moved the folder off a full
     /// drive gets the caches back on that drive and starts without the saves.
+    /// The named card (`VICTORY_ADAPTER`) stays as well.
     #[test]
     fn the_home_folder_is_kept_with_the_cache_and_data_folders() {
-        for name in ["VICTORY_HOME", "VICTORY_CACHE_DIR", "VICTORY_DATA_DIR"] {
+        for name in ["VICTORY_HOME", "VICTORY_ADAPTER", "VICTORY_CACHE_DIR", "VICTORY_DATA_DIR"] {
             assert!(KEPT.contains(&name), "{name} is cleared before the title's folders are worked out");
         }
     }

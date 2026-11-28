@@ -204,12 +204,10 @@ $settings.VICTORY_MENU_FG_TYPE = $FgType
 $settings.VICTORY_MENU_FPS = [string]$fpsWanted
 $settings.VICTORY_MENU_FILE = $menuFile
 $settings.VICTORY_MENU_PLAY = $MyInvocation.MyCommand.Path
-# The game's path as one single-quoted string of the menu's restart line (Windows PowerShell):
-# every quote doubled, the typographic ones U+2018 to U+201B too, since PowerShell ends such a
-# string at those as at the plain one (play.rs, quoted). Written by code so this file stays ASCII.
-$quotes = "(['" + [char]0x2018 + [char]0x2019 + [char]0x201A + [char]0x201B + "])"
-$exeQuoted = $Exe -replace $quotes, '$1$1'
-$settings.VICTORY_MENU_ARGS = "-Exe '$exeQuoted' -Build $Build$(if ($NoFrameGenReady) { ' -NoFrameGenReady' })$(if ($Fast) { ' -Fast' })"
+# The restart starts from this folder again (VICTORY_MENU_CWD), not the one the title may have moved
+# to, so a relative path given here is read from the same place (upstream PR 563 by ghptc). Its line
+# (VICTORY_MENU_ARGS) is written below, once -Exe is whole.
+$settings.VICTORY_MENU_CWD = $PWD.ProviderPath
 
 $victory = Join-Path $repo "target\$Build\victory.exe"
 if (-not (Test-Path $victory)) {
@@ -224,10 +222,20 @@ if (-not (Test-Path $victory)) {
     if (-not (Test-Path $victory)) { Write-Host "The build did not make $victory."; return }
 }
 if (-not (Test-Path -LiteralPath $Exe)) { Write-Host "No $Exe."; return }
+# Whole, before the folder changes below and before the restart's line is written: a relative -Exe
+# was read from the repository's folder.
+$Exe = (Get-Item -LiteralPath $Exe).FullName
+# The game's path as one single-quoted string of the menu's restart line (Windows PowerShell):
+# every quote doubled, the typographic ones U+2018 to U+201B too, since PowerShell ends such a
+# string at those as at the plain one (play.rs, quoted). Written by code so this file stays ASCII.
+$quotes = "(['" + [char]0x2018 + [char]0x2019 + [char]0x201A + [char]0x201B + "])"
+$exeQuoted = $Exe -replace $quotes, '$1$1'
+$settings.VICTORY_MENU_ARGS = "-Exe '$exeQuoted' -Build $Build$(if ($NoFrameGenReady) { ' -NoFrameGenReady' })$(if ($Fast) { ' -Fast' })"
 # Switches left over in this window are cleared; path settings stay (victory.toml gives them otherwise).
 # VICTORY_HOME among them, as play.rs keeps it: the cache and data folders are worked out from it in the
-# game, and cleared, the saves and caches went back under %LOCALAPPDATA%.
-$paths = 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_HOME', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_STREAMLINE_DIR', 'VICTORY_FIDELITYFX_DIR'
+# game, and cleared, the saves and caches went back under %LOCALAPPDATA%. The named card
+# (VICTORY_ADAPTER) stays too, as there.
+$paths = 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_HOME', 'VICTORY_ADAPTER', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_STREAMLINE_DIR', 'VICTORY_FIDELITYFX_DIR'
 Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 

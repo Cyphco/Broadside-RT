@@ -389,8 +389,9 @@ static PRESENT_HOOKED: AtomicBool = AtomicBool::new(false);
 /// between frames, one caller at a time.
 #[derive(Default)]
 struct Calls {
-    /// Optimal render sizes by output size and mode.
-    optimal: Vec<([u32; 2], u32, Option<[u32; 2]>)>,
+    /// What DLSS answered by output size and mode: the optimal render size, and the least
+    /// and the most render size the mode takes (none where it answered no size).
+    optimal: Vec<([u32; 2], u32, Option<[[u32; 2]; 3]>)>,
     /// Ray Reconstruction's optimal render sizes by output size and mode
     /// (`slDLSSDGetOptimalSettings`, which the header marks not thread safe:
     /// asked only with this lock held, see [`rr_mode`]).
@@ -612,6 +613,11 @@ fn notice_of(f: &Facts, dlss_live: bool, fsr_live: bool) -> Vec<String> {
     if no_dlss_fg {
         lines.push(if f.files_missing {
             "DLSS FRAME GEN: NVIDIA DLSS FILES NOT FOUND"
+        } else if dlss_framegen_card(&f.adapter) {
+            // A card that makes the frames, refused by Streamline all the same (Windows' hardware
+            // scheduling off, an old driver, no Reflex): what it said is in the log, on its line
+            // "is not supported here".
+            "DLSS FRAME GEN: UNAVAILABLE (CHECK HAGS AND LOG)"
         } else {
             "DLSS FRAME GEN: NOT ON THIS CARD (RTX 40 AND UP)"
         }.into());
@@ -879,13 +885,54 @@ pub fn adapter_name() -> Option<String> {
     default_adapter().map(|a| a.0)
 }
 
-/// Whether a card of this name runs DLSS Frame Generation: a GeForce RTX of
-/// the 40 or 50 series ("NVIDIA GeForce RTX 4070 SUPER", "... RTX 5090 Laptop GPU").
-pub fn dlss_framegen_card(name: &str) -> bool {
+/// An NVIDIA RTX card's generation, read from its name, as the GeForce
+/// series of the same architecture (20 Turing, 30 Ampere, 40 Ada, 50
+/// Blackwell), and whether it is a workstation card. `None`: no RTX name.
+///
+/// The workstation cards are named apart from the GeForce ones, and their
+/// numbers say nothing of the generation: "Quadro RTX 5000" is Turing,
+/// "NVIDIA RTX A4500" Ampere, "NVIDIA RTX 2000 Ada Generation" Ada and
+/// "NVIDIA RTX PRO 4000 Blackwell SFF Edition" Blackwell (upstream issue 312).
+pub fn rtx_generation(name: &str) -> Option<(u32, bool)> {
     let name = name.to_ascii_uppercase();
-    let Some(at) = name.find("RTX") else { return false };
-    let model: String = name[at + 3..].trim_start().chars().take_while(char::is_ascii_digit).collect();
-    model.len() == 4 && (model.starts_with("40") || model.starts_with("50"))
+    // The words of the name; one written with no space after RTX ("RTX4090") reads as
+    // "RTX 4090", as the four digits after "RTX" always did.
+    let mut words: Vec<&str> = Vec::with_capacity(8);
+    for w in name.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()) {
+        match w.strip_prefix("RTX") {
+            Some(model) if model.starts_with(|c: char| c.is_ascii_digit()) => words.extend(["RTX", model]),
+            _ => words.push(w),
+        }
+    }
+    let at = words.iter().position(|w| *w == "RTX")?;
+    let has = |w: &str| words.contains(&w);
+    if has("BLACKWELL") || words.get(at + 1) == Some(&"PRO") {
+        return Some((50, true));
+    }
+    if has("ADA") {
+        return Some((40, true));
+    }
+    let next = words.get(at + 1)?;
+    if let Some(digits) = next.strip_prefix('A')
+        && digits.starts_with(|c: char| c.is_ascii_digit())
+    {
+        return Some((30, true));
+    }
+    let model: String = next.chars().take_while(char::is_ascii_digit).collect();
+    if model.len() != 4 {
+        return None;
+    }
+    if has("QUADRO") {
+        return Some((20, true));
+    }
+    Some((model[..2].parse().ok()?, false))
+}
+
+/// Whether a card of this name runs DLSS Frame Generation: an RTX of the
+/// Ada generation or later ("NVIDIA GeForce RTX 4070 SUPER", "... RTX 5090
+/// Laptop GPU", "NVIDIA RTX 4000 Ada Generation", "NVIDIA RTX PRO 6000 Blackwell").
+pub fn dlss_framegen_card(name: &str) -> bool {
+    rtx_generation(name).is_some_and(|(series, _)| series >= 40)
 }
 
 /// The card the host device is made on (`hardware_adapter`; else the first
@@ -2191,26 +2238,58 @@ fn record(
         spent(T_UPSCALE_LOCK, began);
     }
     let output = camera.output;
-    let optimal = |calls: &mut Calls, mode: u32| -> Option<[u32; 2]> {
-        if let Some(&(_, _, size)) = calls.optimal.iter().find(|(o, m, _)| *o == output && *m == mode) {
-            return size;
+    // Asked once for each output and mode, then read from `calls` (a few compares a frame).
+    let answered = |calls: &mut Calls, mode: u32| -> Option<[[u32; 2]; 3]> {
+        if let Some(&(_, _, sizes)) = calls.optimal.iter().find(|(o, m, _)| *o == output && *m == mode) {
+            return sizes;
         }
         let options = abi::DlssOptions::new(mode, output, plan.asked.preset);
         let mut settings = abi::DlssOptimalSettings::default();
         // SAFETY: filled options and a structure to fill.
         let code = unsafe { optimal_of(&options, &mut settings) };
-        let size = (code == 0 && settings.optimal_render_width > 0)
-            .then_some([settings.optimal_render_width, settings.optimal_render_height]);
-        calls.optimal.push((output, mode, size));
-        size
+        let sizes = (code == 0 && settings.optimal_render_width > 0).then_some([
+            [settings.optimal_render_width, settings.optimal_render_height],
+            [settings.render_width_min, settings.render_height_min],
+            [settings.render_width_max, settings.render_height_max],
+        ]);
+        // Once for each output and mode: what a driver override answers shows in the log.
+        tracing::info!(
+            mode = plan::sl_mode_name(mode),
+            ?output,
+            code,
+            optimal = ?sizes.map(|s| s[0]),
+            least = ?sizes.map(|s| s[1]),
+            most = ?sizes.map(|s| s[2]),
+            "DLSS: render sizes of a mode"
+        );
+        calls.optimal.push((output, mode, sizes));
+        sizes
     };
-    let sizes: Vec<(u32, Option<[u32; 2]>)> = plan::MODES.iter().map(|&m| (m, optimal(&mut calls, m))).collect();
-    let optimal_of_mode = |m: u32| sizes.iter().find(|s| s.0 == m).and_then(|s| s.1);
+    let sizes: Vec<(u32, Option<[[u32; 2]; 3]>)> = plan::MODES.iter().map(|&m| (m, answered(&mut calls, m))).collect();
+    let answer_of_mode = |m: u32| sizes.iter().find(|s| s.0 == m).and_then(|s| s.1);
+    let optimal_of_mode = |m: u32| answer_of_mode(m).map(|s| s[0]);
     // the guide: ray reconstruction runs in the mode set for DLSS, so with it
-    // both options name the mode picked over its own sizes, not again here
+    // both options name the mode picked over its own sizes, not again here.
+    // Super Resolution: where no optimal size holds the render (a driver override answers
+    // its own for every mode), a mode whose range holds it, which DLSS takes as well
+    // (`plan::pick_mode_in_range`). `VICTORY_DLSS_RANGE=0`: none, the upscaling is dropped
+    // as before.
     let mode = match rr {
         Some((_, mode)) => mode,
         None => plan::pick_mode(camera.render, output, optimal_of_mode)
+            .or_else(|| {
+                let mode = crate::toggled!("VICTORY_DLSS_RANGE")
+                    .then(|| plan::pick_mode_in_range(camera.render, output, |m| answer_of_mode(m).map(|s| [s[1], s[2]])))
+                    .flatten()?;
+                once!(
+                    info,
+                    render = ?camera.render,
+                    ?output,
+                    mode = plan::sl_mode_name(mode),
+                    "DLSS: no optimal size holds the render (a driver override?); a mode whose range holds it is used"
+                );
+                Some(mode)
+            })
             .ok_or_else(|| format!("no DLSS mode takes a {:?} render for a {output:?} output", camera.render))?,
     };
     let mut options = abi::DlssOptions::new(mode, output, plan.asked.preset);
@@ -2966,8 +3045,9 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         // `VICTORY_FRAMEGEN_X=2..6`: frames shown for each one rendered (2 unless set), no more
         // than this card and driver generate (the state says how many: 5 on an RTX 50).
         let mut generated = wanted.max(2) - 1;
-        if on
-            && generated > 1
+        // Off too: Streamline refuses an off with more frames than the card makes ("invalid state"), and
+        // it was asked again at every present (711 times in a run with the menu's 4X on an RTX 40).
+        if generated > 1
             && let Some(get_state) = functions.dlssg_get_state
         {
             let mut state = abi::DlssgState::default();

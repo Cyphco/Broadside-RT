@@ -129,6 +129,12 @@ struct Journal {
     /// Page ranges asked ahead for a submission's refreshes ([`ask_ahead`])
     /// and the asking that did: `writes` answers for a range inside one
     /// from the journal, without another kernel call.
+    ///
+    /// Always in order of start, with ranges that touch or overlap made
+    /// one ([`ahead_normalize`], [`ahead_add`]): no two of them share a
+    /// page or lie end to start, so the one range that can hold a query is
+    /// found by halving ([`ahead_holds`]) and nothing walks the list.
+    /// Whoever writes this field keeps it so; an empty list is in order.
     ahead: Vec<(usize, usize)>,
     ahead_asked: u64,
     /// The ahead asking stands for a whole submission ([`ask_once`]): no
@@ -372,6 +378,11 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         i = k;
     }
     note_hot(&written);
+    // The journal keeps its list in order, runs that touch or overlap as
+    // one (`ask_run` gives a run for each half of a refused asking, and a
+    // run cut at `AHEAD_MAX` is followed by one that may reach back into
+    // it). Put so here, before the journal is held.
+    ahead_normalize(&mut asked);
     let mut j = journal_mut();
     j.ahead_asked = next_asking();
     j.ahead = asked;
@@ -638,6 +649,10 @@ fn ask_rest(ranges: &[(usize, usize)]) {
         let mut j = journal_mut();
         std::mem::take(&mut j.ahead)
     };
+    // The journal's list is in order already; the lookups below are wrong
+    // on one that is not, so it is put in order again whatever it holds
+    // (one pass over a list in order, once a submission).
+    ahead_normalize(&mut ahead);
     // `ask_ahead` leaves a range that lies alone to `writes`, which asks
     // once per flush: with one asking for the submission that was every
     // such range asked again at each of its 70 flushes (run 76: 2,300
@@ -649,11 +664,15 @@ fn ask_rest(ranges: &[(usize, usize)]) {
             continue;
         }
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        if !ahead.iter().any(|&(a, b)| a <= first && last <= b)
+        // Every range of the submission comes through here, most of them
+        // held by a run of `ask_ahead`: found by halving, not by a walk of
+        // the list for each. A range asked here goes into the list at its
+        // place, so a repeat of it further on is found the same way.
+        if !ahead_holds(&ahead, first, last)
             && let Some(pages) = kernel_written(first, last)
         {
             written.extend(pages);
-            ahead.push((first, last));
+            ahead_add(&mut ahead, first, last);
         }
     }
     note_hot(&written);
@@ -756,6 +775,76 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
     ask_run(b, asked, written);
 }
 
+/// Puts page ranges `(first, last)`, `last` not among them, the way
+/// [`Journal::ahead`] is kept: in order of start, ranges that touch or
+/// overlap made one, empty ones dropped. Done where the list lies, without
+/// a second one.
+fn ahead_normalize(ahead: &mut Vec<(usize, usize)>) {
+    ahead.retain(|&(first, last)| first < last);
+    ahead.sort_unstable();
+    // A range that begins at or before the end of the one kept before it
+    // goes, and leaves that one its end if it reaches further.
+    ahead.dedup_by(|next, kept| {
+        let joined = next.0 <= kept.1;
+        if joined {
+            kept.1 = kept.1.max(next.1);
+        }
+        joined
+    });
+}
+
+/// Whether one range of `ahead` (kept as [`ahead_normalize`] leaves it)
+/// holds the pages `[first, last)`.
+///
+/// The ranges neither overlap nor touch, so only one can hold a query: the
+/// last that starts at or before `first`. It is found by halving. The list
+/// was walked for this before, under the journal's read lock, by every
+/// refresh of a submission and for every range of its one asking. 6,000
+/// lookups in a list of 1,887 ranges, the size of a submission's in the
+/// world, each for a range the list holds: 1.63 ms walked and 0.06 ms
+/// halved, the two loops built alone with optimization; the bench under
+/// the tests here (`asked_ahead_walked_and_halved`) has the same loops and
+/// gives 12.8 ms and 0.60 ms in a test build. Not measured in a run of the
+/// game: no switch chooses between the two.
+///
+/// One answer differs from the walk's: a query that lies across two asked
+/// ranges that touch or overlap was inside neither and went to the kernel
+/// again; it is inside the one they are now and is answered from the
+/// journal. That is right: every page of the list was asked under the one
+/// asking that stands (`ahead_asked` is one number for the whole list),
+/// and a run's range holds the gaps between its pieces because the kernel
+/// was asked about the whole run. (Two that touch may be of two
+/// reservations, which the kernel refuses when asked as one: such a query
+/// was "not watched" to `writes` and its copy taken whole each time. The
+/// journal knows each of its pages, so it gets an answer while the asking
+/// stands and is refused as before when none does.)
+fn ahead_holds(ahead: &[(usize, usize)], first: usize, last: usize) -> bool {
+    let after = ahead.partition_point(|&(a, _)| a <= first);
+    after > 0 && ahead[after - 1].1 >= last
+}
+
+/// Adds the pages `[first, last)` to `ahead` and leaves it as
+/// [`ahead_normalize`] would: put at its place, and made one with the
+/// ranges on either side that it touches or overlaps. An empty range adds
+/// nothing.
+fn ahead_add(ahead: &mut Vec<(usize, usize)>, first: usize, last: usize) {
+    if first >= last {
+        return;
+    }
+    // The ranges it touches or overlaps lie together: from the first that
+    // ends at or after its start to the last that starts at or before its
+    // end. (Ends are in order as starts are: no two ranges share a page.)
+    let from = ahead.partition_point(|&(_, b)| b < first);
+    let to = ahead.partition_point(|&(a, _)| a <= last);
+    if from >= to {
+        // None: it lies alone, between the two.
+        ahead.insert(from, (first, last));
+        return;
+    }
+    ahead[from] = (first.min(ahead[from].0), last.max(ahead[to - 1].1));
+    ahead.drain(from + 1..to);
+}
+
 /// What [`writes`] would say of `[start, end)` from the journal alone, if
 /// the range lies in one asked ahead ([`ask_ahead`], [`ask_once`]): the
 /// pages written since tracking began and the asking that last found each
@@ -764,9 +853,7 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
-    j.ahead
-        .iter()
-        .any(|&(a, b)| a <= first && last <= b)
+    ahead_holds(&j.ahead, first, last)
         .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
 }
 
@@ -785,7 +872,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let of = |j: &Journal| -> Vec<(usize, u64)> { j.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
     // Asked ahead with the submission's other ranges: the journal has it.
-    let ahead = |j: &Journal| j.ahead.iter().any(|&(a, b)| a <= first && last <= b).then(|| (j.ahead_asked, of(j)));
+    let ahead = |j: &Journal| ahead_holds(&j.ahead, first, last).then(|| (j.ahead_asked, of(j)));
     if let Some(known) = ahead(&journal()) {
         return Some(known);
     }
@@ -869,7 +956,7 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
     let j = journal();
-    if !known && !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+    if !known && !ahead_holds(&j.ahead, first, last) {
         return false;
     }
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
@@ -3825,6 +3912,208 @@ mod tests {
         assert!(last.is_some_and(|last| last > copied), "{last:?} is not after {copied}");
         // SAFETY: our allocation.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// Page ranges for the tests of the asked-ahead list: `count` of them
+    /// from `next`, with starts below `span` and one to `longest` pages
+    /// each, so that at a small `span` many overlap, touch or repeat.
+    fn some_ranges(next: &mut impl FnMut(usize) -> usize, count: usize, span: usize, longest: usize) -> Vec<(usize, usize)> {
+        (0..count)
+            .map(|_| {
+                let first = next(span);
+                (first, first + 1 + next(longest))
+            })
+            .collect()
+    }
+
+    /// The list in order answers as the walk of the list as asked did, and
+    /// what it answers besides (a query across asked ranges that touch or
+    /// overlap) is pages that were all asked.
+    #[test]
+    fn the_asked_ahead_list_in_order_answers_as_the_walk_did() {
+        let mut seed = 1u64;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        // The walk this replaces, on the list as it was asked.
+        let walked = |raw: &[(usize, usize)], first: usize, last: usize| raw.iter().any(|&(a, b)| a <= first && last <= b);
+        // How often the list in order held a query the walk did not: the
+        // one answer that differs must come up, or it was not tested.
+        let mut across = 0;
+        for round in 0..400 {
+            // Crowded lists and sparse ones; an empty one now and then.
+            let (span, longest) = [(40, 6), (200, 12), (2000, 30)][round % 3];
+            let count = if round % 57 == 56 { 0 } else { 1 + next(40) };
+            let raw = some_ranges(&mut next, count, span, longest);
+            let mut ahead = raw.clone();
+            ahead_normalize(&mut ahead);
+            // In order, apart: no two share a page or touch, none is empty.
+            assert!(ahead.iter().all(|&(a, b)| a < b), "round {round}: {ahead:?}");
+            assert!(ahead.windows(2).all(|w| w[0].1 < w[1].0), "round {round}: {ahead:?}");
+            // The same pages as were asked, no more and no fewer.
+            for page in 0..span + longest + 2 {
+                assert_eq!(
+                    ahead.iter().any(|&(a, b)| a <= page && page < b),
+                    raw.iter().any(|&(a, b)| a <= page && page < b),
+                    "round {round}: page {page} of {raw:?} in {ahead:?}"
+                );
+            }
+            let mut queries = Vec::new();
+            for _ in 0..300 {
+                // Anywhere, empty ones (first == last) among them.
+                let first = next(span + longest + 2);
+                queries.push((first, first + next(longest + 3)));
+            }
+            for &(a, b) in &raw {
+                // The asked ranges themselves, their ends as empty queries,
+                // and across each end by a page, where two that touch meet.
+                queries.extend([(a, b), (a, a), (b, b), (a + 1, b), (a, b + 1), (b - 1, b + 1)]);
+                queries.extend(a.checked_sub(1).map(|before| (before, a + 1)));
+            }
+            for (first, last) in queries {
+                let held = ahead_holds(&ahead, first, last);
+                if walked(&raw, first, last) {
+                    assert!(held, "round {round}: [{first}, {last}) was held by one of {raw:?}, not by {ahead:?}");
+                }
+                if held {
+                    // Each page lies in a range that was asked.
+                    for page in first..last {
+                        assert!(
+                            raw.iter().any(|&(a, b)| a <= page && page < b),
+                            "round {round}: page {page} of [{first}, {last}) was never asked: {raw:?}"
+                        );
+                    }
+                    across += usize::from(!walked(&raw, first, last));
+                }
+                if first == last {
+                    // An empty query holds no page: the two agree exactly.
+                    assert_eq!(held, walked(&raw, first, last), "round {round}: [{first}, {last}) of {raw:?}");
+                }
+            }
+        }
+        assert!(across > 0, "no query lay across two asked ranges");
+        // By hand: two that touch are one, and a query across them is held;
+        // a page between two keeps them apart, and a query across is not.
+        let mut ahead = vec![(30, 40), (10, 20), (20, 30), (41, 50)];
+        ahead_normalize(&mut ahead);
+        assert_eq!(ahead, [(10, 40), (41, 50)]);
+        assert!(ahead_holds(&ahead, 15, 35) && ahead_holds(&ahead, 10, 40) && ahead_holds(&ahead, 41, 50));
+        assert!(!ahead_holds(&ahead, 39, 42) && !ahead_holds(&ahead, 9, 11) && !ahead_holds(&ahead, 49, 51));
+        assert!(!ahead_holds(&[], 0, 0) && !ahead_holds(&[], 3, 4));
+    }
+
+    /// Ranges added one at a time leave the list as putting them all in
+    /// order at once does, in whatever order they come.
+    #[test]
+    fn ranges_added_one_at_a_time_are_the_list_in_order() {
+        let mut seed = 7u64;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        for round in 0..400 {
+            let (span, longest) = [(40, 6), (200, 12), (2000, 30)][round % 3];
+            let count = 1 + next(60);
+            let mut raw = some_ranges(&mut next, count, span, longest);
+            // Empty ranges, which neither way keeps.
+            raw.push((next(span), 0));
+            let at = next(span);
+            let place = next(raw.len());
+            raw.insert(place, (at, at));
+            let mut added = Vec::new();
+            for (i, &(first, last)) in raw.iter().enumerate() {
+                ahead_add(&mut added, first, last);
+                // In order after every one of them, not only at the end.
+                let mut so_far = raw[..=i].to_vec();
+                ahead_normalize(&mut so_far);
+                assert_eq!(added, so_far, "round {round}: after {i} of {raw:?}");
+            }
+            // A range the list holds already changes nothing.
+            let before = added.clone();
+            for &(first, last) in &raw {
+                ahead_add(&mut added, first, last);
+            }
+            assert_eq!(added, before, "round {round}: {raw:?}");
+        }
+        // The cases by hand: alone, touching before and after, bridging
+        // two, inside one, swallowing several, at either end of the list.
+        let mut ahead = vec![(10, 20), (30, 40), (50, 60)];
+        ahead_add(&mut ahead, 22, 25);
+        assert_eq!(ahead, [(10, 20), (22, 25), (30, 40), (50, 60)]);
+        ahead_add(&mut ahead, 20, 21);
+        assert_eq!(ahead, [(10, 21), (22, 25), (30, 40), (50, 60)]);
+        ahead_add(&mut ahead, 28, 30);
+        assert_eq!(ahead, [(10, 21), (22, 25), (28, 40), (50, 60)]);
+        ahead_add(&mut ahead, 21, 22);
+        assert_eq!(ahead, [(10, 25), (28, 40), (50, 60)]);
+        ahead_add(&mut ahead, 12, 18);
+        assert_eq!(ahead, [(10, 25), (28, 40), (50, 60)]);
+        ahead_add(&mut ahead, 26, 70);
+        assert_eq!(ahead, [(10, 25), (26, 70)]);
+        ahead_add(&mut ahead, 0, 3);
+        ahead_add(&mut ahead, 80, 90);
+        assert_eq!(ahead, [(0, 3), (10, 25), (26, 70), (80, 90)]);
+    }
+
+    /// What looking a range up in the asked-ahead list costs, walked as it
+    /// was and halved as it is: a list and a count of lookups the size of
+    /// a submission's in the world (`VICTORY_BENCH_RANGES`,
+    /// `VICTORY_BENCH_LOOKUPS` for others). The list is made of ranges
+    /// that lie apart, so both ways look through as many.
+    #[test]
+    #[ignore]
+    fn asked_ahead_walked_and_halved() {
+        let of = |name: &str, or: usize| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
+        let (ranges, lookups) = (of("VICTORY_BENCH_RANGES", 1887).max(1), of("VICTORY_BENCH_LOOKUPS", 6000));
+        let mut seed = 3u64;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        // One to sixteen pages each, a gap of one to sixty-four between.
+        let mut raw = Vec::with_capacity(ranges);
+        let mut at = 0x1_0000usize;
+        for _ in 0..ranges {
+            at += 1 + next(64);
+            let last = at + 1 + next(16);
+            raw.push((at, last));
+            at = last;
+        }
+        let mut ahead = raw.clone();
+        ahead_normalize(&mut ahead);
+        assert_eq!(ahead, raw);
+        // The lookups a submission makes: each for a range inside one asked.
+        let queries: Vec<(usize, usize)> = (0..lookups)
+            .map(|_| {
+                let (a, b) = raw[next(raw.len())];
+                let first = a + next(b - a);
+                (first, first + 1 + next(b - first))
+            })
+            .collect();
+        let rounds = 20u32;
+        let (mut walked, mut halved) = (0usize, 0usize);
+        let began = std::time::Instant::now();
+        for _ in 0..rounds {
+            for &(first, last) in &queries {
+                walked += usize::from(std::hint::black_box(&raw).iter().any(|&(a, b)| a <= first && last <= b));
+            }
+        }
+        let walking = began.elapsed();
+        let began = std::time::Instant::now();
+        for _ in 0..rounds {
+            for &(first, last) in &queries {
+                halved += usize::from(ahead_holds(std::hint::black_box(&ahead), first, last));
+            }
+        }
+        let halving = began.elapsed();
+        assert_eq!(walked, halved);
+        assert_eq!(walked, lookups * rounds as usize);
+        println!(
+            "{lookups} lookups in {ranges} ranges: walked {:.3} ms, halved {:.3} ms",
+            walking.as_secs_f64() * 1e3 / f64::from(rounds),
+            halving.as_secs_f64() * 1e3 / f64::from(rounds),
+        );
     }
 
     /// The runtime maps a view and then tells us; a copy's refresh on another

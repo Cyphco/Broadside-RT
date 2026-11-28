@@ -88,9 +88,11 @@ impl Config {
         let cache_dir = env_path("VICTORY_CACHE_DIR")
             .or(file.cache_dir)
             .map_or_else(|| default_dir("cache"), Ok)?;
+        // Neither the environment nor the file named a data folder: the
+        // default one, or the saves an earlier start left behind (below).
         let data_dir = env_path("VICTORY_DATA_DIR")
             .or(file.data_dir)
-            .map_or_else(|| default_dir("data"), Ok)?;
+            .map_or_else(default_data_dir, Ok)?;
         Ok(Config {
             game_dir: env_path("VICTORY_GAME_DIR").or(file.game_dir),
             cache_dir,
@@ -147,12 +149,96 @@ fn default_dir(name: &str) -> Result<PathBuf> {
     if let Some(home) = home_override() {
         return Ok(home.join(name));
     }
+    local_dir(name)
+        .context("cannot determine a user directory; set VICTORY_CACHE_DIR and VICTORY_DATA_DIR")
+}
+
+/// `%LOCALAPPDATA%/victory/<name>` (elsewhere the XDG or home cache), what
+/// `VICTORY_HOME` does not change: None with no user directory at all.
+fn local_dir(name: &str) -> Option<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-        .context("cannot determine a user directory; set VICTORY_CACHE_DIR and VICTORY_DATA_DIR")?;
-    Ok(base.join("victory").join(name))
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
+    Some(base.join("victory").join(name))
+}
+
+/// The data folder when neither the environment nor the config file named
+/// one. With `VICTORY_HOME` set, the launcher used to clear it before the
+/// title ran (upstream #511, #510), so the saves of those starts are in
+/// `%LOCALAPPDATA%/victory/data`: while `<home>/data` holds none of its
+/// own, they are read where they are. Nothing is moved, copied or deleted.
+fn default_data_dir() -> Result<PathBuf> {
+    let dir = default_dir("data")?;
+    let before = left_behind("data");
+    Ok(match (kept(holds_files(&dir), before.is_some()), before) {
+        (Kept::Before, Some(before)) => before,
+        _ => dir,
+    })
+}
+
+/// Which of two folders of saves is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kept {
+    /// The one under `VICTORY_HOME`.
+    Home,
+    /// The one at `%LOCALAPPDATA%/victory`, from before.
+    Before,
+}
+
+/// The home's folder once it holds anything (a save written there is never
+/// passed over); the folder from before only while the home's is empty and
+/// that one is not.
+fn kept(home_holds: bool, before_holds: bool) -> Kept {
+    if !home_holds && before_holds {
+        Kept::Before
+    } else {
+        Kept::Home
+    }
+}
+
+/// With `VICTORY_HOME` set: the folder `<name>` ("data", "cache") at
+/// `%LOCALAPPDATA%/victory` when it is not the home's own and still holds
+/// files, which starts before `VICTORY_HOME` was kept wrote there. None
+/// without `VICTORY_HOME`, without a user directory, or with nothing there.
+pub fn left_behind(name: &str) -> Option<PathBuf> {
+    let home = home_override()?.join(name);
+    // A relative place (an empty %LOCALAPPDATA%) is the current folder's,
+    // not a folder of ours.
+    let before = local_dir(name).filter(|d| d.is_absolute())?;
+    (!same_dir(&home, &before) && holds_files(&before)).then_some(before)
+}
+
+/// The same folder, also when spelled differently (case, `..`, a link).
+fn same_dir(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Whether anything other than folders lies under `dir`, at any depth: the
+/// title's empty `storage` and `temp` folders do not count. A missing or
+/// unreadable folder counts as empty. Stops at the first file found.
+fn holds_files(dir: &Path) -> bool {
+    let mut left = vec![dir.to_path_buf()];
+    while let Some(at) = left.pop() {
+        let Ok(entries) = std::fs::read_dir(&at) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            // The entry's own type: a link is not followed, it counts as a file.
+            match entry.file_type() {
+                Ok(t) if t.is_dir() => left.push(entry.path()),
+                Ok(_) => return true,
+                Err(_) => {}
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -233,6 +319,33 @@ mod tests {
             ..Default::default()
         };
         assert!(cfg.cache_subdir("x").is_err());
+    }
+
+    /// Saves from before are read only while the home's folder is empty.
+    #[test]
+    fn saves_from_before_are_read_while_the_home_has_none() {
+        assert_eq!(kept(false, false), Kept::Home);
+        assert_eq!(kept(false, true), Kept::Before);
+        assert_eq!(kept(true, false), Kept::Home);
+        assert_eq!(kept(true, true), Kept::Home);
+    }
+
+    /// Only files count: empty folders, a missing folder and a file given
+    /// as the folder are all empty.
+    #[test]
+    fn a_folder_holds_files_at_any_depth() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        assert!(!holds_files(&data));
+        std::fs::create_dir_all(data.join("7A/storage")).unwrap();
+        std::fs::create_dir_all(data.join("7A/temp")).unwrap();
+        assert!(!holds_files(&data));
+        let save = data.join("7A/storage/slot0");
+        std::fs::write(&save, b"x").unwrap();
+        assert!(holds_files(&data));
+        assert!(!holds_files(&save));
+        assert!(same_dir(&data, &data.join("7A").join("..")));
+        assert!(!same_dir(&data, &root.path().join("cache")));
     }
 
     #[test]

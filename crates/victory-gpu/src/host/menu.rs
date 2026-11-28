@@ -148,6 +148,9 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_WC_NO_BACK", label: "SKIP BIG COPY-BACKS", values: ON_UNSET, live: false },
     Item { var: "VICTORY_SOFT_VIEWS", label: "SOFT VIEWS (NO CUT FREEZES)", values: &[("copies", "ON"), ("", "OFF")], live: false },
     Item { var: "VICTORY_TEXTURE_NO_WAIT", label: "TEXTURE NO WAIT", values: ON_UNSET, live: false },
+    // Before a draw of the title's bake (`draw::early_budgets`): the pass over every texture picked by
+    // index, or only the bake's own sources (0).
+    Item { var: "VICTORY_BAKE_TEXTURES_MS", label: "ALL TEXTURES BEFORE A BAKE", values: &[("", "ON (HITCHES)"), ("0", "OFF")], live: false },
     Item { var: "VICTORY_RELAY", label: "RELAY (SPEED, TRIANGLES)", values: STAGES, live: false },
     Item { var: "VICTORY_CARD_STEPS", label: "CARD STEPS", values: STAGES, live: false },
     // The card steps' limit (`card_steps::most`): a submission that needs more is refused and waits for flights.
@@ -222,17 +225,21 @@ pub(crate) fn warmup_notice(seconds: u64) -> Vec<String> {
 /// Starts `command_line` in a console window of its own, with that console's input and output.
 /// (`std::process::Command` always hands its child this process's standard handles: the restarted
 /// launcher then wrote into the old launcher's pipe and log, not its own window, and kept the old
-/// launcher waiting on that pipe.)
-fn new_console(command_line: &str) -> std::io::Result<()> {
+/// launcher waiting on that pipe.) `folder`: where it starts, else this process's folder, which the
+/// title may have changed.
+fn new_console(command_line: &str, folder: Option<&std::ffi::OsStr>) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{CREATE_NEW_CONSOLE, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW};
     let mut line: Vec<u16> = command_line.encode_utf16().chain(Some(0)).collect();
+    // (Terminated, and kept alive until CreateProcessW has returned.)
+    let folder: Option<Vec<u16>> = folder.map(|f| f.encode_wide().chain(Some(0)).collect());
     // SAFETY: plain structs, zero is their empty value.
     let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
     startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
     let mut process: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: `line` is a writable, terminated UTF-16 string; no handles inherited; this
-    // process's environment and folder.
+    // SAFETY: `line` is a writable, terminated UTF-16 string, `folder` a terminated one or
+    // null; no handles inherited; this process's environment.
     let made = unsafe {
         CreateProcessW(
             std::ptr::null(),
@@ -242,7 +249,7 @@ fn new_console(command_line: &str) -> std::io::Result<()> {
             0,
             CREATE_NEW_CONSOLE,
             std::ptr::null(),
-            std::ptr::null(),
+            folder.as_ref().map_or(std::ptr::null(), |f| f.as_ptr()),
             &startup,
             &mut process,
         )
@@ -688,7 +695,7 @@ impl Menu {
     /// Starts the launcher again in a new console, a few seconds on, and ends this run.
     /// `preload`: the launcher makes every shader first (`VICTORY_PRELOAD=1`, for that start alone).
     fn restart(&mut self, preload: bool) {
-        let Some(play) = std::env::var_os("VICTORY_MENU_PLAY") else {
+        let Some(play) = std::env::var_os("VICTORY_MENU_PLAY").filter(|play| !play.is_empty()) else {
             self.note = "SAVED. START THE LAUNCHER AGAIN YOURSELF".to_owned();
             return;
         };
@@ -696,6 +703,10 @@ impl Menu {
         // arguments with: a folder named with a typographic apostrophe stays in it.
         let play = single_quoted(&play.to_string_lossy());
         let args = get("VICTORY_MENU_ARGS");
+        // The folder the launcher was started in, not the one the title may have moved to: a
+        // relative path given to the launcher is read from there again. One that is gone would
+        // fail the start (CreateProcessW refuses it): this process's folder then, as before.
+        let folder = std::env::var_os("VICTORY_MENU_CWD").filter(|f| !f.is_empty() && std::path::Path::new(f).is_dir());
         // The preload is asked by VICTORY_PRELOAD=1, which both launchers read (victory.exe's is
         // `--preload`, the script's `-Preload`: the script's flag given to victory.exe was refused,
         // and the window closed before it could be read, 2026-11-27). A launcher that fails keeps
@@ -704,7 +715,8 @@ impl Menu {
             "Start-Sleep 3; {}& {play} {args}; if ($LASTEXITCODE) {{ Read-Host 'The start failed (see above). Press Enter to close this window' }}",
             if preload { "$env:VICTORY_PRELOAD='1'; " } else { "" }
         );
-        match new_console(&format!("powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"{}\"", command.replace('"', "\\\""))) {
+        let shell = format!("powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"{}\"", command.replace('"', "\\\""));
+        match new_console(&shell, folder.as_deref()) {
             Ok(()) => {
                 tracing::info!(command, preload, "settings menu: restarting");
                 // Ended at once: std::process::exit runs the DLLs' unloading, which with

@@ -1441,9 +1441,12 @@ fn own_bits_on() -> bool {
 
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start, and
-/// what it writes for the console's own hardware.
+/// what it writes for the console's own hardware (the float forms of
+/// [`host_rdna`], with the top bit set on any RDNA host: its buffer sizes are
+/// asked through handles of their own, [`Lower::size_handle`]).
 pub fn host_settings() -> [u32; 4] {
-    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna()]
+    let rdna = host_rdna() | if host_is_rdna() { 1 << 31 } else { 0 };
+    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), rdna]
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1467,6 +1470,18 @@ pub(super) fn host_rdna() -> u32 {
         return bits;
     }
     if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) { super::rdna_float() } else { 0 }
+}
+
+/// Whether the host's shaders run on AMD RDNA hardware ([`set_host_rdna`]),
+/// whatever `VICTORY_RDNA_FLOAT` asks of the float forms: what works around
+/// that compiler ([`Lower::size_handle`]) does not depend on those. A test
+/// that sets [`TEST_RDNA`] counts as such a host.
+pub(super) fn host_is_rdna() -> bool {
+    #[cfg(test)]
+    if TEST_RDNA.get().is_some() {
+        return true;
+    }
+    HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The refusal of a first half of an interpolation whose result is read
@@ -6519,7 +6534,12 @@ impl<'a> Lower<'a> {
             self.set(scc, Val::Bit(r));
             return Ok(());
         }
-        let wide = name.ends_with("_b64") || name.ends_with("_u64") || name.ends_with("_i64");
+        // s_bitreplicate_b64_b32 reads one dword and writes a pair, so its name
+        // ends in the source's width and is named here by itself.
+        let wide = name.ends_with("_b64")
+            || name.ends_with("_u64")
+            || name.ends_with("_i64")
+            || name == "s_bitreplicate_b64_b32";
         if wide {
             let hi = dst_code.and_then(|c| inst.write(Reg::S(c + 1)));
             let nonzero = |l: &mut Self, a: V, b: V| {
@@ -6636,6 +6656,71 @@ impl<'a> Lower<'a> {
                     self.set(hi, Val::I32(rh));
                     let s = nonzero(self, rl, rh);
                     self.set(scc, Val::Bit(s));
+                    Ok(())
+                }
+                "s_bitreplicate_b64_b32" => {
+                    // Every bit of the source twice: bit i of it is bits 2i and 2i+1 of
+                    // the pair. The low half of the source makes the low dword, the high
+                    // half the high dword, so it stays in 32-bit operations.
+                    let a = src32(self, 0)?;
+                    let mut dwords = [None; 2];
+                    for (h, shift) in [0, 16].into_iter().enumerate() {
+                        // This dword's 16 bits of the source, at the bottom.
+                        let (k, keep) = (self.s.m.i32(shift), self.s.m.i32(0xFFFF));
+                        let x = self.s.m.bin(c, Bin::LShr, a, k);
+                        let mut x = self.s.m.bin(c, Bin::And, x, keep);
+                        // Spread them to the even bits: each step moves the upper half
+                        // of every group up by half the group, then drops what is left
+                        // between them.
+                        for (by, keep) in [
+                            (8, 0x00FF_00FF),
+                            (4, 0x0F0F_0F0F),
+                            (2, 0x3333_3333),
+                            (1, 0x5555_5555),
+                        ] {
+                            let (k, keep) = (self.s.m.i32(by), self.s.m.i32(keep));
+                            let up = self.s.m.bin(c, Bin::Shl, x, k);
+                            let both = self.s.m.bin(c, Bin::Or, x, up);
+                            x = self.s.m.bin(c, Bin::And, both, keep);
+                        }
+                        // Then each even bit copied into the odd bit above it.
+                        let one = self.s.m.i32(1);
+                        let up = self.s.m.bin(c, Bin::Shl, x, one);
+                        dwords[h] = Some(self.s.m.bin(c, Bin::Or, x, up));
+                    }
+                    let [Some(low), Some(high)] = dwords else {
+                        return Err("a scalar bit replicate");
+                    };
+                    // SCC is not touched (ir.rs writes_scc does not list it).
+                    self.set(lo, Val::I32(low));
+                    self.set(hi, Val::I32(high));
+                    Ok(())
+                }
+                "s_bfm_b64" => {
+                    // ((1 << src0[5:0]) - 1) << src1[5:0] in a 64-bit integer: both
+                    // sources are single dwords, only the mask is a pair.
+                    let (a, b) = (src32(self, 0)?, src32(self, 1)?);
+                    let i64t = self.s.m.int(64);
+                    self.s.flags |= flags::INT64;
+                    // Counts of 0..63 only, so no shift reaches the width.
+                    let k63 = self.s.m.i32(63);
+                    let a = self.s.m.bin(c, Bin::And, a, k63);
+                    let b = self.s.m.bin(c, Bin::And, b, k63);
+                    let a = self.s.m.cast(c, Cast::ZExt, a, i64t);
+                    let b = self.s.m.cast(c, Cast::ZExt, b, i64t);
+                    // A count of 0 makes 1 - 1, no bits at all.
+                    let one = self.s.m.int_const(i64t, 1);
+                    let m = self.s.m.bin(c, Bin::Shl, one, a);
+                    let m = self.s.m.bin(c, Bin::Sub, m, one);
+                    let r = self.s.m.bin(c, Bin::Shl, m, b);
+                    // Back into the pair of dwords.
+                    let k32 = self.s.m.int_const(i64t, 32);
+                    let rl = self.s.m.cast(c, Cast::Trunc, r, self.s.t.i32);
+                    let rh = self.s.m.bin(c, Bin::LShr, r, k32);
+                    let rh = self.s.m.cast(c, Cast::Trunc, rh, self.s.t.i32);
+                    // As s_bfm_b32, SCC is not touched.
+                    self.set(lo, Val::I32(rl));
+                    self.set(hi, Val::I32(rh));
                     Ok(())
                 }
                 "s_mov_b64" => {
@@ -6830,6 +6915,21 @@ impl<'a> Lower<'a> {
                 let k16 = self.s.m.i32(16);
                 let a = self.s.m.bin(c, Bin::And, a, low);
                 let b = self.s.m.bin(c, Bin::Shl, b, k16);
+                (self.s.m.bin(c, Bin::Or, a, b), None)
+            }
+            "s_pack_lh_b32_b16" | "s_pack_hh_b32_b16" => {
+                // the second source's high half stays where it is; below it the low
+                // half of the first source (lh) or its high half moved down (hh)
+                let (a, b) = (src32(self, 0)?, src32(self, 1)?);
+                let a = if name == "s_pack_hh_b32_b16" {
+                    let k16 = self.s.m.i32(16);
+                    self.s.m.bin(c, Bin::LShr, a, k16)
+                } else {
+                    let low = self.s.m.i32(0xFFFF);
+                    self.s.m.bin(c, Bin::And, a, low)
+                };
+                let high = self.s.m.i32(0xFFFF_0000);
+                let b = self.s.m.bin(c, Bin::And, b, high);
                 (self.s.m.bin(c, Bin::Or, a, b), None)
             }
             "s_bfm_b32" => {
@@ -7431,7 +7531,7 @@ impl<'a> Lower<'a> {
         (first, props, image, uav, used)
         };
         let src = Source::Loaded { load: site, first };
-        let h = self.handle(site, &src, false, props)?;
+        let h = self.size_handle(site, first, &src, props, image.is_none())?;
         let c = self.cur;
         let i32t = self.s.t.i32;
         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
@@ -8074,6 +8174,33 @@ impl<'a> Lower<'a> {
                     && u.table_offset_dwords <= dword
             })
             .max_by_key(|u| u.table_offset_dwords)
+    }
+
+    /// The handle a view's size is asked through ([`Lower::descriptor_data`]):
+    /// the view's own ([`Lower::handle`]), except on an AMD RDNA host for a
+    /// buffer every lane shares, where it is a handle of its own, at the same
+    /// heap index (raw twin included, so the size is the one the loads read),
+    /// marked non-uniform and left out of `nonuniform_handles` (the index is
+    /// the same in every lane).
+    ///
+    /// AMD's compiler (amdxc64, RX 9060 XT and 9070 XT, driver
+    /// 32.0.32029.2010) read a null pointer making a pipeline whose buffer
+    /// size went through the uniform handle its loads use, and the game
+    /// ended: ten compute programs (culling, ray tracing resolves) crashed it
+    /// without this and none with it. Other hosts keep the shared handle, so
+    /// their translations do not change; the host's kind is in the cache's key
+    /// ([`host_settings`]). (Upstream PR 559 by BackseatDrivers-Unbound, from
+    /// DexNom PR 62, IxMxAMAR's approach.)
+    fn size_handle(&mut self, site: Site, first: u8, src: &Source, props: (u32, u32), buffer: bool) -> Result<V, Why> {
+        if !buffer || !host_is_rdna() || self.x.res.waterfall.loads.contains(&site) {
+            return self.handle(site, src, false, props);
+        }
+        let index = self.heap_index(site, first, false)?;
+        let (index, bounded) = self.raw_twin(src, index, false, props);
+        let h = self.s.heap_handle_at(self.cur, index, false, true, props, bounded);
+        // (Counted by `heap_handle_at` as a per-lane one, which it is not.)
+        self.s.nonuniform_handles -= 1;
+        Ok(h)
     }
 
     /// A handle for the descriptor `src` read at `site`.

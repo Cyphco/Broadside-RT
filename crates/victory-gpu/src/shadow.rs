@@ -2798,6 +2798,13 @@ fn wc_no_back_min() -> u64 {
     })
 }
 
+/// The smallest write-combined copy whose shader writes stay on the card, in
+/// bytes, or None while [`wc_no_back`] is off and every copy's writes come
+/// back. One answer for [`Shadow::gpu_writes`] and [`wc_bar`].
+fn wc_no_back_cutoff() -> Option<u64> {
+    wc_no_back().then(wc_no_back_min)
+}
+
 /// Bytes shaders were declared to write in write-combined copies and that
 /// were left on the card ([`wc_no_back`]), since the last frame-rate line.
 pub(crate) static WC_LEFT: AtomicU64 = AtomicU64::new(0);
@@ -2805,7 +2812,21 @@ pub(crate) static WC_LEFT: AtomicU64 = AtomicU64::new(0);
 /// Whether a title buffer in write-combined memory gets one copy, in card
 /// memory the CPU maps (`D3D12_HEAP_TYPE_GPU_UPLOAD`: a resizable BAR, this
 /// PC's 4070 SUPER has a 16 GiB one) instead of two sides
-/// (`VICTORY_WC_BAR=1`; off by default: an experiment).
+/// (`VICTORY_WC_BAR`; unset by default: an experiment).
+///
+/// Which copies (`wc_bar_allowed`):
+/// - `1`: only copies whose shader writes [`wc_no_back`] already leaves on
+///   the card: those of at least `VICTORY_WC_NO_BACK_MIN_KB` that would also
+///   get a side in the card's memory (`cards`, at least `card_limits`' least
+///   size, under 1 GiB), as [`Shadow::gpu_writes`] asks. A mapped copy
+///   never has its shader writes copied back (the CPU would read them through
+///   the bus), so taking every size took the write-back away from small
+///   results the title reads or other copies are refreshed from: about 1,450
+///   fewer draws a frame and the fill light gone (upstream issue 355). With
+///   `VICTORY_WC_NO_BACK=0` no copy's writes stay on the card, so `1` maps
+///   none and does nothing.
+/// - `2`: every size, as `1` did before (to compare with it).
+/// - anything else: none.
 ///
 /// Refreshes write title memory into the mapping through the bus (as they
 /// write a CPU's side now); shaders read and write the card's memory; there
@@ -2821,9 +2842,26 @@ pub(crate) static WC_LEFT: AtomicU64 = AtomicU64::new(0);
 /// fifth of the budget is free; the PC's memory of the CPU's side is saved.
 /// Copies already made, or turned down for room, keep their two sides or
 /// stay in the PC's memory.
-fn wc_bar() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WC_BAR").is_some_and(|v| v == "1"))
+fn wc_bar(len: u64, on_card: bool) -> bool {
+    // The switch is read once; the size is the copy's own.
+    static MODE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let mode = MODE.get_or_init(|| std::env::var("VICTORY_WC_BAR").ok());
+    wc_bar_allowed(mode.as_deref(), wc_no_back_cutoff(), len, on_card)
+}
+
+/// [`wc_bar`]'s answer for a copy of `len` bytes, with the switch's value
+/// `mode`, the write-back cutoff `cutoff` ([`wc_no_back_cutoff`]) and
+/// whether the copy would get a side in the card's memory (`on_card`).
+fn wc_bar_allowed(mode: Option<&str>, cutoff: Option<u64>, len: u64, on_card: bool) -> bool {
+    match mode {
+        // Only where the write-back is skipped anyway: `gpu_writes` keeps it
+        // for a copy past the cutoff that has no card side, so such a copy
+        // is not mapped either.
+        Some("1") => on_card && cutoff.is_some_and(|min| len >= min),
+        // Every size, the write-back of small copies lost with it.
+        Some("2") => true,
+        _ => false,
+    }
 }
 
 /// A buffer of `size` bytes in card memory the CPU maps, for [`wc_bar`],
@@ -3940,7 +3978,7 @@ impl Shadow {
         // (`VICTORY_WC_NO_BACK`, and always for `VICTORY_WC_BAR`'s copies,
         // which the CPU would read through the bus): what shaders write stays
         // on the card.
-        if (self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() || self.mapped && !self.window)
+        if (self.card.is_some() && wc_no_back_cutoff().is_some_and(|min| self.len >= min) || self.mapped && !self.window)
             && self.write_combined()
         {
             self.written.store(true, Ordering::Relaxed);
@@ -6045,8 +6083,10 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         }
         // Write-combined memory with `VICTORY_WC_BAR`: one buffer in the card's
         // memory that the CPU maps, no CPU's side, nothing sent, and what
-        // shaders write stays there ([`wc_bar`]).
-        if wc_bar()
+        // shaders write stays there ([`wc_bar`]: with `1`, only copies that
+        // skip the write-back anyway, past the cutoff with a card side, which
+        // `card_for` makes only for `big` ones under 1 GiB).
+        if wc_bar(len, big && size < 1 << 30)
             && is_write_combined(key.0, len)
             && let Some((buffer, data)) = wc_mapped_for(size)
         {
@@ -6589,7 +6629,27 @@ pub(crate) fn exact_line(frames: f64) {
 
 #[cfg(test)]
 mod write_combined_tests {
-    use super::{is_write_combined, title_memory_write_combined, write_combined_freed};
+    use super::{is_write_combined, title_memory_write_combined, wc_bar_allowed, write_combined_freed};
+
+    /// `VICTORY_WC_BAR=1` maps only copies at or past the write-back cutoff
+    /// that would get a card side, and none while the write-back is kept for
+    /// all; `2` maps every size; unset or any other value maps none.
+    #[test]
+    fn bar_obeys_write_back_policy_unless_legacy_mode_is_selected() {
+        let min = 1 << 20;
+        assert!(!wc_bar_allowed(None, Some(min), min, true));
+        assert!(!wc_bar_allowed(Some("0"), Some(min), min, true));
+        assert!(!wc_bar_allowed(Some("1"), None, min, true));
+        assert!(!wc_bar_allowed(Some("1"), Some(min), min - 1, true));
+        assert!(wc_bar_allowed(Some("1"), Some(min), min, true));
+        assert!(wc_bar_allowed(Some("1"), Some(0), 4, true));
+        // Past the cutoff but without a card side: `gpu_writes` keeps the
+        // write-back for it, so it is not mapped.
+        assert!(!wc_bar_allowed(Some("1"), Some(min), min, false));
+        assert!(!wc_bar_allowed(Some("1"), Some(0), 4, false));
+        assert!(wc_bar_allowed(Some("2"), None, 4, false));
+        assert!(wc_bar_allowed(Some("2"), Some(min), 4, true));
+    }
 
     /// A copy counts as write-combined only inside one such region, and not
     /// after the region is let go (part of it or the whole allocation).

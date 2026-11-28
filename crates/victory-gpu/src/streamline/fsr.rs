@@ -945,6 +945,12 @@ mod tests {
         rtx40.adapter = "NVIDIA GeForce RTX 4070".into();
         let rtx40 = lines(rtx40, true, false);
         assert!(rtx40.contains("FRAME GEN: DLSS, SUPPORTED") && !rtx40.contains("MOD"), "{rtx40}");
+        // RTX 40/50 that Streamline refused all the same (hardware scheduling off, a driver):
+        // the card is not the reason, the log says what is.
+        let mut refused = facts(true, false, false, false);
+        refused.adapter = "NVIDIA GeForce RTX 4080".into();
+        let refused = lines(refused, false, false);
+        assert!(refused.contains("UNAVAILABLE (CHECK HAGS AND LOG)") && !refused.contains("NOT ON THIS CARD"), "{refused}");
         // RTX 20/30 with DLSS frame generation running: a mod unlocked it (MFG Unlocker).
         let unlocked = lines(facts(true, true, true, false), true, false);
         assert!(unlocked.contains("UNLOCKED BY A MOD") && !unlocked.contains("SUPPORTED HERE"), "{unlocked}");

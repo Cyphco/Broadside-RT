@@ -144,6 +144,32 @@ pub fn rr_takes(mode: u32) -> bool {
     )
 }
 
+/// The DLSS mode for a render [`pick_mode`] finds none for: of the modes
+/// whose range of render sizes (`range`: the least and the most, from the
+/// library) holds `render`, the one whose most is the smallest. DLSS takes
+/// any render inside a mode's range. Asked only when no optimal size holds
+/// the render, so every render a mode was found for keeps it.
+///
+/// A driver-side DLSS override (the NVIDIA App's) answers every mode with
+/// its own optimal size, 960x540 for a 1080p output on an RTX 3060: a
+/// 1280x720 scene then fit no mode, the upscaling was dropped every frame
+/// and the picture was black, while each mode's range still held it
+/// (upstream PR 558 by jhon17parizotto-byte).
+pub fn pick_mode_in_range(render: [u32; 2], output: [u32; 2], range: impl Fn(u32) -> Option<[[u32; 2]; 2]>) -> Option<u32> {
+    if render[0] == 0 || render[1] == 0 || render[0] > output[0] || render[1] > output[1] {
+        return None;
+    }
+    MODES
+        .iter()
+        .filter_map(|&mode| range(mode).map(|r| (mode, r)))
+        // (A range the library left empty, all zeros, holds nothing.)
+        .filter(|&(_, [least, most])| {
+            most[0] > 0 && most[1] > 0 && least[0] <= render[0] && least[1] <= render[1] && most[0] >= render[0] && most[1] >= render[1]
+        })
+        .min_by_key(|&(_, [_, most])| u64::from(most[0]) * u64::from(most[1]))
+        .map(|(mode, _)| mode)
+}
+
 /// The DLSS mode for a title that renders `render` for an output of
 /// `output`: of the modes whose optimal render size (`optimal`, from the
 /// library) holds `render` (DLSS makes its feature for that size and takes
@@ -409,6 +435,35 @@ mod tests {
         assert_eq!(pick_mode([2561, 1440], out, optimal_1440p), None);
         assert_eq!(pick_mode([0, 1440], out, optimal_1440p), None);
         assert_eq!(pick_mode([1280, 720], out, |_| None), None);
+    }
+
+    /// A driver override's one optimal size for every mode (960x540 for
+    /// 1080p) holds no 1280x720 scene; the modes' ranges do, and the one
+    /// with the smallest most is taken. A range that does not hold the
+    /// render, or that the library left empty, is passed over.
+    #[test]
+    fn a_render_no_optimal_size_holds_takes_a_mode_whose_range_holds_it() {
+        let out = [1920, 1080];
+        let overridden = |_: u32| Some([960, 540]);
+        assert_eq!(pick_mode([1280, 720], out, overridden), None);
+        let range = |mode: u32| {
+            Some(match mode {
+                abi::DLSS_DLAA => [[1920, 1080], [1920, 1080]],
+                abi::DLSS_MAX_QUALITY => [[640, 360], [1920, 1080]],
+                abi::DLSS_BALANCED => [[640, 360], [1600, 900]],
+                abi::DLSS_MAX_PERFORMANCE => [[640, 360], [1280, 720]],
+                abi::DLSS_ULTRA_PERFORMANCE => [[0, 0], [0, 0]],
+                _ => return None,
+            })
+        };
+        assert_eq!(pick_mode_in_range([1280, 720], out, range), Some(abi::DLSS_MAX_PERFORMANCE));
+        assert_eq!(pick_mode_in_range([1300, 731], out, range), Some(abi::DLSS_BALANCED));
+        assert_eq!(pick_mode_in_range([1920, 1080], out, range), Some(abi::DLSS_DLAA));
+        // Below every least, past the output, empty, or no ranges at all: none.
+        assert_eq!(pick_mode_in_range([320, 180], out, range), None);
+        assert_eq!(pick_mode_in_range([1921, 1080], out, range), None);
+        assert_eq!(pick_mode_in_range([0, 720], out, range), None);
+        assert_eq!(pick_mode_in_range([1280, 720], out, |_| None), None);
     }
 
     #[test]
