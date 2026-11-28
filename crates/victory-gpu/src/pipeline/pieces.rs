@@ -179,18 +179,23 @@ pub(crate) fn is_pieces(container: &[u8]) -> bool {
 }
 
 /// The list of containers from pieces that did not translate, kept beside
-/// the library. A stage that does not translate leaves its pipeline with no
-/// host pipeline, and every draw of it is dropped; the title was told the
-/// pipeline exists and never falls back. A pipeline refused at creation
-/// answers as with the switch off, and the title goes without it.
+/// the library. With refusing on, `refuse_failed` translates every stage
+/// before its pipeline is handed out, and a stage that does not translate
+/// has its pipeline refused at creation: it answers as with the switch off,
+/// and the title goes without it (a pipeline handed out with such a stage
+/// would have no host pipeline, and the title, told it exists, would never
+/// fall back). The list lets the next run refuse those stages by a lookup
+/// (`refuse_untranslated`) instead of translating them again.
 const UNTRANSLATED: &str = "pieces-untranslated.bin";
 
 /// `VICTORY_PIPELINE_PIECES_REFUSE_UNTRANSLATED=1`, read once, off by
 /// default, and only with `VICTORY_PIPELINE_PIECES=1`: a stage that did not
 /// translate in an earlier run of this translator is refused at creation,
 /// and the ones that fail now are added to the list. The run that first
-/// meets such a stage still drops its draws; the next one does not make it.
-fn refusing() -> bool {
+/// meets such a stage refuses its pipeline too, once `refuse_failed` has
+/// translated it on the title's thread; the next one refuses it by a lookup.
+/// `Shader::translated` asks it to say which of the two its failure was.
+pub(super) fn refusing() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         enabled()

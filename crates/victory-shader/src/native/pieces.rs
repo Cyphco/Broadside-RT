@@ -1316,11 +1316,13 @@ pub fn program_of_stock(container: &[u8]) -> Option<ProgramHash> {
 }
 
 /// Whether a program with a view from the resource heap gets the heap's base
-/// as a root parameter (`VICTORY_HEAP_VIEW` set; read once). Off, such a
+/// as a root parameter (`VICTORY_HEAP_VIEW=1`; read once). Off, such a
 /// program keeps today's refusal. Tests run with it on.
 fn heap_views_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| cfg!(test) || std::env::var_os("VICTORY_HEAP_VIEW").is_some())
+    // `=1` only, as every other pieces switch reads its variable: any value
+    // at all, `=0` among them, used to turn it on
+    *ON.get_or_init(|| cfg!(test) || std::env::var("VICTORY_HEAP_VIEW").is_ok_and(|v| v == "1"))
 }
 
 /// The program in the data of a part of ours.

@@ -20,7 +20,7 @@
 //! After the settings come the keys of the keyboard's stand-in pad
 //! (`crate::keybinds`): Enter on one waits for the next key pressed and
 //! makes it that control's key at once (Esc gives up), Left/Right put the
-//! default back. Those are saved as `VICTORY_KEY_...` with the rest.
+//! default back. Those are saved at once as `VICTORY_KEY_...` with the rest.
 //!
 //! In every build, as the stats panel is. Drawn as
 //! that panel is: white text on a black box, copied onto the swap chain's
@@ -574,7 +574,8 @@ impl Menu {
     }
 
     /// Gives control `j` the key `vk` (or its default, for `None`), at once,
-    /// and says which other control has the same key if one does.
+    /// saves it at once as a setting row's change is, and says which other
+    /// control has the same key if one does.
     fn bind(&mut self, j: usize, vk: Option<u8>) {
         let row = ITEMS.len() + j;
         self.values[row] = vk.filter(|&vk| vk != BINDS[j].default).map(keybinds::value).unwrap_or_default();
@@ -582,10 +583,16 @@ impl Menu {
         keybinds::set(j, vk);
         // the same key on two controls presses both; allowed, but said
         let other = (0..BINDS.len()).find(|&k| k != j && keybinds::key(k) == vk);
-        self.note = match other {
+        let note = match other {
             Some(k) => format!("{} IS ALSO {}", keybinds::name(vk), BINDS[k].label.trim_start_matches("KEY: ")),
             None => format!("{} IS NOW {}", BINDS[j].label.trim_start_matches("KEY: "), keybinds::name(vk)),
         };
+        // Saved here too: a key changed and the menu closed without a save
+        // line was lost at the next start. The note says which key it is when
+        // the save worked; otherwise the save's own note says why it did not.
+        if self.save() {
+            self.note = note;
+        }
     }
 
     /// A key pressed while the menu waited for one for control `j`.
@@ -685,14 +692,16 @@ impl Menu {
             self.note = "SAVED. START THE LAUNCHER AGAIN YOURSELF".to_owned();
             return;
         };
-        let play = play.to_string_lossy().replace('\'', "''");
+        // The launcher's path as one single-quoted string, by the rule play.rs quotes the
+        // arguments with: a folder named with a typographic apostrophe stays in it.
+        let play = single_quoted(&play.to_string_lossy());
         let args = get("VICTORY_MENU_ARGS");
         // The preload is asked by VICTORY_PRELOAD=1, which both launchers read (victory.exe's is
         // `--preload`, the script's `-Preload`: the script's flag given to victory.exe was refused,
         // and the window closed before it could be read, 2026-11-27). A launcher that fails keeps
         // its window until Enter.
         let command = format!(
-            "Start-Sleep 3; {}& '{play}' {args}; if ($LASTEXITCODE) {{ Read-Host 'The start failed (see above). Press Enter to close this window' }}",
+            "Start-Sleep 3; {}& {play} {args}; if ($LASTEXITCODE) {{ Read-Host 'The start failed (see above). Press Enter to close this window' }}",
             if preload { "$env:VICTORY_PRELOAD='1'; " } else { "" }
         );
         match new_console(&format!("powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"{}\"", command.replace('"', "\\\""))) {
@@ -921,10 +930,41 @@ impl Menu {
     }
 }
 
+/// `text` as one single-quoted string of the Windows PowerShell line
+/// [`Menu::restart`] starts the launcher with, every quote in it doubled
+/// (apps/victory's play.rs quotes `VICTORY_MENU_ARGS` by the same rule).
+/// PowerShell ends such a string at a typographic single quote as it does at
+/// the plain one: with only `'` doubled, a launcher under a folder named with
+/// U+2019 left "The string is missing the terminator" in place of a restart.
+fn single_quoted(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('\'');
+    for c in text.chars() {
+        // (U+2018 to U+201B: the four PowerShell reads as `'`.)
+        if matches!(c, '\'' | '\u{2018}'..='\u{201B}') {
+            out.push(c);
+        }
+        out.push(c);
+    }
+    out.push('\'');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::keybinds::control as bind;
+
+    /// The restart line's program path: every quote PowerShell knows doubled.
+    #[test]
+    fn the_program_path_doubles_every_quote() {
+        assert_eq!(single_quoted(r"C:\games\victory.exe"), r"'C:\games\victory.exe'");
+        assert_eq!(single_quoted(r"C:\it's\victory.exe"), r"'C:\it''s\victory.exe'");
+        assert_eq!(
+            single_quoted("a\u{2018}b\u{2019}c\u{201A}d\u{201B}"),
+            "'a\u{2018}\u{2018}b\u{2019}\u{2019}c\u{201A}\u{201A}d\u{201B}\u{201B}'"
+        );
+    }
 
     #[test]
     fn a_change_is_saved_at_once_however_the_game_was_started() {
@@ -943,6 +983,18 @@ mod tests {
         let text = std::fs::read_to_string(home.join("victory-settings.txt")).expect("saved without a save line");
         assert!(text.contains("VICTORY_MENU_DLSS=quality"), "{text}");
         assert_eq!(menu.note, "SAVED. APPLIES WHEN VICTORY.EXE STARTS THE GAME");
+        // A key row is saved at once too ('P' is no control's default), and
+        // its note names the key; its default back saves an empty value.
+        let line = |text: &str| text.lines().find_map(|l| l.strip_prefix(BINDS[bind::A].var).and_then(|v| v.strip_prefix('=')).map(str::to_owned));
+        menu.bind(bind::A, Some(b'P'));
+        let text = std::fs::read_to_string(home.join("victory-settings.txt")).expect("the key saved");
+        assert_eq!(line(&text), Some(keybinds::value(b'P')), "{text}");
+        assert!(text.contains("VICTORY_MENU_DLSS=quality"), "{text}");
+        assert!(menu.note.ends_with("IS NOW P"), "{}", menu.note);
+        menu.bind(bind::A, None);
+        let text = std::fs::read_to_string(home.join("victory-settings.txt")).expect("the default saved");
+        assert_eq!(line(&text), Some(String::new()), "{text}");
+        assert_eq!(keybinds::key(bind::A), BINDS[bind::A].default);
         // Every note fits the box and has its letters.
         for note in [menu.note.as_str(), "SAVED. ON NOW", "SAVED. APPLIES AT THE NEXT START", "NO FOLDER FOR THE SETTINGS FILE"] {
             assert!(note.len() <= COLUMNS as usize, "{note}");

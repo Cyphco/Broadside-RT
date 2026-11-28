@@ -21,9 +21,9 @@ param(
     [switch]$SeriesS,
     # 1440: output and scene 2560x1440 (Series X, the image is patched); 1080to1440: scene 1920x1080 upscaled by
     # the title; 4k: the stock Series X output (3840x2160); wide: output and scene 5120x1440 (VICTORY_DISPLAY_WIDE;
-    # Series X only, the image is patched, never run on the title before this was added); another wide size:
-    # -Res 1440 -More @{VICTORY_DISPLAY_WIDE='3440x1440'}
-    [ValidateSet('1440', '1080to1440', '4k', 'wide')][string]$Res = '1440',
+    # Series X only, the image is patched, never run on the title before this was added); ultrawide: the same at
+    # 3440x1440 (21:9); another wide size: -Res 1440 -More @{VICTORY_DISPLAY_WIDE='3840x1440'}
+    [ValidateSet('1440', '1080to1440', '4k', 'wide', 'ultrawide')][string]$Res = '1440',
     # DLSS Super Resolution in place of the title's upscaling; needs NVIDIA Streamline (README).
     [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance')][string]$Dlss = 'quality',
     # DLSS Frame Generation (RTX 40 or later, hardware-accelerated GPU scheduling on); needs DLSS.
@@ -64,7 +64,7 @@ if (Test-Path -LiteralPath $menuFile) {
 }
 $fpsWanted = $Fps
 if ($menu.Contains('VICTORY_MENU_CONSOLE')) { $SeriesS = $menu['VICTORY_MENU_CONSOLE'] -eq 'series-s' }
-if ($menu['VICTORY_MENU_RES'] -in '1440', '1080to1440', '4k', 'wide') { $Res = $menu['VICTORY_MENU_RES'] }
+if ($menu['VICTORY_MENU_RES'] -in '1440', '1080to1440', '4k', 'wide', 'ultrawide') { $Res = $menu['VICTORY_MENU_RES'] }
 if ($menu['VICTORY_MENU_DLSS'] -in 'off', 'dlaa', 'quality', 'balanced', 'performance') { $Dlss = $menu['VICTORY_MENU_DLSS'] }
 $timesWanted = $FrameGenX
 if ($menu.Contains('VICTORY_MENU_FRAMEGEN')) {
@@ -80,6 +80,11 @@ $settings = @{
     VICTORY_CARD_REHASH_RUNS = '1'; VICTORY_JOIN_COPIES = '1'; VICTORY_CARD_STEPS = '2'; VICTORY_CARD_AWAKE = '1'
     VICTORY_CARD_BUFFERS_MIN_KB = '64'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'
     VICTORY_UPLOAD_AHEAD = '1'; VICTORY_SHOW_AFTER = '1'; VICTORY_MAP_THREADS = '1'
+    # A frame's texture passes within 8 ms together; helpers woken at each submission's start
+    # (foxhound 0.2.0-pre.4, from its PR #13; its launcher sets 8 and 1)
+    VICTORY_TEXSPK_PASS_MS = '8'; VICTORY_PASSES_HOT = '1'
+    # The layer's threads a frame waits for, above normal priority (foxhound: cutscene worst second 74.8 -> 63.8 ms)
+    VICTORY_HELPER_PRIORITY = '1'
     # Immediate samplers as a sampler table, so those pipelines are kept in the pipeline library
     # instead of being made again by the driver every run (about half of all pipelines, ~1.4 s each)
     VICTORY_PIPELINE_SAMPLER_TABLE = '1'
@@ -116,6 +121,8 @@ if ($Fast) {
     $settings.VICTORY_MEMORY_FRESH = '1'; $settings.VICTORY_MEMORY_ARENAS_AHEAD = '1'; $settings.VICTORY_MEMORY_QUIET = '1'
     $settings.VICTORY_MEMORY_LAND_SENT = '1'; $settings.VICTORY_MEMORY_ASK_RUNS = '1'; $settings.VICTORY_MEMORY_LEAN = '1'
     $settings.VICTORY_MEMORY_DIRTY = '1'; $settings.VICTORY_MEMORY_BUFFER_FAULTS = '1'
+    # Pages given a place from the faults in a run, as PLAY.cmd's fast set has it (the default is 2,048)
+    $settings.VICTORY_MEMORY_FAULT_PAGES = '40000'
     # The submitting thread
     $settings.VICTORY_REFRESH_PROBE_US = '300'; $settings.VICTORY_DECLARE_ACROSS_LISTS = '1'
     $settings.VICTORY_REFRESH_PROBE_TEXTURES = '1'
@@ -134,6 +141,8 @@ if (-not $SeriesS) {
     elseif ($Res -eq '1080to1440') { $settings.VICTORY_RENDER_1080P = '1' }
     # the runner then also asks for the interface to stay 16:9 in the middle (VICTORY_UI_LETTERBOX)
     elseif ($Res -eq 'wide') { $settings.VICTORY_NATIVE_1440P = '1'; $settings.VICTORY_DISPLAY_WIDE = '5120x1440' }
+    # 21:9, made the same way as 32:9
+    elseif ($Res -eq 'ultrawide') { $settings.VICTORY_NATIVE_1440P = '1'; $settings.VICTORY_DISPLAY_WIDE = '3440x1440' }
 }
 if ($Dlss -ne 'off') {
     # NVIDIA's files: where VICTORY_STREAMLINE_DIR says, else where Get-NVIDIA-DLSS.cmd puts them.
@@ -195,7 +204,12 @@ $settings.VICTORY_MENU_FG_TYPE = $FgType
 $settings.VICTORY_MENU_FPS = [string]$fpsWanted
 $settings.VICTORY_MENU_FILE = $menuFile
 $settings.VICTORY_MENU_PLAY = $MyInvocation.MyCommand.Path
-$settings.VICTORY_MENU_ARGS = "-Exe '$($Exe -replace "'", "''")' -Build $Build$(if ($NoFrameGenReady) { ' -NoFrameGenReady' })$(if ($Fast) { ' -Fast' })"
+# The game's path as one single-quoted string of the menu's restart line (Windows PowerShell):
+# every quote doubled, the typographic ones U+2018 to U+201B too, since PowerShell ends such a
+# string at those as at the plain one (play.rs, quoted). Written by code so this file stays ASCII.
+$quotes = "(['" + [char]0x2018 + [char]0x2019 + [char]0x201A + [char]0x201B + "])"
+$exeQuoted = $Exe -replace $quotes, '$1$1'
+$settings.VICTORY_MENU_ARGS = "-Exe '$exeQuoted' -Build $Build$(if ($NoFrameGenReady) { ' -NoFrameGenReady' })$(if ($Fast) { ' -Fast' })"
 
 $victory = Join-Path $repo "target\$Build\victory.exe"
 if (-not (Test-Path $victory)) {
@@ -211,7 +225,9 @@ if (-not (Test-Path $victory)) {
 }
 if (-not (Test-Path -LiteralPath $Exe)) { Write-Host "No $Exe."; return }
 # Switches left over in this window are cleared; path settings stay (victory.toml gives them otherwise).
-$paths = 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_STREAMLINE_DIR', 'VICTORY_FIDELITYFX_DIR'
+# VICTORY_HOME among them, as play.rs keeps it: the cache and data folders are worked out from it in the
+# game, and cleared, the saves and caches went back under %LOCALAPPDATA%.
+$paths = 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_HOME', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_STREAMLINE_DIR', 'VICTORY_FIDELITYFX_DIR'
 Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 

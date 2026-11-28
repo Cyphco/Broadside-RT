@@ -236,6 +236,17 @@ impl Shader {
                         samplers = t.host.samplers.len(),
                         "shader translated"
                     ),
+                    // a stage from pieces, with refusing on, was translated
+                    // by `pieces::refuse_failed` before its pipeline was handed
+                    // out: that pipeline is refused, so no draw of it is
+                    // dropped; every other shader's pipelines have no host
+                    // pipeline and their draws and dispatches are dropped
+                    Err(e) if pieces::refusing() && pieces::is_pieces(&self.container) => tracing::warn!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        error = %e,
+                        "a stage from pieces does not translate; its pipeline is refused at creation, as with the switch off"
+                    ),
                     Err(e) => tracing::warn!(
                         stage = self.stage,
                         hash = %self.hash,
@@ -941,6 +952,7 @@ mod library;
 mod make;
 #[cfg(windows)]
 pub(crate) mod pieces;
+#[cfg(windows)]
 pub(crate) mod samplers;
 
 /// Lets the pipeline library's mapped file go from memory when no pipeline

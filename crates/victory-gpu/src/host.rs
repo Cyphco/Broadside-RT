@@ -1007,6 +1007,12 @@ fn create() -> windows::core::Result<Host> {
                  beside victory.exe); otherwise update the graphics driver"
             ),
         }
+        // The rest of the PC a run had, beside the card's name and memory
+        // above: a player's log then says how many CPUs the workers shared and
+        // how much memory there was without asking (0: Windows did not say).
+        let logical_cpus = std::thread::available_parallelism().map_or(0, |n| n.get());
+        let (ram_total, ram_free) = crate::residency::physical_memory().unwrap_or((0, 0));
+        tracing::info!(logical_cpus, ram_total_mb = ram_total >> 20, ram_free_mb = ram_free >> 20, "this PC");
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -4360,6 +4366,9 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+// Read only by the device-removed report, which the diagnostics feature builds; its own
+// tests run in every build.
+#[cfg(any(feature = "diagnostics", test))]
 pub(crate) mod indirects;
 mod font;
 mod lean;
@@ -8960,7 +8969,9 @@ fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)>
                 given[i] = part;
             }
             Touch::Part => part += 1,
-            Touch::Title | Touch::Nothing => {}
+            #[cfg(test)]
+            Touch::Title => {}
+            Touch::Nothing => {}
         }
     }
     spans.retain(|s| s.1 < s.2);
@@ -8973,7 +8984,9 @@ enum Touch {
     Refresh(usize, usize, usize),
     /// The copy is given to shaders.
     Write(usize),
-    /// Title memory is written.
+    /// Title memory is written. Only the tests give it: the walks that
+    /// record touches (`refresh_ahead`) stop at such a step themselves.
+    #[cfg(test)]
     Title,
     Nothing,
     /// Another part of the submission begins.
@@ -8999,6 +9012,7 @@ fn written_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize
                     span.2 = true;
                 }
             }
+            #[cfg(test)]
             Touch::Title => break,
             Touch::Nothing | Touch::Part => {}
         }
@@ -10570,6 +10584,8 @@ impl Meter {
         crate::indirect::merge::line(frames);
         crate::shadow::exact_line(frames);
         crate::descriptor::sync_line(frames);
+        crate::descriptor::host::log_dynamic(frames);
+        crate::device::log_pieces();
         late_line(frames);
         crate::queue::behind_line(frames);
         crate::streamline::line(frames);

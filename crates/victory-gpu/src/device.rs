@@ -346,6 +346,64 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
     }
 }
 
+/// With `VICTORY_PIPELINE_PIECES=1`: every reason a pipeline was not made
+/// from its pieces, in the order first met, with how many pipelines were
+/// refused for it since the start. Each reason is a string of the parsers',
+/// so the list stays a handful long; it is only taken on a refusal and once
+/// a second by [`log_pieces`].
+#[cfg(windows)]
+static PIECES_REFUSED: std::sync::Mutex<Vec<(&str, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// Pipelines made from their pieces and handed to the title since the start.
+#[cfg(windows)]
+static PIECES_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Pipelines from pieces made and refused when [`log_pieces`] last wrote its
+/// line, so that it writes again only when one of them moved.
+#[cfg(windows)]
+static PIECES_LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// For the frame-rate lines, with `VICTORY_PIPELINE_PIECES=1`: one line of
+/// what became of the pipelines from pieces since the start, written only
+/// when their sum changed since the last one. The reasons are the eight most
+/// frequent, so a report says how many pipelines each one cost instead of
+/// leaving the log's once-per-reason warnings to be counted.
+#[cfg(windows)]
+pub(crate) fn log_pieces() {
+    use std::sync::atomic::Ordering;
+    if !crate::pipeline::pieces::asked() {
+        return;
+    }
+    let made = PIECES_MADE.load(Ordering::Relaxed);
+    // a copy of the handful of reasons, so that the title's thread is not
+    // kept waiting on the lock while the line is put together
+    let mut reasons = PIECES_REFUSED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let refused: u64 = reasons.iter().map(|&(_, n)| n).sum();
+    // nothing moved since the last line (or nothing was asked yet): no line
+    let sum = made.saturating_add(refused);
+    if PIECES_LOGGED.swap(sum, Ordering::Relaxed) == sum {
+        return;
+    }
+    // the most frequent first; a stable sort keeps equal counts in the order met
+    reasons.sort_by(|a, b| b.1.cmp(&a.1));
+    let mut listed = reasons
+        .iter()
+        .take(8)
+        .map(|(why, n)| format!("{n} {why}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    if reasons.len() > 8 {
+        listed.push_str(&format!("; {} more reasons", reasons.len() - 8));
+    }
+    if listed.is_empty() {
+        tracing::info!("pipelines from pieces since the start: {made} made, {refused} refused and left to the title");
+    } else {
+        tracing::info!(
+            "pipelines from pieces since the start: {made} made, {refused} refused and left to the title: {listed}"
+        );
+    }
+}
+
 /// Device methods 0x1c8 and 0x218 (`SLOT`). The title calls both
 /// (title+0x2477578 and title+0x24800d5) as `(this, description, interface
 /// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
@@ -388,26 +446,35 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
     // before the switch existed.
     #[cfg(windows)]
     {
-        use std::sync::Mutex;
         if crate::pipeline::pieces::asked() {
             let made = match SLOT {
                 0x218 => crate::pipeline::pieces::compute(desc, _iid, out),
                 _ => crate::pipeline::pieces::graphics(desc, _iid, out),
             };
             match made {
-                Ok(answer) => return answer,
+                Ok(answer) => {
+                    // only a pipeline the title was given counts as made
+                    // (not an interface it did not ask right, nor a call
+                    // with no out that only asks whether it would be)
+                    if answer == S_OK {
+                        PIECES_MADE.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return answer;
+                }
                 Err(why) => {
-                    // (a handful of reasons at most: each is a string of
-                    // the parsers', so the list stays short)
-                    static REFUSED: Mutex<Vec<&str>> = Mutex::new(Vec::new());
-                    let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
-                    if !refused.contains(&why) {
-                        refused.push(why);
-                        tracing::warn!(
-                            slot = format_args!("{:#x}", SLOT),
-                            calls,
-                            "a pipeline is not made from its pieces: {why} (logged once for this reason)"
-                        );
+                    // every refusal is counted under its reason, for
+                    // `log_pieces`; the reason is logged the first time only
+                    let mut refused = PIECES_REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+                    match refused.iter_mut().find(|(known, _)| *known == why) {
+                        Some((_, n)) => *n += 1,
+                        None => {
+                            refused.push((why, 1));
+                            tracing::warn!(
+                                slot = format_args!("{:#x}", SLOT),
+                                calls,
+                                "a pipeline is not made from its pieces: {why} (logged once for this reason)"
+                            );
+                        }
                     }
                 }
             }

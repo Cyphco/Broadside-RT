@@ -81,6 +81,17 @@ fn build() -> [u8; 32] {
             "VICTORY_THREAD_TICKET",
             "VICTORY_LDS_LOOP_ATOMICS",
             "VICTORY_LDS_BOUNDS",
+            // and the ones that change how the same container translates
+            // elsewhere: a program with a view from the resource heap
+            // (`VICTORY_HEAP_VIEW`, pieces), the loops taken by each host
+            // wave together (`VICTORY_LOOPS_WAVE`), and which thread sets
+            // up the group memory (`VICTORY_LDS_FIRST_INIT`). Without them
+            // a run with one set was served what a run without it had
+            // cached, and refused the pieces that run had listed
+            // (`pieces-untranslated.bin` is keyed here too).
+            "VICTORY_HEAP_VIEW",
+            "VICTORY_LOOPS_WAVE",
+            "VICTORY_LDS_FIRST_INIT",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

@@ -1614,6 +1614,54 @@ fn raw_view_range(
 /// ([`buffer_view_ok`]), since the start.
 pub(crate) static REFUSED_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Runs of dynamic slots refused ([`HostHeap::dynamic`]) since the last
+/// periodic line ([`log_dynamic`]), kept in release builds: the warning is
+/// said once and the diagnostics counts are not there, so without these a
+/// run's log could not say whether the world lost a draw now and then or
+/// hundreds a frame. [0] too few slots free, [1] enough free but no run of
+/// them long enough (the search failed, or `too_long` already knew), [2]
+/// longer than all the heap's dynamic slots, [3] the longest run refused,
+/// [4] the heap's dynamic slots at the last refusal (not reset).
+pub(crate) static DYNAMIC_REFUSED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Counts one refused run of `n` dynamic slots as `kind` (an index of
+/// [`DYNAMIC_REFUSED`], 0 to 2) on a heap of `dynamic` of them; only on the
+/// refusing paths, so a table that is made pays nothing for it.
+fn dynamic_refused(kind: usize, n: u32, dynamic: u32) {
+    // A kind out of range is a bug of the caller's; it is not counted
+    // rather than counted as another.
+    if kind > 2 {
+        return;
+    }
+    DYNAMIC_REFUSED[kind].fetch_add(1, Ordering::Relaxed);
+    DYNAMIC_REFUSED[3].fetch_max(u64::from(n), Ordering::Relaxed);
+    DYNAMIC_REFUSED[4].store(u64::from(dynamic), Ordering::Relaxed);
+}
+
+/// For the periodic line: the refused runs of dynamic slots per frame
+/// ([`DYNAMIC_REFUSED`]), one line, said only when there was one since the
+/// last call. A refused table settles the flights and is asked once more
+/// by the draws (`draw.rs`), so a run that is refused twice is one draw or
+/// dispatch dropped.
+pub(crate) fn log_dynamic(frames: f64) {
+    // Read and reset together, so the next line counts from here.
+    let [short, scattered, longer, largest] = [0, 1, 2, 3].map(|i| DYNAMIC_REFUSED[i].swap(0, Ordering::Relaxed));
+    if short == 0 && scattered == 0 && longer == 0 {
+        return;
+    }
+    // A zero or garbled frame count would print infinities: one frame then.
+    let frames = if frames.is_finite() && frames >= 1.0 { frames } else { 1.0 };
+    let dynamic = DYNAMIC_REFUSED[4].load(Ordering::Relaxed);
+    tracing::info!(
+        "descriptor tables not made for want of dynamic slots, per frame: {:.2} with too few slots free, {:.2} with enough free \
+         but none in a row, {:.2} longer than all of them; the largest asked {largest} of {dynamic}: a draw or dispatch asks \
+         once more after the flights settle and is dropped when that is refused too",
+        short as f64 / frames,
+        scattered as f64 / frames,
+        longer as f64 / frames,
+    );
+}
+
 /// Whether the host device is gone, and why (the first time it is asked
 /// after that): for passes that make many views, to name the one that did
 /// it.
@@ -2286,7 +2334,13 @@ impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
-        if self.sampler || n == 0 || n > self.dynamic {
+        if self.sampler || n == 0 {
+            return None;
+        }
+        // A table longer than all the dynamic slots can never be made: a
+        // refusal like the two below, counted apart ([`DYNAMIC_REFUSED`]).
+        if n > self.dynamic {
+            dynamic_refused(2, n, self.dynamic);
             return None;
         }
         #[cfg(feature = "diagnostics")]
@@ -2295,8 +2349,10 @@ impl HostHeap {
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let (next, taken) = &mut *guard;
-        let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
-            && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
+        // The free count is kept apart so that a refusal can say whether too
+        // few slots were free or only no run of them was long enough.
+        let free = self.free.load(std::sync::atomic::Ordering::Relaxed);
+        let enough = free >= n && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
         let n = n as usize;
         // Search from `next` on, then from the start (extending past cursor by
         // n - 1 so contiguous runs crossing the cursor are not missed).
@@ -2323,6 +2379,10 @@ impl HostHeap {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
             }
+            // Too few free at all, or enough free but none in a row (the
+            // search failed, or `too_long` said it would): counted in
+            // release builds too, for the periodic line ([`log_dynamic`]).
+            dynamic_refused(if (free as usize) < n { 0 } else { 1 }, n as u32, self.dynamic);
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
             #[cfg(feature = "diagnostics")]
@@ -6849,6 +6909,29 @@ mod tests {
         heap.release(heap.id(), a, 50);
         assert_eq!(heap.dynamic(50), Some(4));
         assert_eq!(heap.dynamic(40), Some(4 + heap.dynamic - 40));
+    }
+
+    #[test]
+    fn dynamic_refusals_are_counted_by_why() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        // Other tests refuse runs at the same time: only growth is checked.
+        let count = |i: usize| DYNAMIC_REFUSED[i].load(std::sync::atomic::Ordering::Relaxed);
+        let before = [0, 1, 2].map(count);
+        // 100 left of all of them: 200 are too many free.
+        let a = heap.dynamic(heap.dynamic - 100).unwrap();
+        assert_eq!(heap.dynamic(200), None);
+        assert!(count(0) > before[0]);
+        // 40 at the end and 50 given back at the start: 90 free, 60 not in a row.
+        heap.dynamic(60).unwrap();
+        heap.release(heap.id(), a, 50);
+        assert_eq!(heap.dynamic(60), None);
+        assert!(count(1) > before[1]);
+        // Longer than the heap's dynamic slots, and the longest so far.
+        assert_eq!(heap.dynamic(heap.dynamic + 1), None);
+        assert!(count(2) > before[2]);
+        assert!(count(3) >= u64::from(heap.dynamic) + 1);
     }
 
     #[test]

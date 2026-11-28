@@ -924,19 +924,32 @@ pub fn device_shader_model(device: &ID3D12Device) -> Option<(u32, u32)> {
     .or(Some((5, 1)))
 }
 
-/// The highest shader model of the default adapter (the one the title's device is
-/// on), from a device made for the question; `None` without one. Windows 10's own
-/// Direct3D 12 stops at 6.5; Microsoft's newer runtime (`D3D12\D3D12Core.dll`
+/// The highest shader model of the card the title's device is made on
+/// (`hardware_adapter`, as the host device and `default_adapter` take it; the
+/// first adapter only where that gives none or no device), from a device made
+/// for the question; `None` without one. Windows' first adapter is often an
+/// integrated GPU: asked of it, a start was judged by a card the game does not
+/// run on, and could be stopped where the game's own card runs 6.6. Windows 10's
+/// own Direct3D 12 stops at 6.5; Microsoft's newer runtime (`D3D12\D3D12Core.dll`
 /// beside the program, which victory.exe asks for) runs 6.6. Made in a process of
 /// its own (`victory shader-model`), since a process keeps the first runtime it loads.
 pub fn highest_shader_model() -> Option<(u32, u32)> {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
     // SAFETY: plain DXGI and D3D12 calls with owned results.
     let device = unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let adapter = factory.EnumAdapters1(0).ok()?;
         let mut device: Option<ID3D12Device> = None;
-        D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).ok()?;
+        // The card with the most memory of its own (or the one VICTORY_ADAPTER
+        // names), in the order the host device tries them.
+        if let Some((adapter, ..)) = victory_shader::emit::host::hardware_adapter() {
+            let _ = D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device);
+        }
+        // No hardware adapter, or none a device is made on: the first one,
+        // where a device made with no adapter named is.
+        if device.is_none() {
+            let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+            let adapter = factory.EnumAdapters1(0).ok()?;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).ok()?;
+        }
         device?
     };
     device_shader_model(&device)

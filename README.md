@@ -42,15 +42,17 @@ Enter starts with the recommended settings, or with your last ones. **C** walks 
    says so at the top of the picture.
 8. **Frame cap:** none, 30, 60, 120, 144 or any.
 9. **Interface on ultrawide screens:** kept 16:9 in the middle, or stretched.
-10. **Speed:** fast (recommended), plain (the official release's settings), or fast with the title's own ray tracing (experimental, 14-17 fps at 2560x1440 on an RTX 5090 with its card stamps on; the switch alone is still to be measured).
+10. **Speed:** fast (recommended), plain (only the sampler tables, none of the fast switches), or fast with the title's own ray tracing (experimental, 14-17 fps at 2560x1440 on an RTX 5090 with its card stamps on; the switch alone is still to be measured).
 
-The choices are remembered; `PLAY.cmd last` starts with no questions. The launcher's resolution, DLSS, Ray
-Reconstruction, frame generation and HDR choices (paper white included) win over the ones the F1 menu saved; every other F1 choice is kept,
-and SAVE AND RESTART in F1 keeps the launcher's choices. F1 has three HDR rows, each applied at the next start:
-**HDR10 OUTPUT** (on or off), **HDR PAPER WHITE (NITS)**, and **HDR PICTURE** (the game renders HDR itself, or its
-SDR picture is placed at paper white). While one is picked, the lines under the list say what the output is now and
-why. HDR10+ is HDR10 with per-scene metadata the game does not make, so HDR10 is what is sent. How HDR works here,
-its switches and log lines: [docs/hdr.md](docs/hdr.md).
+The choices are remembered; `PLAY.cmd last` starts with no questions. What the F1 menu saved for these (picture,
+console, DLSS, Ray Reconstruction, frame generation, frame cap, window, Reflex, HDR, HDR paper white, interface,
+native ray tracing) is taken over by the launcher at its next start and shown on its first screen; changing them
+there (C) replaces them. Every other F1 choice is kept as F1 saved it.
+
+F1 has three HDR rows, each applied at the next start: **HDR10 OUTPUT** (on or off), **HDR PAPER WHITE (NITS)**, and
+**HDR PICTURE** (the game renders HDR itself, or its SDR picture is placed at paper white). While one is picked, the
+lines under the list say what the output is now and why. HDR10+ is HDR10 with per-scene metadata the game does not
+make, so HDR10 is what is sent. How HDR works here, its switches and log lines: [docs/hdr.md](docs/hdr.md).
 
 ## What this fork adds
 
@@ -335,17 +337,20 @@ speed, in the picture and in simply being able to play it:
 
 - **The F1 settings menu**, in every build: DLSS, frame generation, frame rate
   cap, console profile, picture size, the light estimates and the main speed
-  switches, saved to `victory-settings.txt` and applied at the next start
-  ("SAVE AND RESTART NOW" does that for you; lines marked LIVE change at once).
+  switches. Each change is saved to `victory-settings.txt` at once and applied
+  at the next start ("SAVE AND RESTART NOW" does that for you; lines marked
+  LIVE change at once).
 - **The F3 stats panel**, in every build: frame rate and frame time, frames
   shown with frame generation, draws, how busy the GPU and the submitting
   thread are, copies, RAM and VRAM. The menu switches it too.
 - **Open water without dark blocks.** Two of the title's water light programs
   run on 32-lane cards only in a form that left whole tiles of the sea dark
   (around boats, along shores, under bridges) and cost about 15 ms of the
-  card a frame. They are left out there: no blocks and 30 fps instead of 25
-  on the first boat ride (RTX 5070), with water that is darker and bluer.
-  WATER LIGHT in the menu (`VICTORY_WATER_LIGHT=1`) runs them again.
+  card a frame. The blocks are fixed now (64-lane programs on 32-lane waves),
+  so both run unless WATER LIGHT in the menu is OFF
+  (`VICTORY_WATER_LIGHT=0`): that leaves them out on 32-lane cards, for 30 fps
+  instead of 25 on the first boat ride (RTX 5070) with water that is darker
+  and bluer.
 - **One command to play**: the launcher builds the layer the first time and
   applies what the menu saved.
 - **`Get-NVIDIA-DLSS.cmd`**: the eight NVIDIA files that are loaded, about

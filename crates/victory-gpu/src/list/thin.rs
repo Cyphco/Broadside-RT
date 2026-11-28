@@ -986,6 +986,8 @@ mod tests {
         let kept = record(slot.as_ptr() as u64);
         slot[1] = 99;
         assert_eq!(kept[1], 2);
+        // The slot did change: the record is a copy, not the live slot.
+        assert_eq!(slot[1], 99);
         assert_eq!(record(0), [0; RECORD]);
     }
 }

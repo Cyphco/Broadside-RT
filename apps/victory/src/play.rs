@@ -8,6 +8,14 @@
 //! files are kept under `%LOCALAPPDATA%\victory`, where the caches and the
 //! saves already are.
 //!
+//! A start's settings come from three places, a later one over an earlier:
+//! the options, what the F1 menu saved, `--set`. A restart from the menu
+//! (its "SAVE AND RESTART", the warm-up start) is given the first start's
+//! options and `--set` switches again ([`carried`]) and reads the menu's file
+//! last instead: what was changed in F1 during the run is what applies. A
+//! line the file already held at the first start, and `--set` went over
+//! there, is handed on too (`--menu-had`) and still loses to `--set`.
+//!
 //! NVIDIA's DLSS and frame generation files are NVIDIA's and are not part of
 //! this program. Where they are missing, the first start asks once whether to
 //! fetch them from NVIDIA's own GitHub (`victory get-dlss` does it later);
@@ -120,12 +128,20 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_PIPELINE_BOOK", "1"),
 ];
 
-/// Path settings a start keeps from its surroundings; every other
-/// `VICTORY_...` variable is cleared before the settings are put in (a
-/// restart from the menu inherits the last run's).
+/// Path settings a start keeps from its surroundings (`VICTORY_HOME`, the
+/// folder for everything of ours, among them); every other `VICTORY_...`
+/// variable is cleared before the settings are put in (a restart from the
+/// menu inherits the last run's).
 const KEPT: &[&str] = &[
     "VICTORY_CONFIG",
     "VICTORY_GAME_DIR",
+    // The cache and data folders are worked out from it after `prepare`
+    // (victory-core's `default_dir`, when run.rs loads its `Config`). Cleared
+    // here, only the settings, logs and downloads followed it: saves and
+    // caches stayed under `%LOCALAPPDATA%`, and a restart from the menu, which
+    // inherits this process's environment, read another settings file and
+    // another warm-up mark.
+    "VICTORY_HOME",
     "VICTORY_CACHE_DIR",
     "VICTORY_DATA_DIR",
     "VICTORY_STREAMLINE_DIR",
@@ -135,8 +151,8 @@ const KEPT: &[&str] = &[
 
 const FG_TYPES: [&str; 3] = ["auto", "dlss", "fsr"];
 
-/// The options' defaults, named once: the restart's command line
-/// (`restart_args`) leaves out what is the default anyway.
+/// The options' defaults, named once: the options' declarations and the
+/// tests read the same values.
 const DEFAULT_RES: &str = "1440";
 const DEFAULT_DLSS: &str = "quality";
 const DEFAULT_FG_TYPE: &str = "auto";
@@ -156,7 +172,7 @@ pub(crate) struct Play {
     /// 1440: output and scene 2560x1440; 1080to1440: scene 1920x1080
     /// upscaled by the title; 4k: the stock 3840x2160 output; wide: the Series X
     /// output and scene made for 5120x1440 (32:9), the interface kept 16:9 in the
-    /// middle (VICTORY_DISPLAY_WIDE; another size: --set VICTORY_DISPLAY_WIDE=2560x1080
+    /// middle (VICTORY_DISPLAY_WIDE; another size, 1440 high: --set VICTORY_DISPLAY_WIDE=3840x1440
     /// with --res 1440); ultrawide: the same at 3440x1440 (21:9).
     #[arg(long, default_value = DEFAULT_RES, value_parser = RESOLUTIONS)]
     res: String,
@@ -199,6 +215,16 @@ pub(crate) struct Play {
     /// F1 menu's "PRELOAD SHADERS" does): a while, maybe long.
     #[arg(long)]
     pub(crate) preload: bool,
+    /// Set only by the line the F1 menu starts the game again with
+    /// ([`carried`]): what the menu saved then goes over the `--set` switches,
+    /// which are the first start's, handed on.
+    #[arg(long, hide = true)]
+    restarted: bool,
+    /// Set only by the restart's line too ([`carried`]): the menu's lines,
+    /// `NAME=value`, that `--set` went over at the first start ([`lost_to_set`]).
+    /// Still in the file as they were, they lose to `--set` at the restart.
+    #[arg(long, hide = true, value_name = "NAME=VALUE")]
+    menu_had: Vec<String>,
 }
 
 /// What a preload is, said before it begins.
@@ -306,8 +332,159 @@ fn parse_menu(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// `text` as one single-quoted string of the Windows PowerShell line the F1
+/// menu starts the game again with (menu.rs, `restart`): every quote in it
+/// doubled. PowerShell ends such a string at a typographic single quote as it
+/// does at the plain one: with only `'` doubled, a value holding U+2019 left
+/// "The string is missing the terminator" in place of a restart (tried with
+/// Windows PowerShell 5.1, 2026-11-27).
+fn quoted(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('\'');
+    for c in text.chars() {
+        // (U+2018 to U+201B: the four PowerShell reads as `'`.)
+        if matches!(c, '\'' | '\u{2018}'..='\u{201B}') {
+            out.push(c);
+        }
+        out.push(c);
+    }
+    out.push('\'');
+    out
+}
+
+/// Why a restart from the F1 menu is not given a `--set` entry again, or
+/// `None`: it is ([`carried`]). Each rule but the warm-up's was tried with
+/// Windows PowerShell 5.1 and a program that prints its arguments.
+fn left_behind(entry: &str) -> Option<&'static str> {
+    // Nothing `settings` applies. An empty one has to stay out: PowerShell drops an empty
+    // argument, and its `--set` then took the next `--set` as its value.
+    let Some((name, value)) = entry.split_once('=') else {
+        return Some("it has no NAME=VALUE and sets nothing");
+    };
+    // The restarted start would read it as an option of its own and end there.
+    if entry.starts_with('-') {
+        return Some("it begins with a dash");
+    }
+    // Carried, every restarted game would play its seconds and restart again. Whatever the
+    // menu does not take for seconds (0: no warm-up start at all) is carried.
+    if name.trim() == "VICTORY_WARMUP_RESTART" && value.trim().parse::<u64>().is_ok_and(|seconds| seconds > 0) {
+        return Some("the restarted game would restart again");
+    }
+    // Windows PowerShell 5.1 puts an argument with a space between double quotes and escapes
+    // nothing in it: a double quote inside it, or a backslash at its end, joins it with the
+    // arguments after it (a folder with a space and a backslash at its end came out as one
+    // argument with the next `--set`). A line break ends the line.
+    if entry.contains('"') || entry.ends_with('\\') || entry.chars().any(char::is_control) {
+        return Some("Windows PowerShell cannot hand on a double quote, a control character or a backslash at the end");
+    }
+    None
+}
+
+/// A start's options as the text that follows the title's executable in the
+/// line the F1 menu starts the game again with (`VICTORY_MENU_ARGS`, read by
+/// Windows PowerShell): the picture, DLSS, Ray Reconstruction, frame
+/// generation, frame rate and HDR options and each `--set` entry that can be
+/// handed on ([`left_behind`]), after `--restarted`.
+///
+/// `--res`, `--dlss` and `--fg-type` are words of the fixed lists above and
+/// `--fps`, `--framegen` and `--hdr-white` numbers, so only the `--set`
+/// entries are quoted.
+/// `--preload` is not carried: the menu asks for a preload by itself
+/// (`VICTORY_PRELOAD=1`), for that one start.
+///
+/// `res`: the picture the start has (`settings`' `VICTORY_MENU_RES`, the menu's
+/// file over `--res`), not the option: the restart tells a picture chosen in F1
+/// from it, and with `--res` handed on, a picture line the file already held at
+/// the first start read as one chosen since.
+///
+/// `had`: the menu's lines `--set` goes over at this start ([`lost_to_set`]),
+/// handed on as `--menu-had` by the same rules as the `--set` entries.
+fn carried(o: &Play, res: &str, had: &[String]) -> String {
+    let mut line = format!(" --restarted --res {res} --dlss {} --fg-type {} --fps {}", o.dlss, o.fg_type, o.fps);
+    if o.series_s {
+        line.push_str(" --series-s");
+    }
+    if let Some(times) = o.framegen {
+        line.push_str(&format!(" --framegen {times}"));
+    }
+    if o.no_framegen_ready {
+        line.push_str(" --no-framegen-ready");
+    }
+    // Ray Reconstruction and HDR as options, under the menu's file as at the first start:
+    // their F1 rows saved since (off saved empty) still take them back.
+    if o.ray_reconstruction {
+        line.push_str(" --ray-reconstruction");
+    }
+    if o.hdr {
+        line.push_str(" --hdr");
+    }
+    if let Some(white) = o.hdr_white {
+        line.push_str(&format!(" --hdr-white {white}"));
+    }
+    for entry in o.more.iter().filter(|entry| left_behind(entry).is_none()) {
+        line.push_str(" --set ");
+        line.push_str(&quoted(entry));
+    }
+    // A line left behind here only means the file's line wins at the restart, as it did
+    // before lines were handed on at all: nothing to say for it.
+    for entry in had.iter().filter(|entry| left_behind(entry).is_none()) {
+        line.push_str(" --menu-had ");
+        line.push_str(&quoted(entry));
+    }
+    line
+}
+
+/// The menu's lines that `--set` goes over at this start, as `NAME=value`
+/// (the file's last line for each name): handed on to a restart from the menu
+/// (`--menu-had`, [`carried`]), where a line still as it was loses to `--set`
+/// again instead of going over it ([`settings`]).
+///
+/// At a first start, the file's line of each `--set` name. At a restart, the
+/// lines handed on that are still in the file as they were, of a name `--set`
+/// still gives: one the player changed in F1 went over `--set` here and is not
+/// handed on, so a restart after that one keeps the player's choice too.
+///
+/// The file holds values, not when they were written: a row put back in F1 to
+/// the very value the file had at the first start reads as unchanged, and
+/// `--set` wins it.
+fn lost_to_set(o: &Play, menu: &[(String, String)]) -> Vec<String> {
+    let saved = |k: &str| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    // The names `--set` gives, trimmed as `settings` applies them.
+    let by_hand: Vec<&str> = o.more.iter().filter_map(|m| m.split_once('=')).map(|(k, _)| k.trim()).collect();
+    let mut lost: Vec<String> = Vec::new();
+    let mut add = |k: &str, v: &str| {
+        // Once a name; the menu's own choices are not read as switches (`settings`).
+        if !k.starts_with("VICTORY_MENU_") && !lost.iter().any(|l| l.split_once('=').is_some_and(|(n, _)| n == k)) {
+            lost.push(format!("{k}={v}"));
+        }
+    };
+    if o.restarted {
+        for (k, v) in o.menu_had.iter().filter_map(|h| h.split_once('=')) {
+            let (k, v) = (k.trim(), v.trim());
+            if by_hand.contains(&k) && saved(k) == Some(v) {
+                add(k, v);
+            }
+        }
+    } else {
+        for k in &by_hand {
+            if let Some(v) = saved(k) {
+                add(k, v);
+            }
+        }
+    }
+    lost
+}
+
 /// The settings of a start and whether it is the Series S profile: the
 /// options, what the menu saved over them (`menu`), `--set` over both.
+///
+/// A restart from the menu (`o.restarted`) has the last two the other way
+/// round: its `--set` entries are the first start's, handed on, and what the
+/// menu saved since goes over them. A line the file held at the first start,
+/// which `--set` went over there, is handed on as well (`--menu-had`,
+/// [`lost_to_set`]): still as it was, it is no change made in F1 and `--set`
+/// keeps going over it.
+///
 /// `streamline`: the folder with NVIDIA's files, if there is one.
 fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (BTreeMap<String, String>, bool) {
     let saved = |k: &str| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
@@ -392,23 +569,56 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     }
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     set("VICTORY_FRAME_INTERVAL_US", &(1_000_000.0 / f64::from(fps)).round().to_string());
-    // HDR10 output and its paper white: before the menu's file, so an F1 choice saved goes
-    // over them (an empty VICTORY_HDR there turns it off), and `--set` over both.
+    // HDR10 output and its paper white: before `--set` and the menu's file, so both go over
+    // them (an F1 choice saved empty turns VICTORY_HDR off).
     if o.hdr {
         set("VICTORY_HDR", "1");
     }
     if let Some(white) = o.hdr_white {
         set("VICTORY_HDR_WHITE", &white.to_string());
     }
+    // `--set`: over the menu's file at a start, under it at a restart from the menu.
+    // A picture chosen in F1 also takes the place of a wide size handed on from the first
+    // start: left in, the title would be patched to that size whatever was chosen (run.rs
+    // takes the wide path whenever VICTORY_DISPLAY_WIDE is set). Chosen means other than the
+    // picture handed on (`--res` at a restart is the first start's, `carried`): the same
+    // line in the file since the first start keeps the size it had there.
+    let picture_changed = saved("VICTORY_MENU_RES").is_some_and(|r| RESOLUTIONS.contains(&r) && r != o.res);
+    let by_hand = |s: &mut BTreeMap<String, String>| {
+        for (k, v) in o.more.iter().filter_map(|m| m.split_once('=')) {
+            let k = k.trim();
+            if o.restarted && picture_changed && k == "VICTORY_DISPLAY_WIDE" {
+                continue;
+            }
+            s.insert(k.to_owned(), v.trim().to_owned());
+        }
+    };
+    // At a restart: the lines `--set` went over at the first start and that are still as
+    // they were, which go under `--set` again.
+    let lost = if o.restarted { lost_to_set(o, menu) } else { Vec::new() };
+    if o.restarted {
+        by_hand(&mut s);
+    }
     for (k, v) in menu.iter().filter(|(k, _)| !k.starts_with("VICTORY_MENU_")) {
+        if lost.iter().any(|l| l.split_once('=').is_some_and(|(n, _)| n == k)) {
+            continue;
+        }
         if v.is_empty() {
             s.remove(k);
         } else {
             s.insert(k.clone(), v.clone());
         }
     }
-    for (k, v) in o.more.iter().filter_map(|m| m.split_once('=')) {
-        s.insert(k.trim().to_owned(), v.trim().to_owned());
+    if !o.restarted {
+        by_hand(&mut s);
+    }
+    // The Series S profile has no 1440p-class output: a wide size given by `--set` or the
+    // menu's file is left out, as `--res wide` is above (run.rs otherwise ends the start with
+    // "1440p output needs the Series X profile"; a restart after CONSOLE was changed to
+    // Series S in F1 hands on the first start's wide size). Said here, where it is known:
+    // only `prepare` asks for these settings outside the tests.
+    if series_s && let Some(size) = s.remove("VICTORY_DISPLAY_WIDE") {
+        println!("VICTORY_DISPLAY_WIDE={size} is left out: the Series S profile has no wide picture (it needs Series X).");
     }
     // For the menu: what it shows as the current choices.
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
@@ -436,10 +646,12 @@ fn stamp(seconds: u64) -> String {
     format!("{year:04}{month:02}{day:02}-{:02}{:02}{:02}", rest / 3600, rest % 3600 / 60, rest % 60)
 }
 
-/// A new log file's name under `logs`, the ten newest of ours kept. The
+/// A new log file's name under `logs`, the thirty newest of ours kept. The
 /// process id is part of it: two starts in one second (a test beside a
 /// player's own start, 2026-11-26) had the same name, and one of them was
-/// left without a log.
+/// left without a log. Ten were kept before: one evening's short test
+/// starts (2026-11-27) pushed out every real session of the day, the
+/// device removals among them.
 fn log_file(logs: &Path) -> Result<PathBuf> {
     std::fs::create_dir_all(logs).with_context(|| format!("creating {}", logs.display()))?;
     let mut old: Vec<PathBuf> = std::fs::read_dir(logs)
@@ -451,7 +663,8 @@ fn log_file(logs: &Path) -> Result<PathBuf> {
         .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(LOG_PREFIX) || n.to_string_lossy().starts_with("play-")))
         .collect();
     old.sort();
-    for gone in old.iter().rev().skip(9) {
+    // 29 old ones and the new one: the thirty newest.
+    for gone in old.iter().rev().skip(29) {
         let _ = std::fs::remove_file(gone);
     }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
@@ -736,14 +949,24 @@ fn d3d12_dir() -> Result<PathBuf> {
     Ok(program.parent().map(Path::to_path_buf).unwrap_or_default().join("D3D12"))
 }
 
-/// The highest shader model the default GPU runs, asked by a process of our
-/// own (`victory shader-model`: a process keeps the first Direct3D 12 runtime
-/// it loads, and this one is yet to choose). `None`: no answer.
-fn shader_model() -> Option<(u32, u32)> {
+/// The highest shader model the card the game runs on has (the one with the
+/// most memory of its own, not Windows' first adapter), asked by a process of
+/// our own (`victory shader-model`: a process keeps the first Direct3D 12
+/// runtime it loads, and this one is yet to choose). `None`: no answer.
+///
+/// `adapter`: the `VICTORY_ADAPTER` the game is given (the start's settings),
+/// handed to the probe in place of this process's own: the launcher's
+/// environment is cleared of it before the game starts, and a `--set` one is
+/// put in only then, so either way the probe judged a card the game did not run on.
+fn shader_model(adapter: Option<&str>) -> Option<(u32, u32)> {
     let program = std::env::current_exe().ok()?;
-    let out = std::process::Command::new(program)
-        .arg("shader-model")
-        .env_remove("VICTORY_LOG_FILE")
+    let mut probe = std::process::Command::new(program);
+    probe.arg("shader-model").env_remove("VICTORY_LOG_FILE").env_remove("VICTORY_ADAPTER");
+    // The card the game's settings name, if they name one.
+    if let Some(adapter) = adapter {
+        probe.env("VICTORY_ADAPTER", adapter);
+    }
+    let out = probe
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
@@ -790,9 +1013,9 @@ pub(crate) fn get_d3d12() -> Result<()> {
 /// heaps indexed directly), and the title closed a second after its first
 /// frame (2026-11-27, Windows 10 21H2 LTSC with an RTX 4060, issue #290;
 /// #123 and discussion #186 found the same refusal).
-fn check_shader_model() -> Result<()> {
+fn check_shader_model(adapter: Option<&str>) -> Result<()> {
     let needed = victory_hle::streamline::SHADER_MODEL_NEEDED;
-    let Some(found) = shader_model() else { return Ok(()) };
+    let Some(found) = shader_model(adapter) else { return Ok(()) };
     let to = d3d12_dir()?;
     let had = to.join("D3D12Core.dll").is_file();
     let windows_10 = !had && crate::windows_build().is_some_and(|build| build < 22000);
@@ -825,7 +1048,7 @@ fn check_shader_model() -> Result<()> {
                 Ok(()) => match {
                     // This process is yet to load Direct3D 12: it asks for the file now there.
                     crate::match_d3d12_core();
-                    shader_model()
+                    shader_model(adapter)
                 } {
                     Some(now) if now >= needed => {
                         println!("Shader model {}.{} with Microsoft's runtime. Starting the game.", now.0, now.1);
@@ -845,7 +1068,7 @@ fn check_shader_model() -> Result<()> {
         println!("`victory get-d3d12` fetches Microsoft's newer runtime later.");
         return Ok(());
     }
-    let now = shader_model().unwrap_or(found);
+    let now = shader_model(adapter).unwrap_or(found);
     anyhow::bail!(
         "this PC's Direct3D 12 runs shader model {}.{}, and the game needs 6.6: every shader would be \
          refused and the game would close at once. {}",
@@ -880,49 +1103,34 @@ fn warmup_mark(home: &Path, program: &Path) -> Option<PathBuf> {
     Some(home.join("warmed").join(&hash.as_str()[..16]))
 }
 
-/// The `play` command line the F1 menu's "SAVE AND RESTART" and the warm-up's
-/// restart run (`VICTORY_MENU_ARGS`, read by PowerShell): the title and this
-/// start's named options, each only when it is not the default. Before this
-/// only the exe and `--no-framegen-ready` were carried, so a restart lost the
-/// rest and HDR went off without a word (2026-11-27). The menu's saved choices
-/// still win, as at any start: options are applied before the menu's file.
-/// `--set` is not carried: it would go over what the menu saved.
-fn restart_args(o: &Play, exe: &Path) -> String {
-    // a single-quoted PowerShell string: its only special character is the quote itself
-    let mut args = format!("play '{}'", exe.to_string_lossy().replace('\'', "''"));
-    if o.series_s {
-        args.push_str(" --series-s");
+/// The `VICTORY_ADAPTER` a start's settings will give the game, worked out
+/// from `--set` and the menu's file by the order [`settings`] lays them in (a
+/// start: `--set` over the file; a restart from the menu: the file over
+/// `--set`, but for a line `--set` went over at the first start that is still
+/// as it was). An empty value in the file unsets it, as there.
+///
+/// Known before the settings are: the shader model probe needs it before the
+/// DLSS download is offered, so a PC that cannot run the game is told so first
+/// (and `settings` says what it leaves out, which said twice would read as two
+/// starts).
+fn adapter_asked(o: &Play, menu: &[(String, String)]) -> Option<String> {
+    const NAME: &str = "VICTORY_ADAPTER";
+    // The last `--set` for it, trimmed as `settings` applies it.
+    let by_hand = o
+        .more
+        .iter()
+        .filter_map(|m| m.split_once('='))
+        .filter(|(k, _)| k.trim() == NAME)
+        .last()
+        .map(|(_, v)| v.trim().to_owned());
+    // The file's last line for it, unless it goes under `--set` at this restart.
+    let under_set = o.restarted && lost_to_set(o, menu).iter().any(|l| l.split_once('=').is_some_and(|(n, _)| n == NAME));
+    let saved = menu.iter().rev().find(|(k, _)| k == NAME).filter(|_| !under_set).map(|(_, v)| v.clone());
+    if (o.restarted && saved.is_some()) || by_hand.is_none() {
+        saved.filter(|v| !v.is_empty())
+    } else {
+        by_hand
     }
-    // the chosen values come from clap's fixed lists, so they need no quoting
-    if o.res != DEFAULT_RES {
-        args.push_str(&format!(" --res {}", o.res));
-    }
-    if o.dlss != DEFAULT_DLSS {
-        args.push_str(&format!(" --dlss {}", o.dlss));
-    }
-    if let Some(times) = o.framegen {
-        args.push_str(&format!(" --framegen {times}"));
-    }
-    if o.no_framegen_ready {
-        args.push_str(" --no-framegen-ready");
-    }
-    if o.fg_type != DEFAULT_FG_TYPE {
-        args.push_str(&format!(" --fg-type {}", o.fg_type));
-    }
-    if o.fps != DEFAULT_FPS {
-        args.push_str(&format!(" --fps {}", o.fps));
-    }
-    if o.hdr {
-        args.push_str(" --hdr");
-    }
-    if let Some(white) = o.hdr_white {
-        args.push_str(&format!(" --hdr-white {white}"));
-    }
-    // F1's row saved off still takes it back: the menu's file is laid over the options.
-    if o.ray_reconstruction {
-        args.push_str(" --ray-reconstruction");
-    }
-    args
 }
 
 /// What a start needs once its settings are in the environment.
@@ -952,12 +1160,14 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // (Windows' own long form `\\?\C:\...` back to the plain one.)
     let exe = PathBuf::from(exe.to_string_lossy().trim_start_matches(r"\\?\").to_owned());
 
-    check_shader_model()?;
-
     let home = home()?;
     std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
     let menu_file = home.join("victory-settings.txt");
     let menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
+    // The shader model of the card the game will run on, before anything is offered for
+    // download: a PC that cannot run the game is told so first. Asked with the start's own
+    // VICTORY_ADAPTER (the launcher's is cleared below, and a `--set` one reaches only the game).
+    check_shader_model(adapter_asked(o, &menu).as_deref())?;
     let wants_dlss = menu
         .iter()
         .rev()
@@ -1017,10 +1227,21 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         s.insert("VICTORY_WARMUP_RESTART".to_owned(), WARMUP_SECONDS.to_string());
         s.insert("VICTORY_WARMUP_MARK".to_owned(), mark.to_string_lossy().into_owned());
     }
-    // Where the menu saves, and how it starts the title again (`--set` is not carried over).
+    // Where the menu saves, and how it starts the title again: with this start's options and
+    // `--set` switches (`carried`). With the executable alone, a restart was a plain start:
+    // the warm-up restart of a launcher's start came back with 54 switches for 89 (DLSS
+    // quality for performance, a window for fullscreen, no pieces, send thread or sampler
+    // table switch; 2026-11-27), and so did every "SAVE AND RESTART".
+    for (entry, why) in o.more.iter().filter_map(|entry| left_behind(entry).map(|why| (entry, why))) {
+        println!("--set {entry:?} is not kept at a restart from the F1 menu: {why}.");
+    }
     s.insert("VICTORY_MENU_FILE".to_owned(), menu_file.to_string_lossy().into_owned());
     s.insert("VICTORY_MENU_PLAY".to_owned(), program.to_string_lossy().into_owned());
-    s.insert("VICTORY_MENU_ARGS".to_owned(), restart_args(o, &exe));
+    // The picture this start resolved, handed on as the restart's `--res`, and the menu's
+    // lines `--set` went over, as the restart's `--menu-had`.
+    let res = s.get("VICTORY_MENU_RES").cloned().unwrap_or_else(|| o.res.clone());
+    let had = lost_to_set(o, &menu);
+    s.insert("VICTORY_MENU_ARGS".to_owned(), format!("play {}{}", quoted(&exe.to_string_lossy()), carried(o, &res, &had)));
     let log = log_file(&home.join("logs"))?;
     let console = if series_s { "series-s" } else { "series-x" };
     let line: Vec<String> = s.iter().map(|(k, v)| format!("{k}={v}")).collect();
@@ -1030,7 +1251,10 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         println!("Beside this program, loaded in its place by Windows: {} (a mod, e.g. MFG Unlocker).", mods.join(", "));
         format!("# beside victory.exe (mods, loaded instead of Windows' own): {}\n", mods.join(" "))
     };
-    std::fs::write(&log, format!("# console={console} build=release switches: {}\n{mods_line}", line.join(" ")))
+    // Windows' build under the switches: a player's log says which Windows the run had
+    // (an issue named none), left out when Windows does not say.
+    let windows_line = crate::windows_build().map_or(String::new(), |build| format!("# windows build {build}\n"));
+    std::fs::write(&log, format!("# console={console} build=release switches: {}\n{windows_line}{mods_line}", line.join(" ")))
         .with_context(|| format!("writing {}", log.display()))?;
     println!("Log: {}", log.display());
     s.insert("VICTORY_LOG_FILE".to_owned(), log.to_string_lossy().into_owned());
@@ -1080,6 +1304,8 @@ mod tests {
             hdr_white: None,
             more: Vec::new(),
             preload: false,
+            restarted: false,
+            menu_had: Vec::new(),
         }
     }
 
@@ -1250,6 +1476,22 @@ mod tests {
         o.series_s = true;
         let (s, _) = settings(&o, &[], Some(Path::new("x")));
         assert_eq!((s.get("VICTORY_DISPLAY_WIDE"), s.get("VICTORY_NATIVE_1440P")), (None, None));
+        // nor a wide size given by hand, which would end the start (run.rs)
+        o.more = vec!["VICTORY_DISPLAY_WIDE=3440x1440".to_owned()];
+        let (s, series_s) = settings(&o, &[], Some(Path::new("x")));
+        assert!(series_s && !s.contains_key("VICTORY_DISPLAY_WIDE"));
+        // and with Series S chosen in F1, at a start and at a restart that hands the size on
+        let mut o = options();
+        o.more = vec!["VICTORY_DISPLAY_WIDE=3440x1440".to_owned()];
+        let series_s_saved = parse_menu("VICTORY_MENU_CONSOLE=series-s\r\n");
+        for restarted in [false, true] {
+            o.restarted = restarted;
+            let (s, series_s) = settings(&o, &series_s_saved, Some(Path::new("x")));
+            assert!(series_s && !s.contains_key("VICTORY_DISPLAY_WIDE"));
+        }
+        // the Series X profile keeps it
+        let (s, _) = settings(&o, &[], Some(Path::new("x")));
+        assert_eq!(s.get("VICTORY_DISPLAY_WIDE").map(String::as_str), Some("3440x1440"));
         // the picture the F1 menu saved is accepted too
         let menu = parse_menu("VICTORY_MENU_RES=wide\r\n");
         let (s, _) = settings(&options(), &menu, Some(Path::new("x")));
@@ -1263,6 +1505,187 @@ mod tests {
         let menu = parse_menu("VICTORY_MENU_RES=ultrawide\r\n");
         let (s, _) = settings(&options(), &menu, Some(Path::new("x")));
         assert_eq!(s.get("VICTORY_DISPLAY_WIDE").map(String::as_str), Some("3440x1440"));
+    }
+
+    /// `VICTORY_HOME` stays in the environment like the two folders it stands
+    /// in for. Cleared with the rest, a player who moved the folder off a full
+    /// drive gets the caches back on that drive and starts without the saves.
+    #[test]
+    fn the_home_folder_is_kept_with_the_cache_and_data_folders() {
+        for name in ["VICTORY_HOME", "VICTORY_CACHE_DIR", "VICTORY_DATA_DIR"] {
+            assert!(KEPT.contains(&name), "{name} is cleared before the title's folders are worked out");
+        }
+    }
+
+    /// The words of a line as Windows PowerShell reads them: split at spaces
+    /// outside single quotes, a doubled quote inside them being one.
+    fn words(line: &str) -> Vec<String> {
+        let (mut out, mut word, mut inside, mut any) = (Vec::new(), String::new(), false, false);
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\'' if inside && chars.peek() == Some(&'\'') => {
+                    chars.next();
+                    word.push('\'');
+                }
+                '\'' => (inside, any) = (!inside, true),
+                ' ' if !inside => {
+                    if any || !word.is_empty() {
+                        out.push(std::mem::take(&mut word));
+                    }
+                    any = false;
+                }
+                c => word.push(c),
+            }
+        }
+        assert!(!inside, "a quote is left open in {line}");
+        if any || !word.is_empty() {
+            out.push(word);
+        }
+        out
+    }
+
+    /// What a start reads its options with, around `Play` alone.
+    #[derive(clap::Parser)]
+    struct Line {
+        #[command(flatten)]
+        play: Play,
+    }
+
+    /// `carried`'s text read back as the restarted start reads it.
+    fn read_back(o: &Play) -> Play {
+        use clap::Parser;
+        Line::try_parse_from(std::iter::once("victory".to_owned()).chain(words(&carried(o, &o.res, &o.menu_had)))).unwrap().play
+    }
+
+    /// The restart's line, read back by the parser a start is read by, is the start's options
+    /// again, without the entries PowerShell cannot hand on and the warm-up's seconds.
+    #[test]
+    fn a_restart_is_given_the_starts_options() {
+        let mut o = options();
+        (o.res, o.dlss, o.framegen, o.fps, o.fg_type) = ("wide".to_owned(), "balanced".to_owned(), Some(6), 144, "fsr".to_owned());
+        o.preload = true;
+        o.more = [
+            "VICTORY_HDR=1",
+            "VICTORY_LEAVE_OUT=a,b",
+            "VICTORY_X=it's",
+            "VICTORY_WARMUP_RESTART=20",
+            "VICTORY_WARMUP_RESTART=0",
+            "VICTORY_FOLDER=C:\\a b\\",
+            "VICTORY_QUOTE=a\"b",
+            "VICTORY_LINES=a\nb",
+            "-VICTORY_DASH=1",
+            "no value",
+            "",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        let read = read_back(&o);
+        assert_eq!((read.res, read.dlss, read.framegen), (o.res.clone(), o.dlss.clone(), o.framegen));
+        assert_eq!((read.fps, read.fg_type), (o.fps, o.fg_type.clone()));
+        assert!(read.restarted && !read.series_s && !read.no_framegen_ready && !read.preload);
+        assert_eq!(read.more, ["VICTORY_HDR=1", "VICTORY_LEAVE_OUT=a,b", "VICTORY_X=it's", "VICTORY_WARMUP_RESTART=0"]);
+        assert!(read.menu_had.is_empty());
+        // every entry left behind has its reason, which `prepare` prints
+        assert_eq!(o.more.iter().filter(|m| left_behind(m).is_some()).count(), o.more.len() - read.more.len());
+        // the two options without a value, and a restart of a restart
+        (o.series_s, o.no_framegen_ready, o.framegen, o.restarted) = (true, true, None, true);
+        o.more.clear();
+        let read = read_back(&o);
+        assert!(read.restarted && read.series_s && read.no_framegen_ready && read.framegen.is_none() && read.more.is_empty());
+        // the menu's lines `--set` went over, an empty value among them, by the same rules
+        o.menu_had = ["VICTORY_HDR=", "VICTORY_X=it's", "VICTORY_FOLDER=C:\\a b\\"].map(str::to_owned).to_vec();
+        assert_eq!(read_back(&o).menu_had, ["VICTORY_HDR=", "VICTORY_X=it's"]);
+        // a start's own line does not have the option, and `--help` does not show it
+        use clap::{CommandFactory, Parser};
+        assert!(!Line::try_parse_from(["victory"]).unwrap().play.restarted);
+        assert!(!Line::command().render_long_help().to_string().contains("restarted"));
+        assert!(!Line::command().render_long_help().to_string().contains("menu-had"));
+    }
+
+    /// PowerShell ends a single-quoted string at a typographic quote too.
+    #[test]
+    fn every_quote_powershell_knows_is_doubled() {
+        assert_eq!(quoted("C:\\games\\title.exe"), "'C:\\games\\title.exe'");
+        assert_eq!(quoted("it's"), "'it''s'");
+        assert_eq!(
+            quoted("a\u{2018}b\u{2019}c\u{201A}d\u{201B}"),
+            "'a\u{2018}\u{2018}b\u{2019}\u{2019}c\u{201A}\u{201A}d\u{201B}\u{201B}'"
+        );
+        assert_eq!(words(&quoted("it's a b")), ["it's a b"]);
+    }
+
+    /// At a restart from the menu, what the menu saved goes over the `--set` switches handed
+    /// on from the first start; at a start, `--set` still goes over the menu's file.
+    #[test]
+    fn at_a_restart_the_menu_goes_over_set() {
+        let mut o = options();
+        o.restarted = true;
+        o.more = ["VICTORY_HDR=1", "VICTORY_FULLSCREEN=1", "VICTORY_DISPLAY_WIDE=3840x1440"].map(str::to_owned).to_vec();
+        let menu = parse_menu("VICTORY_HDR=\r\nVICTORY_MENU_DLSS=performance\r\n");
+        let (s, _) = settings(&o, &menu, Some(Path::new("x")));
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert_eq!((get("VICTORY_HDR"), get("VICTORY_FULLSCREEN")), (None, Some("1")));
+        assert_eq!((get("VICTORY_DLSS_MODE"), get("VICTORY_DISPLAY_WIDE")), (Some("performance"), Some("3840x1440")));
+        // a picture chosen in F1 takes the place of the wide size handed on
+        let chosen = parse_menu("VICTORY_HDR=\r\nVICTORY_MENU_DLSS=performance\r\nVICTORY_MENU_RES=4k\r\n");
+        let (s, _) = settings(&o, &chosen, Some(Path::new("x")));
+        assert_eq!((s.get("VICTORY_DISPLAY_WIDE"), s.get("VICTORY_MENU_RES").map(String::as_str)), (None, Some("4k")));
+        let (s, _) = settings(&o, &parse_menu("VICTORY_MENU_RES=wide\r\n"), Some(Path::new("x")));
+        assert_eq!(s.get("VICTORY_DISPLAY_WIDE").map(String::as_str), Some("5120x1440"));
+        // the picture handed on, in the file since the first start: the wide size by hand kept
+        let (s, _) = settings(&o, &parse_menu("VICTORY_MENU_RES=1440\r\n"), Some(Path::new("x")));
+        assert_eq!(s.get("VICTORY_DISPLAY_WIDE").map(String::as_str), Some("3840x1440"));
+        // a line the file had at the first start, which `--set` went over there: as it was,
+        // `--set` still wins (handed on again); changed in F1 since, the menu wins (not handed on)
+        o.menu_had = vec!["VICTORY_HDR=".to_owned(), "VICTORY_FULLSCREEN=0".to_owned()];
+        let (s, _) = settings(&o, &menu, Some(Path::new("x")));
+        assert_eq!(s.get("VICTORY_HDR").map(String::as_str), Some("1"));
+        assert_eq!(lost_to_set(&o, &menu), ["VICTORY_HDR="]);
+        let changed = parse_menu("VICTORY_HDR=0\r\n");
+        let (s, _) = settings(&o, &changed, Some(Path::new("x")));
+        assert_eq!(s.get("VICTORY_HDR").map(String::as_str), Some("0"));
+        assert!(lost_to_set(&o, &changed).is_empty());
+        // a line handed on whose `--set` was not: the file's line applies
+        o.more.retain(|m| !m.starts_with("VICTORY_HDR="));
+        let (s, _) = settings(&o, &menu, Some(Path::new("x")));
+        assert_eq!(s.get("VICTORY_HDR"), None);
+        o.more.push("VICTORY_HDR=1".to_owned());
+        o.menu_had.clear();
+        // a start that is no restart: `--set` over the file, the wide size by hand kept
+        o.restarted = false;
+        let (s, _) = settings(&o, &chosen, Some(Path::new("x")));
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert_eq!((get("VICTORY_HDR"), get("VICTORY_FULLSCREEN")), (Some("1"), Some("1")));
+        assert_eq!((get("VICTORY_DLSS_MODE"), get("VICTORY_DISPLAY_WIDE")), (Some("performance"), Some("3840x1440")));
+        // and the file's line `--set` went over is what the restart is handed (the menu's own
+        // choices are not switches)
+        assert_eq!(lost_to_set(&o, &chosen), ["VICTORY_HDR="]);
+    }
+
+    /// The card the shader model probe is asked about is the one the settings give the game,
+    /// at a start and at a restart, from `--set`, the file, both, or neither.
+    #[test]
+    fn the_probe_asks_the_settings_card() {
+        let files = ["", "VICTORY_ADAPTER=file\r\n", "VICTORY_ADAPTER=\r\n"];
+        let sets: [&[&str]; 4] = [&[], &["VICTORY_ADAPTER=set"], &["VICTORY_ADAPTER="], &["VICTORY_ADAPTER=a", " VICTORY_ADAPTER = b "]];
+        let hads: [&[&str]; 3] = [&[], &["VICTORY_ADAPTER=file"], &["VICTORY_ADAPTER="]];
+        for restarted in [false, true] {
+            for file in files {
+                for set in sets {
+                    for had in hads {
+                        let mut o = options();
+                        o.restarted = restarted;
+                        o.more = set.iter().map(|s| (*s).to_owned()).collect();
+                        o.menu_had = had.iter().map(|s| (*s).to_owned()).collect();
+                        let menu = parse_menu(file);
+                        let (s, _) = settings(&o, &menu, Some(Path::new("x")));
+                        let case = format!("restarted={restarted} file={file:?} set={set:?} had={had:?}");
+                        assert_eq!(adapter_asked(&o, &menu), s.get("VICTORY_ADAPTER").cloned(), "{case}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1287,43 +1710,27 @@ mod tests {
         assert_eq!(s.get("VICTORY_HDR").map(String::as_str), Some("0"));
     }
 
+    /// Ray Reconstruction, HDR and its paper white are handed on as the options they were,
+    /// and left out when they were not given; the menu's file still goes over them.
     #[test]
-    fn a_restart_names_every_option_given() {
-        let exe = Path::new(r"C:\games\it's here\game.exe");
-        // defaults only: the exe alone (its quote doubled for PowerShell)
-        assert_eq!(restart_args(&options(), exe), r"play 'C:\games\it''s here\game.exe'");
+    fn a_restart_carries_rr_and_hdr() {
+        // not given: none of the three in the line, and none read back
+        let o = options();
+        let line = carried(&o, &o.res, &o.menu_had);
+        assert!(!line.contains("--hdr") && !line.contains("--ray-reconstruction"), "{line}");
+        let read = read_back(&o);
+        assert_eq!((read.hdr, read.hdr_white, read.ray_reconstruction), (false, None, false));
+        // given: each read back as it was, beside the rest
         let mut o = options();
-        o.series_s = true;
-        (o.res, o.dlss, o.framegen, o.no_framegen_ready) = ("wide".to_owned(), "dlaa".to_owned(), Some(4), true);
-        (o.fg_type, o.fps, o.hdr, o.hdr_white) = ("fsr".to_owned(), 120, true, Some(160));
-        // `--set` is not carried
-        o.more = vec!["VICTORY_AMBIENT=0".to_owned()];
-        assert_eq!(
-            restart_args(&o, exe),
-            r"play 'C:\games\it''s here\game.exe' --series-s --res wide --dlss dlaa --framegen 4 --no-framegen-ready --fg-type fsr --fps 120 --hdr --hdr-white 160"
-        );
-        // HDR alone, with its default white
-        let mut o = options();
-        o.hdr = true;
-        assert_eq!(restart_args(&o, exe), r"play 'C:\games\it''s here\game.exe' --hdr");
-        // what was named parses back into the same options
-        let mut o = options();
-        (o.res, o.hdr, o.hdr_white) = ("ultrawide".to_owned(), true, Some(400));
-        let line = restart_args(&o, Path::new("game.exe"));
-        #[derive(clap::Parser)]
-        struct Cli {
-            #[command(subcommand)]
-            command: Command,
-        }
-        #[derive(clap::Subcommand)]
-        enum Command {
-            Play(Play),
-        }
-        use clap::Parser;
-        let words = std::iter::once("victory").chain(line.split(' ').map(|w| w.trim_matches('\'')));
-        let Command::Play(back) = Cli::try_parse_from(words).expect("parses").command;
-        assert_eq!((back.res.as_str(), back.hdr, back.hdr_white), ("ultrawide", true, Some(400)));
-        assert_eq!((back.dlss.as_str(), back.fps, back.framegen), (DEFAULT_DLSS, DEFAULT_FPS, None));
+        (o.res, o.series_s, o.ray_reconstruction, o.hdr, o.hdr_white) = ("ultrawide".to_owned(), true, true, true, Some(400));
+        let read = read_back(&o);
+        assert_eq!((read.hdr, read.hdr_white, read.ray_reconstruction), (true, Some(400), true));
+        assert!(read.restarted && read.series_s && read.res == "ultrawide");
+        assert_eq!((read.dlss.as_str(), read.fps, read.fg_type.as_str()), (DEFAULT_DLSS, DEFAULT_FPS, DEFAULT_FG_TYPE));
+        // at the restart, HDR switched off in F1 (saved empty) still wins over `--hdr`
+        let (s, _) = settings(&read, &parse_menu("VICTORY_HDR=\r\nVICTORY_HDR_WHITE=250\r\n"), Some(Path::new("x")));
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert_eq!((get("VICTORY_HDR"), get("VICTORY_HDR_WHITE")), (None, Some("250")));
     }
 
     #[test]
