@@ -78,12 +78,13 @@ const REFUSED_MOST: usize = 8192;
 const COUNT_MOST: u32 = 1 << 26;
 /// The longest vertex stride taken: DXR reads only the low 32 bits of the
 /// field (`D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC.VertexBuffer`), so a
-/// longer one would be built as another stride than the title's. (That the
-/// title's builder reads run F's stride 0x8008 literally is not proven:
-/// the stats line counts what is built with one, [`WIDE_STRIDE`].)
+/// longer one would be built as another stride than the title's. (A plan
+/// is made of a longer stride than [`WIDE_STRIDE`], so the missing trace
+/// can say where it reads, but no build is: [`stride_built`].)
 const STRIDE_MOST: u64 = u32::MAX as u64;
-/// The old limit of the stride, now only counted: a bottom level built of
-/// geometry with a longer one is said once and counted a frame.
+/// The longest vertex stride built, in every mode ([`stride_built`]): run
+/// F's 0x8008 (vertex format 16) is the title's compressed geometry, not
+/// Direct3D's, and built it stalled the card.
 const WIDE_STRIDE: u64 = 4096;
 /// The box of the veto bottom level, min x, y, z then max x, y, z: one
 /// procedural box over everything, so a top level of it alone answers
@@ -198,7 +199,7 @@ pub(crate) fn guides(mode: Mode) -> bool {
 /// in Direct3D's numbering), with vertex format 6 and a stride of 12 or
 /// vertex format 16 and a stride of 8. Run F's stats line, of all builds:
 /// v6/i53 some 312 a frame, v6/i57 some 47, v16/i53 0.2 (some 30 while
-/// streaming, with a stride of 0x8008, which is taken now: [`STRIDE_MOST`]), geometry flags
+/// streaming, with a stride of 0x8008, which is planned but never built: [`stride_built`]), geometry flags
 /// 1 (opaque).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -321,9 +322,29 @@ fn vertex_bytes(format: u32) -> Option<(u64, u64)> {
 /// Whether DXR takes vertices of `format` at `stride` bytes apart: one of
 /// the formats it builds from ([`vertex_bytes`]), and a stride that is not
 /// zero, is a whole number of components and is no longer than
-/// [`STRIDE_MOST`] (run F's 0x8008 is taken).
+/// [`STRIDE_MOST`] (run F's 0x8008 is planned; [`stride_built`] refuses
+/// to build it).
 pub(crate) fn vertex_ok(format: u32, stride: u64) -> bool {
     vertex_bytes(format).is_some_and(|(component, _)| stride != 0 && stride.is_multiple_of(component) && stride <= STRIDE_MOST)
+}
+
+/// Whether a bottom level of `geometries` may be built for its strides: Err
+/// ([`Refused::Stride`]) when any vertex stride is past [`WIDE_STRIDE`], in
+/// every mode.
+///
+/// The one such stride seen, 0x8008 with vertex format 16, is the title's
+/// compressed geometry and not Direct3D's: its "indices" run to 63487 over
+/// 104 "vertices", and neither range lies in a title buffer. Built (as
+/// BOUND and the CHECK modes once did), DXR read some 2 GB past the copy
+/// of the vertices, the card never finished the frame, and the title's own
+/// 30 s watchdog ended the run with a write to 0. Refused, the top levels
+/// naming it are vetoed, which keeps their walks the title's own.
+pub(crate) fn stride_built(geometries: &[GeometryDesc]) -> Result<(), Refused> {
+    // (Every geometry is looked at: one wide stride refuses the build.)
+    if geometries.iter().any(|g| g.vertex_stride > WIDE_STRIDE) {
+        return Err(Refused::Stride);
+    }
+    Ok(())
 }
 
 /// Why a structure of ours is not built (said by name on the stats line).
@@ -1509,11 +1530,27 @@ impl TopSlots {
 
     /// The table the walks read in `frame`, a row a slot: the start's low
     /// and high dwords, the length, and 1, for a slot that is to be traced
-    /// ([`TopSlots`]); zeros for every other.
+    /// ([`TopSlots`]) and holds a whole build ([`TopSlot::whole_build`]);
+    /// zeros for every other.
+    ///
+    /// A slot traced but holding no whole build gets zeros as well, and a
+    /// walk into that top level finds no row and runs unassisted, exactly
+    /// as the console's: no trace and no guide. Two kinds of slot are left
+    /// out. One vetoed on the CPU's path holds the veto's top level alone
+    /// (one box, [`TopAs::Veto`], [`TopAs::Missing`]): its trace is one box
+    /// test that ends at 0, cheap but settling nothing. One built on the
+    /// card before its verdict says whole may hold the top level's real
+    /// instances plus a per-record veto box for each record naming none of
+    /// ours (`rt_records.rs`), and a trace of such a build is the costly
+    /// one: the logs indicate it is what ran ON 3-12 times slower than
+    /// emulated. Such a build may be whole, too, so leaving its row out
+    /// until the verdict comes in (up to [`HOLD`] frames late) delays a
+    /// trace that could have bounded and guided: a deliberate delay, not a
+    /// no-op.
     pub(crate) fn table(&self, frame: u64) -> [[u32; 4]; TOP_SLOTS] {
         let mut table = [[0u32; 4]; TOP_SLOTS];
         for (row, s) in table.iter_mut().zip(&self.slots) {
-            if s.traced(frame) {
+            if s.traced(frame) && s.whole_build() {
                 // (`tie` keeps the length within 32 bits.)
                 *row = [s.start as u32, (s.start >> 32) as u32, s.len as u32, 1];
             }
@@ -1521,13 +1558,19 @@ impl TopSlots {
         table
     }
 
-    /// Whether, in `frame`, some row of [`TopSlots::table`] is traced and
-    /// its slot holds the title's top level whole (or one built on the card
-    /// that its pass said was): only then can a walk bound to the table be
-    /// bounded by the card (every other trace misses nothing it is not
-    /// given, or ends on the veto at 0).
+    /// Whether, in `frame`, some row of [`TopSlots::table`] is traced: only
+    /// a slot holding the title's top level whole (or one built on the card
+    /// that its pass said was) has one, so only then can a walk bound to the
+    /// table be bounded by the card (with no row, no walk traces).
     pub(crate) fn assisting(&self, frame: u64) -> bool {
-        self.slots.iter().any(|s| s.traced(frame) && (s.whole || (s.card && s.card_whole)))
+        self.slots.iter().any(|s| s.traced(frame) && s.whole_build())
+    }
+
+    /// How many slots, in `frame`, would be traced but hold no whole build
+    /// (the veto, or a build on the card before its verdict): the rows
+    /// [`TopSlots::table`] leaves out. Only the stats line reads it.
+    pub(crate) fn rows_left_out(&self, frame: u64) -> usize {
+        self.slots.iter().filter(|s| s.traced(frame) && !s.whole_build()).count()
     }
 }
 
@@ -1541,6 +1584,19 @@ impl TopSlot {
         self.tied && frame >= self.trusted_from && fresh && !self.stale
     }
 
+    /// Whether its last build recorded is the title's top level whole: by
+    /// the CPU's path, or built on the card with its pass's verdict saying
+    /// so. (A card slot whose verdict said whole keeps saying so for a newer
+    /// card build until that one's own verdict comes in: its per-record
+    /// veto boxes keep such a build correct while it is traced. They do not
+    /// keep it cheap: a newer build that turns out missing is traced, veto
+    /// boxes and all, until its own verdict, so each time a slot goes from
+    /// whole to missing ON runs slower than emulated for up to [`HOLD`]
+    /// frames. With a build every frame and verdicts late, only the
+    /// verdict itself could say sooner.)
+    fn whole_build(&self) -> bool {
+        self.whole || (self.card && self.card_whole)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1917,8 +1973,6 @@ struct Mirrored {
     /// Builds refused for room, by what ran short: scratch, or pool memory.
     short_scratch: AtomicU64,
     short_pool: AtomicU64,
-    /// Bottom levels built with a vertex stride past [`WIDE_STRIDE`].
-    wide_strides: AtomicU64,
     /// The title's own builds (not updates) that waited for room.
     built_waited: AtomicU64,
     /// Compactions of a size that did not read: ours at both ends let go
@@ -1954,7 +2008,6 @@ static MIRRORED: Mirrored = Mirrored {
     over_nothing: AtomicU64::new(0),
     short_scratch: AtomicU64::new(0),
     short_pool: AtomicU64::new(0),
-    wide_strides: AtomicU64::new(0),
     built_waited: AtomicU64::new(0),
     unsized_: AtomicU64::new(0),
     unsized_moved: AtomicU64::new(0),
@@ -2054,7 +2107,7 @@ fn mirrored_said(frames: f64, held: usize, bytes: u64, waiting: usize, cuts: (u6
     // (Compactions of nothing of ours, by what was known of the source.)
     let (gone_w, gone_r, gone_n) = (per(&m.from_waiting), per(&m.from_refused), per(&m.from_none));
     format!(
-        "bottom built {:.1}, updated {:.1}, rebuilt {:.1} a frame; updates over nothing {:.1} a frame; statics built {}, retried {}, lost {}, waiting {waiting} (of the title's builds {});          refused a frame: {refused}; room short a frame: scratch {:.1}, pool {:.1}; copies aliased {:.1} (unsized {}), cloned {:.1}, dropped {:.1} a frame (unsized {}); trimmed {:.1} a frame (compactions cut to their source {:.1}); compacted from nothing {:.1} (waiting {:.1}, refused {:.1}, none {:.1}) a frame; wide strides built {:.1} a frame; let go for room {};          held {held} structures, {:.0} MiB",
+        "bottom built {:.1}, updated {:.1}, rebuilt {:.1} a frame; updates over nothing {:.1} a frame; statics built {}, retried {}, lost {}, waiting {waiting} (of the title's builds {});          refused a frame: {refused}; room short a frame: scratch {:.1}, pool {:.1}; copies aliased {:.1} (unsized {}), cloned {:.1}, dropped {:.1} a frame (unsized {}); trimmed {:.1} a frame (compactions cut to their source {:.1}); compacted from nothing {:.1} (waiting {:.1}, refused {:.1}, none {:.1}) a frame; let go for room {};          held {held} structures, {:.0} MiB",
         per(&m.built),
         per(&m.updated),
         per(&m.rebuilt),
@@ -2076,7 +2129,6 @@ fn mirrored_said(frames: f64, held: usize, bytes: u64, waiting: usize, cuts: (u6
         gone_w,
         gone_r,
         gone_n,
-        per(&m.wide_strides),
         take(&m.evicted),
         bytes as f64 / f64::from(1u32 << 20),
     )
@@ -2217,6 +2269,11 @@ struct Topped {
     /// ([`walk_bound`]).
     walks_slotted: AtomicU64,
     walks_unslotted: AtomicU64,
+    /// Of those bound to our table, the ones bound while some slot's row
+    /// was left out of it for holding no whole build (the veto, or a card
+    /// build before its verdict: [`TopSlots::rows_left_out`]): walks into
+    /// such a top level run unassisted instead of tracing to the veto.
+    walks_left_out: AtomicU64,
 }
 
 static TOPPED: Topped = Topped {
@@ -2235,14 +2292,22 @@ static TOPPED: Topped = Topped {
     unrecorded: AtomicU64::new(0),
     walks_slotted: AtomicU64::new(0),
     walks_unslotted: AtomicU64::new(0),
+    walks_left_out: AtomicU64::new(0),
 };
 
 /// One dispatch of a program whose walks ask the hardware, as it was
 /// bound: to our slot table and the slots' views (`slotted`), or to the
-/// table of no slots, with which none of its walks traces.
-fn walk_bound(slotted: bool) {
+/// table of no slots, with which none of its walks traces; and whether our
+/// table had a slot's row left out then, for its veto or a pending
+/// verdict (`left_out`).
+fn walk_bound(slotted: bool, left_out: bool) {
     let sum = if slotted { &TOPPED.walks_slotted } else { &TOPPED.walks_unslotted };
     sum.fetch_add(1, Relaxed);
+    // (Counted apart: the dispatches whose walks into a vetoed top level
+    // skip the trace that could only have ended on the veto's box.)
+    if left_out {
+        TOPPED.walks_left_out.fetch_add(1, Relaxed);
+    }
 }
 
 /// One call's counts of top levels, added to [`TOPPED`] once its builds
@@ -2419,7 +2484,7 @@ fn topped_said(frames: f64, tied: usize) -> String {
         per(card_unread),
     );
     format!(
-        "top built {:.1} a frame, whole {:.1} ({:.0} instances each), vetoed {:.1} ({vetoed}); {on_the_card}; slots tied {tied} of {TOP_SLOTS}, none free {:.1} a frame, not recorded {}; walk dispatches bound to the slots {:.1}, to none {:.1} a frame",
+        "top built {:.1} a frame, whole {:.1} ({:.0} instances each), vetoed {:.1} ({vetoed}); {on_the_card}; slots tied {tied} of {TOP_SLOTS}, none free {:.1} a frame, not recorded {}; walk dispatches bound to the slots {:.1}, to none {:.1} a frame (with a slot's row left out for its veto or a pending verdict {:.1})",
         per(take(&t.built)),
         per(whole),
         instances as f64 / whole.max(1) as f64,
@@ -2428,6 +2493,7 @@ fn topped_said(frames: f64, tied: usize) -> String {
         take(&t.unrecorded),
         per(take(&t.walks_slotted)),
         per(take(&t.walks_unslotted)),
+        per(take(&t.walks_left_out)),
     )
 }
 
@@ -2616,6 +2682,12 @@ static MIRROR: LazyLock<Mutex<Mirror>> = LazyLock::new(Default::default);
 /// `hardware` for its program, `walk_binding`'s `slotted`). Read at every
 /// walking dispatch, so kept apart from the mirror's lock.
 static ASSISTING: AtomicBool = AtomicBool::new(false);
+
+/// Whether, as of the slot table last published, some slot traced but
+/// holding no whole build had its row left out of the table
+/// ([`TopSlots::rows_left_out`]). Only the stats line reads it, through
+/// [`walk_bound`].
+static ROWS_LEFT_OUT: AtomicBool = AtomicBool::new(false);
 
 /// The mirror's state, locked (held for map work only, never across a call
 /// of the driver's).
@@ -4067,14 +4139,20 @@ mod card {
     pub(crate) fn walk_binding(heap: Option<&crate::descriptor::host::HostHeap>) -> Option<WalkBinding> {
         // Ours: the table, then the heap's run of views (made on first ask).
         let ours = slot_table().and_then(|table| Some((table, views_base(heap?)?)));
-        // (Given ours, it is `slotted` only while a traced row holds a whole
-        // build: else every trace misses or ends on the veto, and the walk
-        // is the console's.)
+        // (Given ours, it is `slotted` only while some row is traced: only a
+        // slot holding a whole build has one, so with none no walk traces,
+        // and the walk is the console's. A slot holding the veto, or a card
+        // build before its verdict, has no row: [`TopSlots::table`] says
+        // what each would cost traced.)
+        let mine = ours.is_some();
         let binding = match ours {
             Some((table, views)) => WalkBinding { table, views, slotted: super::ASSISTING.load(Relaxed), counts: None },
             None => WalkBinding { table: NO_SLOTS.get()?.va, views: 0, slotted: false, counts: None },
         };
-        walk_bound(binding.slotted);
+        // (Rows are left out only of our table: the table of no slots has
+        // none to leave out.)
+        let left_out = mine && super::ROWS_LEFT_OUT.load(Relaxed);
+        walk_bound(binding.slotted, left_out);
         Some(binding)
     }
 
@@ -4644,6 +4722,17 @@ mod mirror {
             Ok(g) => g,
             Err(why) => return refuse(held, why),
         };
+        // A vertex stride past 4096 is refused in every mode
+        // ([`super::stride_built`]): the one seen is the title's compressed
+        // geometry, and the runs that built it (BOUND, CHECK) ended at the
+        // title's 30 s watchdog. Checked before `planned`, which looks up
+        // (and may make) host copies of what each geometry reads: none is
+        // wanted for a build refused anyway. With the trace on, the first
+        // are said with their geometry.
+        if let Err(why) = super::stride_built(geometries) {
+            missing_trace::stride_refused(want.dest, want.title_len, geometries, super::WIDE_STRIDE);
+            return refuse(held, why);
+        }
         let placement = match planned(geometries, crate::shadow::find_any).and_then(place) {
             Ok(p) => p,
             Err(why) => {
@@ -4655,29 +4744,6 @@ mod mirror {
                 return refuse(held, why);
             }
         };
-        // Bottom levels with a stride past the old limit: counted, and the
-        // first said with where its vertices lie among the title's buffers.
-        if let Some(wide) = geometries.iter().find(|g| g.vertex_stride > super::WIDE_STRIDE) {
-            // (Only where the mode says when the inferred stride is wrong:
-            // in ON a wrong one is built and judged whole with no signal, so
-            // there it stays refused, which the veto makes safe.)
-            if super::mode() == super::Mode::On {
-                missing_trace::stride_refused(want.dest, want.title_len, geometries, super::WIDE_STRIDE);
-                return refuse(held, Refused::Stride);
-            }
-            MIRRORED.wide_strides.fetch_add(1, Relaxed);
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| {
-                let range = super::geometry_plan(wide).ok().map(|plan| (plan.vertices, crate::title_range_in_buffers(plan.vertices.0, plan.vertices.1)));
-                tracing::info!(
-                    dest = format_args!("{:#x}", want.dest),
-                    stride = wide.vertex_stride,
-                    vertex_count = wide.vertex_count,
-                    ?range,
-                    "host ray tracing: a bottom level built with a vertex stride past 4096"
-                );
-            });
-        }
         // (No extent of the title's to key ours by: after the geometry, so
         // a refusal says the geometry's reason first.)
         if want.title_len == 0 {
@@ -4908,6 +4974,11 @@ mod mirror {
         // built into a slot as well as with the rows.)
         let assisting = m.table == now && m.slots.assisting(frame);
         super::ASSISTING.store(assisting, Relaxed);
+        // (And whether a slot's row was left out of what is written, for its
+        // veto or a pending verdict,
+        // for the stats line.)
+        let left_out = m.table == now && m.slots.rows_left_out(frame) != 0;
+        super::ROWS_LEFT_OUT.store(left_out, Relaxed);
     }
 
     /// [`publish`] as of this frame, first thing in every call: a slot
@@ -5671,6 +5742,27 @@ mod tests {
         }
     }
 
+    /// A stride past 4096 is planned but never built, in any mode: one such
+    /// geometry refuses the whole bottom level for its stride.
+    #[test]
+    fn wide_strides_are_never_built() {
+        let g = triangles();
+        // The plain strides, up to 4096: built.
+        assert_eq!(stride_built(&[g]), Ok(()));
+        assert_eq!(stride_built(&[GeometryDesc { vertex_stride: 4096, ..g }]), Ok(()));
+        // (No geometry at all is not this check's to refuse.)
+        assert_eq!(stride_built(&[]), Ok(()));
+        // Run F's 0x8008 and the first past 4096: refused, alone or among
+        // plain ones, wherever it lies.
+        let wide = GeometryDesc { vertex_format: 16, vertex_stride: 0x8008, ..g };
+        assert_eq!(stride_built(&[wide]), Err(Refused::Stride));
+        assert_eq!(stride_built(&[GeometryDesc { vertex_stride: 4100, ..g }]), Err(Refused::Stride));
+        assert_eq!(stride_built(&[g, g, wide]), Err(Refused::Stride));
+        assert_eq!(stride_built(&[wide, g]), Err(Refused::Stride));
+        // (Yet it still plans, so the missing trace can say where it reads.)
+        assert!(geometry_plan(&wide).is_ok());
+    }
+
     /// A plan's ranges are what the geometry reads; boxes and descriptions
     /// that do not read are refused, each for its reason.
     #[test]
@@ -6098,9 +6190,8 @@ mod tests {
     }
 
     /// The table assists the walks only while a traced row's slot holds a
-
     /// whole build: held, stale, not recorded or the veto's, it bounds
-    /// nothing.
+    /// nothing, and the veto's row is left out of the table.
     #[test]
     fn the_slots_assist_only_with_a_whole_build_traced() {
         let mut slots = TopSlots::default();
@@ -6111,12 +6202,18 @@ mod tests {
         assert!(!slots.assisting(100 + HOLD - 1));
         slots.tie(start, len, 100 + HOLD).unwrap();
         assert!(slots.assisting(100 + HOLD));
-        // The veto built into it: still traced, but it bounds nothing.
+        assert_eq!(slots.rows_left_out(100 + HOLD), 0);
+        // The veto built into it: its row is left out (a trace of it could
+        // only end on the veto's box), so it bounds nothing and no walk
+        // into it traces.
         slots.recorded(0, 100 + HOLD, false, false);
         assert!(!slots.assisting(100 + HOLD));
-        assert_eq!(slots.table(100 + HOLD)[0], [0x10_0000, 0, 0x4000, 1]);
-        // Whole again: it assists; built too long ago: not.
+        assert_eq!(slots.table(100 + HOLD)[0], [0; 4]);
+        assert_eq!(slots.rows_left_out(100 + HOLD), 1);
+        // Whole again: its row is back and it assists; built too long ago: not.
         slots.recorded(0, 100 + HOLD, true, false);
+        assert_eq!(slots.table(100 + HOLD)[0], [0x10_0000, 0, 0x4000, 1]);
+        assert_eq!(slots.rows_left_out(100 + HOLD), 0);
         assert!(slots.assisting(100 + HOLD));
         assert!(!slots.assisting(100 + 2 * HOLD - 1));
         // A build not recorded: not.
@@ -6225,9 +6322,10 @@ mod tests {
         tally.add(true);
         // Not recorded: counted as that alone.
         TopTally { whole: 1, instances: 5, ..TopTally::default() }.add(false);
-        // Three walk dispatches bound to the slots, one to none.
-        for slotted in [true, false, true, true] {
-            walk_bound(slotted);
+        // Three walk dispatches bound to the slots, one to none; one of
+        // those to the slots with a vetoed slot's row left out.
+        for (slotted, left_out) in [(true, false), (false, false), (true, true), (true, false)] {
+            walk_bound(slotted, left_out);
         }
         let said = topped_said(2.0, 3);
         assert!(
@@ -6238,11 +6336,11 @@ mod tests {
             "{said}"
         );
         assert!(said.contains("slots tied 3 of 16, none free 0.5 a frame, not recorded 1"), "{said}");
-        assert!(said.contains("walk dispatches bound to the slots 1.5, to none 0.5 a frame"), "{said}");
+        assert!(said.contains("walk dispatches bound to the slots 1.5, to none 0.5 a frame (with a slot's row left out for its veto or a pending verdict 0.5)"), "{said}");
         let again = topped_said(1.0, 0);
         assert!(again.contains("top built 0.0 a frame, whole 0.0 (0 instances each), vetoed 0.0 (none)"), "{again}");
         assert!(again.contains("none free 0.0 a frame, not recorded 0"), "{again}");
-        assert!(again.contains("walk dispatches bound to the slots 0.0, to none 0.0 a frame"), "{again}");
+        assert!(again.contains("walk dispatches bound to the slots 0.0, to none 0.0 a frame (with a slot's row left out for its veto or a pending verdict 0.0)"), "{again}");
         assert!(again.contains("on the card 0.0 a frame (0 instances each; verdicts up to 8 frames late; not run 0.0, no copy at the build 0.0)"), "{again}");
 
         // Top levels built on the card: counted as built when made (800
@@ -6991,7 +7089,7 @@ mod tests {
         assert!(said.contains(" (unsized 0), cloned "), "{said}");
         assert!(said.contains("waiting 4 (of the title's builds 0);"), "{said}");
         assert!(
-            said.contains("(unsized 0); trimmed 1.5 a frame (compactions cut to their source 0.5); compacted from nothing 0.0 (waiting 0.0, refused 0.0, none 0.0) a frame; wide strides built 0.0 a frame;"),
+            said.contains("(unsized 0); trimmed 1.5 a frame (compactions cut to their source 0.5); compacted from nothing 0.0 (waiting 0.0, refused 0.0, none 0.0) a frame;"),
             "{said}"
         );
         assert!(said.ends_with("held 3 structures, 5 MiB"), "{said}");
@@ -7250,20 +7348,26 @@ mod tests {
         slots.recorded(0, 100, false, true);
         let at = 100 + HOLD;
         slots.tie(start, len, at).unwrap();
-        // Traced and held, but nothing said yet: not.
-        assert_eq!(slots.table(at)[0], [0x10_0000, 0, 0x4000, 1]);
+        // Held long enough, but nothing said yet: no row (its trace could
+        // only end on the veto), so not.
+        assert_eq!(slots.table(at)[0], [0; 4]);
+        assert_eq!(slots.rows_left_out(at), 1);
         assert!(!slots.assisting(at));
         // A verdict of another top level at the slot: ignored.
         assert!(!slots.card_verdict(0, start + 1, true));
         assert!(!slots.card_verdict(TOP_SLOTS, start, true));
         assert!(!slots.assisting(at));
-        // Whole: it assists, and says nothing new said again.
+        // Whole: its row is traced and it assists, and says nothing new
+        // said again.
         assert!(slots.card_verdict(0, start, true));
+        assert_eq!(slots.table(at)[0], [0x10_0000, 0, 0x4000, 1]);
+        assert_eq!(slots.rows_left_out(at), 0);
         assert!(slots.assisting(at));
         assert!(!slots.card_verdict(0, start, true));
-        // Missing: it does not.
+        // Missing: it does not, and its row is left out again.
         assert!(slots.card_verdict(0, start, false));
         assert!(!slots.assisting(at));
+        assert_eq!(slots.table(at)[0], [0; 4]);
         assert!(slots.card_verdict(0, start, true));
         // A build that is not on the card (the veto, or whole by the CPU's
         // path) forgets it: the verdict was of another build.

@@ -938,8 +938,8 @@ pub(crate) fn stride_refused_at(geometries: &[GeometryDesc], wide: u64) -> Optio
 }
 
 /// A bottom level of the title's at `dest` (`title_len` bytes) refused for
-/// its stride (`geometries` as the title described them, `wide` the old
-/// limit that ON refuses past): said for the first [`STRIDE_SAID_MOST`],
+/// its stride (`geometries` as the title described them, `wide` the limit
+/// refused past in every mode): said for the first [`STRIDE_SAID_MOST`],
 /// each once. Nothing when the trace is off.
 pub(crate) fn stride_refused(dest: u64, title_len: u64, geometries: &[GeometryDesc], wide: u64) {
     if !on() {
@@ -961,7 +961,7 @@ pub(crate) fn stride_refused(dest: u64, title_len: u64, geometries: &[GeometryDe
     let raw = description_words(&g);
     let why = match super::geometry_plan(&g) {
         Err(why) => why.name(),
-        Ok(_) => "past 4096, refused in ON",
+        Ok(_) => "past 4096",
     };
     tracing::info!(
         "rt missing trace: wide stride #{n} {dest:#x} ({title_len:#x} bytes): geometry {at} of {}: kind {} flags {:#x} transform {:#x} index format {} vertex format {} index count {} vertex count {} indices {:#x} vertices {:#x} stride {:#x} ({}); refused as {why}; words {}",

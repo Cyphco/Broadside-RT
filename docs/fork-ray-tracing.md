@@ -496,14 +496,18 @@ In `crates/victory-gpu/src/rt.rs` and `rt_leaves.rs`, hooks in
    over (top-level slots no longer traced, waiting builds forgotten) is
    bounded by the same length (`StructureMap::compacted_len`), so a
    waiting static past the cut, never rebuilt by the title, is not lost.
-   The stride limit is DXR's 32 bits (`STRIDE_MOST`); that is read from the
-   title's v16 stride of 0x8008 as a literal stride, an inference (it could
-   be 8 with a flag bit), so in ON a stride past 4096 stays refused, and in
-   the other modes what is built with one is
-   counted (`wide strides built`) and the first is logged with where its
-   vertices lie (`OneBuffer` is expected); CHECK GUIDED's `T_OFF` and
-   `UV_OFF` must stay flat for those instances, and if they rise the stride
-   commit is to be reverted. A refusal (by
+   A stride is planned up to DXR's 32 bits (`STRIDE_MOST`), but a bottom
+   level with a stride past 4096 is refused in every mode (`stride_built`,
+   `refused (stride)`). The one seen, v16 at 0x8008, is the title's
+   compressed geometry: its "indices" run to 63487 over 104 "vertices",
+   and neither range lies in a title buffer (`NoBuffer`, not the
+   `OneBuffer` expected). BOUND and the CHECK modes once built it, and DXR
+   would read some 2 GB past the copy of the vertices. Of the day's 8 runs,
+   the only two with such a build both ended 30-31 s after it (a write to 0
+   at the title's own 30 s watchdog), with the card's log lines stopping
+   some 3 s after the build: consistent with the card never finishing the
+   frame, though no fence wait was measured to show it. Refused, the top
+   levels naming it are vetoed, as in ON. A refusal (by
    reason: unread, boxes, index or vertex format, stride, alignment, no host
    copy, no room, ...) leaves nothing of ours at the address.
 2. **When a top level may name ours** (`Entry::named_from`). A static from
@@ -557,7 +561,26 @@ In `crates/victory-gpu/src/rt.rs` and `rt_leaves.rs`, hooks in
    zeros): in BOUND ONLY and CHECK, whose walks read no table, none is. A row says traced
    only 8 frames after the slot's first recorded build, while every build
    since was recorded and the last is under 7 frames old, so no list still
-   to run traces stale or freed memory.
+   to run traces stale or freed memory. A row is traced only while its slot
+   holds a whole build (by the CPU's path, or on the card with its pass's
+   verdict whole): a slot holding the veto, or a card build before its
+   verdict, gets zeros, and its walks run unassisted, exactly as the
+   console's. A slot vetoed on the CPU's path holds the veto's top level
+   alone, one box: its trace was cheap, one box test ending at 0, and
+   settled nothing. The costly trace was a card build whose verdict came
+   in missing: its real instances plus a per-record veto box for each
+   record naming none of ours. The logs indicate those traces are what ran
+   ON 3-12 times slower than emulated (the world's top levels, some 1044
+   instances with some 64 per-record veto boxes each; the same programs
+   took 0.4-16 ms emulated and 20-240 ms in ON). A card build before its
+   verdict may be whole, so leaving its row out delays, by up to the
+   verdict's lag, a trace that could have bounded and guided. One gap
+   remains: a slot whose last verdict was whole keeps it for a newer card
+   build until that build's own verdict, so a build that turns out missing
+   is still traced, veto boxes and all, for those few frames. In the CHECK
+   modes the walks with no row count as with no slot, not vetoed. The
+   stats line says how many walk dispatches ran with a row left out (`with
+   a slot's row left out for its veto or a pending verdict N`).
 6. **Memory**, made on a worker of its own (`victory-rt-memory`) from
    device creation, never waited for by the title: pools of 64 MiB (16 at
    first, another asked for below 256 MiB free or when short, up to 8 GiB),
@@ -602,8 +625,8 @@ read, ours at the source moved by its own length) and after `dropped`
 compacted-size race), `trimmed T a frame
 (compactions cut to their source C)` (ours cut short where a structure put
 in begins instead of being dropped, and compactions keyed no longer than
-ours at their source), and `wide strides built W a frame` (bottom levels
-built with a stride past 4096).
+ours at their source). Bottom levels with a stride past 4096 are counted
+under `refused a frame` as `stride`.
 
 The other veto reasons are the build's own refusals; `instances` is a top
 level whose count is 0 or above the slot's 32,768, `not in upload` one whose
@@ -675,7 +698,7 @@ The first run said what the wide strides are: stride 0x8008, vertex format
 16 (R32G32_FLOAT), index format 53, and index and vertex bytes that are not
 plain indices or floats (they read as a packed header: a vertex count of
 104, counts, offsets). That is the title's own compressed geometry, not
-Direct3D's; it is not decoded and stays refused (`refused (stride)`).
+Direct3D's; it is not decoded and is refused in every mode (`refused (stride)`).
 
 ### The instance order
 
@@ -874,12 +897,12 @@ some traced row holds a top level built whole carries `CALL_STAMP_ASSISTED`
 is guided, `CALL_STAMP_MIXED` (bit 61) when only some are; the line says
 `hardware (guided)`, `hardware (guided and bound)`, `hardware (bound)` for
 the assisted bit alone, `emulated` for none (the table of no slots, or rows
-all held, stale or the veto's; the guided bits alone are not believed,
+all held, stale or left out for the veto; the guided bits alone are not believed,
 `bvh_builder::stamp_how`). Program keys clear all three bits. Then the hardware
 clause: bottom levels built, updated, refused by reason, statics, copies,
 memory held, the leaves; top levels whole or vetoed by reason, the missing
 bottom levels by cause; slots; walk dispatches bound to the slots or to
-none.
+none, and how many of them ran with a vetoed slot's row left out.
 
 ### The check modes
 
