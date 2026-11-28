@@ -476,6 +476,19 @@ In `crates/victory-gpu/src/rt.rs` and `rt_leaves.rs`, hooks in
    bottom level we lack, the slot gets the **veto** instead: a top level of
    one procedural box over everything, made once, whose trace answers
    "something at 0" and so bounds nothing.
+   **Records outside upload memory** (the title's builder or its shaders
+   wrote them, so only the card's copy of title memory has them: the world's
+   top levels) are read on the card (`rt_records.rs`): at the build's place
+   in the list, where the title's own build reads them, a pass over the
+   copies of title memory (`memory::card_pages`) looks each record's bottom
+   level up in a table of ours (every structure by title address, sorted,
+   bisected in the shader; one table a frame and map generation) and writes
+   the record into the card's own instance ring, the top level built from
+   that. A record that can be hit and names none of ours becomes a record of
+   the veto's box (the **per-record veto**: any trace of that top level ends
+   on the veto, so the walk is the title's, as with the veto top level); one
+   that cannot be hit is written as in the CPU path. The pass counts what it
+   found into a cell of verdict memory, read some frames later.
 4. **The tables of the title's leaves** (`rt_leaves.rs`), one for each
    bottom level of ours of triangles, below.
 5. **The slot table** (root SRV t251, 16 rows of start, length and a traced
@@ -491,7 +504,12 @@ In `crates/victory-gpu/src/rt.rs` and `rt_leaves.rs`, hooks in
    device creation, never waited for by the title: pools of 64 MiB (4 at
    first, more when short, up to 8 GiB), 8 scratch and 8 instance regions,
    the slots, the veto and, in ON and CHECK GUIDED only (`rt::guides`), the
-   leaf tables' 64 MiB. Memory is freed 8
+   leaf tables' 64 MiB, and the card's ring of records (8 regions of 4 MiB,
+   32 MiB of card memory, and 64 KiB of verdict cells in mappable card
+   memory, made on the first top level built on the card). The records'
+   pages are named as an extent by the builder's hook
+   (`structure_extent` for each top level laid out as an array), so they
+   get a place however long the top level is. Memory is freed 8
    frames late; a structure is let go for room only once no top level has
    named it for 8 frames, built ones before statics.
 
@@ -512,12 +530,24 @@ reasons give them as averages over the vetoed top levels:
 
 The other veto reasons are the build's own refusals; `instances` is a top
 level whose count is 0 or above the slot's 32,768, `not in upload` one whose
-records are not inside one of the list's upload allocations
-(`upload::block`, `rt::records_in_upload`; the first such top level is
-logged once with its address, bytes and what `upload::block` answered),
-and `short records` one whose records were not all patched (none read, or
-fewer than its count for want of room in the instance ring). The runs of
-2026-11-28 said `instances` for all three, before they were told apart.
+records are not inside one of the list's upload allocations and could not
+be built on the card either (`upload::block`, `rt::records_in_upload`; the
+first is logged once with its address, bytes, what `upload::block` answered
+and why the card path refused), and `short records` one whose records were
+not all patched (none read, or fewer than its count for want of room in the
+instance ring, or a pass whose counts were not a whole number of lists).
+The runs of 2026-11-28 said `instances` for all three, before they were told
+apart.
+
+A top level built on the card is counted when it is made, and by what it was
+when its pass has run, up to 8 frames later (the stats line's clause `on the
+card N a frame (I instances each; verdicts up to 8 frames late; not run X,
+no copy at the build Y)`): the verdicts come in as whole, bottom levels
+missing (by the causes above) or a veto reason. `not run` is a cell whose
+list had not run when it was read; `no copy at the build` a top level whose
+records had no place on the card when its pass was recorded (a veto was built
+instead, counted as `no copy`). A card-built slot assists a walk (the
+`hardware (bound)` label) only once its verdict said whole.
 
 ### The instance order
 
@@ -826,11 +856,17 @@ the cycle of item 2 above, fixed since and not run in the world yet.
 
 ### Open
 
-- **The `instances` veto**: which of its causes (now said apart as
-  `instances`, `not in upload` and `short records`, with the once-logged
-  warning for the second) refuses the world's top levels in the runs
-  above, where the owner's earlier log had them whole. Until it is fixed no
-  frame time says anything about the card's walks.
+- **Records on the card**: the world's top levels were `not in upload` in
+  the runs above, so none assisted a walk. They are now read on the card
+  with the per-record veto; the first verdict is most likely `bottom levels
+  missing` (4 of 5 top levels in the owner's earlier log, some 330 instances
+  each), and the clause `on the card` with the per-cause breakdown says
+  which. Labels on card-built slots follow the verdict, up to 8 frames
+  late. Limits: with any top level built on the card nothing is let go for
+  room at the 8 GiB cap (every structure is noted as named; warned once);
+  every bottom-level rebuild leaves each slot built since untraced until its
+  next top build; a frame whose record pages have no place yet is `no copy
+  at the build` for that top level.
 - Then, in the world: a CHECK GUIDED run read program by program against
   the "must be" column (with the decline share per program), a CHECK run
   for `on a miss`, and ON against BOUND, emulated and rays off on the same
@@ -976,7 +1012,8 @@ It is off while the builder runs.
   walks' slot table, views and check counts.
 - `crates/victory-gpu/src/rt.rs`: the hardware's structures, slots, memory
   and check counts (`VICTORY_RT_HW`); `rt_leaves.rs`: the tables of the
-  title's leaves and their pass.
+  title's leaves and their pass; `rt_records.rs`: the pass over a top
+  level's records on the card, its lookup table and verdicts.
 - `crates/victory-hle/src/modules/bvh_builder.rs`: the title's seven
   builder calls, the stats line and the hooks that mirror them.
 - `crates/victory-shader/src/emit/walks.rs`: the walks found;

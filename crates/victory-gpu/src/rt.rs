@@ -20,7 +20,12 @@
 //! list's upload memory, written by the title's CPU) and writes them, with
 //! one qword changed, into the memory the top level is built from. That is
 //! the one move, 64 bytes an instance (some 300 KB a frame at the 4,768
-//! instances a frame run F counted).
+//! instances a frame run F counted). Records that are not in upload memory
+//! (the title's builder or its shaders wrote them, so only the card's copy
+//! of title memory holds them) are read on the card instead, at the build's
+//! place in the list, by a pass that writes them patched into a ring of the
+//! card's own (`rt_records.rs`): the card holds them at the build's place,
+//! where the title's own build reads them.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -31,6 +36,12 @@ use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock};
 // after each build and named by our instance records.
 #[path = "rt_leaves.rs"]
 mod leaves;
+
+// The top levels' instance records that lie on the card: the lookup table
+// of ours, the runs the records are read in, the pass that patches them and
+// what its counts say of the top level built from them.
+#[path = "rt_records.rs"]
+mod records;
 
 /// Frames a thing of ours is kept after the title's last use of it: lists
 /// land up to three frames after the title records them (as
@@ -318,7 +329,9 @@ pub enum Refused {
     Stride,
     /// An address DXR wants aligned is not, or a count is not whole triangles.
     Align,
-    /// Title memory a geometry reads is in no host copy on the card.
+    /// Title memory a geometry reads is in no host copy on the card; for a
+    /// top level built from records on the card, the pages of the records
+    /// had no place when its build was recorded (the veto was built).
     NoCopy,
     /// No pool memory, scratch or slot for it (yet).
     NoRoom,
@@ -331,7 +344,9 @@ pub enum Refused {
     Instances,
     /// A top level's records not in the list's upload memory (where only
     /// the title's CPU, before the call, wrote them): written by the card,
-    /// or in memory the layer does not know as upload memory.
+    /// or in memory the layer does not know as upload memory, and the card's
+    /// pass over records is not made (it is off, or its memory is not there:
+    /// [`TopAs::Card`]).
     NotInUpload,
     /// A top level's records not all patched: none read, or fewer than the
     /// title's count (the instance ring had less room).
@@ -708,6 +723,20 @@ impl Missing {
             Missing::Refused(why) => 4 + why.index(),
         }
     }
+
+    /// The cause of a place of [`Missing::index`], the inverse of it (what
+    /// the lookup table of the card's pass says); anything unknown is
+    /// `Never`. (The shader keeps the index; this is the reference's.)
+    #[cfg(test)]
+    pub(crate) fn from_index(index: u32) -> Missing {
+        match index {
+            0 => Missing::NotYet { retried: false },
+            1 => Missing::NotYet { retried: true },
+            2 => Missing::Inside,
+            3 => Missing::Never,
+            n => Refused::ALL.get(n as usize - 4).map_or(Missing::Never, |&why| Missing::Refused(why)),
+        }
+    }
 }
 
 /// Our structures by the title address of the title's structure they stand
@@ -722,9 +751,22 @@ pub(crate) struct StructureMap {
     /// (only for [`Missing::Refused`]): gone again when ours is put in there,
     /// all forgotten past [`REFUSED_MOST`].
     refused_at: std::collections::HashMap<u64, Refused>,
+    /// Moves with everything that changes what [`StructureMap::card_table`]
+    /// would say (an entry put in, taken out, changed or refused), so a
+    /// table written for it is used again until it does.
+    generation: u64,
+    /// The frames of the tables built on the card whose verdicts (which of ours
+    /// their passes named) have not come in yet, with how many each ([`StructureMap::card_marks`]).
+    card_pending: BTreeMap<u64, u32>,
 }
 
 impl StructureMap {
+    /// What the table of [`StructureMap::card_table`] would say moves with
+    /// this number.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
     /// How many are held.
     pub(crate) fn len(&self) -> usize {
         self.map.len()
@@ -778,6 +820,9 @@ impl StructureMap {
 
     /// Ours for the title's structure that begins at `start`, to be changed.
     pub(crate) fn get_mut(&mut self, start: u64) -> Option<&mut Entry> {
+        // (Its address or its table of leaves may change: the contribution
+        // the card's table says is one of them.)
+        self.generation += 1;
         self.map.get_mut(&start)
     }
 
@@ -804,12 +849,17 @@ impl StructureMap {
             self.refused_at.clear();
         }
         self.refused_at.insert(start, why);
+        self.generation += 1;
     }
 
     /// Ours for `start` taken out (the title's structure there is gone, or
     /// its memory is to be reused for the next build).
     pub(crate) fn remove(&mut self, start: u64) -> Option<Entry> {
-        self.map.remove(&start)
+        let gone = self.map.remove(&start);
+        if gone.is_some() {
+            self.generation += 1;
+        }
+        gone
     }
 
     /// Puts `entry` in for the title's structure at `start`, dropping every
@@ -831,6 +881,7 @@ impl StructureMap {
         // (Ours is there now: an older refusal no longer says anything.)
         self.refused_at.remove(&start);
         self.map.insert(start, entry);
+        self.generation += 1;
         Ok(dropped)
     }
 
@@ -851,6 +902,9 @@ impl StructureMap {
         if let Some(at) = below.and_then(|at| self.map.remove(&at)) {
             dropped.push(at);
         }
+        if !dropped.is_empty() {
+            self.generation += 1;
+        }
         dropped
     }
 
@@ -865,6 +919,7 @@ impl StructureMap {
             return None;
         }
         let mut entry = self.map.remove(&source)?;
+        self.generation += 1;
         entry.title_len = dest_len;
         // (Taken out first, so the source is never among what is dropped.)
         match self.insert(dest, entry) {
@@ -875,17 +930,22 @@ impl StructureMap {
     }
 
     /// Lets go of ours, to make room for `need` bytes: only structures no top
-    /// level has named for [`HOLD`] frames as of `frame`, built ones before
+    /// level has named for [`HOLD`] frames as of `frame` (or as of the oldest
+    /// table built on the card that is still waiting for its verdict, if
+    /// that is older), built ones before
     /// statics (the title builds those again; a static lost is lost for
     /// good), the least recently named first, until their memory adds up to
     /// `need`. A structure named in the last [`HOLD`] frames is never let go,
     /// static or not. Gives back what was let go.
     pub(crate) fn evict(&mut self, frame: u64, need: u64) -> Vec<Entry> {
+        // (Top levels built on the card say what they named some frames late:
+        // idle frames are counted up to the oldest table still waiting.)
+        let horizon = self.horizon(frame);
         // Those that may go, in the order they go in.
         let mut idle: Vec<(bool, u64, u64)> = self
             .map
             .iter()
-            .filter(|(_, e)| frame.saturating_sub(e.named_frame) >= HOLD)
+            .filter(|(_, e)| horizon.saturating_sub(e.named_frame) >= HOLD)
             .map(|(&at, e)| (e.static_, e.named_frame, at))
             .collect();
         idle.sort_unstable();
@@ -900,7 +960,104 @@ impl StructureMap {
                 gone.push(entry);
             }
         }
+        if !gone.is_empty() {
+            self.generation += 1;
+        }
         gone
+    }
+
+    /// A top level is built on the card in `frame`: its table names every
+    /// structure we hold, and which of them its pass names is known only
+    /// when its verdict comes in ([`StructureMap::card_named`], some frames
+    /// later). Until then what any structure was last named in is not known
+    /// past the oldest such table, so [`StructureMap::evict`] counts the idle
+    /// frames up to that table's frame, never up to `frame`.
+    pub(crate) fn card_marks(&mut self, frame: u64) {
+        // (A table whose verdict never comes in, its cell lost, stops
+        // counting once its slot's trace is over anyway.)
+        self.card_pending.retain(|&at, _| frame.saturating_sub(at) <= 2 * HOLD);
+        *self.card_pending.entry(frame).or_insert(0) += 1;
+    }
+
+    /// The verdict of a table built on the card in `frame` has come in (or
+    /// will not): it is no longer a table whose naming is unknown.
+    pub(crate) fn card_resolved(&mut self, frame: u64) {
+        if let Some(n) = self.card_pending.get_mut(&frame) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.card_pending.remove(&frame);
+            }
+        }
+    }
+
+    /// Whether some table built on the card is still waiting for its verdict.
+    #[cfg(test)]
+    pub(crate) fn card_waiting(&self) -> bool {
+        !self.card_pending.is_empty()
+    }
+
+    /// The frame idle frames are counted up to in `frame`: the oldest table
+    /// built on the card that has no verdict yet (within `2 * HOLD` frames),
+    /// else `frame` itself.
+    fn horizon(&self, frame: u64) -> u64 {
+        let oldest = self.card_pending.keys().next().copied().unwrap_or(frame);
+        oldest.max(frame.saturating_sub(2 * HOLD)).min(frame)
+    }
+
+    /// The verdict of the table built on the card in `frame` into `slot` has
+    /// come in: its pass named the rows of `rows` (the title starts of that
+    /// table, sorted) whose bit in `bits` is set (a row past the bits is
+    /// taken as named). Each such structure we still hold is in use as of
+    /// `frame` and named by `slot`; each one that table held and its pass
+    /// did not name is no longer named by `slot` (a build of it again leaves
+    /// that slot untraced). A structure put in since the table is not in
+    /// `rows` and is left as it is.
+    pub(crate) fn card_named(&mut self, frame: u64, slot: usize, rows: &[u64], bits: &[u32]) {
+        if slot >= TOP_SLOTS {
+            return;
+        }
+        let bit = 1u16 << slot;
+        let mut next = 0usize;
+        // (Both are in order of title start: one walk of the two.)
+        for (&start, entry) in self.map.iter_mut() {
+            while rows.get(next).is_some_and(|&row| row < start) {
+                next += 1;
+            }
+            if rows.get(next) != Some(&start) {
+                continue;
+            }
+            let named = next >= records::NAMED_ROWS || bits.get(next / 32).is_some_and(|word| word >> (next % 32) & 1 != 0);
+            if named {
+                entry.named_frame = entry.named_frame.max(frame);
+                entry.named_by |= bit;
+            } else {
+                entry.named_by &= !bit;
+            }
+        }
+    }
+
+    /// What the card's pass over a top level's records is told of ours, as
+    /// of `frame`: every structure by its title address (ours with its
+    /// card address and contribution once it may be named, else why not
+    /// yet), and every refused address, each sorted. Says what
+    /// [`StructureMap::named`] and `missing` would say of each address.
+    pub(crate) fn card_table(&self, frame: u64) -> records::LookupTable {
+        let rows = self
+            .map
+            .iter()
+            .map(|(&start, e)| {
+                let (status, va, contribution) = if frame >= e.named_from {
+                    (records::OURS, e.alloc.va, leaves::contribution(e.leaves.map(|t| t.offset)))
+                } else {
+                    (Missing::NotYet { retried: e.retried }.index() as u32, 0, 0)
+                };
+                [start as u32, (start >> 32) as u32, e.title_len.min(u64::from(u32::MAX)) as u32, status, va as u32, (va >> 32) as u32, contribution, 0]
+            })
+            .collect();
+        let mut refused: Vec<[u32; 4]> =
+            self.refused_at.iter().map(|(&start, &why)| [start as u32, (start >> 32) as u32, Missing::Refused(why).index() as u32, 0]).collect();
+        refused.sort_unstable_by_key(|r| (r[1], r[0]));
+        records::LookupTable { rows, refused }
     }
 }
 
@@ -1003,6 +1160,16 @@ struct TopSlot {
     /// The last build recorded into it was the title's top level whole
     /// ([`TopAs::Whole`]), not the veto: a trace of it can bound a walk.
     whole: bool,
+    /// The last build recorded into it was built on the card from the
+    /// title's records there ([`TopAs::Card`]): whether it is whole is
+    /// known only once the pass has run, and said by `card_whole`.
+    card: bool,
+    /// The card's pass over the records of the build into it said that
+    /// every record that can be hit names a bottom level of ours (the late
+    /// verdict, [`TopSlots::card_verdict`]): kept until the next verdict, a
+    /// build that is not on the card, or the slot is tied to another top
+    /// level. Only then does a card build bound a walk.
+    card_whole: bool,
     /// A bottom level of ours its last build named was built again, moved
     /// or written over since ([`TopSlots::stale`]): its instances name old
     /// geometry, or bound it by old boxes, and its row is not traced until
@@ -1012,7 +1179,7 @@ struct TopSlot {
 
 impl Default for TopSlot {
     fn default() -> Self {
-        TopSlot { start: 0, len: 0, built_frame: 0, trusted_from: UNTRUSTED, tied: false, whole: false, stale: false }
+        TopSlot { start: 0, len: 0, built_frame: 0, trusted_from: UNTRUSTED, tied: false, whole: false, card: false, card_whole: false, stale: false }
     }
 }
 
@@ -1068,7 +1235,7 @@ impl TopSlots {
             let (slot, s) = self.slots.iter().enumerate().min_by_key(|(_, s)| s.built_frame)?;
             (frame.saturating_sub(s.built_frame) >= HOLD).then_some(slot)
         })?;
-        self.slots[slot] = TopSlot { start, len, built_frame: frame, trusted_from: UNTRUSTED, tied: true, whole: false, stale: false };
+        self.slots[slot] = TopSlot { start, len, built_frame: frame, trusted_from: UNTRUSTED, tied: true, whole: false, card: false, card_whole: false, stale: false };
         Some(Tie { slot, changed: true })
     }
 
@@ -1084,11 +1251,19 @@ impl TopSlots {
     }
 
     /// A build into `slot` was recorded in `frame`, the title's top level
-    /// `whole` or the veto: the first since it was tied (or spoiled) starts
-    /// the [`HOLD`] frames after which its row is traced.
-    pub(crate) fn recorded(&mut self, slot: usize, frame: u64, whole: bool) {
+    /// `whole`, built on the card from its records there (`card`: not known
+    /// whole until its verdict, [`TopSlots::card_verdict`]) or the veto:
+    /// the first since it was tied (or spoiled) starts the [`HOLD`] frames
+    /// after which its row is traced.
+    pub(crate) fn recorded(&mut self, slot: usize, frame: u64, whole: bool, card: bool) {
         let Some(s) = self.slots.get_mut(slot).filter(|s| s.tied) else { return };
         s.whole = whole;
+        s.card = card;
+        // (What an earlier verdict said holds only of a build on the card;
+        // the next one's own replaces it.)
+        if !card {
+            s.card_whole = false;
+        }
         // (Built again: it names what its bottom levels are now.)
         s.stale = false;
         if s.trusted_from == UNTRUSTED {
@@ -1103,7 +1278,21 @@ impl TopSlots {
         if let Some(s) = self.slots.get_mut(slot) {
             s.trusted_from = UNTRUSTED;
             s.whole = false;
+            s.card = false;
+            s.card_whole = false;
         }
+    }
+
+    /// The card's pass over the records of a build into `slot` of the title's
+    /// top level at `start` has run and found it `whole` (every record that
+    /// can be hit names a bottom level of ours) or not. Ignored when the slot
+    /// is tied to another address by now. Whether the slot's verdict
+    /// changed (it assists or stops assisting).
+    pub(crate) fn card_verdict(&mut self, slot: usize, start: u64, whole: bool) -> bool {
+        let Some(s) = self.slots.get_mut(slot).filter(|s| s.tied && s.start == start) else { return false };
+        let changed = s.card_whole != whole;
+        s.card_whole = whole;
+        changed
     }
 
     /// The title built or copied something other than a top level over
@@ -1154,6 +1343,14 @@ impl TopSlots {
         marked
     }
 
+    /// The slots whose last build recorded was built on the card, a bit a
+    /// slot ([`Entry::named_by`]): the ones a structure put in is taken as
+    /// named by until a verdict says which of them its pass named
+    /// ([`StructureMap::card_named`]).
+    pub(crate) fn card_mask(&self) -> u16 {
+        self.slots.iter().enumerate().filter(|(_, s)| s.tied && s.card).fold(0u16, |bits, (n, _)| bits | 1 << n)
+    }
+
     /// The table the walks read in `frame`, a row a slot: the start's low
     /// and high dwords, the length, and 1, for a slot that is to be traced
     /// ([`TopSlots`]); zeros for every other.
@@ -1169,11 +1366,12 @@ impl TopSlots {
     }
 
     /// Whether, in `frame`, some row of [`TopSlots::table`] is traced and
-    /// its slot holds the title's top level whole: only then can a walk
-    /// bound to the table be bounded by the card (every other trace misses
-    /// nothing it is not given, or ends on the veto at 0).
+    /// its slot holds the title's top level whole (or one built on the card
+    /// that its pass said was): only then can a walk bound to the table be
+    /// bounded by the card (every other trace misses nothing it is not
+    /// given, or ends on the veto at 0).
     pub(crate) fn assisting(&self, frame: u64) -> bool {
-        self.slots.iter().any(|s| s.whole && s.traced(frame))
+        self.slots.iter().any(|s| s.traced(frame) && (s.whole || (s.card && s.card_whole)))
     }
 }
 
@@ -1712,6 +1910,11 @@ pub(crate) fn records_in_upload(at: u64, bytes: u64, block: Option<(usize, usize
 pub(crate) enum TopAs {
     /// The title's records, this many, with our bottom levels in them.
     Whole(u32),
+    /// The title's records, this many, which lie on the card: patched by a
+    /// pass recorded before the build (the per-record veto for those that
+    /// name no bottom level of ours), what became of them said by the
+    /// pass's verdict, some frames later.
+    Card(u32),
     /// The veto alone, for this reason.
     Veto(Refused),
     /// The veto alone: instances that can be hit name a bottom level we
@@ -1759,6 +1962,15 @@ struct Topped {
     missing_instances: AtomicU64,
     /// The instances missing, by cause ([`Missing::index`]).
     missing_by: [AtomicU64; MISSING_CAUSES],
+    /// Built on the card from records there ([`TopAs::Card`]) and their
+    /// instances; their verdicts count into `whole`, `missing` and `vetoed`
+    /// when the card's pass has run. Verdicts of lists whose pass wrote
+    /// nothing (not run), and of those with no copy of the records at the
+    /// build (the veto was built).
+    card: AtomicU64,
+    card_instances: AtomicU64,
+    card_unrun: AtomicU64,
+    card_unread: AtomicU64,
     /// Not built: no slot was free, or the list recorded nowhere.
     unslotted: AtomicU64,
     unrecorded: AtomicU64,
@@ -1777,6 +1989,10 @@ static TOPPED: Topped = Topped {
     missing: AtomicU64::new(0),
     missing_instances: AtomicU64::new(0),
     missing_by: [const { AtomicU64::new(0) }; MISSING_CAUSES],
+    card: AtomicU64::new(0),
+    card_instances: AtomicU64::new(0),
+    card_unrun: AtomicU64::new(0),
+    card_unread: AtomicU64::new(0),
     unslotted: AtomicU64::new(0),
     unrecorded: AtomicU64::new(0),
     walks_slotted: AtomicU64::new(0),
@@ -1801,6 +2017,8 @@ struct TopTally {
     missing: u64,
     missing_instances: u64,
     missing_by: [u64; MISSING_CAUSES],
+    card: u64,
+    card_instances: u64,
     unslotted: u64,
 }
 
@@ -1811,6 +2029,10 @@ impl TopTally {
             TopAs::Whole(count) => {
                 self.whole += 1;
                 self.instances += u64::from(count);
+            }
+            TopAs::Card(count) => {
+                self.card += 1;
+                self.card_instances += u64::from(count);
             }
             TopAs::Veto(why) => self.vetoed[why.index()] += 1,
             TopAs::Missing(by) => {
@@ -1826,7 +2048,7 @@ impl TopTally {
 
     /// How many were made to be recorded.
     fn jobs(&self) -> u64 {
-        self.whole + self.missing + self.vetoed.iter().sum::<u64>()
+        self.whole + self.card + self.missing + self.vetoed.iter().sum::<u64>()
     }
 
     /// Added to [`TOPPED`]: as built when `recorded`, else only as not
@@ -1845,7 +2067,14 @@ impl TopTally {
             return;
         }
         t.built.fetch_add(jobs, Relaxed);
-        let sums = [(&t.whole, self.whole), (&t.instances, self.instances), (&t.missing, self.missing), (&t.missing_instances, self.missing_instances)];
+        let sums = [
+            (&t.whole, self.whole),
+            (&t.instances, self.instances),
+            (&t.missing, self.missing),
+            (&t.missing_instances, self.missing_instances),
+            (&t.card, self.card),
+            (&t.card_instances, self.card_instances),
+        ];
         for (sum, n) in sums {
             if n != 0 {
                 sum.fetch_add(n, Relaxed);
@@ -1854,6 +2083,41 @@ impl TopTally {
         for (sum, &n) in t.vetoed.iter().zip(&self.vetoed).chain(t.missing_by.iter().zip(&self.missing_by)) {
             if n != 0 {
                 sum.fetch_add(n, Relaxed);
+            }
+        }
+    }
+}
+
+/// What the card's pass said of a top level built on the card from `count`
+/// records, counted as the CPU's path counts its own: whole with its
+/// instances, missing with its causes, the veto by reason; a pass that wrote
+/// nothing or whose records had no copy are counted by themselves (the
+/// latter also as a veto for no copy), and a list that was not recorded is
+/// counted nowhere (its build was counted as not recorded when it was made).
+fn card_verdict(v: records::Verdict, count: u32) {
+    let t = &TOPPED;
+    let add = |sum: &AtomicU64, n: u64| {
+        if n != 0 {
+            sum.fetch_add(n, Relaxed);
+        }
+    };
+    match v {
+        records::Verdict::Unrecorded => {}
+        records::Verdict::NotRun => add(&t.card_unrun, 1),
+        records::Verdict::Unread => {
+            add(&t.vetoed[Refused::NoCopy.index()], 1);
+            add(&t.card_unread, 1);
+        }
+        records::Verdict::As(TopAs::Whole(_) | TopAs::Card(_)) => {
+            add(&t.whole, 1);
+            add(&t.instances, u64::from(count));
+        }
+        records::Verdict::As(TopAs::Veto(why)) => add(&t.vetoed[why.index()], 1),
+        records::Verdict::As(TopAs::Missing(by)) => {
+            add(&t.missing, 1);
+            for (sum, &n) in t.missing_by.iter().zip(&by) {
+                add(sum, u64::from(n));
+                add(&t.missing_instances, u64::from(n));
             }
         }
     }
@@ -1876,6 +2140,7 @@ fn topped_said(frames: f64, tied: usize) -> String {
     let missing = take(&t.missing);
     let missing_instances = take(&t.missing_instances);
     let by: [u64; MISSING_CAUSES] = std::array::from_fn(|i| take(&t.missing_by[i]));
+    let (card, card_instances, card_unrun, card_unread) = (take(&t.card), take(&t.card_instances), take(&t.card_unrun), take(&t.card_unread));
     // The veto's reasons, the bottom levels missing first, with why ours
     // were not there (an average a top level, as the instances are).
     let mut vetoed = Vec::new();
@@ -1906,8 +2171,17 @@ fn topped_said(frames: f64, tied: usize) -> String {
         }
     }
     let vetoed = if vetoed.is_empty() { "none".to_string() } else { vetoed.join(", ") };
+    // The top levels built on the card: their verdicts are counted above
+    // as they come in, up to HOLD frames after the build.
+    let on_the_card = format!(
+        "on the card {:.1} a frame ({:.0} instances each; verdicts up to {HOLD} frames late; not run {:.1}, no copy at the build {:.1})",
+        per(card),
+        card_instances as f64 / card.max(1) as f64,
+        per(card_unrun),
+        per(card_unread),
+    );
     format!(
-        "top built {:.1} a frame, whole {:.1} ({:.0} instances each), vetoed {:.1} ({vetoed}); slots tied {tied} of {TOP_SLOTS}, none free {:.1} a frame, not recorded {}; walk dispatches bound to the slots {:.1}, to none {:.1} a frame",
+        "top built {:.1} a frame, whole {:.1} ({:.0} instances each), vetoed {:.1} ({vetoed}); {on_the_card}; slots tied {tied} of {TOP_SLOTS}, none free {:.1} a frame, not recorded {}; walk dispatches bound to the slots {:.1}, to none {:.1} a frame",
         per(take(&t.built)),
         per(whole),
         instances as f64 / whole.max(1) as f64,
@@ -2304,7 +2578,8 @@ mod card {
         POOLS_FIRST, POOLS_MOST, PREFER_FAST_TRACE, Placed, RING, Refused, SCRATCH_FIRST, STRUCTURE_ALIGN, Suballocator, TIER,
         TOP_CAPACITY, TOP_FLAGS, TOP_SLOTS, geometry_fill, grown, on, pool_ask, tier_name, veto_box, walk_bound, walks_asked,
     };
-    use super::{CHECK, CHECK_BYTES, CHECK_PROGRAMS, COUNTS, Check, RtCheck, joined, risen};
+    use super::{CHECK, CHECK_BYTES, CHECK_PROGRAMS, COUNTS, Check, RtCheck, TopAs, card_verdict, joined, risen};
+    use super::records::{self, CELL_WORDS, RECORD_PAGES_MOST, UNREAD_WORD};
     use crate::host::HostList;
     use crate::host::call_stamps::{CALL_STAMP_HW_BOTTOM, CALL_STAMP_HW_TOP, stamp_done, stamp_here_keyed};
     use crate::shadow::Shadow;
@@ -2352,7 +2627,7 @@ mod card {
     /// of that alone (what a walk is bound to when the title's top level
     /// could not be mirrored), in pool memory for the run.
     struct Veto {
-        _bottom: Alloc,
+        bottom: Alloc,
         top: Alloc,
     }
 
@@ -2382,6 +2657,13 @@ mod card {
         memory: Mutex<Memory>,
         scratch: [Mutex<Region>; RING],
         instances: [Mutex<Region>; RING],
+        /// The card's own ring of records: where the pass over a top level's
+        /// records on the card writes them, one region a frame as the
+        /// instance ring has, in card memory (never mapped: `data` is 0).
+        cards: [Mutex<Region>; RING],
+        /// The pass over those records, made with the rings; unset when it
+        /// could not be (the card path is off then, [`card_path`]).
+        patch: OnceLock<(ID3D12RootSignature, ID3D12PipelineState)>,
         veto: OnceLock<Veto>,
         tops: OnceLock<Tops>,
         /// The pools, the rings and the veto are made: builds may be asked.
@@ -2489,6 +2771,8 @@ mod card {
             memory: Mutex::new(Memory::default()),
             scratch: std::array::from_fn(|_| Mutex::new(Region::default())),
             instances: std::array::from_fn(|_| Mutex::new(Region::default())),
+            cards: std::array::from_fn(|_| Mutex::new(Region::default())),
+            patch: OnceLock::new(),
             veto: OnceLock::new(),
             tops: OnceLock::new(),
             ready: AtomicBool::new(false),
@@ -2613,6 +2897,13 @@ mod card {
             r.buffer = Some(buffer);
         }
         let tops = make_tops(hw)?;
+        // The card's ring of records and the pass over them: asked of the
+        // same wait as the rest. Without them every top level whose records
+        // lie outside the list's upload memory is built as the veto, as
+        // before; they are not needed for anything else.
+        if let Err(why) = make_cards(hw) {
+            tracing::warn!("host ray tracing: {why}; top levels whose records are not in upload memory are built as the veto");
+        }
         crate::host::mapped(&hw.device).map_err(|e| format!("the structures' memory is not mapped ({e})"))?;
         let veto = build_veto(hw, &tops)?;
         let _ = hw.veto.set(veto);
@@ -2630,6 +2921,32 @@ mod card {
             tracing::warn!("host ray tracing: {why}; no bottom level has a table of the title's leaves");
         }
         let _ = hw.tops.set(tops);
+        Ok(())
+    }
+
+    /// The card's ring of records ([`INSTANCES_BYTES`] a region, card memory
+    /// made to take unordered access, in the common state) and the pass that
+    /// writes them. Nothing is set until all of it was made: a failure leaves
+    /// the card path off ([`card_path`]) and nothing half made.
+    fn make_cards(hw: &Hw) -> Result<(), String> {
+        let pass = records::card::compiled(&hw.device)?;
+        let mut made = Vec::with_capacity(RING);
+        for at in 0..RING {
+            let buffer = committed(&hw.device, D3D12_HEAP_TYPE_DEFAULT, INSTANCES_BYTES, D3D12_RESOURCE_STATE_COMMON, true)
+                .map_err(|e| format!("no card ring of records ({e})"))?;
+            crate::host::name(&buffer, || format!("ray tracing card records {at}"));
+            // SAFETY: a live buffer.
+            let va = unsafe { buffer.GetGPUVirtualAddress() };
+            made.push((buffer, va));
+        }
+        for (region, (buffer, va)) in hw.cards.iter().zip(made) {
+            let mut r = region.lock().unwrap_or_else(|e| e.into_inner());
+            r.va = va;
+            r.data = 0;
+            r.bump = Bump { bytes: INSTANCES_BYTES, ..Bump::default() };
+            r.buffer = Some(buffer);
+        }
+        let _ = hw.patch.set(pass);
         Ok(())
     }
 
@@ -2819,7 +3136,7 @@ mod card {
             })()
         };
         built.map_err(|e| format!("the veto is not built ({e})"))?;
-        Ok(Veto { _bottom: bottom, top })
+        Ok(Veto { bottom, top })
     }
 
     /// A barrier between any two writes and reads of unordered-access
@@ -2932,11 +3249,21 @@ mod card {
         !m.failed && m.made.saturating_add(POOL_BYTES) <= POOLS_MOST
     }
 
+    /// The last frame a top level was built on the card (0 for none yet).
+    pub(crate) static CARD_BUILT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
     /// Lets go of pool memory [`structure_memory`] gave: free again
-    /// [`HOLD`] frames from now. False for memory that is not ours.
+    /// [`HOLD`] frames from now, and another [`HOLD`] frames on while top
+    /// levels are built on the card: a table of theirs may name it without
+    /// our knowing yet (its verdict comes in some frames late), and a slot
+    /// built from it is traced for up to `HOLD - 1` frames after that.
+    /// False for memory that is not ours.
     pub(crate) fn structure_free(alloc: Alloc) -> bool {
         let Some(hw) = HW.get() else { return false };
-        hw.memory.lock().unwrap_or_else(|e| e.into_inner()).alloc.free(alloc, crate::frame::current())
+        let now = crate::frame::current();
+        let built = CARD_BUILT.load(Relaxed);
+        let late = if built != 0 && now.saturating_sub(built) <= 2 * HOLD { HOLD } else { 0 };
+        hw.memory.lock().unwrap_or_else(|e| e.into_inner()).alloc.free(alloc, now.saturating_add(late))
     }
 
     /// `size` bytes of scratch for a build in this frame: the card address
@@ -2992,6 +3319,217 @@ mod card {
         // at the soonest, when the lists that read it have run.
         let records = unsafe { std::slice::from_raw_parts_mut((r.data + offset as usize) as *mut InstanceRecord, count as usize) };
         Ok(InstanceSpace { va: r.va + offset, buffer, records })
+    }
+
+    /// Whether top levels may be built from records on the card: the
+    /// structures work, and the card's ring of records and the pass over them
+    /// were made.
+    pub(crate) fn card_path() -> bool {
+        hw().is_some_and(|hw| hw.patch.get().is_some())
+    }
+
+    /// Room for `count` instance records in this frame's region of the card's
+    /// ring ([`Hw::cards`]): the card address and the buffer, written by the
+    /// pass over a top level's records, read by its build. The same rules as
+    /// [`instance_space`]; the records are never mapped.
+    pub(crate) fn card_instance_space(count: u32) -> Result<(u64, ID3D12Resource), Refused> {
+        if count == 0 || count > TOP_CAPACITY {
+            return Err(Refused::Instances);
+        }
+        let hw = hw().filter(|hw| hw.patch.get().is_some()).ok_or(Refused::NoRoom)?;
+        let frame = crate::frame::current();
+        let mut r = hw.cards[(frame % HOLD) as usize].lock().unwrap_or_else(|e| e.into_inner());
+        let buffer = r.buffer.clone().ok_or(Refused::NoRoom)?;
+        let offset = r.bump.take(frame, u64::from(count) * INSTANCE_BYTES as u64, INSTANCE_ALIGN).ok_or(Refused::NoRoom)?;
+        Ok((r.va + offset, buffer))
+    }
+
+    /// The veto's bottom level and top level (card addresses) and the pool
+    /// buffer of the top level, once the veto is built.
+    pub(crate) fn veto_parts() -> Option<(u64, u64, ID3D12Resource)> {
+        let veto = hw()?.veto.get()?;
+        let pool = pool_buffer(veto.top.pool)?;
+        Some((veto.bottom.va, veto.top.va, pool))
+    }
+
+    // -- the verdicts of the top levels built on the card -------------------
+
+    /// Cells of verdict memory a region has: a top level built on the card a
+    /// cell, in a frame.
+    const CELLS: usize = 64;
+    /// Bytes of one cell.
+    const CELL_BYTES: usize = CELL_WORDS * 4;
+    /// Bytes of all the cells: a region a frame of the ring.
+    const VERDICT_BYTES: u64 = (RING * CELLS * CELL_BYTES) as u64;
+
+    /// The cells the card's passes add their counts to, in the card's own
+    /// memory the CPU maps where the system offers it, else in PC memory the
+    /// card writes (as the check counts are). Held for the run, so no list
+    /// need keep it; zeroed once, before anything is bound to it, and each
+    /// cell again once its verdict was taken.
+    struct VerdictMemory {
+        _buffer: ID3D12Resource,
+        /// The mapping, as an address (read and written with volatile
+        /// accesses only).
+        data: usize,
+        va: u64,
+    }
+
+    static VERDICTS: OnceLock<Option<VerdictMemory>> = OnceLock::new();
+
+    /// [`VERDICTS`], made on the first top level built on the card (on its
+    /// title thread). None when it cannot be made: kept, and no top level is
+    /// built on the card then.
+    fn verdict_memory() -> Option<&'static VerdictMemory> {
+        if let Some(made) = VERDICTS.get() {
+            return made.as_ref();
+        }
+        // (No host yet is asked again by the next build; only a failed
+        // creation is kept.)
+        let host = crate::host::host()?;
+        VERDICTS
+            .get_or_init(|| {
+                let made = host.mapped_card_buffer(VERDICT_BYTES, true).or_else(|| host.shared_buffer_now(VERDICT_BYTES));
+                let Some((buffer, data)) = made.filter(|(_, data)| !data.is_null()) else {
+                    tracing::warn!("host ray tracing: no memory for the verdicts of the top levels built on the card; they are built as the veto");
+                    return None;
+                };
+                crate::host::name(&buffer, || "ray tracing card verdicts".into());
+                // SAFETY: `VERDICT_BYTES` mapped bytes of ours, written before
+                // anything is bound to the buffer.
+                unsafe { data.write_bytes(0, VERDICT_BYTES as usize) };
+                // SAFETY: a live buffer.
+                let va = unsafe { buffer.GetGPUVirtualAddress() };
+                if va == 0 {
+                    tracing::warn!("host ray tracing: the verdicts have no card address; the top levels built on the card are built as the veto");
+                    return None;
+                }
+                Some(VerdictMemory { _buffer: buffer, data: data as usize, va })
+            })
+            .as_ref()
+    }
+
+    /// What a region of cells holds: the frame its cells were handed out in,
+    /// and for each cell the count of records, the slot and the title's
+    /// address of its top level, and (once its table is made,
+    /// [`cell_table`]) the frame it was built in with the title starts of
+    /// the table's rows, which the bits of the cell's rows name.
+    type Cells = (u64, Vec<(u32, usize, u64, Option<(u64, Option<std::sync::Arc<[u64]>>)>)>);
+
+    /// What a cell said once the list ran, the verdict taken ([`verdict_cell`]).
+    pub(crate) struct Said {
+        /// The slot of the top level, and its title address.
+        pub slot: usize,
+        pub start: u64,
+        /// Whether the pass found it whole; None when the list was not
+        /// recorded (it says nothing of the slot).
+        pub whole: Option<bool>,
+        /// The frame its table was built in, when the cell's table was
+        /// made ([`StructureMap::card_marks`] was told of it).
+        pub frame: Option<u64>,
+        /// The title starts of its table's rows, sorted.
+        pub rows: Option<std::sync::Arc<[u64]>>,
+        /// The bits of the rows its pass named; None unless the pass ran and
+        /// counted (a pass that did not run named none, which says nothing).
+        pub named: Option<Vec<u32>>,
+    }
+
+    static VERDICT_REGIONS: [Mutex<Cells>; RING] = [const { Mutex::new((0, Vec::new())) }; RING];
+
+    /// A cell for a top level of `count` records built on the card into
+    /// `slot`, whose title address is `start`: the card address of the cell
+    /// and its mapping, None past the region's cells (or without the
+    /// memory). With it come the verdicts of the cells of the region's
+    /// frame before, when this is the region's first use in a new frame
+    /// (its lists have run by now, [`HOLD`] frames on): each read with
+    /// volatile loads, counted ([`card_verdict`]), the cell zeroed again,
+    /// and what it said ([`Said`]: of its slot, and of the rows of its table
+    /// its pass named). The verdicts are given back even when no cell is.
+    pub(crate) fn verdict_cell(count: u32, slot: usize, start: u64) -> (Option<(u64, usize)>, Vec<Said>) {
+        let mut said = Vec::new();
+        let Some(memory) = verdict_memory() else { return (None, said) };
+        let frame = crate::frame::current();
+        let region = (frame % HOLD) as usize;
+        let mut r = VERDICT_REGIONS[region].lock().unwrap_or_else(|e| e.into_inner());
+        // (A thread a frame behind adds to the region's frame: only a later
+        // frame takes what the cells of the one before it say.)
+        if frame > r.0 {
+            let words = memory.data as *mut u32;
+            for (n, (count, slot, start, table)) in r.1.iter().enumerate() {
+                let (count, slot, start) = (*count, *slot, *start);
+                let base = region * CELLS * CELL_WORDS + n * CELL_WORDS;
+                // The words of the cell that can be set: the counts and the
+                // CPU's word, and the bits of the rows its table has. A cell
+                // with no table made has no pass that wrote bits.
+                let rows = table.as_ref().and_then(|(_, rows)| rows.clone());
+                let used = rows.as_ref().map_or(CELL_WORDS, |rows| records::NAMED_AT + records::named_words(rows.len()));
+                let mut cell = [0u32; CELL_WORDS];
+                for (w, word) in cell.iter_mut().enumerate().take(used) {
+                    // SAFETY: a word of cell n of this region, inside the
+                    // mapping (n < CELLS), which the card writes whole dwords of.
+                    *word = unsafe { words.add(base + w).read_volatile() };
+                }
+                let said_of = records::verdict(count, &cell);
+                card_verdict(said_of, count);
+                // What the slot is to say: whole only for a pass that found
+                // it so; any other verdict that is about it says it is not.
+                let whole = match said_of {
+                    records::Verdict::As(TopAs::Whole(_)) => Some(true),
+                    records::Verdict::As(_) | records::Verdict::Unread | records::Verdict::NotRun => Some(false),
+                    records::Verdict::Unrecorded => None,
+                };
+                // The rows its pass named, from a pass that ran and counted
+                // every record (whole, or short of ours).
+                let ran = matches!(said_of, records::Verdict::As(TopAs::Whole(_) | TopAs::Missing(_)));
+                let named = rows.as_ref().filter(|_| ran).map(|rows| cell[records::NAMED_AT..records::NAMED_AT + records::named_words(rows.len())].to_vec());
+                said.push(Said { slot, start, whole, frame: table.as_ref().map(|(f, _)| *f), rows, named });
+                for w in 0..used {
+                    // SAFETY: as above.
+                    unsafe { words.add(base + w).write_volatile(0) };
+                }
+            }
+            // (Drained to the card before the cells are handed out again.)
+            fence(SeqCst);
+            r.1.clear();
+            r.0 = frame;
+        }
+        if r.1.len() >= CELLS {
+            return (None, said);
+        }
+        let n = r.1.len();
+        r.1.push((count, slot, start, None));
+        let at = (region * CELLS + n) * CELL_BYTES;
+        (Some((memory.va + at as u64, memory.data + at)), said)
+    }
+
+    /// The table of the cell at `data` (a mapping [`verdict_cell`] gave) was
+    /// built in `frame`, its rows at the title starts `rows` (sorted; None
+    /// when no table was written for it): what the bits of the cell's rows
+    /// are read against when its verdict is taken.
+    pub(crate) fn cell_table(data: usize, frame: u64, rows: Option<std::sync::Arc<[u64]>>) {
+        let Some(memory) = VERDICTS.get().and_then(|m| m.as_ref()) else { return };
+        let Some(at) = data.checked_sub(memory.data).filter(|at| at % CELL_BYTES == 0) else { return };
+        let (region, n) = (at / CELL_BYTES / CELLS, at / CELL_BYTES % CELLS);
+        let Some(cells) = VERDICT_REGIONS.get(region) else { return };
+        let mut r = cells.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cell) = r.1.get_mut(n) {
+            cell.3 = Some((frame, rows));
+        }
+    }
+
+    /// Writes `code` ([`records::UNREAD_NO_COPY`], or
+    /// [`records::UNREAD_UNRECORDED`]) into the CPU's word of the cell at
+    /// `data` (a mapping [`verdict_cell`] gave): its pass was not recorded,
+    /// or its list was not.
+    pub(crate) fn cell_unread(data: usize, code: u32) {
+        if data == 0 {
+            return;
+        }
+        // SAFETY: the CPU's word of a cell inside the verdict memory's
+        // mapping, which lives for the run; only this word is written here.
+        unsafe { (data as *mut u32).add(UNREAD_WORD).write_volatile(code) };
+        // (Drained to the card: the verdict is read much later.)
+        fence(SeqCst);
     }
 
     /// Bytes for a pass's job list in this frame's region of the instance
@@ -3340,6 +3878,31 @@ mod card {
         /// A top level cloned from ours at card address `source` (the veto's,
         /// [`veto_job`]): no records, no scratch.
         Clone { source: u64 },
+        /// A top level of `count` records at card address `instances` (the
+        /// card's ring, `ring` its buffer, [`card_instance_space`]), which
+        /// the pass over the title's records on the card writes just before
+        /// ([`CardPatch`]). Cloned from the veto instead when no copy of the
+        /// title's records is there when it is recorded.
+        Card { instances: u64, count: u32, ring: ID3D12Resource, patch: CardPatch },
+    }
+
+    /// What the pass over a top level's records on the card is bound to:
+    /// the title's records (address, and the count of the build), the lookup
+    /// table of ours and its lists' lengths, the cell the pass adds its
+    /// counts to (its card address and its mapping, which the CPU writes
+    /// its own word of), and the veto's bottom level (for a record that
+    /// names none of ours) and top level (what is built instead when the
+    /// records have no place).
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct CardPatch {
+        pub at: u64,
+        pub table: u64,
+        pub rows: u32,
+        pub refused: u32,
+        pub verdict: u64,
+        pub verdict_data: usize,
+        pub veto_bottom: u64,
+        pub veto_top: u64,
     }
 
     /// One build of ours, owning all it names: into `dest` (pool memory,
@@ -3369,6 +3932,7 @@ mod card {
             match &self.of {
                 Of::Bottom(p) => Some(bottom_inputs(&p.descs, self.flags)),
                 Of::Top { instances, count } => Some(top_inputs(*instances, *count, self.flags)),
+                Of::Card { instances, count, .. } => Some(top_inputs(*instances, *count, self.flags)),
                 Of::Clone { .. } => None,
             }
         }
@@ -3392,9 +3956,12 @@ mod card {
         crate::list::external(
             list.cast(),
             Box::new(move |host| {
-                record(host, &jobs);
+                // (Both change the pipeline when they record anything: the
+                // title's is set again if either did.)
+                let patched = record(host, &jobs);
                 let fills: Vec<&super::leaves::Fill> = jobs.iter().filter_map(|j| j.leaves.as_ref()).collect();
-                super::leaves::record(host, &fills)
+                let filled = super::leaves::record(host, &fills);
+                patched | filled
             }),
         )
     }
@@ -3436,11 +4003,15 @@ mod card {
         )
     }
 
-    /// [`structures_hw`]'s work on the host list.
-    fn record(host: &HostList, jobs: &[Job]) {
+    /// [`structures_hw`]'s work on the host list: the pass over the records
+    /// of each top level built on the card first (the title's own builder
+    /// wrote them before this place of the list), then the builds. Whether
+    /// the pass was recorded for any (it sets a root signature and a
+    /// pipeline of its own: the title's are set again).
+    fn record(host: &HostList, jobs: &[Job]) -> bool {
         let Ok(list) = host.list.cast::<ID3D12GraphicsCommandList4>() else {
             turn_off("the host's command list cannot build structures (no ID3D12GraphicsCommandList4)");
-            return;
+            return false;
         };
         // What the builds read is brought up to date when the list is
         // submitted, and what they name lives until it is reset.
@@ -3457,12 +4028,86 @@ mod card {
         let stamped = crate::host::call_stamps::on();
         // SAFETY: a list being recorded; a global barrier names no resource.
         unsafe { host.list.ResourceBarrier(&[uav_barrier()]) };
+        // The pass over the records on the card, one run of dispatches a top
+        // level (the barrier above orders them after the title's writes).
+        // A top level whose records have no place on the card is built as a
+        // clone of the veto instead, its cell told so.
+        let mut vetoed = vec![false; jobs.len()];
+        // The card ring's buffers dispatched into, once each.
+        let mut rings: Vec<&ID3D12Resource> = Vec::new();
+        let mut patched = false;
+        if jobs.iter().any(|j| matches!(j.of, Of::Card { .. })) {
+            let pass = HW.get().and_then(|hw| hw.patch.get());
+            let stamp = if stamped { stamp_here_keyed(host, CALL_STAMP_HW_TOP, 0) } else { None };
+            for (n, job) in jobs.iter().enumerate() {
+                let Of::Card { instances, count, ring, patch } = &job.of else { continue };
+                // Where the title's records are on the card, now: what its
+                // own builder's dispatch before this place reads.
+                let pages = crate::memory::card_pages(patch.at, u64::from(*count) * INSTANCE_BYTES as u64, RECORD_PAGES_MOST);
+                let runs = records::runs(patch.at, *count, crate::memory::PAGE, pages, |c| c.id());
+                let (Some(runs), Some((root, pso))) = (runs.filter(|r| !r.is_empty()), pass) else {
+                    cell_unread(patch.verdict_data, records::UNREAD_NO_COPY);
+                    vetoed[n] = true;
+                    continue;
+                };
+                // (Each copy a dispatch reads lives until the list is reset.)
+                for run in &runs {
+                    host.keep(&run.copy.buffer);
+                }
+                let binds = records::card::Binds {
+                    at: patch.at,
+                    count: *count,
+                    instances: *instances,
+                    table: patch.table,
+                    rows: patch.rows,
+                    refused: patch.refused,
+                    verdict: patch.verdict,
+                    veto_bottom: patch.veto_bottom,
+                };
+                // SAFETY: a list being recorded; our root signature and
+                // pipeline, the table, the card ring's region and the cell
+                // kept above (by the job), every copy kept just now.
+                unsafe {
+                    records::card::dispatched(&host.list, (root, pso), &binds, &runs, |c| c.buffer.GetGPUVirtualAddress());
+                }
+                patched = true;
+                if !rings.iter().any(|r| r.as_raw() == ring.as_raw()) {
+                    rings.push(ring);
+                }
+            }
+            if let Some(stamp) = stamp {
+                stamp_done(host, stamp);
+            }
+            // The records are read by the builds as a shader resource: the
+            // ring moves from what the pass wrote it in (promoted from the
+            // common state) and goes back to it after the builds, so the
+            // next pass over it in this list is promoted again.
+            for ring in &rings {
+                // SAFETY: a list being recorded; the ring's buffers are kept above.
+                unsafe {
+                    host.list.ResourceBarrier(&[crate::host::transition(
+                        ring,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    )])
+                };
+            }
+        }
         for (kind, bottom) in [(CALL_STAMP_HW_BOTTOM, true), (CALL_STAMP_HW_TOP, false)] {
             if !jobs.iter().any(|j| j.bottom() == bottom) {
                 continue;
             }
             let stamp = if stamped { stamp_here_keyed(host, kind, 0) } else { None };
-            for job in jobs.iter().filter(|j| j.bottom() == bottom) {
+            for (n, job) in jobs.iter().enumerate().filter(|(_, j)| j.bottom() == bottom) {
+                // A top level whose records have no place: the veto's.
+                if vetoed[n]
+                    && let Of::Card { patch, .. } = &job.of
+                {
+                    // SAFETY: both structures are memory of ours, kept
+                    // above, in the structures' state.
+                    unsafe { list.CopyRaytracingAccelerationStructure(job.dest, patch.veto_top, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE) };
+                    continue;
+                }
                 // A clone of ours (the veto into a top level's slot).
                 let Some(inputs) = job.inputs() else {
                     if let Of::Clone { source } = job.of {
@@ -3489,6 +4134,19 @@ mod card {
             // SAFETY: as above.
             unsafe { host.list.ResourceBarrier(&[uav_barrier()]) };
         }
+        // The card ring back in the common state: a read state is not
+        // promoted to a write state again within the same list.
+        for ring in &rings {
+            // SAFETY: as above.
+            unsafe {
+                host.list.ResourceBarrier(&[crate::host::transition(
+                    ring,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )])
+            };
+        }
+        patched
     }
 }
 
@@ -3515,9 +4173,11 @@ mod mirror {
     use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
     use super::card::{
-        Job, Of, clone_hw, growing, instance_space, place, pool_buffer, scratch, sizes_bottom, sizes_top, slot, slot_bytes, structure_free,
-        structure_memory, structures_hw, veto_job, working, write_table,
+        CARD_BUILT, CardPatch, Job, Of, card_instance_space, card_path, cell_table, cell_unread, clone_hw, growing, instance_space, job_space, place, pool_buffer, scratch,
+        sizes_bottom, sizes_top, slot, slot_bytes, structure_free, structure_memory, structures_hw, verdict_cell, veto_job, veto_parts, working,
+        write_table,
     };
+    use super::records::UNREAD_UNRECORDED;
     use super::{
         BottomBuild, Entry, GeometryDesc, INSTANCE_BYTES, MIRRORED, Mirror, Over, PERFORM_UPDATE, Patched, RETRIES_A_CALL, Refused, Signature,
         StaticBuild, TOP_FLAGS, Tally, TopAs, TopBuild, TopTally, bottom_how, guides, mirror, mirrored_said, mode, named_from_after, on, patch_instances,
@@ -3605,7 +4265,30 @@ mod mirror {
     /// first. (Free again that much later, so the build that found no room
     /// is still refused.)
     fn make_room(frame: u64, need: u64) {
-        let gone = mirror().map.evict(frame, need);
+        let gone = {
+            let mut m = mirror();
+            let gone = m.map.evict(frame, need);
+            // (A slot whose table may name one let go is not traced until a
+            // build into it is recorded: its verdict may not be in yet.)
+            let named_by = gone.iter().fold(0u16, |bits, e| bits | e.named_by);
+            if m.slots.stale(named_by) != 0 {
+                publish(&mut m, frame);
+            }
+            gone
+        };
+        // (Nothing to let go: every structure was named by a top level in
+        // the last HOLD frames, or by a table built on the card whose
+        // verdict is not in yet.)
+        if gone.is_empty() {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(
+                    need,
+                    "host ray tracing: no structure of ours could be let go for room: every one was named by a top level in the last {} frames; builds that find no room are refused",
+                    super::HOLD
+                )
+            });
+        }
         MIRRORED.evicted.fetch_add(gone.len() as u64, Relaxed);
         let_go(gone);
     }
@@ -3637,8 +4320,14 @@ mod mirror {
             if spoiled + marked != 0 {
                 publish(&mut m, frame);
             }
-            held
+            // The slots built on the card that name the new one: those that
+            // named the one it replaces (its build is the same structure
+            // again), else every one, until a verdict says which.
+            let card = m.slots.card_mask();
+            let carried = held.as_ref().map_or(card, |e| e.named_by & card);
+            (held, carried)
         };
+        let (held, carried) = held;
         let (job, entry, over) = match made(want, held, frame) {
             Ok(got) => got,
             Err(why) => {
@@ -3650,6 +4339,8 @@ mod mirror {
         // and the slots that named that are not traced until built again).
         let kept = {
             let mut m = mirror();
+            let mut entry = entry;
+            entry.named_by |= carried;
             let kept = m.map.insert(want.dest, entry);
             // (Not kept: refused for room, as the caller counts it.)
             if kept.is_err() {
@@ -3868,10 +4559,18 @@ mod mirror {
     /// levels' `slots` are noted as built into, or not (then they are not
     /// traced until a build into them is), and the slot table is written
     /// where that changed it.
-    fn record(list: *const c_void, jobs: Vec<Job>, noted: Vec<(u64, Option<StaticBuild>)>, mut tally: Tally, slots: Vec<(usize, bool)>, topped: TopTally) {
+    fn record(list: *const c_void, jobs: Vec<Job>, noted: Vec<(u64, Option<StaticBuild>)>, mut tally: Tally, slots: Vec<(usize, bool, bool)>, topped: TopTally) {
         let bottoms = jobs.iter().filter(|j| matches!(j.of, Of::Bottom(_))).count() as u64;
+        // The cells of the top levels built on the card, before the jobs go
+        // into the list's work: a list that records nowhere says so in them
+        // (else each would be read later as a pass that never ran, and
+        // counted a second time, as not recorded here).
+        let cells: Vec<usize> = jobs.iter().filter_map(|j| if let Of::Card { patch, .. } = &j.of { Some(patch.verdict_data) } else { None }).collect();
         let recorded = jobs.is_empty() || structures_hw(list, jobs);
         if !recorded {
+            for data in cells {
+                cell_unread(data, UNREAD_UNRECORDED);
+            }
             let mut statics = Vec::new();
             for (dest, build) in noted {
                 drop_at(dest);
@@ -3889,9 +4588,9 @@ mod mirror {
         }
         let frame = crate::frame::current();
         let mut m = mirror();
-        for (slot, whole) in slots {
+        for (slot, whole, card) in slots {
             if recorded {
-                m.slots.recorded(slot, frame, whole);
+                m.slots.recorded(slot, frame, whole, card);
             } else {
                 m.slots.unrecorded(slot);
             }
@@ -3952,16 +4651,36 @@ mod mirror {
         let tie = tie.ok_or(None)?;
         let Some((dest, slots)) = slot(tie.slot) else { return Err(Some(tie.slot)) };
         // The whole of it, when its records read and every bottom level they
-        // name that can be hit is ours.
-        let made =
-            top_asked(top).and_then(|(at, count)| whole(at, count, frame, tie.slot, dest, &slots).map(|(job, patched)| (job, count, patched)));
-        let (as_, job) = match made {
-            Ok((job, count, patched)) => (top_as(Ok(count), Some(patched)), Some(job)),
-            Err(why) => (top_as(Err(why), None), None),
+        // name that can be hit is ours; records that lie outside the list's
+        // upload memory are read on the card instead, each that names none
+        // of ours becoming the veto's (what became of them comes later).
+        let (as_, job) = match top_asked(top) {
+            Err(why) => (TopAs::Veto(why), None),
+            Ok((at, count)) => match whole(at, count, frame, tie.slot, dest, &slots) {
+                Ok((job, patched)) => (top_as(Ok(count), Some(patched)), Some(job)),
+                Err(Refused::NotInUpload) => match on_card(at, count, frame, tie.slot, top.dest, dest, &slots) {
+                    Ok(job) => (TopAs::Card(count), Some(job)),
+                    Err(why) => {
+                        // Said once, with what the upload memory answered, so
+                        // a run shows why the world's top levels are not
+                        // built from their records.
+                        static SAID: std::sync::Once = std::sync::Once::new();
+                        SAID.call_once(|| {
+                            tracing::warn!(
+                                "host ray tracing: a top level's {count} records at {at:#x} are not in the list's upload memory (its allocation there: {:x?}) and cannot be built on the card ({}); it is built as the veto",
+                                crate::upload::block(at as usize),
+                                why.name()
+                            )
+                        });
+                        (TopAs::Veto(why), None)
+                    }
+                },
+                Err(why) => (TopAs::Veto(why), None),
+            },
         };
         // Else the veto into its slot: one build for every one of the title's.
         let job = match (as_, job) {
-            (TopAs::Whole(_), Some(job)) => job,
+            (TopAs::Whole(_) | TopAs::Card(_), Some(job)) => job,
             _ => veto_job(dest, slots).ok_or(Some(tie.slot))?,
         };
         Ok((tie.slot, job, as_))
@@ -3978,25 +4697,15 @@ mod mirror {
     /// memory holds them whole: the title's CPU wrote them there before it
     /// recorded the build, as `crate::memory`'s scan of the same memory
     /// assumes, so they are what the title's build reads. Records anywhere
-    /// else are refused ([`Refused::NotInUpload`]): shaders of a list not yet
-    /// submitted, or the title's CPU after the call, may still write them,
-    /// and records older than the title's would bound a walk past a hit it
-    /// has now.
+    /// else are refused here ([`Refused::NotInUpload`]): shaders of a list not
+    /// yet submitted, or the title's CPU after the call, may still write
+    /// them, and records older than the title's would bound a walk past a
+    /// hit it has now. Those are read on the card, at the build's place in
+    /// the list ([`on_card`]).
     fn whole(at: u64, count: u32, frame: u64, slot: usize, dest: u64, slots: &ID3D12Resource) -> Result<(Job, Patched), Refused> {
         let bytes = count as usize * INSTANCE_BYTES;
         // (`top_asked` checked that the records end inside the address space.)
-        let block = crate::upload::block(at as usize);
-        if let Err(why) = records_in_upload(at, bytes as u64, block) {
-            // Said once, with what the upload memory answered, so a run
-            // shows why the world's top levels are not built whole.
-            static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| {
-                tracing::warn!(
-                    "host ray tracing: a top level's {count} records at {at:#x} ({bytes} bytes) are not in the list's upload memory (its allocation there: {block:x?}); it is built as the veto"
-                )
-            });
-            return Err(why);
-        }
+        records_in_upload(at, bytes as u64, crate::upload::block(at as usize))?;
         // DXR's sizes (a slot holds the most a top level may take), scratch,
         // and the records' room.
         let sizes = sizes_top(count, TOP_FLAGS).ok_or(Refused::NoRoom)?;
@@ -4023,6 +4732,138 @@ mod mirror {
             leaves: None,
         };
         Ok((job, patched))
+    }
+
+    /// The lookup table of ours as last written for a top level built on the
+    /// card, kept while the map says the same thing in the same frame (each
+    /// top level of a frame would otherwise write its own, a few tens of KB
+    /// to some MB of the upload ring, and sort the refused again).
+    struct CardTable {
+        frame: u64,
+        generation: u64,
+        va: u64,
+        rows: u32,
+        /// The title starts of its rows, in their order (what the bits of a
+        /// cell's rows are read against, [`cell_table`]).
+        starts: std::sync::Arc<[u64]>,
+        refused: u32,
+        /// The upload ring's buffer it is in (kept by each build that names it).
+        buffer: ID3D12Resource,
+    }
+
+    /// (Taken inside the mirror's lock, or none, and takes no other lock.)
+    static CARD_TABLE: std::sync::Mutex<Option<CardTable>> = std::sync::Mutex::new(None);
+
+    /// The build of a top level of ours into slot `slot` at `dest` (kept with
+    /// `slots`) from the title's `count` records at `at`, in `frame`, where
+    /// the records are not in the list's upload memory: DXR's sizes, scratch,
+    /// room in this frame's region of the card's ring for the records the
+    /// pass over them writes ([`records`]), the table of ours that pass
+    /// looks the bottom levels up in (the frame noted until its pass says which
+    /// of ours it named: [`StructureMap::card_marks`]) and a cell for its
+    /// counts and the rows it named. `start`
+    /// is the title's top level's address. The records are read on the card,
+    /// at this build's place in the list, where the title's own build reads
+    /// them, so what a shader of the list wrote is read too; what the pass
+    /// found comes back as the cell's verdict, some frames later, and the
+    /// verdicts of the frames before come in with this call.
+    fn on_card(at: u64, count: u32, frame: u64, slot: usize, start: u64, dest: u64, slots: &ID3D12Resource) -> Result<Job, Refused> {
+        if !card_path() {
+            return Err(Refused::NotInUpload);
+        }
+        // (A root view of dwords reads them.)
+        if !at.is_multiple_of(4) {
+            return Err(Refused::Align);
+        }
+        // DXR's sizes (a slot holds the most a top level may take), scratch,
+        // and the records' room on the card.
+        let sizes = sizes_top(count, TOP_FLAGS).ok_or(Refused::NoRoom)?;
+        if sizes.result > slot_bytes() {
+            return Err(Refused::NoRoom);
+        }
+        let (scratch_va, scratch_buffer) = scratch(sizes.scratch)?;
+        let (instances, ring) = card_instance_space(count)?;
+        let (veto_bottom, veto_top, veto_pool) = veto_parts().ok_or(Refused::NoRoom)?;
+        // The cell, and the verdicts of the frames before.
+        let (cell, said) = verdict_cell(count, slot, start);
+        // The table, with the map locked: each verdict that came in is
+        // applied to its slot and to the structures its pass named, this
+        // table is noted as one whose naming is not known yet, and the last
+        // table written is the one if the map says the same.
+        let table = {
+            let mut m = mirror();
+            let mut changed = false;
+            for s in said {
+                // (A list that was not recorded says nothing of its slot.)
+                if let Some(whole) = s.whole {
+                    changed |= m.slots.card_verdict(s.slot, s.start, whole);
+                }
+                // Which of ours its pass named: those are in use as of its
+                // frame and named by its slot, the others of its table are
+                // not named by the slot (a rebuild of one leaves the slot
+                // traced). Without a pass that ran, nothing is learnt.
+                if let Some(frame) = s.frame {
+                    if let (Some(rows), Some(bits)) = (s.rows.as_deref(), s.named.as_deref()) {
+                        m.map.card_named(frame, s.slot, rows, bits);
+                    }
+                    m.map.card_resolved(frame);
+                }
+            }
+            if changed {
+                publish(&mut m, frame);
+            }
+            let Some((verdict, verdict_data)) = cell else { return Err(Refused::NoRoom) };
+            m.map.card_marks(frame);
+            CARD_BUILT.fetch_max(frame, std::sync::atomic::Ordering::Relaxed);
+            let generation = m.map.generation();
+            let held = CARD_TABLE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .filter(|t| t.frame == frame && t.generation == generation)
+                .map(|t| (t.va, t.rows, t.refused, t.buffer.clone(), t.starts.clone()));
+            match held {
+                Some(held) => Ok((held, verdict, verdict_data)),
+                None => Err((m.map.card_table(frame), generation, verdict, verdict_data)),
+            }
+        };
+        // A table to write: room for it in the upload ring, written once.
+        let (table_va, rows, refused, table_buffer, verdict, verdict_data) = match table {
+            Ok(((va, rows, refused, buffer, starts), verdict, verdict_data)) => {
+                cell_table(verdict_data, frame, Some(starts));
+                (va, rows, refused, buffer, verdict, verdict_data)
+            }
+            Err((table, generation, verdict, verdict_data)) => {
+                // (Room for at least a word: a table of no structure is read by nothing.)
+                let Some(space) = job_space(table.bytes().max(INSTANCE_BYTES as u64)) else {
+                    // The cell is handed out and read later: said not to
+                    // be a pass that will run (and its table, noted when
+                    // the map was locked, to name nothing).
+                    cell_table(verdict_data, frame, None);
+                    cell_unread(verdict_data, UNREAD_UNRECORDED);
+                    return Err(Refused::NoRoom);
+                };
+                // SAFETY: `table.bytes()` mapped bytes of this frame's region
+                // from `space.data`, handed out for this table alone.
+                unsafe { table.written(space.data) };
+                let (rows, refused) = (table.rows.len() as u32, table.refused.len() as u32);
+                // (The rows are sorted by title start, as the map is.)
+                let starts: std::sync::Arc<[u64]> = table.rows.iter().map(|row| u64::from(row[0]) | u64::from(row[1]) << 32).collect();
+                cell_table(verdict_data, frame, Some(starts.clone()));
+                *CARD_TABLE.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(CardTable { frame, generation, va: space.va, rows, starts, refused, buffer: space.buffer.clone() });
+                (space.va, rows, refused, space.buffer, verdict, verdict_data)
+            }
+        };
+        let patch = CardPatch { at, table: table_va, rows, refused, verdict, verdict_data, veto_bottom, veto_top };
+        Ok(Job {
+            dest,
+            flags: TOP_FLAGS,
+            scratch: scratch_va,
+            of: Of::Card { instances, count, ring: ring.clone(), patch },
+            keep: vec![slots.clone(), ring, scratch_buffer, table_buffer, veto_pool],
+            leaves: None,
+        })
     }
 
     /// The title's builder records `builds` and `tops` (its bottom and top
@@ -4088,7 +4929,7 @@ mod mirror {
                     Ok((slot, job, as_)) => {
                         topped.made(as_);
                         jobs.push(job);
-                        slots.push((slot, matches!(as_, TopAs::Whole(_))));
+                        slots.push((slot, matches!(as_, TopAs::Whole(_)), matches!(as_, TopAs::Card(_))));
                     }
                     Err(None) => topped.unslotted += 1,
                     // (Its slot is not traced until a build into it is
@@ -4239,8 +5080,13 @@ mod mirror {
                 return;
             }
         };
-        let entry = Entry::new(dest_len.unwrap_or(from.title_len), alloc, from.signature.clone(), from.flags, frame, from.static_);
-        let kept = mirror().map.insert(dest, entry);
+        let mut entry = Entry::new(dest_len.unwrap_or(from.title_len), alloc, from.signature.clone(), from.flags, frame, from.static_);
+        let kept = {
+            let mut m = mirror();
+            // (Named by every slot built on the card until a verdict says which.)
+            entry.named_by = m.slots.card_mask();
+            m.map.insert(dest, entry)
+        };
         match kept {
             Ok(gone) => let_go(gone),
             Err(entry) => {
@@ -4679,7 +5525,7 @@ mod tests {
         // and `HOLD` frames have passed.
         let at = 10 + HOLD;
         assert_eq!(slots.table(at), [[0; 4]; TOP_SLOTS]);
-        slots.recorded(1, at, true);
+        slots.recorded(1, at, true, false);
         assert_eq!(slots.tie(0x90_0000, 0x4000, at + HOLD), Some(Tie { slot: 1, changed: false }));
         // Then its row: start low and high, length, traced; the others zeros.
         let table = slots.table(at + HOLD);
@@ -4692,7 +5538,7 @@ mod tests {
         // A high address keeps its high dword.
         let mut fresh = TopSlots::default();
         fresh.tie(0xd_5d19_b300, 0x100, 0).unwrap();
-        fresh.recorded(0, 0, true);
+        fresh.recorded(0, 0, true, false);
         fresh.tie(0xd_5d19_b300, 0x100, HOLD).unwrap();
         assert_eq!(fresh.table(HOLD)[0], [0x5d19_b300, 0xd, 0x100, 1]);
         assert_eq!(fresh.table(HOLD)[1], [0; 4]);
@@ -4712,10 +5558,10 @@ mod tests {
         assert_eq!((tie.slot, tie.changed), (0, true));
         assert_eq!(slots.table(100)[0], [0; 4]);
         // Recorded in frame 100: the hold counts from there, not from later builds.
-        slots.recorded(0, 100, true);
+        slots.recorded(0, 100, true, false);
         for frame in 101..100 + HOLD {
             slots.tie(start, len, frame).unwrap();
-            slots.recorded(0, frame, true);
+            slots.recorded(0, frame, true, false);
             assert_eq!(slots.table(frame)[0], [0; 4], "{frame}");
         }
         slots.tie(start, len, 100 + HOLD).unwrap();
@@ -4730,7 +5576,7 @@ mod tests {
         slots.unrecorded(0);
         assert_eq!(slots.table(frame)[0], [0; 4]);
         slots.tie(start, len, frame + 1).unwrap();
-        slots.recorded(0, frame + 1, true);
+        slots.recorded(0, frame + 1, true, false);
         assert_eq!(slots.table(frame + HOLD)[0], [0; 4]);
         slots.tie(start, len, frame + 1 + HOLD).unwrap();
         assert_eq!(slots.table(frame + 1 + HOLD)[0], row);
@@ -4744,7 +5590,7 @@ mod tests {
         assert_eq!(slots.tie(start, len, frame + 2 + HOLD), Some(Tie { slot: 0, changed: false }));
         assert_eq!(slots.tied(), 1);
         // (Out of range: nothing.)
-        slots.recorded(TOP_SLOTS, 0, true);
+        slots.recorded(TOP_SLOTS, 0, true, false);
         slots.unrecorded(TOP_SLOTS);
     }
 
@@ -4757,7 +5603,7 @@ mod tests {
         let (a, b, len) = (0x10_0000u64, 0x10_2000u64, 0x4000u64);
         let row_a = [0x10_0000, 0, 0x4000, 1];
         assert_eq!(slots.tie(a, len, 100).unwrap().slot, 0);
-        slots.recorded(0, 100, true);
+        slots.recorded(0, 100, true, false);
         let at = 100 + HOLD;
         slots.tie(a, len, at).unwrap();
         assert_eq!(slots.table(at)[0], row_a);
@@ -4771,7 +5617,7 @@ mod tests {
         assert_eq!(slots.table(at)[0], [0; 4]);
         assert_eq!(slots.table(at)[1], [0; 4]);
         // b is traced once held; a is not, though built again in the hold.
-        slots.recorded(1, at, true);
+        slots.recorded(1, at, true, false);
         slots.tie(a, len, at + 1).unwrap();
         slots.tie(b, len, at + HOLD).unwrap();
         assert_eq!(slots.table(at + 1)[0], [0; 4]);
@@ -4787,7 +5633,7 @@ mod tests {
         let (start, len) = (0x10_0000, 0x4000);
         let row = [0x10_0000, 0, 0x4000, 1];
         slots.tie(start, len, 100).unwrap();
-        slots.recorded(0, 100, true);
+        slots.recorded(0, 100, true, false);
         let at = 100 + HOLD;
         slots.tie(start, len, at).unwrap();
         assert_eq!(slots.table(at)[0], row);
@@ -4801,7 +5647,7 @@ mod tests {
         assert!(!slots.assisting(at));
         // Its next recorded build: traced again in the same frame.
         slots.tie(start, len, at).unwrap();
-        slots.recorded(0, at, true);
+        slots.recorded(0, at, true, false);
         assert_eq!(slots.table(at)[0], row);
         assert!(slots.assisting(at));
     }
@@ -4815,17 +5661,17 @@ mod tests {
         let mut slots = TopSlots::default();
         let (start, len) = (0x10_0000, 0x4000);
         slots.tie(start, len, 100).unwrap();
-        slots.recorded(0, 100, true);
+        slots.recorded(0, 100, true, false);
         // Held: not yet.
         assert!(!slots.assisting(100 + HOLD - 1));
         slots.tie(start, len, 100 + HOLD).unwrap();
         assert!(slots.assisting(100 + HOLD));
         // The veto built into it: still traced, but it bounds nothing.
-        slots.recorded(0, 100 + HOLD, false);
+        slots.recorded(0, 100 + HOLD, false, false);
         assert!(!slots.assisting(100 + HOLD));
         assert_eq!(slots.table(100 + HOLD)[0], [0x10_0000, 0, 0x4000, 1]);
         // Whole again: it assists; built too long ago: not.
-        slots.recorded(0, 100 + HOLD, true);
+        slots.recorded(0, 100 + HOLD, true, false);
         assert!(slots.assisting(100 + HOLD));
         assert!(!slots.assisting(100 + 2 * HOLD - 1));
         // A build not recorded: not.
@@ -4952,6 +5798,39 @@ mod tests {
         assert!(again.contains("top built 0.0 a frame, whole 0.0 (0 instances each), vetoed 0.0 (none)"), "{again}");
         assert!(again.contains("none free 0.0 a frame, not recorded 0"), "{again}");
         assert!(again.contains("walk dispatches bound to the slots 0.0, to none 0.0 a frame"), "{again}");
+        assert!(again.contains("on the card 0.0 a frame (0 instances each; verdicts up to 8 frames late; not run 0.0, no copy at the build 0.0)"), "{again}");
+
+        // Top levels built on the card: counted as built when made (800
+        // instances in two), and as what they were when their verdicts come
+        // in. (Here, and not in a test of its own: the counts are global,
+        // and the asserts above and below read exact text.)
+        let mut cards = TopTally::default();
+        cards.made(TopAs::Card(500));
+        cards.made(TopAs::Card(300));
+        assert_eq!((cards.card, cards.card_instances, cards.jobs()), (2, 800, 2));
+        // (Not recorded: counted as that alone.)
+        TopTally { card: 1, card_instances: 9, ..TopTally::default() }.add(false);
+        cards.add(true);
+        // A whole one, one missing 7 never built, one that was short, a pass
+        // that never ran, one with no copy, and a list not recorded.
+        let mut never = [0; MISSING_CAUSES];
+        never[Missing::Never.index()] = 7;
+        card_verdict(records::Verdict::As(TopAs::Whole(500)), 500);
+        card_verdict(records::Verdict::As(TopAs::Missing(never)), 300);
+        card_verdict(records::Verdict::As(TopAs::Veto(Refused::ShortRecords)), 300);
+        card_verdict(records::Verdict::NotRun, 300);
+        card_verdict(records::Verdict::Unread, 300);
+        card_verdict(records::Verdict::Unrecorded, 300);
+        let said = topped_said(2.0, 0);
+        assert!(
+            said.contains(
+                "top built 1.0 a frame, whole 0.5 (500 instances each), vetoed 1.5 (bottom levels missing 0.5 (7 instances each: not yet named 0 \
+                 (retried 0), inside another 0, refused 0, never built 7), no copy 0.5, short records 0.5); on the card 1.0 a frame (400 instances \
+                 each; verdicts up to 8 frames late; not run 0.5, no copy at the build 0.5)"
+            ),
+            "{said}"
+        );
+        assert!(said.contains("not recorded 1;"), "{said}");
     }
 
     /// Every instance that names no bottom level of ours has one cause: ours
@@ -5499,5 +6378,227 @@ mod tests {
         assert!(said.ends_with("held 3 structures, 5 MiB"), "{said}");
         // Taken: the next says nothing happened.
         assert!(mirrored_said(1.0, 0, 0, 0).contains("bottom built 0.0, updated 0.0, rebuilt 0.0 a frame; statics built 0, retried 0, lost 0"));
+    }
+
+    /// A structure of ours at `start`, `len` title bytes, in memory at `va`.
+    fn ours_at(map: &mut StructureMap, start: u64, len: u64, va: u64) {
+        let mut e = entry(len, 100, false);
+        e.alloc = alloc(va, 0x1000);
+        map.insert(start, e).unwrap();
+    }
+
+    /// A map of every kind of answer: ours (one with a table of leaves),
+    /// two not yet to be named, refusals (one over ours), high addresses.
+    fn a_map_of_every_answer() -> StructureMap {
+        let mut map = StructureMap::default();
+        ours_at(&mut map, 0x1000, 0x100, 0x1_0000_1000);
+        map.get_mut(0x1000).unwrap().leaves = Some(Alloc { pool: 0, offset: 0x2_0300, size: 0x400, va: 0x9_0002_0300 });
+        ours_at(&mut map, 0x2000, 0x40, 0x1_0000_2000);
+        ours_at(&mut map, 0xd_5d19_b300, 0x5_0000, 0x1_0000_3000);
+        let mut moved = entry(0x100, 100, false);
+        moved.alloc = alloc(0x1_0000_4000, 0x1000);
+        moved.named_from = 100 + HOLD;
+        map.insert(0x3000, moved).unwrap();
+        let mut retried = entry(0x100, 100, true);
+        retried.alloc = alloc(0x1_0000_5000, 0x1000);
+        retried.named_from = 100 + HOLD;
+        retried.retried = true;
+        map.insert(0x4000, retried).unwrap();
+        map.refused(0x5000, Refused::NoCopy);
+        map.refused(0x1010, Refused::Boxes);
+        map.refused(0xe_0000_0000, Refused::NoRoom);
+        map
+    }
+
+    /// The card's table says of every address what the map says of it, in
+    /// the same order: an exact entry (ours, or not yet), a refusal, inside
+    /// ours, never; before and after its entries may be named. A cause
+    /// round-trips its index.
+    #[test]
+    fn the_lookup_answers_as_the_map_does() {
+        for index in 0..MISSING_CAUSES {
+            assert_eq!(Missing::from_index(index as u32).index(), index);
+        }
+        assert_eq!(Missing::from_index(MISSING_CAUSES as u32), Missing::Never);
+        assert_eq!(Missing::from_index(u32::MAX), Missing::Never);
+        for frame in [101, 100 + HOLD] {
+            let mut map = a_map_of_every_answer();
+            let table = map.card_table(frame);
+            // Sorted, one row an entry and one a refusal.
+            assert_eq!((table.rows.len(), table.refused.len()), (5, 3));
+            assert!(table.rows.windows(2).all(|w| (w[0][1], w[0][0]) < (w[1][1], w[1][0])));
+            assert!(table.refused.windows(2).all(|w| (w[0][1], w[0][0]) < (w[1][1], w[1][0])));
+            // Every start, and each side of it and of its end.
+            let mut addrs = vec![0, 1, u64::MAX, 0xe_0000_0000, 0xe_0000_0001, 0x1010, 0x5000, 0x5001];
+            for (start, len) in [(0x1000u64, 0x100u64), (0x2000, 0x40), (0x3000, 0x100), (0x4000, 0x100), (0xd_5d19_b300, 0x5_0000)] {
+                addrs.extend([start - 1, start, start + 1, start + len / 2, start + len - 1, start + len, start + len + 1]);
+            }
+            for addr in addrs {
+                assert_eq!(records::looked_up(&table, addr), map.named(addr, frame, 0), "{addr:#x} in frame {frame}");
+            }
+        }
+        // The one with a table of leaves says its contribution.
+        let map = a_map_of_every_answer();
+        assert_eq!(records::looked_up(&map.card_table(101), 0x1000), Ok((0x1_0000_1000, 0x203)));
+        // A length past 32 bits is clamped, not wrapped.
+        let mut big = StructureMap::default();
+        ours_at(&mut big, 0x10_0000, 0x2_0000_0000, 0x1_0000_1000);
+        assert_eq!(big.card_table(100).rows[0][2], u32::MAX);
+    }
+
+    /// Tables built on the card name nothing until their verdicts come in:
+    /// idle frames count only up to the oldest table still waiting, so
+    /// nothing is let go on their account; a verdict sets the use and the
+    /// slot's bit of the structures its pass named, and clears the slot's
+    /// bit of the others that table held.
+    #[test]
+    fn the_table_names_what_its_verdict_says() {
+        let mut map = a_map_of_every_answer();
+        // Tables built in frames 105 and 106 are waiting: every structure,
+        // named last in 100, is idle only up to 105 (5 frames, short of HOLD).
+        map.card_marks(105);
+        map.card_marks(106);
+        assert!(map.card_waiting());
+        assert!(map.evict(120, 1 << 40).is_empty());
+        // The verdict of the table of 105 into slot 3: its rows are the
+        // map's, and its pass named the first row (0x1000) and the last.
+        let rows: Vec<u64> = map.card_table(105).rows.iter().map(|r| u64::from(r[0]) | u64::from(r[1]) << 32).collect();
+        assert_eq!(rows, [0x1000, 0x2000, 0x3000, 0x4000, 0xd_5d19_b300]);
+        map.get_mut(0x2000).unwrap().named_by = 1 << 3;
+        map.card_named(105, 3, &rows, &[0b1_0001]);
+        map.card_resolved(105);
+        let a = map.get(0x1000).unwrap();
+        assert_eq!((a.named_frame, a.named_by), (105, 1 << 3));
+        // Named by no row: the slot's bit is gone, its use is as it was.
+        let b = map.get(0x2000).unwrap();
+        assert_eq!((b.named_frame, b.named_by), (100, 0));
+        assert_eq!(map.get(0xd_5d19_b300).unwrap().named_frame, 105);
+        // The table of 106 is still waiting: idle counts up to it (and to
+        // no more than twice HOLD frames back), so nothing named last in
+        // 100 is let go before it, and is after.
+        assert!(map.card_waiting());
+        assert!(map.evict(123, 1 << 40).is_empty());
+        // An older frame never lowers the use; a slot past the table's names
+        // nothing; a table without the row leaves the entry as it is.
+        map.card_named(90, 4, &rows, &[0b1_1111]);
+        map.card_named(105, TOP_SLOTS, &rows, &[0]);
+        map.card_named(105, 5, &[], &[]);
+        assert_eq!(map.get(0x1000).unwrap().named_frame, 105);
+        assert_eq!(map.get(0x1000).unwrap().named_by & (1 << 5), 0);
+        // Once every verdict is in, idle counts up to the frame itself: the
+        // three named last in 100 go, those named in 105 stay.
+        map.card_resolved(106);
+        assert!(!map.card_waiting());
+        assert_eq!(map.evict(105 + HOLD - 1, 1 << 40).len(), 3);
+        assert_eq!(map.len(), 2);
+    }
+
+    /// A table whose verdict never comes in stops holding structures back
+    /// after a while (three times `HOLD` frames).
+    #[test]
+    fn a_table_without_a_verdict_stops_holding_after_a_while() {
+        let mut map = a_map_of_every_answer();
+        map.card_marks(100);
+        assert!(map.evict(100 + 2 * HOLD, 1 << 40).is_empty());
+        assert_eq!(map.evict(100 + 3 * HOLD, 1 << 40).len(), 5);
+    }
+
+    /// The table's generation moves with everything that changes what the
+    /// table would say, and with nothing else.
+    #[test]
+    fn the_tables_generation_moves_with_the_map() {
+        let mut map = StructureMap::default();
+        // Whether `change` moved it.
+        fn moved(map: &mut StructureMap, change: impl FnOnce(&mut StructureMap)) -> bool {
+            let was = map.generation();
+            change(map);
+            map.generation() != was
+        }
+        assert!(moved(&mut map, |m| ours_at(m, 0x1000, 0x100, 0x1_0000_1000)));
+        assert!(moved(&mut map, |m| ours_at(m, 0x2000, 0x100, 0x1_0000_2000)));
+        // What changes an entry (its address, its table of leaves).
+        assert!(moved(&mut map, |m| {
+            m.get_mut(0x1000).unwrap().leaves = None;
+        }));
+        assert!(moved(&mut map, |m| m.refused(0x3000, Refused::NoCopy)));
+        // One put in over what overlaps it drops that.
+        assert!(moved(&mut map, |m| ours_at(m, 0x1080, 0x100, 0x1_0000_3000)));
+        // A removal of nothing, a take of nothing, an eviction of nothing,
+        // naming and marking and the table itself change nothing.
+        assert!(!moved(&mut map, |m| assert!(m.remove(0x9000).is_none())));
+        assert!(!moved(&mut map, |m| assert!(m.take_overlapping(0x9000, 0x9100).is_empty())));
+        assert!(!moved(&mut map, |m| assert!(m.take_overlapping(0x9100, 0x9000).is_empty())));
+        assert!(!moved(&mut map, |m| assert!(m.evict(101, 1 << 40).is_empty())));
+        assert!(!moved(&mut map, |m| assert!(m.alias(0x8000, 0x100, 0x9000).is_none())));
+        assert!(!moved(&mut map, |m| {
+            let _ = m.named(0x1080, 101, 0);
+        }));
+        assert!(!moved(&mut map, |m| {
+            m.card_marks(101);
+            m.card_resolved(101);
+        }));
+        assert!(!moved(&mut map, |m| drop(m.card_table(101))));
+        // What takes one out or moves it.
+        assert!(moved(&mut map, |m| assert!(m.take_overlapping(0x2000, 0x2100).len() == 1)));
+        assert!(moved(&mut map, |m| assert!(m.alias(0x8000, 0x100, 0x1080).is_some())));
+        assert!(moved(&mut map, |m| assert!(m.remove(0x8000).is_some())));
+        ours_at(&mut map, 0x1000, 0x100, 0x1_0000_1000);
+        assert!(moved(&mut map, |m| assert_eq!(m.evict(100 + HOLD, 1).len(), 1)));
+    }
+
+    /// A slot built on the card assists only once its pass said the top
+    /// level whole, and says so no more after a build that is not on the
+    /// card, another verdict, or a slot tied to another top level.
+    #[test]
+    fn a_card_slot_assists_only_after_a_whole_verdict() {
+        let mut slots = TopSlots::default();
+        let (start, len) = (0x10_0000, 0x4000);
+        slots.tie(start, len, 100).unwrap();
+        slots.recorded(0, 100, false, true);
+        let at = 100 + HOLD;
+        slots.tie(start, len, at).unwrap();
+        // Traced and held, but nothing said yet: not.
+        assert_eq!(slots.table(at)[0], [0x10_0000, 0, 0x4000, 1]);
+        assert!(!slots.assisting(at));
+        // A verdict of another top level at the slot: ignored.
+        assert!(!slots.card_verdict(0, start + 1, true));
+        assert!(!slots.card_verdict(TOP_SLOTS, start, true));
+        assert!(!slots.assisting(at));
+        // Whole: it assists, and says nothing new said again.
+        assert!(slots.card_verdict(0, start, true));
+        assert!(slots.assisting(at));
+        assert!(!slots.card_verdict(0, start, true));
+        // Missing: it does not.
+        assert!(slots.card_verdict(0, start, false));
+        assert!(!slots.assisting(at));
+        assert!(slots.card_verdict(0, start, true));
+        // A build that is not on the card (the veto, or whole by the CPU's
+        // path) forgets it: the verdict was of another build.
+        slots.recorded(0, at, false, false);
+        assert!(!slots.assisting(at));
+        slots.recorded(0, at, false, true);
+        assert!(!slots.assisting(at));
+        slots.card_verdict(0, start, true);
+        assert!(slots.assisting(at));
+        // Built too long ago: not traced, so not.
+        assert!(!slots.assisting(at + HOLD));
+        // A build not recorded forgets it as well.
+        slots.unrecorded(0);
+        assert!(!slots.assisting(at));
+        slots.recorded(0, at, false, true);
+        slots.card_verdict(0, start, true);
+        assert!(!slots.assisting(at), "untrusted until a build is recorded and held");
+        // Tied to another top level (the oldest slot, all held): the old
+        // address's late verdict is ignored.
+        let mut slots = TopSlots::default();
+        slots.tie(start, len, 100).unwrap();
+        slots.recorded(0, 100, false, true);
+        for n in 1..TOP_SLOTS as u64 {
+            slots.tie(0x20_0000 + n * 0x10_0000, len, 200).unwrap();
+        }
+        let tie = slots.tie(0x90_0000_0000, len, 300).unwrap();
+        assert_eq!(tie.slot, 0);
+        assert!(!slots.card_verdict(0, start, true));
+        assert!(slots.card_verdict(0, 0x90_0000_0000, true));
     }
 }

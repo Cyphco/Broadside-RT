@@ -1347,6 +1347,13 @@ fn extents(this: *mut c_void, batch: *const BatchedDesc, count: u32) -> Seen {
         if build.inputs.kind == TOP_LEVEL {
             seen.top += 1;
             instances += u64::from(build.inputs.count);
+            // The records of a top level laid out as an array are read by
+            // address on the card when they are not in upload memory (the
+            // hardware's structures, `victory_gpu::rt`): named as an extent so
+            // their pages get a place however long the top level is.
+            if hw && build.inputs.layout == LAYOUT_ARRAY && build.inputs.count > 0 && build.inputs.descs != 0 {
+                victory_gpu::structure_extent(build.inputs.descs, u64::from(build.inputs.count) * 64);
+            }
         } else if build.inputs.kind == BOTTOM_LEVEL {
             seen.bottom += 1;
         }
