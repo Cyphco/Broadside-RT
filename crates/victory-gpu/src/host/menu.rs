@@ -123,7 +123,7 @@ const ITEMS: &[Item] = &[
     // DLSS Ray Reconstruction (`streamline`, `VICTORY_DLSS_RR`): draws in place of Super Resolution wherever the title's
     // G-buffer is found and converted, once the run's survey has confirmed how it is read, and Super Resolution takes
     // every other upscale. Needs DLSS on; victory play and PLAY_FRAMEGEN.cmd fetch its two files at the next start.
-    Item { var: "VICTORY_DLSS_RR", label: "RAY RECONSTRUCTION (UNTESTED)", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_DLSS_RR", label: "RAY RECONSTRUCTION", values: UNSET_ON, live: false },
     // Its model (`streamline::plan::rr_preset`, `VICTORY_RR_PRESET`): D, E and F are Ray Reconstruction's own
     // transformer models, F the newest. F needs driver 580 or newer; on an older one NGX falls back by itself.
     Item { var: "VICTORY_RR_PRESET", label: "RAY RECONSTRUCTION MODEL", values: &[("", "DEFAULT"), ("f", "F (NEWEST)"), ("e", "E"), ("d", "D")], live: false },

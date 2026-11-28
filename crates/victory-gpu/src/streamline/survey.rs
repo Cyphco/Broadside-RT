@@ -14,22 +14,41 @@
 //! The test. A compute pass ([`SOURCE`]) runs over the render, one thread an
 //! 8x8 tile, and sums for the surface pixels: for three decodes of the
 //! normals target (the reading's own and the other two layouts the reading
-//! knows), the 3x3 sums M of the depth's normal g times the decoded normal d
-//! and the six sums C of d times itself. The rotation that best takes d to g
-//! is R = M * inverse(C) (least squares). Its columns are where the decoded
-//! axes land: a rotation has three of length one at right angles. Noise in
-//! the depth's normal averages out of M; noise in the decoded one (normal
-//! maps) shortens the columns a little, which the bounds allow for. Beside
+//! knows), the 3x3 sums M of the depth's normal g times the decoded normal d,
+//! the six sums C of d times itself and the sums of d; and once the sums of
+//! g. Two measures come from them:
+//! - The rotation that best takes d to g is R = M * inverse(C) (least
+//!   squares). Its columns are where the decoded axes land: a rotation has
+//!   three of length one at right angles. Noise in the depth's normal
+//!   averages out of M; noise in the decoded one (normal maps) shortens the
+//!   columns a little, which the bounds allow for.
+//! - The centred alignment ([`Fit::align`]): with the means of g and d taken
+//!   off M, the sum of its singular values over the spread of g and of d (the
+//!   Procrustes correlation). 1 for a rotation or a reflection, near 0 for
+//!   normals unrelated to the depth's. The means are taken off because the
+//!   depth's normals face the eye by construction: a decode that is a bias
+//!   plus noise would score on M as it stands, and cannot on this. Strong
+//!   normal maps on surfaces that face the eye bend R's columns past the
+//!   bounds; the alignment still tells the stored decode from the other two
+//!   by a wide margin.
+//!
+//! R's rows (view x, y and z) tell what a fit that is not a rotation is off
+//! by: rows x and y alike and z apart, the field of view's scale is not the
+//! picture's (the depth's rays are too wide or too narrow); x and y apart,
+//! the aspect, or a horizontal angle read as a vertical one. Beside
 //! those, the pass counts the sky by the depth's far value, how many
 //! reflectance pixels are grey and how many of those are dielectric
-//! (at or under code 40), a histogram of the roughness, the albedo's sums and
-//! which bits target 0's alpha ever has set and clear: the log line's other
-//! numbers, for the docs and for the next reading.
+//! (at or under code 40), a histogram of the roughness, the albedo's sums,
+//! which bits target 0's alpha ever has set and clear, and per shading model
+//! (target 0's alpha & 31) its surface pixels and how many of those have a
+//! reflectance that is not grey: the log line's other numbers, for the docs,
+//! for the guide pass's grey-reflectance models (`VICTORY_RR_GREY_F0`) and
+//! for the next reading.
 //!
 //! The exception to "data the card made stays on the card" (AGENTS.md), and
 //! the only read-back of the feature: 1 KB a sample, at most [`SAMPLES`]
-//! samples a run, only with `VICTORY_DLSS_RR` on and the survey not switched
-//! off. Know your copies:
+//! samples a run that count and [`RECORDED_MOST`] in all, only with
+//! `VICTORY_DLSS_RR` on and the survey not switched off. Know your copies:
 //! 1. The bytes are on the card: the title's targets and the depth, read
 //!    where they are; the pass writes 256 counters into a buffer of ours in
 //!    card memory.
@@ -43,12 +62,22 @@
 //!
 //! The gate ([`gate`], [`STATE`]): unconfirmed, Ray Reconstruction does not
 //! draw and Super Resolution takes the upscalings; a sample whose own decode
-//! fits confirms the reading and Ray Reconstruction draws from the next
-//! upscaling; one whose own decode does not fit refutes it, and Ray
-//! Reconstruction is off for the run (the warning names the decode that did
-//! fit, and the switch that selects it). An undecided sample (too little
-//! surface, normals all one way, a fit neither good nor bad) is taken again
-//! [`AGAIN`] upscalings later. After the confirmation one more sample is
+//! fits (a rotation by the bounds, or aligned and clearly ahead of the other
+//! two) confirms the reading and Ray Reconstruction draws from the next
+//! upscaling. Refuting it takes evidence: another decode clearly ahead of
+//! the reading's refutes it at once (the warning names that decode, and the
+//! switch that selects it); the reading's own decode unaligned with the
+//! depth's surfaces refutes it only on [`REFUTING_IN_A_ROW`] samples in a
+//! row, so one scene of glass or one cutscene does not switch Ray
+//! Reconstruction off. Refuted, Ray Reconstruction is off for the run. A
+//! sample that saw too little (too little surface, too few pixels fitted,
+//! decoded normals all one way: a menu, a cutscene, the sky, the sea; or the
+//! depth's own normals all one way: glass or a fence across the picture,
+//! which the depth has in front of the G-buffer's surfaces) is not counted
+//! against [`SAMPLES`] and leaves the refuting row as it was; at most
+//! [`RECORDED_MOST`] are recorded a run, counted or not. An undecided sample
+//! (a fit neither good nor bad) is taken again [`AGAIN`] upscalings later.
+//! After the confirmation one more sample is
 //! taken [`TURN`] upscalings later: if its R differs from the first by more
 //! than [`TURNED`], the camera turned and the normals turned with it, so
 //! they are stored in world space.
@@ -103,6 +132,41 @@ const SPREAD: f64 = 0.02;
 /// The R of the turn sample differs from the first by more than this
 /// (Frobenius): the fit turned with the camera.
 const TURNED: f64 = 0.15;
+/// The spread of the depth's own normals over the pixels fitted (1 - |mean
+/// g|^2, [`depth_spread`]) under which the depth's surfaces are all one way
+/// and the sample saw too little to tell a rotation: glass or a fence across
+/// the picture, which the depth has in front of the G-buffer's surfaces, so
+/// that no decode is aligned with it. Set from the runs of 28 November 2026
+/// (docs/dlss.md, "The first runs with Ray Reconstruction drawing"): the two
+/// shots through a fence at the start of the world gave 0.039 and 0.048,
+/// every other sample 0.374 to 0.504; halfway is 0.21.
+const DEPTH_SPREAD: f64 = 0.21;
+/// The centred alignment ([`Fit::align`]) at or over which a decode is
+/// aligned with the depth's surfaces, and how far ahead of the best of the
+/// other two decodes it must be to be clearly the stored one. Set from the
+/// raw-sums lines of the runs of 28 November 2026 (victory-nvidia-play-
+/// 20261128-112359-28840.log at 2560x1440, -112906-36520 at 5120x1440,
+/// -113346-39044 at 2560x1440 with target dumps, and -113917-9856 with the
+/// octahedral reading; the samples are in the tests below): in the samples
+/// that count, the stored decode (oct24) gave 0.715 to 0.813 and the wrong
+/// decodes 0.148 to 0.298, so ALIGNED sits halfway, 0.51; the stored decode
+/// led the best wrong one by 0.474 at the least, and one decode unrelated to
+/// the depth led another by 0.122 at the most (the fence shot of the
+/// 5120x1440 run), so the margin sits halfway, 0.30.
+const ALIGNED: f64 = 0.51;
+const ALIGN_MARGIN: f64 = 0.30;
+/// Under this alignment a decode has nothing to do with the depth's
+/// surfaces. The same samples put that line, halfway between the stored
+/// decode's lowest (0.715) and the wrong decodes' highest (0.298), where
+/// they put [`ALIGNED`]: one level splits the related from the unrelated,
+/// and what is left undecided is told by R's shape alone.
+const UNALIGNED: f64 = ALIGNED;
+/// Samples in a row whose own decode is unaligned, with no other decode
+/// clearly ahead, that refute the reading.
+const REFUTING_IN_A_ROW: u32 = 2;
+/// Samples recorded a run at most, the ones that saw too little (not
+/// counted against [`SAMPLES`]) included.
+const RECORDED_MOST: u32 = 4 * SAMPLES;
 /// Why Super Resolution takes the upscaling while the gate is shut.
 pub(super) const NOT_CONFIRMED: &str = "the G-buffer reading is not confirmed yet (the survey line says when)";
 
@@ -127,6 +191,19 @@ const W_ALBEDO: usize = 16;
 /// xx, yy, zz, xy, xz, yz.
 const W_FIT: usize = 32;
 const FIT_WORDS: usize = 16;
+/// The sums of the depth's normals g (3), then of the decoded normals d of
+/// decodes 0, 1 and 2 (3 each), 12 words in the same fixed point: the means
+/// the centred alignment takes off M.
+const W_MEANS: usize = 80;
+/// Surface pixels per shading model (target 0's alpha & 31), 32 words.
+const W_MODELS: usize = 96;
+/// Of those, per model, the pixels whose reflectance's r, g and b are not
+/// within one code (counted only with a reflectance target), 32 words. A
+/// model the title's lighting takes red alone for as its reflectance stores
+/// something else in green and blue, and shows here as nearly all tinted.
+const W_TINTED: usize = 128;
+/// The models a sample's line lists: at least this share of the surface.
+const MODEL_SHARE: f64 = 0.005;
 
 /// The gate's states ([`STATE`]).
 const UNCONFIRMED: u8 = 0;
@@ -140,8 +217,14 @@ static SEEN: AtomicU64 = AtomicU64::new(0);
 static DUE: AtomicU64 = AtomicU64::new(u64::MAX);
 /// A sample is recorded and its counters are not read yet.
 static BUSY: AtomicBool = AtomicBool::new(false);
-/// Samples recorded so far.
+/// Samples counted so far: the recorded ones less those that saw too
+/// little.
 static TAKEN: AtomicU32 = AtomicU32::new(0);
+/// Samples recorded so far, counted or not ([`RECORDED_MOST`]).
+static RECORDED: AtomicU32 = AtomicU32::new(0);
+/// Samples in a row refuted only by their own decode's low alignment
+/// ([`REFUTING_IN_A_ROW`]); any other outcome that counts sets it back to 0.
+static REFUTING: AtomicU32 = AtomicU32::new(0);
 /// The survey pass (None: it could not be built).
 static PASS: OnceLock<Option<Pass>> = OnceLock::new();
 /// The order of the three decodes, the reading's own first.
@@ -221,6 +304,9 @@ fn layout(order: [Normals; 3]) -> String {
         ("W_ALBEDO", W_ALBEDO),
         ("W_FIT", W_FIT),
         ("FIT_WORDS", FIT_WORDS),
+        ("W_MEANS", W_MEANS),
+        ("W_MODELS", W_MODELS),
+        ("W_TINTED", W_TINTED),
     ] {
         out.push_str(&format!("#define {name} {at}u\n"));
     }
@@ -279,6 +365,7 @@ pub(super) fn gate() -> (bool, bool) {
     let sample = seen >= DUE.load(Acquire)
         && !BUSY.load(Acquire)
         && TAKEN.load(Relaxed) < SAMPLES
+        && RECORDED.load(Relaxed) < RECORDED_MOST
         && PASS.get().is_some_and(Option::is_some);
     (draw, sample)
 }
@@ -336,6 +423,11 @@ pub(super) fn record(host: &HostList, table: D3D12_GPU_DESCRIPTOR_HANDLE, words:
     };
     let tiles = [size[0].div_ceil(8), size[1].div_ceil(8)];
     let sample = TAKEN.fetch_add(1, Relaxed) + 1;
+    // every recorded sample, counted or not, against the run's bound; its
+    // number there is logged beside the counted one, which a sample that saw
+    // too little gives back (so two lines can share a counted number, never
+    // a recorded one)
+    let record = RECORDED.fetch_add(1, Relaxed) + 1;
     let l = &host.list;
     let states = |from, to| [crate::host::transition(&pair.counters, from, to)];
     // SAFETY: an open list; the heap set by the caller holds the table; the
@@ -360,7 +452,7 @@ pub(super) fn record(host: &HostList, table: D3D12_GPU_DESCRIPTOR_HANDLE, words:
     let read_back = pair.read_back;
     let spawned = std::thread::Builder::new()
         .name("victory-rr-survey".into())
-        .spawn(move || collect(read_back, Sample { index: sample, size, expected, albedo }));
+        .spawn(move || collect(read_back, Sample { index: sample, record, size, expected, albedo }));
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "DLSS Ray Reconstruction: G-buffer survey: no thread to read the sample; the next is taken {AGAIN} upscalings later");
         DUE.store(SEEN.load(Relaxed).saturating_add(AGAIN), Release);
@@ -371,7 +463,12 @@ pub(super) fn record(host: &HostList, table: D3D12_GPU_DESCRIPTOR_HANDLE, words:
 
 /// What the worker knows of the sample it waits for.
 struct Sample {
+    /// The counted number (of [`SAMPLES`]), given back if the sample saw too
+    /// little.
     index: u32,
+    /// The recorded number (of [`RECORDED_MOST`]), never given back: what
+    /// pairs a sample's lines in a log.
+    record: u32,
     size: [u32; 2],
     /// Tiles the pass runs over: the count it adds when it is done.
     expected: u64,
@@ -419,8 +516,9 @@ fn collect(read_back: ID3D12Resource, sample: Sample) {
         Some(words) => conclude(&words, &sample),
         None => {
             tracing::info!(
-                "DLSS Ray Reconstruction: G-buffer survey sample {}: its counters did not arrive in {} s (the list may not have run, or ran twice); the next is taken {AGAIN} upscalings later",
+                "DLSS Ray Reconstruction: G-buffer survey sample {} (record {}/{RECORDED_MOST}): its counters did not arrive in {} s (the list may not have run, or ran twice); the next is taken {AGAIN} upscalings later",
                 sample.index,
+                sample.record,
                 WAIT.as_secs()
             );
             again();
@@ -438,11 +536,14 @@ fn again() {
 /// and makes its buffers.
 fn finish() {
     let due = DUE.load(Acquire);
-    if due != u64::MAX && TAKEN.load(Relaxed) >= SAMPLES {
+    // none left: the counted samples are used up, or the recorded ones
+    // (those that saw too little included)
+    let recorded = RECORDED.load(Relaxed);
+    if due != u64::MAX && (TAKEN.load(Relaxed) >= SAMPLES || recorded >= RECORDED_MOST) {
         DUE.store(u64::MAX, Release);
         if STATE.load(Acquire) == UNCONFIRMED {
             tracing::warn!(
-                "DLSS Ray Reconstruction: G-buffer survey: no sample of {SAMPLES} decided; the reading stays unconfirmed and Super Resolution draws for this run (VICTORY_RR_SURVEY=0 trusts the reading)"
+                "DLSS Ray Reconstruction: G-buffer survey: no sample of {SAMPLES} decided ({recorded} of at most {RECORDED_MOST} recorded, the ones that saw too little not counted); the reading stays unconfirmed and Super Resolution draws for this run (VICTORY_RR_SURVEY=0 trusts the reading)"
             );
         }
     }
@@ -469,6 +570,14 @@ fn sums(words: &[u32; WORDS], k: usize) -> (M3, M3) {
     (m, [[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]])
 }
 
+/// The sum of the depth's normals g and that of decode `k`'s normals d, from
+/// the counters.
+fn means(words: &[u32; WORDS], k: usize) -> ([f64; 3], [f64; 3]) {
+    let w = |i: usize| fixed(words[W_MEANS + i]);
+    let at = 3 + 3 * k;
+    ([w(0), w(1), w(2)], [w(at), w(at + 1), w(at + 2)])
+}
+
 fn det(a: &M3) -> f64 {
     a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
         + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0])
@@ -491,19 +600,80 @@ fn product(a: &M3, b: &M3) -> M3 {
     std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| a[i][k] * b[k][j]).sum()))
 }
 
-/// The smallest eigenvalue of a symmetric 3x3 (the closed form by angles).
-fn least_eigenvalue(a: &M3) -> f64 {
+fn transpose(a: &M3) -> M3 {
+    std::array::from_fn(|i| std::array::from_fn(|j| a[j][i]))
+}
+
+/// u v^T.
+fn outer(u: &[f64; 3], v: &[f64; 3]) -> M3 {
+    std::array::from_fn(|i| std::array::from_fn(|j| u[i] * v[j]))
+}
+
+/// The three eigenvalues of a symmetric 3x3 (the closed form by angles), in
+/// no particular order; a diagonal one's are its diagonal.
+fn eigenvalues(a: &M3) -> [f64; 3] {
+    let diagonal = [a[0][0], a[1][1], a[2][2]];
     let p1 = a[0][1] * a[0][1] + a[0][2] * a[0][2] + a[1][2] * a[1][2];
     if p1 == 0.0 {
-        return a[0][0].min(a[1][1]).min(a[2][2]);
+        return diagonal;
     }
     let q = (a[0][0] + a[1][1] + a[2][2]) / 3.0;
     let p2 = (a[0][0] - q).powi(2) + (a[1][1] - q).powi(2) + (a[2][2] - q).powi(2) + 2.0 * p1;
     let p = (p2 / 6.0).sqrt();
+    // p1 too small to square (or not a number): as good as diagonal
+    if !(p > 0.0 && p.is_finite()) {
+        return diagonal;
+    }
     let b: M3 = std::array::from_fn(|i| std::array::from_fn(|j| (a[i][j] - if i == j { q } else { 0.0 }) / p));
     let r = (det(&b) / 2.0).clamp(-1.0, 1.0);
     let phi = r.acos() / 3.0;
-    q + 2.0 * p * (phi + 2.0 * std::f64::consts::PI / 3.0).cos()
+    // k = 0 is the largest, k = 1 the smallest, k = 2 the one between
+    [0.0, 1.0, 2.0].map(|k: f64| q + 2.0 * p * (phi + 2.0 * std::f64::consts::PI * k / 3.0).cos())
+}
+
+/// The spread of the depth's normals about their mean over `n` pixels whose
+/// normals sum to `gsum`: 1 - |mean g|^2, the trace of their covariance, as
+/// each g is a unit vector. Near 0 when they are all one way (one plane
+/// across the picture), up to 1 for normals every way; 0 for no pixels.
+fn depth_spread(gsum: &[f64; 3], n: f64) -> f64 {
+    if !(n >= 1.0) {
+        return 0.0;
+    }
+    let mean = gsum.map(|v| v / n);
+    let s = 1.0 - (mean[0] * mean[0] + mean[1] * mean[1] + mean[2] * mean[2]);
+    if s.is_finite() { s.clamp(0.0, 1.0) } else { 0.0 }
+}
+
+/// The smallest eigenvalue of a symmetric 3x3.
+fn least_eigenvalue(a: &M3) -> f64 {
+    eigenvalues(a).into_iter().fold(f64::INFINITY, f64::min)
+}
+
+/// The centred alignment of g and d over `n` pixels (the Procrustes
+/// correlation): with the means taken off M (the sum of (g - mean g)(d -
+/// mean d)^T is M - sum g sum d^T / n), the sum of its singular values over
+/// the square root of g's spread about its mean times d's. In [0, 1]: 1 when
+/// one rotation or reflection takes d to g, near 0 for unrelated normals,
+/// and nothing for a decode that is only a bias. 0 when either spread is
+/// nil.
+fn alignment(m: &M3, c: &M3, n: f64, gsum: &[f64; 3], dsum: &[f64; 3]) -> f64 {
+    if !(n >= 1.0) {
+        return 0.0;
+    }
+    let mean = outer(gsum, dsum);
+    let centred: M3 = std::array::from_fn(|i| std::array::from_fn(|j| m[i][j] - mean[i][j] / n));
+    // the spreads: g's is n (1 - |mean g|^2), as every g is a unit vector;
+    // d's comes from C's trace, which is n for the unit decodes too
+    let square = |v: &[f64; 3]| v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+    let g_spread = n - square(gsum) / n;
+    let d_spread = c[0][0] + c[1][1] + c[2][2] - square(dsum) / n;
+    if !(g_spread / n >= 1e-9 && d_spread / n >= 1e-9) {
+        return 0.0;
+    }
+    // the singular values: square roots of the eigenvalues of its M^T M
+    let singular: f64 = eigenvalues(&product(&transpose(&centred), &centred)).iter().map(|e| e.max(0.0).sqrt()).sum();
+    let a = singular / (g_spread * d_spread).sqrt();
+    if a.is_finite() { a.clamp(0.0, 1.0) } else { 0.0 }
 }
 
 /// What a fit says of a decode.
@@ -535,11 +705,20 @@ struct Fit {
     det: f64,
     /// The smallest eigenvalue of C over the pixel count ([`SPREAD`]).
     spread: f64,
+    /// The spread of the depth's normals ([`depth_spread`], [`DEPTH_SPREAD`]):
+    /// the sample's, the same for the three decodes.
+    depth: f64,
+    /// The centred alignment of d with g ([`alignment`]), in [0, 1].
+    align: f64,
+    /// The lengths of R's rows, view x, y and z: x and y alike and z apart,
+    /// the field of view's scale is off; x and y apart, the aspect is.
+    rows: [f64; 3],
 }
 
-/// R = M * inverse(C) and its measures, for `fitted` pixels. None when C
-/// cannot be inverted (no normals, or all in one plane).
-fn fit(m: &M3, c: &M3, fitted: u64) -> Option<Fit> {
+/// R = M * inverse(C) and its measures, for `fitted` pixels whose normals
+/// sum to `gsum` (the depth's) and `dsum` (the decode's). None when C cannot
+/// be inverted (no normals, or all in one plane).
+fn fit(m: &M3, c: &M3, fitted: u64, gsum: &[f64; 3], dsum: &[f64; 3]) -> Option<Fit> {
     let r = product(m, &inverse(c)?);
     let column = |j: usize| [r[0][j], r[1][j], r[2][j]];
     let length = |v: [f64; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
@@ -553,31 +732,70 @@ fn fit(m: &M3, c: &M3, fitted: u64) -> Option<Fit> {
     let n = fitted.max(1) as f64;
     let scaled: M3 = c.map(|row| row.map(|v| v / n));
     let all_finite = r.iter().flatten().all(|v| v.is_finite());
-    all_finite.then(|| Fit { r, lengths, cosines: [cosine(0, 1), cosine(0, 2), cosine(1, 2)], det: det(&r), spread: least_eigenvalue(&scaled) })
+    all_finite.then(|| Fit {
+        r,
+        lengths,
+        cosines: [cosine(0, 1), cosine(0, 2), cosine(1, 2)],
+        det: det(&r),
+        spread: least_eigenvalue(&scaled),
+        depth: depth_spread(gsum, n),
+        align: alignment(m, c, n, gsum, dsum),
+        rows: r.map(length),
+    })
 }
 
-/// The bounds on a fit (first values, until a run's numbers for the right
-/// and a wrong decode say how wide the margin is): a rotation's columns, shortened a
-/// little by noise, at nearly right angles; or columns too short or too
-/// close to be any rotation.
-fn judge(f: &Fit) -> Says {
-    if f.lengths.iter().all(|l| (0.6..=1.15).contains(l)) && f.cosines.iter().all(|c| c.abs() <= 0.25) {
+/// Whether alignment `a` is clearly the stored decode's against `b`, the
+/// best of the other decodes': aligned, and ahead by the margin.
+fn ahead(a: f64, b: f64) -> bool {
+    a >= ALIGNED && a - b >= ALIGN_MARGIN
+}
+
+/// The bounds on a fit (R's shape as first set; the alignment's levels from
+/// the runs' numbers, at [`ALIGNED`]), with `others` the best
+/// alignment of the other two decodes (0 for one with no fit). It fits when
+/// R has a rotation's columns, shortened a little by noise, at nearly right
+/// angles, or when the decode is aligned and clearly ahead of the others. It
+/// does not fit when another decode is clearly ahead of it, or when it is
+/// unaligned and its columns are too short or too close to be any rotation.
+fn judge(f: &Fit, others: f64) -> Says {
+    let rotation = f.lengths.iter().all(|l| (0.6..=1.15).contains(l)) && f.cosines.iter().all(|c| c.abs() <= 0.25);
+    let no_rotation = f.lengths.iter().any(|l| *l < 0.3) || f.cosines.iter().any(|c| c.abs() > 0.6);
+    if rotation || ahead(f.align, others) {
         Says::Fits
-    } else if f.lengths.iter().any(|l| *l < 0.3) || f.cosines.iter().any(|c| c.abs() > 0.6) {
+    } else if ahead(others, f.align) || (f.align < UNALIGNED && no_rotation) {
         Says::DoesNotFit
     } else {
         Says::Undecided
     }
 }
 
-/// What a sample says of a decode: undecided when too little of the picture
-/// is surface, too few pixels went into the fit or the normals do not span
-/// three directions; otherwise what the fit says.
-fn verdict(share: f64, fitted: u64, f: Option<&Fit>) -> Says {
+/// Whether a sample saw enough to say anything of a decode: enough of the
+/// picture is surface, enough pixels went into the fit, the decoded normals
+/// span three directions and the depth's own are not all one way.
+fn saw_enough(share: f64, fitted: u64, f: Option<&Fit>) -> bool {
+    f.is_some_and(|f| share >= SURFACE_SHARE && fitted >= FITTED_LEAST && f.spread >= SPREAD && f.depth >= DEPTH_SPREAD)
+}
+
+/// What a sample says of a decode: undecided when it did not see enough
+/// ([`saw_enough`]); otherwise what the fit says against `others`, the best
+/// alignment of the other two decodes.
+fn verdict(share: f64, fitted: u64, f: Option<&Fit>, others: f64) -> Says {
     match f {
-        Some(f) if share >= SURFACE_SHARE && fitted >= FITTED_LEAST && f.spread >= SPREAD => judge(f),
+        Some(f) if saw_enough(share, fitted, Some(f)) => judge(f, others),
         _ => Says::Undecided,
     }
+}
+
+/// A sample says the reading's decode does not fit: whether that turns Ray
+/// Reconstruction off now. At once when another decode is clearly ahead
+/// (`by_other`); when only the reading's own alignment is low, on the
+/// [`REFUTING_IN_A_ROW`]-th such sample in a row (`refuting` counts them).
+fn refutes_now(by_other: bool, refuting: &AtomicU32) -> bool {
+    if by_other {
+        refuting.store(0, Relaxed);
+        return true;
+    }
+    refuting.fetch_add(1, Relaxed).saturating_add(1) >= REFUTING_IN_A_ROW
 }
 
 /// How far two fits' R are apart (Frobenius).
@@ -590,24 +808,72 @@ fn show(r: &M3) -> String {
     format!("[{}, {}, {}]", row(&r[0]), row(&r[1]), row(&r[2]))
 }
 
+/// The survey line's part for the shading models: each model (target 0's
+/// alpha & 31) with at least [`MODEL_SHARE`] of the surface, its share of the
+/// surface and the share of its pixels whose reflectance is not grey (0 with
+/// no reflectance target), most pixels first; "none" when no model has that
+/// much (or nothing was surface).
+fn models(words: &[u32; WORDS]) -> String {
+    let surface = u64::from(words[W_SURFACE]);
+    if surface == 0 {
+        return "none".to_string();
+    }
+    // the models over the share, as (model, pixels, tinted)
+    let mut listed: Vec<(usize, u64, u64)> = (0..32)
+        .map(|m| (m, u64::from(words[W_MODELS + m]), u64::from(words[W_TINTED + m])))
+        .filter(|&(_, n, _)| n as f64 >= MODEL_SHARE * surface as f64 && n != 0)
+        .collect();
+    if listed.is_empty() {
+        return "none".to_string();
+    }
+    // most pixels first, the lower model first on a tie
+    listed.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    listed
+        .iter()
+        .map(|&(m, n, t)| {
+            // a tinted count over its model's (a bad read cannot make it more)
+            let tinted = t.min(n) as f64 * 100.0 / n as f64;
+            format!("{m} {:.1}% {:.0}%", n as f64 * 100.0 / surface as f64, tinted)
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// A sample's counters are in: the line, then the gate.
 fn conclude(words: &[u32; WORDS], sample: &Sample) {
     let order = DECODES.get().copied().unwrap_or([Normals::Oct24, Normals::Xyz, Normals::Octahedral]);
     let pixels = (u64::from(sample.size[0]) * u64::from(sample.size[1])).max(1) as f64;
     let (surface, sky, fitted) = (u64::from(words[W_SURFACE]), u64::from(words[W_SKY]), u64::from(words[W_FITTED]));
     let share = surface as f64 / pixels;
+    // the depth's normals' sum is one for all three decodes
+    let (gsum, _) = means(words, 0);
     let fits: [Option<Fit>; 3] = std::array::from_fn(|k| {
         let (m, c) = sums(words, k);
-        fit(&m, &c, fitted)
+        fit(&m, &c, fitted, &gsum, &means(words, k).1)
     });
-    let says: [Says; 3] = std::array::from_fn(|k| verdict(share, fitted, fits[k].as_ref()));
+    // each decode against the best alignment of the other two (0 for one
+    // with no fit)
+    let align = |k: usize| fits[k].as_ref().map_or(0.0, |f| f.align);
+    let others: [f64; 3] = std::array::from_fn(|k| (0..3).filter(|&j| j != k).map(align).fold(0.0, f64::max));
+    let says: [Says; 3] = std::array::from_fn(|k| verdict(share, fitted, fits[k].as_ref(), others[k]));
+    // the best of the other two decodes, and whether it is clearly ahead of
+    // the reading's: then the stored layout is that one
+    let best = if align(2) > align(1) { 2 } else { 1 };
+    let by_other = ahead(others[0], align(0));
+    // whether the sample saw enough to count: the verdict's own conditions
+    // on the reading's decode
+    let saw_enough = saw_enough(share, fitted, fits[0].as_ref());
     // one decode's part of the line
     let part = |k: usize| match &fits[k] {
         Some(f) => format!(
-            "{}{} {}: lengths [{:.2}, {:.2}, {:.2}], cosines [{:.2}, {:.2}, {:.2}], determinant {}, spread {:.3}",
+            "{}{} {}: align {:.2}, rows [{:.2}, {:.2}, {:.2}], lengths [{:.2}, {:.2}, {:.2}], cosines [{:.2}, {:.2}, {:.2}], determinant {}, spread {:.3}",
             name(order[k]),
             if k == 0 { " (the reading's)" } else { "" },
             says[k].text(),
+            f.align,
+            f.rows[0],
+            f.rows[1],
+            f.rows[2],
             f.lengths[0],
             f.lengths[1],
             f.lengths[2],
@@ -625,12 +891,14 @@ fn conclude(words: &[u32; WORDS], sample: &Sample) {
     let mean = |i: usize| if surface == 0 { 0.0 } else { f64::from(words[W_ALBEDO + i]) / 255.0 / surface as f64 };
     let r = fits[0].as_ref().map_or_else(|| "none".to_string(), |f| show(&f.r));
     tracing::info!(
-        "DLSS Ray Reconstruction: G-buffer survey sample {}/{SAMPLES}: {}x{}, surface {:.1}% (sky {:.1}%), {fitted} pixels fitted; {}; {}; {}; reflectance grey within a code {:.1}% of the surface, {:.1}% of those at or under code 40; roughness by eighths {}%; albedo mean [{:.3}, {:.3}, {:.3}] (linear; through an sRGB view {}, decoded by the shader {}); target 0 alpha bits ever set {:#04x}, ever clear {:#04x}; R {r}",
+        "DLSS Ray Reconstruction: G-buffer survey sample {}/{SAMPLES} (record {}/{RECORDED_MOST}): {}x{}, surface {:.1}% (sky {:.1}%), {fitted} pixels fitted, the depth's normals' spread {:.3}; {}; {}; {}; reflectance grey within a code {:.1}% of the surface, {:.1}% of those at or under code 40; roughness by eighths {}%; albedo mean [{:.3}, {:.3}, {:.3}] (linear; through an sRGB view {}, decoded by the shader {}); target 0 alpha bits ever set {:#04x}, ever clear {:#04x}; models (target 0 alpha & 31: share of surface, share of those with a reflectance not grey) {}; R {r}",
         sample.index,
+        sample.record,
         sample.size[0],
         sample.size[1],
         share * 100.0,
         sky as f64 * 100.0 / pixels,
+        depth_spread(&gsum, fitted as f64),
         part(0),
         part(1),
         part(2),
@@ -644,9 +912,40 @@ fn conclude(words: &[u32; WORDS], sample: &Sample) {
         sample.albedo[1],
         words[W_ALPHA_SET] & 0xff,
         words[W_ALPHA_CLEAR] & 0xff,
+        models(words),
     );
-    match (STATE.load(Acquire), says[0]) {
+    // the raw sums, as the pass left them less the fixed point, so that any
+    // run's numbers can be worked again offline
+    let list = |v: &[f64]| v.iter().map(f64::to_string).collect::<Vec<_>>().join(", ");
+    let raw = |k: usize| {
+        let (m, c) = sums(words, k);
+        format!(
+            "{}: M [[{}], [{}], [{}]], C xx, yy, zz, xy, xz, yz [{}], sum d [{}]",
+            name(order[k]),
+            list(&m[0]),
+            list(&m[1]),
+            list(&m[2]),
+            list(&[c[0][0], c[1][1], c[2][2], c[0][1], c[0][2], c[1][2]]),
+            list(&means(words, k).1)
+        )
+    };
+    tracing::info!(
+        "DLSS Ray Reconstruction: G-buffer survey sample {} (record {}/{RECORDED_MOST}) raw sums: {}x{}, {surface} surface pixels, {sky} sky, {fitted} fitted; sum g [{}]; {}; {}; {}",
+        sample.index,
+        sample.record,
+        sample.size[0],
+        sample.size[1],
+        list(&gsum),
+        raw(0),
+        raw(1),
+        raw(2),
+    );
+    let state = STATE.load(Acquire);
+    // a refutation is counted toward its row once, here, before the gate
+    let refutes = state == UNCONFIRMED && says[0] == Says::DoesNotFit && refutes_now(by_other, &REFUTING);
+    match (state, says[0]) {
         (UNCONFIRMED, Says::Fits) => {
+            REFUTING.store(0, Relaxed);
             *lock(&FIRST) = fits[0].map(|f| f.r);
             STATE.store(CONFIRMED, Release);
             DUE.store(SEEN.load(Relaxed).saturating_add(TURN), Release);
@@ -654,27 +953,50 @@ fn conclude(words: &[u32; WORDS], sample: &Sample) {
                 "DLSS Ray Reconstruction: G-buffer survey: the normals layout (VICTORY_RR_NORMALS) is confirmed; Ray Reconstruction draws from here (one more sample {TURN} upscalings later tells whether the normals are in world space)"
             );
         }
+        (UNCONFIRMED, Says::DoesNotFit) if !refutes => {
+            // only the reading's own alignment is low, and only in this
+            // sample: one scene of glass or one cutscene is not evidence
+            again();
+            tracing::info!(
+                "DLSS Ray Reconstruction: G-buffer survey: the reading's normals ({}) are not aligned with the depth's surfaces in this sample (align {:.2}) and no other decode is clearly ahead; one such sample does not refute the reading, so Super Resolution draws on and the next sample is taken {AGAIN} upscalings later",
+                name(order[0]),
+                align(0)
+            );
+        }
         (UNCONFIRMED, Says::DoesNotFit) => {
             STATE.store(REFUTED, Release);
             DUE.store(u64::MAX, Release);
             super::RR_OFF.store(true, Relaxed);
-            let other = (1..3).find(|&k| says[k] == Says::Fits).map(|k| order[k]);
+            // the decode clearly ahead, or else one whose own fit holds
+            let other = if by_other { Some(best) } else { (1..3).find(|&k| says[k] == Says::Fits) };
             match other {
-                Some(n) => tracing::warn!(
-                    "DLSS Ray Reconstruction: G-buffer survey: the reading's normals ({}) do not fit the depth's surfaces, {} does (VICTORY_RR_NORMALS={}); Ray Reconstruction is off for this run and Super Resolution draws every upscaling",
+                Some(k) => tracing::warn!(
+                    "DLSS Ray Reconstruction: G-buffer survey: the reading's normals ({}, align {:.2}) do not fit the depth's surfaces, {} (align {:.2}) does (VICTORY_RR_NORMALS={}); Ray Reconstruction is off for this run and Super Resolution draws every upscaling",
                     name(order[0]),
-                    name(n),
-                    name(n)
+                    align(0),
+                    name(order[k]),
+                    align(k),
+                    name(order[k])
                 ),
                 None => tracing::warn!(
-                    "DLSS Ray Reconstruction: G-buffer survey: the reading's normals ({}) do not fit the depth's surfaces, and neither do {} nor {}; Ray Reconstruction is off for this run and Super Resolution draws every upscaling",
+                    "DLSS Ray Reconstruction: G-buffer survey: the reading's normals ({}) do not fit the depth's surfaces in {REFUTING_IN_A_ROW} samples in a row, and neither do {} nor {}; Ray Reconstruction is off for this run and Super Resolution draws every upscaling",
                     name(order[0]),
                     name(order[1]),
                     name(order[2])
                 ),
             }
         }
+        (UNCONFIRMED, Says::Undecided) if !saw_enough => {
+            // not counted: it gives its count back, and leaves the refuting
+            // row as it was (it is no evidence either way)
+            let _ = TAKEN.fetch_update(Relaxed, Relaxed, |t| t.checked_sub(1));
+            again();
+            tracing::info!(
+                "DLSS Ray Reconstruction: G-buffer survey: too little of the picture is surface, or its normals or the depth's are all one way (a menu, a cutscene, the sky, the sea, glass or a fence across the picture); not counted, the next sample is taken {AGAIN} upscalings later"
+            );
+        }
         (UNCONFIRMED, Says::Undecided) => {
+            REFUTING.store(0, Relaxed);
             again();
             tracing::info!(
                 "DLSS Ray Reconstruction: G-buffer survey: undecided; Super Resolution draws on, and the next sample is taken {AGAIN} upscalings later"
@@ -796,6 +1118,12 @@ void add_fixed(uint at, float v) {
     int f = int(round(v * 64.0));
     if (f != 0) InterlockedAdd(sums[at], asuint(f));
 }
+// three sums in fixed point, at at, at + 1 and at + 2
+void add_fixed3(uint at, float3 v) {
+    add_fixed(at, v.x);
+    add_fixed(at + 1, v.y);
+    add_fixed(at + 2, v.z);
+}
 void add_count(uint at, uint v) {
     if (v != 0) InterlockedAdd(sums[at], v);
 }
@@ -817,9 +1145,16 @@ void main(uint3 tile : SV_DispatchThreadID) {
     uint2 origin = tile.xy * 8;
     uint surface = 0, sky = 0, fitted = 0, grey = 0, dark = 0, alpha_set = 0, alpha_clear = 0;
     uint hist[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    // per shading model (target 0's alpha & 31): surface pixels, and of
+    // those the ones whose reflectance is not grey
+    uint models[32];
+    uint tinted[32];
+    [unroll] for (uint k = 0; k < 32; k++) { models[k] = 0; tinted[k] = 0; }
     float3 albedo = float3(0, 0, 0);
     float3x3 m0 = (float3x3)0, m1 = (float3x3)0, m2 = (float3x3)0;
     float3 diag0 = 0, diag1 = 0, diag2 = 0, off0 = 0, off1 = 0, off2 = 0;
+    // the sums of the depth's normals and of each decode's, for the means
+    float3 gsum = 0, dsum0 = 0, dsum1 = 0, dsum2 = 0;
     for (uint i = 0; i < 64; i++) {
         uint2 q = origin + uint2(i % 8, i / 8);
         if (q.x >= width || q.y >= height) continue;
@@ -832,6 +1167,9 @@ void main(uint3 tile : SV_DispatchThreadID) {
         uint a = min(uint(target0.Load(p).a * 255.0 + 0.5), 255u);
         alpha_set |= a;
         alpha_clear |= ~a & 255u;
+        // the model's number is in target 0 whichever target holds the albedo
+        uint model = a & 31u;
+        models[model]++;
         float rough = saturate(ROUGHNESS(p));
         hist[min(uint(rough * 8.0), 7u)]++;
         albedo += saturate(survey_albedo(ALBEDO_TARGET.Load(p)));
@@ -842,14 +1180,20 @@ void main(uint3 tile : SV_DispatchThreadID) {
         uint hi = max(e.r, max(e.g, e.b));
         uint lo = min(e.r, min(e.g, e.b));
         if (hi - lo <= 1u) { grey++; if (hi <= 40u) dark++; }
+        else tinted[model]++;
 #endif
         float3 g;
         if (!surface_normal(int2(q), g)) continue;
         fitted++;
         float4 t = NORMAL_TARGET.Load(p);
-        accumulate(g, DECODE_0(t), m0, diag0, off0);
-        accumulate(g, DECODE_1(t), m1, diag1, off1);
-        accumulate(g, DECODE_2(t), m2, diag2, off2);
+        float3 d0 = DECODE_0(t), d1 = DECODE_1(t), d2 = DECODE_2(t);
+        accumulate(g, d0, m0, diag0, off0);
+        accumulate(g, d1, m1, diag1, off1);
+        accumulate(g, d2, m2, diag2, off2);
+        gsum += g;
+        dsum0 += d0;
+        dsum1 += d1;
+        dsum2 += d2;
     }
     add_count(W_SURFACE, surface);
     add_count(W_SKY, sky);
@@ -859,6 +1203,11 @@ void main(uint3 tile : SV_DispatchThreadID) {
     if (alpha_set != 0) InterlockedOr(sums[W_ALPHA_SET], alpha_set);
     if (alpha_clear != 0) InterlockedOr(sums[W_ALPHA_CLEAR], alpha_clear);
     [unroll] for (uint b = 0; b < 8; b++) add_count(W_ROUGHNESS + b, hist[b]);
+    // the models, once a tile each (add_count leaves out the empty ones)
+    [unroll] for (uint mi = 0; mi < 32; mi++) {
+        add_count(W_MODELS + mi, models[mi]);
+        add_count(W_TINTED + mi, tinted[mi]);
+    }
     add_count(W_ALBEDO, uint(round(albedo.r * 255.0)));
     add_count(W_ALBEDO + 1, uint(round(albedo.g * 255.0)));
     add_count(W_ALBEDO + 2, uint(round(albedo.b * 255.0)));
@@ -866,6 +1215,10 @@ void main(uint3 tile : SV_DispatchThreadID) {
         add_fit(W_FIT, m0, diag0, off0);
         add_fit(W_FIT + FIT_WORDS, m1, diag1, off1);
         add_fit(W_FIT + 2 * FIT_WORDS, m2, diag2, off2);
+        add_fixed3(W_MEANS, gsum);
+        add_fixed3(W_MEANS + 3, dsum0);
+        add_fixed3(W_MEANS + 6, dsum1);
+        add_fixed3(W_MEANS + 9, dsum2);
     }
     // last: the worker takes the sample once every tile has counted itself
     InterlockedAdd(sums[W_TILES], 1u);
@@ -907,11 +1260,14 @@ mod tests {
     fn counters(pairs: &[([f64; 3], [f64; 3])]) -> [u32; WORDS] {
         let mut m = [[0.0; 3]; 3];
         let mut c = [0.0; 6];
+        let (mut gsum, mut dsum) = ([0.0; 3], [0.0; 3]);
         for (g, d) in pairs {
             for i in 0..3 {
                 for j in 0..3 {
                     m[i][j] += g[i] * d[j];
                 }
+                gsum[i] += g[i];
+                dsum[i] += d[i];
             }
             c[0] += d[0] * d[0];
             c[1] += d[1] * d[1];
@@ -930,6 +1286,11 @@ mod tests {
         for (k, v) in c.into_iter().enumerate() {
             words[W_FIT + 9 + k] = to(v);
         }
+        // the means' sums: g's, then slot 0's d
+        for i in 0..3 {
+            words[W_MEANS + i] = to(gsum[i]);
+            words[W_MEANS + 3 + i] = to(dsum[i]);
+        }
         words[W_FITTED] = pairs.len() as u32;
         words
     }
@@ -937,7 +1298,15 @@ mod tests {
     fn fit_of(pairs: &[([f64; 3], [f64; 3])]) -> Option<Fit> {
         let words = counters(pairs);
         let (m, c) = sums(&words, 0);
-        fit(&m, &c, u64::from(words[W_FITTED]))
+        let (gsum, dsum) = means(&words, 0);
+        fit(&m, &c, u64::from(words[W_FITTED]), &gsum, &dsum)
+    }
+
+    /// A depth normal that faces the eye (+z in view space), as every one
+    /// the pass makes does: most of them near the view direction.
+    fn facing(noise: &mut Noise) -> [f64; 3] {
+        let u = noise.unit();
+        normalized([u[0], u[1], u[2] + 1.2])
     }
 
     /// A rotation: about z by 0.7, then about x by -0.4 (a camera looking
@@ -979,8 +1348,8 @@ mod tests {
             })
             .collect();
         let f = fit_of(&pairs).expect("a fit");
-        assert_eq!(judge(&f), Says::Fits, "{f:?}");
-        assert_eq!(verdict(0.6, pairs.len() as u64, Some(&f)), Says::Fits);
+        assert_eq!(judge(&f, 0.0), Says::Fits, "{f:?}");
+        assert_eq!(verdict(0.6, pairs.len() as u64, Some(&f), 0.0), Says::Fits);
         assert!(f.det > 0.0);
         // and it is near the rotation that made it
         assert!(apart(&f.r, &v) < 0.2, "{f:?}");
@@ -988,8 +1357,116 @@ mod tests {
         // with the determinant's sign the other way
         let mirrored: Vec<_> = pairs.iter().map(|(g, d)| (*g, [d[0], d[1], -d[2]])).collect();
         let f = fit_of(&mirrored).expect("a fit");
-        assert_eq!(judge(&f), Says::Fits, "{f:?}");
+        assert_eq!(judge(&f, 0.0), Says::Fits, "{f:?}");
         assert!(f.det < 0.0);
+    }
+
+    #[test]
+    fn a_rotation_is_aligned_one() {
+        let mut noise = Noise(0x7f4a_7c15_9e37_79b9);
+        let v = camera();
+        let pairs: Vec<_> = (0..20_000)
+            .map(|_| {
+                let d = noise.unit();
+                (apply(&v, d), d)
+            })
+            .collect();
+        let f = fit_of(&pairs).expect("a fit");
+        assert!(f.align > 0.99, "{f:?}");
+        assert!(f.rows.iter().all(|l| (l - 1.0).abs() < 0.01), "{f:?}");
+        // a reflection is aligned as well as a rotation
+        let mirrored: Vec<_> = pairs.iter().map(|(g, d)| (*g, [d[0], d[1], -d[2]])).collect();
+        let f = fit_of(&mirrored).expect("a fit");
+        assert!(f.align > 0.99, "{f:?}");
+    }
+
+    #[test]
+    fn strong_normal_maps_fit_by_alignment() {
+        let mut noise = Noise(0x3c6e_f372_fe94_f82b);
+        let v = camera();
+        // surfaces that face the eye, stored in world space, with a strong
+        // normal map: the decoded normal bent far along its surface (0.9 a
+        // component in its tangent plane)
+        let tangent = |d: [f64; 3], noise: &mut Noise| {
+            let e = [0.9 * noise.next(), 0.9 * noise.next(), 0.9 * noise.next()];
+            let along = e[0] * d[0] + e[1] * d[1] + e[2] * d[2];
+            normalized([d[0] + e[0] - along * d[0], d[1] + e[1] - along * d[1], d[2] + e[2] - along * d[2]])
+        };
+        let pairs: Vec<_> = (0..20_000)
+            .map(|_| {
+                let g = facing(&mut noise);
+                // the world normal is the view one turned back
+                let d = apply(&transpose(&v), g);
+                (g, tangent(d, &mut noise))
+            })
+            .collect();
+        let f = fit_of(&pairs).expect("a fit");
+        // the bounds alone do not say it fits (with no decode ahead or behind)
+        assert_ne!(judge(&f, f.align), Says::Fits, "{f:?}");
+        assert!(f.align >= ALIGNED, "{f:?}");
+        // a decode of the same pixels that has nothing to do with them
+        let unrelated: Vec<_> = pairs.iter().map(|(g, _)| (*g, noise.unit())).collect();
+        let u = fit_of(&unrelated).expect("a fit");
+        assert!(u.align < UNALIGNED, "{u:?}");
+        // against it, the stored decode is clearly ahead, and it is the
+        // unrelated one that does not fit
+        assert_eq!(judge(&f, u.align), Says::Fits, "{f:?}");
+        assert_eq!(verdict(0.6, pairs.len() as u64, Some(&f), u.align), Says::Fits);
+        assert_eq!(judge(&u, f.align), Says::DoesNotFit, "{u:?}");
+    }
+
+    #[test]
+    fn a_decode_with_a_mean_but_no_relation_is_not_aligned() {
+        let mut noise = Noise(0xdead_beef_0bad_f00d);
+        // the depth's normals face the eye; the decode is a constant bias
+        // plus noise, unrelated to them
+        let pairs: Vec<_> = (0..20_000)
+            .map(|_| {
+                let g = facing(&mut noise);
+                let d = normalized([0.3 + 0.5 * noise.next(), -0.2 + 0.5 * noise.next(), 0.8 + 0.5 * noise.next()]);
+                (g, d)
+            })
+            .collect();
+        let f = fit_of(&pairs).expect("a fit");
+        assert!(f.align < 0.2, "{f:?}");
+        assert_ne!(judge(&f, 0.0), Says::Fits, "{f:?}");
+    }
+
+    #[test]
+    fn a_field_of_view_off_shows_in_the_rows() {
+        let mut noise = Noise(0x6a09_e667_f3bc_c908);
+        let v = camera();
+        // the depth's rays half again too wide: its normals' x and y come out
+        // too short against z
+        let scaled = |s: [f64; 3], noise: &mut Noise| -> Vec<([f64; 3], [f64; 3])> {
+            (0..20_000)
+                .map(|_| {
+                    let d = noise.unit();
+                    let g = apply(&v, d);
+                    (normalized([g[0] * s[0], g[1] * s[1], g[2] * s[2]]), d)
+                })
+                .collect()
+        };
+        let f = fit_of(&scaled([1.0 / 1.5, 1.0 / 1.5, 1.0], &mut noise)).expect("a fit");
+        assert!(f.rows[0] < 0.9 * f.rows[2] && f.rows[1] < 0.9 * f.rows[2], "{f:?}");
+        // x alone: the aspect, or a horizontal angle read as a vertical one
+        let f = fit_of(&scaled([1.0 / 1.5, 1.0, 1.0], &mut noise)).expect("a fit");
+        assert!(f.rows[0] < 0.9 * f.rows[1], "{f:?}");
+    }
+
+    #[test]
+    fn one_low_sample_does_not_refute() {
+        let row = AtomicU32::new(0);
+        // the first low sample alone does not, the second in a row does
+        assert!(!refutes_now(false, &row));
+        assert!(refutes_now(false, &row));
+        // set back by another outcome, one alone does not again
+        row.store(0, Relaxed);
+        assert!(!refutes_now(false, &row));
+        // another decode clearly ahead refutes at once, and clears the row
+        assert!(refutes_now(true, &row));
+        assert_eq!(row.load(Relaxed), 0);
+        assert!(refutes_now(true, &AtomicU32::new(0)));
     }
 
     #[test]
@@ -997,8 +1474,8 @@ mod tests {
         let mut noise = Noise(0x2545_f491_4f6c_dd1d);
         let pairs: Vec<_> = (0..20_000).map(|_| (noise.unit(), noise.unit())).collect();
         let f = fit_of(&pairs).expect("a fit");
-        assert_eq!(judge(&f), Says::DoesNotFit, "{f:?}");
-        assert_eq!(verdict(0.6, pairs.len() as u64, Some(&f)), Says::DoesNotFit);
+        assert_eq!(judge(&f, 0.0), Says::DoesNotFit, "{f:?}");
+        assert_eq!(verdict(0.6, pairs.len() as u64, Some(&f), 0.0), Says::DoesNotFit);
     }
 
     #[test]
@@ -1013,10 +1490,10 @@ mod tests {
             })
             .collect();
         let f = fit_of(&pairs);
-        assert_eq!(verdict(0.6, pairs.len() as u64, f.as_ref()), Says::Undecided, "{f:?}");
+        assert_eq!(verdict(0.6, pairs.len() as u64, f.as_ref(), 0.0), Says::Undecided, "{f:?}");
         // no normals at all: no fit
         assert!(fit_of(&[]).is_none());
-        assert_eq!(verdict(0.6, 0, None), Says::Undecided);
+        assert_eq!(verdict(0.6, 0, None, 0.0), Says::Undecided);
     }
 
     #[test]
@@ -1030,9 +1507,9 @@ mod tests {
             })
             .collect();
         let f = fit_of(&pairs).expect("a fit");
-        assert_eq!(verdict(0.6, pairs.len() as u64, Some(&f)), Says::Fits);
-        assert_eq!(verdict(0.1, pairs.len() as u64, Some(&f)), Says::Undecided);
-        assert_eq!(verdict(0.6, 100, Some(&f)), Says::Undecided);
+        assert_eq!(verdict(0.6, pairs.len() as u64, Some(&f), 0.0), Says::Fits);
+        assert_eq!(verdict(0.1, pairs.len() as u64, Some(&f), 0.0), Says::Undecided);
+        assert_eq!(verdict(0.6, 100, Some(&f), 0.0), Says::Undecided);
     }
 
     #[test]
@@ -1054,6 +1531,220 @@ mod tests {
         let turned = sample(&product(&v, &turn(0.5)), &mut noise);
         assert!(apart(&first, &same) < TURNED);
         assert!(apart(&first, &turned) > TURNED);
+    }
+
+    /// One sample's raw-sums line as a run logged it: the pixel count of the
+    /// render, the surface pixels, the pixels fitted, the sum of the depth's
+    /// normals, and per decode (the reading's first) its name, M, C (xx, yy,
+    /// zz, xy, xz, yz) and the sum of its normals.
+    struct Logged {
+        name: &'static str,
+        pixels: [u64; 2],
+        surface: u64,
+        fitted: u64,
+        g: [f64; 3],
+        decodes: [(&'static str, M3, [f64; 6], [f64; 3]); 3],
+    }
+
+    /// The samples of the runs of 28 November 2026 (docs/dlss.md, "The first
+    /// runs with Ray Reconstruction drawing"), as their raw-sums lines give
+    /// them: A at 2560x1440 (victory-nvidia-play-20261128-112359-28840.log),
+    /// B at 5120x1440 (-112906-36520), C at 2560x1440 with target dumps
+    /// (-113346-39044) and D with the octahedral reading (-113917-9856). A 1
+    /// and B 1 are the shot through a fence the world starts with.
+    fn logged() -> Vec<Logged> {
+        vec![
+            Logged {
+                name: "A 1",
+                pixels: [1484, 835],
+                surface: 1239140,
+                fitted: 1220655,
+                g: [394971.21875, -57535.390625, -1128366.859375],
+                decodes: [
+                    ("oct24", [[130235.046875, 194408.421875, 29797.46875], [-23005.25, -28585.484375, -4278.28125], [-416938.5, -518491.390625, 5230.421875]], [484261.09375, 523861.640625, 212528.453125, 29910.65625, 6325.625, 31696.015625], [436642.859375, 564129.0625, 397.25]),
+                    ("xyz", [[-44905.96875, 51355.984375, 8962.140625], [7273.40625, -7493.109375, -1425.234375], [179097.28125, -88115.578125, 22099.328125]], [262618.421875, 582736.9375, 375284.234375, 39784.234375, 27137.6875, 44299.21875], [-198382.390625, 96503.71875, -20598.765625]),
+                    ("octahedral", [[-44980.8125, 49058.015625, 11628.484375], [7198.859375, -7220.984375, -1114.65625], [129905.15625, -131101.140625, 62233.1875]], [196132.6875, 599980.484375, 424540.46875, -2931.953125, 50947.03125, 6765.421875], [-148012.796875, 138903.5625, -65900.609375]),
+                ],
+            },
+            Logged {
+                name: "A 2",
+                pixels: [1484, 835],
+                surface: 690246,
+                fitted: 536590,
+                g: [796.6875, 6943.53125, -377931.578125],
+                decodes: [
+                    ("oct24", [[86926.375, -20805.671875, 1797.75], [-833.171875, 18440.375, 92374.21875], [-23202.640625, 264750.78125, 53014.359375]], [90752.34375, 266398.90625, 179434.03125, -23185.765625, 2755.25, -16641.671875], [4081.375, -291490.171875, -37264.296875]),
+                    ("xyz", [[-19686.125, 1681.03125, -3765.015625], [-17925.546875, -4842.96875, 3583.546875], [180326.875, 96856.25, 90013.65625]], [180732.984375, 185909.890625, 169926.90625, 33964.6875, 37191.953125, 53420.171875], [-190363.75, -71544.609375, -104961.609375]),
+                    ("octahedral", [[-21697.9375, -5222.734375, -6093.109375], [2086.734375, -15772.9375, -22863.84375], [107952.875, 73319.453125, 130405.234375]], [121187.1875, 160735.15625, 254667.3125, 22844.140625, 52412.765625, -4859.890625], [-99879.015625, -58258.96875, -139318.46875]),
+                ],
+            },
+            Logged {
+                name: "A 3",
+                pixels: [1484, 835],
+                surface: 1239140,
+                fitted: 1020957,
+                g: [92050.484375, 46147.46875, -801423.234375],
+                decodes: [
+                    ("oct24", [[157467.46875, -190619.140625, -33915.625], [-21325.859375, -27396.1875, 64973.8125], [72715.578125, 605519.703125, 45883.578125]], [192660.890625, 632371.734375, 195921.09375, 11186.625, -19911.6875, -15759.359375], [-173836.265625, -651588.1875, -38237.0]),
+                    ("xyz", [[-33118.6875, 46317.4375, -7079.125], [-40366.03125, -4283.890625, -447.171875], [227536.6875, 72204.390625, 31478.9375]], [260564.78125, 437460.625, 322913.875, 36057.453125, 41033.78125, 12414.890625], [-294660.109375, -101889.296875, -34192.46875]),
+                    ("octahedral", [[-16590.921875, 68330.421875, 2041.0], [-32543.9375, -4028.46875, -29466.265625], [155969.921875, 30657.421875, 69488.84375]], [193677.546875, 436960.328125, 390319.71875, 3944.421875, 18868.109375, 3498.5], [-211795.65625, -61991.71875, -102341.3125]),
+                ],
+            },
+            Logged {
+                name: "B 1",
+                pixels: [2969, 835],
+                surface: 2479115,
+                fitted: 2440847,
+                g: [760699.25, -118377.8125, -2253262.875],
+                decodes: [
+                    ("oct24", [[93866.8125, 583734.953125, 31662.5], [-23251.265625, -88192.578125, -4692.296875], [-408695.671875, -1556984.578125, 83255.453125]], [512051.265625, 1628475.546875, 300317.875, 20783.109375, 5811.8125, 35384.421875], [440495.984375, 1679004.734375, -77311.359375]),
+                    ("xyz", [[-177667.3125, 74703.5, 10890.25], [29344.28125, -11712.9375, -1985.453125], [613041.125, -110747.484375, 60948.5]], [506909.40625, 1039188.953125, 894721.125, 60524.828125, 53685.859375, 67836.34375], [-671430.546875, 125617.5, -58305.4375]),
+                    ("octahedral", [[-169688.828125, 75269.375, 161563.640625], [27894.6875, -11841.9375, -23166.421875], [491642.9375, -208986.859375, -244411.265625]], [398533.03125, 1093088.125, 949226.796875, -11831.265625, -76563.921875, 25331.296875], [-546319.296875, 223824.53125, 265863.34375]),
+                ],
+            },
+            Logged {
+                name: "B 2",
+                pixels: [2969, 835],
+                surface: 2479115,
+                fitted: 2182141,
+                g: [209304.0, 1078738.96875, -1289898.796875],
+                decodes: [
+                    ("oct24", [[119527.640625, -217956.21875, 53816.03125], [20130.0625, 22180.03125, 1149257.03125], [153490.65625, 321380.703125, -624568.8125]], [211222.09375, 381789.578125, 1589104.875, 22743.84375, -51721.859375, -120707.4375], [-150217.390625, -466668.078125, 1332766.875]),
+                    ("xyz", [[-106892.859375, 9397.140625, -14233.4375], [226657.28125, 268049.796875, 17734.953125], [119358.203125, -33454.421875, 77639.5]], [698364.609375, 924375.796875, 559368.640625, 206829.453125, 69529.40625, 32593.890625], [-26721.734375, 193154.109375, -66481.734375]),
+                    ("octahedral", [[-98223.09375, 966.796875, -5222.015625], [44436.9375, 248474.109375, -588134.796875], [122174.328125, -128217.546875, 537926.828125]], [509432.859375, 784735.390625, 887972.703125, 72066.328125, -73368.5, -180972.890625], [-142925.359375, 273413.578125, -884312.609375]),
+                ],
+            },
+            Logged {
+                name: "C 1",
+                pixels: [1484, 835],
+                surface: 1216484,
+                fitted: 1014488,
+                g: [137820.953125, 151670.34375, -765726.96875],
+                decodes: [
+                    ("oct24", [[230325.71875, 214219.4375, 1925.53125], [121049.21875, -13440.65625, 80136.328125], [-551511.671875, 42624.0, 55797.078125]], [619631.8125, 223416.078125, 171438.875, 31504.765625, 34071.734375, -6423.65625], [697608.0, -91681.40625, -30796.796875]),
+                    ("xyz", [[-53406.953125, 55424.96875, 23762.4375], [-89815.328125, 13175.296875, 4197.875], [262611.9375, 15413.40625, 17309.84375]], [323719.21875, 342098.640625, 348655.859375, 25264.453125, 20654.96875, 38148.578125], [-348484.890625, -26521.296875, -11615.703125]),
+                    ("octahedral", [[-54666.953125, 61080.234375, -20856.609375], [-87646.578125, 14351.140625, -20425.15625], [210521.96875, -39052.203125, 56311.3125]], [315543.578125, 331635.171875, 367310.34375, 707.859375, 34341.71875, 7707.03125], [-293194.40625, 28088.328125, -54667.078125]),
+                ],
+            },
+            Logged {
+                name: "C 2",
+                pixels: [1484, 835],
+                surface: 1239140,
+                fitted: 1009531,
+                g: [202386.671875, 28884.375, -727020.359375],
+                decodes: [
+                    ("oct24", [[159236.125, -277874.203125, -51939.5], [-24032.453125, 6341.859375, 84689.125], [152785.0, 443790.6875, 18626.375]], [244560.5, 517922.9375, 247046.015625, 22189.546875, -32336.625, -18391.75], [-255640.421875, -537091.515625, 1016.046875]),
+                    ("xyz", [[-78189.015625, 35799.375, -24476.109375], [-34032.375, 7616.046875, 2358.421875], [229589.46875, 89211.5, 47876.078125]], [279117.109375, 428838.140625, 301552.546875, 40705.671875, 44353.171875, 26867.703125], [-312429.671875, -124014.5625, -60235.390625]),
+                    ("octahedral", [[-40144.4375, 76574.359375, -51439.8125], [-29973.953125, 5690.71875, -29949.578125], [154081.671875, 45045.9375, 127989.3125]], [204513.4375, 415060.453125, 389956.78125, 1010.046875, 39238.875, -2926.625], [-216459.90625, -73129.828125, -174965.3125]),
+                ],
+            },
+            Logged {
+                name: "D 1",
+                pixels: [1484, 835],
+                surface: 1239140,
+                fitted: 1060352,
+                g: [101934.015625, 446221.6875, -610969.25],
+                decodes: [
+                    ("octahedral", [[-71079.703125, 262.84375, -6138.34375], [44518.328125, -46610.3125, -122042.984375], [40551.296875, 33321.765625, 139236.453125]], [211948.5, 579228.65625, 269174.703125, -2338.71875, -4633.71875, 10847.203125], [-61931.4375, -73068.953125, -199107.8125]),
+                    ("oct24", [[64581.078125, -123570.296875, 60.390625], [9085.078125, 40240.703125, 526200.953125], [74170.953125, 157701.84375, -265614.578125]], [103998.5, 206884.421875, 749431.96875, 8622.4375, -25970.765625, -31846.578125], [-76804.78125, -246156.421875, 587231.25]),
+                    ("xyz", [[-72354.3125, -16.375, -15326.578125], [90455.109375, -38705.75, 70375.90625], [67252.90625, 71961.15625, 9325.203125]], [244337.234375, 519597.875, 296401.1875, 22547.40625, 57841.125, 2766.109375], [-58841.609375, -103835.765625, 29313.0625]),
+                ],
+            },
+        ]
+    }
+
+    /// What the survey makes of a logged sample: each decode's fit and its
+    /// verdict against the best alignment of the other two, as `conclude`.
+    fn worked(s: &Logged) -> ([Fit; 3], [Says; 3], f64) {
+        let fits: [Fit; 3] = std::array::from_fn(|k| {
+            let (_, m, c, d) = &s.decodes[k];
+            let c = [[c[0], c[3], c[4]], [c[3], c[1], c[5]], [c[4], c[5], c[2]]];
+            fit(m, &c, s.fitted, &s.g, d).expect("a fit")
+        });
+        let share = s.surface as f64 / (s.pixels[0] * s.pixels[1]) as f64;
+        let others: [f64; 3] = std::array::from_fn(|k| (0..3).filter(|&j| j != k).map(|j| fits[j].align).fold(0.0, f64::max));
+        let says = std::array::from_fn(|k| verdict(share, s.fitted, Some(&fits[k]), others[k]));
+        (fits, says, share)
+    }
+
+    /// Whether a logged sample is one of the two shots through a fence.
+    fn fence(s: &Logged) -> bool {
+        s.name == "A 1" || s.name == "B 1"
+    }
+
+    /// The runs' numbers hold the margins the constants were set from: in the
+    /// samples that count, the stored decode (oct24) is aligned and clearly
+    /// ahead and fits, the other two are unaligned and do not fit; the fence
+    /// shots, whose depth is all one way, are not counted.
+    #[test]
+    fn the_runs_numbers_hold_their_margins() {
+        let samples = logged();
+        assert_eq!(samples.len(), 8);
+        for s in &samples {
+            let (fits, says, share) = worked(s);
+            let stored = s.decodes.iter().position(|d| d.0 == "oct24").expect("oct24 among the decodes");
+            if fence(s) {
+                // the depth all one way: not counted, whatever the decodes say
+                assert!(fits[0].depth < DEPTH_SPREAD, "{}: {:?}", s.name, fits[0]);
+                assert!(!saw_enough(share, s.fitted, Some(&fits[0])), "{}", s.name);
+                assert!(says.iter().all(|v| *v == Says::Undecided), "{}: {says:?}", s.name);
+                // and no decode is clearly ahead there
+                let mut a: Vec<f64> = fits.iter().map(|f| f.align).collect();
+                a.sort_by(|x, y| y.total_cmp(x));
+                assert!(a[0] - a[1] < ALIGN_MARGIN && a[0] < ALIGNED, "{}: {a:?}", s.name);
+                continue;
+            }
+            assert!(fits[0].depth >= DEPTH_SPREAD, "{}: {:?}", s.name, fits[0]);
+            for (k, f) in fits.iter().enumerate() {
+                if k == stored {
+                    assert!(f.align >= ALIGNED, "{}: {f:?}", s.name);
+                    assert_eq!(says[k], Says::Fits, "{}", s.name);
+                } else {
+                    assert!(f.align < UNALIGNED, "{}: {f:?}", s.name);
+                    assert!(fits[stored].align - f.align >= ALIGN_MARGIN, "{}: {f:?}", s.name);
+                    assert_eq!(says[k], Says::DoesNotFit, "{}", s.name);
+                }
+            }
+        }
+        // the measured ends the constants sit halfway between
+        let counted: Vec<_> = samples.iter().filter(|s| !fence(s)).map(worked).collect();
+        let stored_least = counted.iter().map(|(f, _, _)| f.iter().map(|f| f.align).fold(0.0, f64::max)).fold(1.0, f64::min);
+        let wrong_most = counted
+            .iter()
+            .map(|(f, _, _)| {
+                let best = f.iter().map(|f| f.align).fold(0.0, f64::max);
+                f.iter().map(|f| f.align).filter(|a| *a < best).fold(0.0, f64::max)
+            })
+            .fold(0.0, f64::max);
+        assert!((stored_least - 0.715).abs() < 0.001, "{stored_least}");
+        assert!((wrong_most - 0.298).abs() < 0.001, "{wrong_most}");
+        assert!((ALIGNED - (stored_least + wrong_most) / 2.0).abs() < 0.005);
+        assert!((ALIGN_MARGIN - (0.474 + 0.122) / 2.0).abs() < 0.005);
+        assert!((DEPTH_SPREAD - (0.048 + 0.374) / 2.0).abs() < 0.005);
+    }
+
+    /// Run D's reading (octahedral) is refuted by its first sample at once:
+    /// oct24 is clearly ahead of it, and the warning names oct24.
+    #[test]
+    fn a_wrong_reading_is_refuted_by_the_stored_decode() {
+        let samples = logged();
+        let d = samples.iter().find(|s| s.name == "D 1").expect("run D's sample");
+        assert_eq!(d.decodes[0].0, "octahedral");
+        let (fits, says, _) = worked(d);
+        assert_eq!(says[0], Says::DoesNotFit);
+        let others = fits[1].align.max(fits[2].align);
+        assert!(ahead(others, fits[0].align), "{fits:?}");
+        assert!(refutes_now(true, &AtomicU32::new(0)));
+        assert_eq!(says[1], Says::Fits);
+    }
+
+    #[test]
+    fn the_depth_spread() {
+        // all one way: none; evenly every way: about 1
+        assert_eq!(depth_spread(&[0.0, 0.0, -100.0], 100.0), 0.0);
+        assert!((depth_spread(&[0.0, 0.0, 0.0], 100.0) - 1.0).abs() < 1e-12);
+        assert_eq!(depth_spread(&[1.0, 2.0, 3.0], 0.0), 0.0);
+        assert_eq!(depth_spread(&[f64::NAN, 0.0, 0.0], 10.0), 0.0);
     }
 
     #[test]
@@ -1089,8 +1780,49 @@ mod tests {
     fn the_counters_fit_in_their_words() {
         assert!(W_ROUGHNESS + 8 <= W_ALBEDO);
         assert!(W_ALBEDO + 3 <= W_FIT);
-        assert!(W_FIT + 3 * FIT_WORDS <= WORDS);
+        assert!(W_FIT + 3 * FIT_WORDS <= W_MEANS);
+        // g's three, then three for each decode
+        assert!(W_MEANS + 3 + 3 * 3 <= W_MODELS);
         assert!(15 <= FIT_WORDS);
+        // a word for each of the 32 models, twice
+        assert!(W_MODELS + 32 <= W_TINTED);
+        assert!(W_TINTED + 32 <= WORDS);
+    }
+
+    #[test]
+    fn the_models_part_lists_the_ones_with_enough_surface() {
+        let mut words = [0u32; WORDS];
+        // nothing was surface
+        assert_eq!(models(&words), "none");
+        words[W_SURFACE] = 10_000;
+        // 21 has 12.3% of the surface and nearly all of it tinted, 0 most of
+        // the rest and none tinted, 5 is under half a percent
+        words[W_MODELS + 21] = 1_230;
+        words[W_TINTED + 21] = 1_206;
+        words[W_MODELS] = 8_000;
+        words[W_MODELS + 5] = 40;
+        words[W_TINTED + 5] = 40;
+        assert_eq!(models(&words), "0 80.0% 0%, 21 12.3% 98%");
+        // a tinted count past its model's is read as all of it
+        words[W_TINTED] = 9_000;
+        assert_eq!(models(&words), "0 80.0% 100%, 21 12.3% 98%");
+        // with none over the share
+        let mut few = [0u32; WORDS];
+        few[W_SURFACE] = 10_000;
+        few[W_MODELS + 3] = 49;
+        assert_eq!(models(&few), "none");
+    }
+
+    #[test]
+    fn the_eigenvalues() {
+        // a diagonal one's are its diagonal
+        assert_eq!(eigenvalues(&[[3.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 2.0]]), [3.0, 1.0, 2.0]);
+        // 1 and 3 of [[2,1],[1,2]], and 5: all three, in some order
+        let mut e = eigenvalues(&[[2.0, 1.0, 0.0], [1.0, 2.0, 0.0], [0.0, 0.0, 5.0]]);
+        e.sort_by(f64::total_cmp);
+        for (got, want) in e.into_iter().zip([1.0, 3.0, 5.0]) {
+            assert!((got - want).abs() < 1e-9, "{e:?}");
+        }
     }
 
     #[test]

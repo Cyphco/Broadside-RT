@@ -141,9 +141,9 @@ rem victory.exe fetches NVIDIA's two files for it at the start, into its own fol
 set "C_RR=0"
 if "%C_DLSS%"=="off" goto :rr_asked
 echo.
-echo   DLSS Ray Reconstruction in place of Super Resolution   (EXPERIMENTAL, untested so far;
+echo   DLSS Ray Reconstruction in place of Super Resolution   (drawn in the world at 16:9 and 32:9;
 echo   NVIDIA's two files for it, 46 MB, are downloaded at the first start)
-echo   1. Off   (recommended)
+echo   1. Off
 echo   2. On
 set "A="
 set /p A=Choice [1]:

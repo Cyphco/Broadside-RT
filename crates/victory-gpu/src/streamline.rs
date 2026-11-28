@@ -392,10 +392,12 @@ struct Calls {
     /// What DLSS answered by output size and mode: the optimal render size, and the least
     /// and the most render size the mode takes (none where it answered no size).
     optimal: Vec<([u32; 2], u32, Option<[[u32; 2]; 3]>)>,
-    /// Ray Reconstruction's optimal render sizes by output size and mode
-    /// (`slDLSSDGetOptimalSettings`, which the header marks not thread safe:
-    /// asked only with this lock held, see [`rr_mode`]).
-    rr_optimal: Vec<([u32; 2], u32, Option<[u32; 2]>)>,
+    /// Ray Reconstruction's answers by output size and mode, as `optimal`
+    /// keeps Super Resolution's: the optimal render size, and the least and
+    /// the most render size the mode takes (`slDLSSDGetOptimalSettings`,
+    /// which the header marks not thread safe: asked only with this lock
+    /// held, see [`rr_mode`]).
+    rr_optimal: Vec<([u32; 2], u32, Option<[[u32; 2]; 3]>)>,
     /// The mode, sizes and preset the last options named.
     last: Option<(u32, [u32; 2], [u32; 2])>,
     /// Frame generation: on, the frames for each rendered one last asked of it (0 off), and
@@ -2458,15 +2460,19 @@ fn rr_report(output: [u32; 2], mode: u32, sr_optimal: Option<[u32; 2]>) {
 
 /// The mode DLSS Ray Reconstruction evaluates a `render` for an `output` in:
 /// [`plan::pick_mode`] over ray reconstruction's own optimal render sizes,
-/// with the modes it does not take ([`plan::rr_takes`]) answering none. The
-/// sizes are asked of the plugin once per output and mode and kept in
-/// `calls`, whose lock the caller holds (the header marks the function not
-/// thread safe). `None`: no mode of it holds the render, or the plugin is
-/// not there.
+/// with the modes it does not take ([`plan::rr_takes`]) answering none.
+/// Where no optimal size holds the render (a driver override answers its own
+/// for every mode), a mode whose range holds it, as Super Resolution does
+/// ([`plan::pick_mode_in_range`]); `VICTORY_DLSS_RANGE=0` turns that off for
+/// both. The sizes are asked of the plugin once per output and mode and kept
+/// in `calls`, whose lock the caller holds (the header marks the function
+/// not thread safe). `None`: no mode of it holds the render, or the plugin
+/// is not there.
 fn rr_mode(calls: &mut Calls, render: [u32; 2], output: [u32; 2]) -> Option<u32> {
     let optimal_of = FUNCTIONS.get().and_then(|f| f.dlssd_optimal)?;
     let preset = PLAN.get().and_then(|p| p.asked.rr_preset).unwrap_or(0);
-    let mut sizes: Vec<(u32, Option<[u32; 2]>)> = Vec::with_capacity(plan::MODES.len());
+    // per mode: the optimal, the least and the most render size it answered
+    let mut sizes: Vec<(u32, Option<[[u32; 2]; 3]>)> = Vec::with_capacity(plan::MODES.len());
     for mode in plan::MODES.into_iter().filter(|&m| plan::rr_takes(m)) {
         // asked once, then answered from the cache (unanswered ones too)
         let size = match calls.rr_optimal.iter().find(|(o, m, _)| *o == output && *m == mode) {
@@ -2476,32 +2482,53 @@ fn rr_mode(calls: &mut Calls, render: [u32; 2], output: [u32; 2]) -> Option<u32>
                 let mut settings = abi::DlssdOptimalSettings::default();
                 // SAFETY: filled options and a structure to fill; one caller at a time (the lock).
                 let code = unsafe { optimal_of(&options, &mut settings) };
-                let size = (code == 0 && settings.optimal_render_width > 0 && settings.optimal_render_height > 0)
-                    .then_some([settings.optimal_render_width, settings.optimal_render_height]);
+                // the range is kept beside the optimal size, for a render no
+                // optimal size holds (the range is checked where it is used)
+                let size = (code == 0 && settings.optimal_render_width > 0 && settings.optimal_render_height > 0).then_some([
+                    [settings.optimal_render_width, settings.optimal_render_height],
+                    [settings.render_width_min, settings.render_height_min],
+                    [settings.render_width_max, settings.render_height_max],
+                ]);
                 calls.rr_optimal.push((output, mode, size));
                 size
             }
         };
         sizes.push((mode, size));
     }
-    plan::pick_mode(render, output, |m| {
+    let answer_of_mode = |m: u32| {
         // the modes ray reconstruction does not take have no size for it
         if !plan::rr_takes(m) {
             return None;
         }
         sizes.iter().find(|s| s.0 == m).and_then(|s| s.1)
+    };
+    // the optimal sizes first, so every render a mode was found for keeps it;
+    // only a render none of them holds is placed by the modes' ranges
+    plan::pick_mode(render, output, |m| answer_of_mode(m).map(|s| s[0])).or_else(|| {
+        let mode = crate::toggled!("VICTORY_DLSS_RANGE")
+            .then(|| plan::pick_mode_in_range(render, output, |m| answer_of_mode(m).map(|s| [s[1], s[2]])))
+            .flatten()?;
+        once!(
+            info,
+            ?render,
+            ?output,
+            mode = plan::sl_mode_name(mode),
+            "DLSS Ray Reconstruction: no optimal size holds the render (a driver override?); a mode whose range holds it is used"
+        );
+        Some(mode)
     })
 }
 
 /// Ray Reconstruction's own optimal sizes for `output` known so far, for a
-/// line ("quality Some([1707, 960]), ...").
+/// line ("quality Some([1707, 960]), ..."; the ranges kept beside them are
+/// left out).
 fn rr_sizes(output: [u32; 2]) -> String {
     let calls = calls();
     let sizes: Vec<String> = calls
         .rr_optimal
         .iter()
         .filter(|(o, _, _)| *o == output)
-        .map(|&(_, m, s)| format!("{} {:?}", plan::sl_mode_name(m), s))
+        .map(|&(_, m, s)| format!("{} {:?}", plan::sl_mode_name(m), s.map(|s| s[0])))
         .collect();
     if sizes.is_empty() { "?".into() } else { sizes.join(", ") }
 }

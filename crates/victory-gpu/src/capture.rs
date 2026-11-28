@@ -480,10 +480,44 @@ pub(crate) fn note_target(resource: crate::object::This) {
     }
 }
 
-/// At the present of frame `frame`: saves the noted targets.
+/// A texture of ours the frame hands to NVIDIA (Ray Reconstruction's
+/// three guides), kept by name for the same frames as [`TARGETS`] and
+/// saved after the title's as `frame-<n>-rr-<name>-<w>x<h>-f<format>.png`.
+/// Held here: the guide pass may put a set of another size in its place
+/// before the frame is presented.
+struct Own {
+    name: &'static str,
+    texture: ID3D12Resource,
+}
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Own {}
+
+static OWN: std::sync::Mutex<Vec<Own>> = std::sync::Mutex::new(Vec::new());
+
+/// The state our textures are in at every submission boundary, and so at
+/// the dump: the guide pass records the move back to it in the list that
+/// writes them, and Streamline leaves tagged inputs in the state they were
+/// given in.
+const OWN_STATE: u32 = 0x40;
+
+/// Notes a texture of ours the frame being built gives NVIDIA, once per
+/// name (the first recording of the frame is the one kept).
+pub(crate) fn note_own(name: &'static str, texture: &ID3D12Resource) {
+    if !dump_on() || !listed(crate::queue::presented() + 1) {
+        return;
+    }
+    let mut own = OWN.lock().unwrap_or_else(|e| e.into_inner());
+    if !own.iter().any(|o| o.name == name) {
+        own.push(Own { name, texture: texture.clone() });
+    }
+}
+
+/// At the present of frame `frame`: saves the noted targets, then ours.
 pub(crate) fn dump_targets(frame: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     let targets = std::mem::take(&mut *TARGETS.lock().unwrap_or_else(|e| e.into_inner()));
+    // taken with the title's, so a frame without a host does not leave ours for the next
+    let own = std::mem::take(&mut *OWN.lock().unwrap_or_else(|e| e.into_inner()));
     let Some(host) = crate::host::host() else { return };
     for (i, (resource, copy)) in targets.iter().enumerate() {
         let texture = &copy.texture;
@@ -494,10 +528,22 @@ pub(crate) fn dump_targets(frame: u64) {
         }
         // Every submission has run; the dump's list moves it there and back.
         let state = copy.state.load(Relaxed);
-        dump_one(host, texture, state, frame, i, *resource as crate::object::This, &d);
+        dump_one(host, texture, state, frame, i, *resource as crate::object::This, &d, None);
+    }
+    for (i, o) in own.iter().enumerate() {
+        // SAFETY: a live resource (held by the entry).
+        let d = unsafe { o.texture.GetDesc() };
+        if d.SampleDesc.Count > 1 || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+            continue;
+        }
+        dump_one(host, &o.texture, OWN_STATE, frame, i, std::ptr::null(), &d, Some(o.name));
     }
 }
 
+/// Reads one texture back and saves it. `own` names a texture of ours
+/// (its files are named by it, and pictured by [`own_pictures`]); `None` is
+/// a title target, named by `i` and `resource`.
+#[allow(clippy::too_many_arguments)]
 fn dump_one(
     host: &crate::host::Host,
     texture: &ID3D12Resource,
@@ -506,6 +552,7 @@ fn dump_one(
     i: usize,
     resource: crate::object::This,
     d: &D3D12_RESOURCE_DESC,
+    own: Option<&'static str>,
 ) {
     let Ok(list) = host.new_list() else { return };
     let state = D3D12_RESOURCE_STATES(crate::host::legal_state(texture, state) as i32);
@@ -568,12 +615,28 @@ fn dump_one(
             };
             tracing::info!(?resource, depths = ?most(depths), top_bytes = ?most(tops), "24-bit depth plane values (value, texels)");
         }
-        if let Some(rgba) = to_rgba(f.Format.0 as u32, f.Width as usize, f.Height as usize, pitch, rows) {
+        let (format, width, height) = (f.Format.0 as u32, f.Width as usize, f.Height as usize);
+        if let Some(own) = own {
+            // Ours: pictured for what each holds, with a line of its values.
+            let name = format!("frame-{frame}-rr-{own}-{}x{}-f{}", d.Width, d.Height, d.Format.0);
+            match own_pictures(own, format, width, height, pitch, rows, frame) {
+                Some(pictures) => {
+                    for (suffix, rgba) in pictures {
+                        save_as(&format!("{name}{suffix}"), f.Width, f.Height, width * 4, false, &rgba);
+                    }
+                }
+                None => tracing::info!(format, texture = own, "texture of ours not dumped: format"),
+            }
+        } else if let Some(rgba) = to_rgba(format, width, height, pitch, rows) {
             let name = format!(
                 "frame-{frame}-{i:02}-{resource:?}-{}x{}-f{}",
                 d.Width, d.Height, d.Format.0
             );
-            save_as(&name, f.Width, f.Height, f.Width as usize * 4, false, &rgba);
+            save_as(&name, f.Width, f.Height, width * 4, false, &rgba);
+            // The alpha of 8-bit colour, motion vectors with their sign.
+            if let Some((suffix, rgba)) = extra_picture(format, width, height, pitch, rows) {
+                save_as(&format!("{name}{suffix}"), f.Width, f.Height, width * 4, false, &rgba);
+            }
         } else {
             tracing::info!(format = f.Format.0, ?resource, "target not dumped: format");
         }
@@ -639,6 +702,244 @@ fn stencil_values(
             "stencil plane values (value, texels)"
         );
         buffer.Unmap(0, None);
+    }
+}
+
+/// A value in [0, 1] as a byte, rounded (NaN as 0, values outside cut).
+fn unit_byte(v: f32) -> u8 {
+    if v.is_nan() {
+        return 0;
+    }
+    (v.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// A linear value through the sRGB curve, as a byte: only for viewing (the
+/// texture's data stays linear; the picture is encoded so a viewer shows
+/// dark colours as they would look, not crushed to black).
+fn srgb_byte(linear: f32) -> u8 {
+    if linear.is_nan() {
+        return 0;
+    }
+    let c = linear.clamp(0.0, 1.0);
+    unit_byte(if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 })
+}
+
+/// The sky's defaults the guide pass writes in our two albedo textures
+/// (NVIDIA's guide, 3.4.1 to 3.4.4: albedo 0.5, specular albedo 0), so
+/// their statistics are of surfaces; a surface of exactly that colour is
+/// counted with the sky.
+fn sky_default(name: &str) -> [f32; 3] {
+    if name == "albedo" { [0.5; 3] } else { [0.0; 3] }
+}
+
+/// What the dump of the normal-roughness guide counts: texels with a zero
+/// normal (the sky), with a length within 0.02 of 1, with any other length,
+/// and with a value that is not a number; the roughness (w) of the texels
+/// with a normal.
+#[derive(Debug, Default, PartialEq)]
+struct NormalCounts {
+    sky: usize,
+    unit: usize,
+    other: usize,
+    non_finite: usize,
+    rough_low: f32,
+    rough_sum: f64,
+    rough_high: f32,
+}
+
+/// RGBA16F rows of our normal-roughness guide as two pictures: the normal
+/// as colour (n * 0.5 + 0.5, cut to [0, 1]; the sky's zero normal black,
+/// apart from any normal), and the roughness as grey (0 to 1, unscaled).
+fn normal_pictures(w: usize, h: usize, pitch: usize, rows: &[u8]) -> (Vec<u8>, Vec<u8>, NormalCounts) {
+    let (mut rgb, mut alpha) = (Vec::with_capacity(w * h * 4), Vec::with_capacity(w * h * 4));
+    let mut counts = NormalCounts { rough_low: f32::MAX, rough_high: f32::MIN, ..Default::default() };
+    for y in 0..h {
+        for x in 0..w {
+            // a short read leaves the rest black, never a read past it
+            let Some(b) = rows.get(y * pitch + x * 8..y * pitch + x * 8 + 8) else {
+                rgb.extend([0, 0, 0, 255]);
+                alpha.extend([0, 0, 0, 255]);
+                continue;
+            };
+            let t = [0, 1, 2, 3].map(|i| half(u16::from_le_bytes([b[2 * i], b[2 * i + 1]])));
+            let rough = unit_byte(t[3]);
+            alpha.extend([rough, rough, rough, 255]);
+            if t.iter().any(|c| !c.is_finite()) {
+                counts.non_finite += 1;
+                rgb.extend([0, 0, 0, 255]);
+                continue;
+            }
+            let length = (t[0] * t[0] + t[1] * t[1] + t[2] * t[2]).sqrt();
+            if length == 0.0 {
+                counts.sky += 1;
+                rgb.extend([0, 0, 0, 255]);
+                continue;
+            }
+            if (length - 1.0).abs() <= 0.02 {
+                counts.unit += 1;
+            } else {
+                counts.other += 1;
+            }
+            counts.rough_low = counts.rough_low.min(t[3]);
+            counts.rough_high = counts.rough_high.max(t[3]);
+            counts.rough_sum += f64::from(t[3]);
+            rgb.extend([unit_byte(t[0] * 0.5 + 0.5), unit_byte(t[1] * 0.5 + 0.5), unit_byte(t[2] * 0.5 + 0.5), 255]);
+        }
+    }
+    (rgb, alpha, counts)
+}
+
+/// What the dump of an albedo guide counts: texels at the sky's default,
+/// texels with a value that is not a number, and per channel the lowest,
+/// the sum and the highest of the others (`counted` of them).
+#[derive(Debug, Default, PartialEq)]
+struct ColourCounts {
+    sky_default: usize,
+    non_finite: usize,
+    counted: usize,
+    low: [f32; 3],
+    sum: [f64; 3],
+    high: [f32; 3],
+}
+
+/// R11G11B10F rows of one of our albedo guides as a picture through the
+/// sRGB curve ([`srgb_byte`]), with its counts (`sky`: the default the
+/// guide pass writes there, [`sky_default`]).
+fn colour_picture(w: usize, h: usize, pitch: usize, rows: &[u8], sky: [f32; 3]) -> (Vec<u8>, ColourCounts) {
+    let mut rgb = Vec::with_capacity(w * h * 4);
+    let mut counts = ColourCounts { low: [f32::MAX; 3], high: [f32::MIN; 3], ..Default::default() };
+    for y in 0..h {
+        for x in 0..w {
+            let Some(b) = rows.get(y * pitch + x * 4..y * pitch + x * 4 + 4) else {
+                rgb.extend([0, 0, 0, 255]);
+                continue;
+            };
+            let v = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            let c = [small_float(v & 0x7ff, 6), small_float(v >> 11 & 0x7ff, 6), small_float(v >> 22, 5)];
+            rgb.extend([srgb_byte(c[0]), srgb_byte(c[1]), srgb_byte(c[2]), 255]);
+            if c.iter().any(|c| !c.is_finite()) {
+                counts.non_finite += 1;
+            } else if c == sky {
+                counts.sky_default += 1;
+            } else {
+                counts.counted += 1;
+                for k in 0..3 {
+                    counts.low[k] = counts.low[k].min(c[k]);
+                    counts.high[k] = counts.high[k].max(c[k]);
+                    counts.sum[k] += f64::from(c[k]);
+                }
+            }
+        }
+    }
+    (rgb, counts)
+}
+
+/// Our texture `name` of `format`, read back as `rows`, as the pictures to
+/// save (each with the suffix after the file's name), with one line of its
+/// values in the log. `None` for a format none of ours has.
+fn own_pictures(
+    name: &str,
+    format: u32,
+    w: usize,
+    h: usize,
+    pitch: usize,
+    rows: &[u8],
+    frame: u64,
+) -> Option<Vec<(&'static str, Vec<u8>)>> {
+    match format {
+        // R16G16B16A16_FLOAT: the normal and the roughness
+        10 => {
+            let (rgb, alpha, c) = normal_pictures(w, h, pitch, rows);
+            let surface = c.unit + c.other;
+            let unit_percent_of_surface = c.unit as f64 * 100.0 / surface.max(1) as f64;
+            let (low, high) = if surface > 0 { (c.rough_low, c.rough_high) } else { (0.0, 0.0) };
+            tracing::info!(
+                frame,
+                texture = name,
+                width = w,
+                height = h,
+                sky = c.sky,
+                unit = c.unit,
+                other = c.other,
+                non_finite = c.non_finite,
+                unit_percent_of_surface,
+                roughness_low = low,
+                roughness_mean = c.rough_sum / surface.max(1) as f64,
+                roughness_high = high,
+                "Ray Reconstruction guide values (sky: a zero normal; unit: a length within 0.02 of 1; roughness of the texels with a normal)"
+            );
+            Some(vec![("", rgb), ("-alpha", alpha)])
+        }
+        // R11G11B10_FLOAT: an albedo
+        26 => {
+            let (rgb, c) = colour_picture(w, h, pitch, rows, sky_default(name));
+            let n = c.counted.max(1) as f64;
+            let (low, high) = if c.counted > 0 { (c.low, c.high) } else { ([0.0; 3], [0.0; 3]) };
+            tracing::info!(
+                frame,
+                texture = name,
+                width = w,
+                height = h,
+                sky_default = c.sky_default,
+                non_finite = c.non_finite,
+                counted = c.counted,
+                low = ?low,
+                mean = ?c.sum.map(|s| s / n),
+                high = ?high,
+                "Ray Reconstruction guide values (linear; per channel over the texels not at the sky's default)"
+            );
+            Some(vec![("", rgb)])
+        }
+        _ => None,
+    }
+}
+
+/// A second picture of a title target beside [`to_rgba`]'s, with the
+/// suffix after the file's name: of 8-bit colour (27..=32) the alpha byte
+/// as grey (`-alpha`: a material's fourth part lives there); of two half
+/// floats (33..=34, the motion vectors) each value over the largest
+/// magnitude of either channel, at mid-grey for 0 (`-signed`: the plain
+/// picture cuts negatives to black; one scale for both keeps a direction's
+/// proportions), blue at mid-grey. `None` for other formats.
+fn extra_picture(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option<(&'static str, Vec<u8>)> {
+    let texel = |x: usize, y: usize, n: usize| rows.get(y * pitch + x * n..y * pitch + x * n + n);
+    let mut out = Vec::with_capacity(w * h * 4);
+    match format {
+        27..=32 => {
+            for y in 0..h {
+                for x in 0..w {
+                    let a = texel(x, y, 4).map_or(0, |p| p[3]);
+                    out.extend([a, a, a, 255]);
+                }
+            }
+            Some(("-alpha", out))
+        }
+        33..=34 => {
+            let pair = |x: usize, y: usize| {
+                texel(x, y, 4).map_or([0.0; 2], |b| [half(u16::from_le_bytes([b[0], b[1]])), half(u16::from_le_bytes([b[2], b[3]]))])
+            };
+            // the largest finite magnitude of either channel
+            let mut largest = 0.0f32;
+            for y in 0..h {
+                for x in 0..w {
+                    for v in pair(x, y) {
+                        if v.is_finite() {
+                            largest = largest.max(v.abs());
+                        }
+                    }
+                }
+            }
+            tracing::info!(format, largest, "target values as signed: the largest magnitude of either channel is the picture's full scale");
+            let scale = largest.max(1e-20);
+            for y in 0..h {
+                for x in 0..w {
+                    let [r, g] = pair(x, y).map(|v| unit_byte(v / scale * 0.5 + 0.5));
+                    out.extend([r, g, 128, 255]);
+                }
+            }
+            Some(("-signed", out))
+        }
+        _ => None,
     }
 }
 
@@ -1063,5 +1364,57 @@ mod tests {
         let eight = DXGI_FORMAT_R8G8B8A8_UNORM;
         assert_eq!(super::level_of(&bytes_with(7), eight, true), (7, true));
         assert_eq!(super::level_of(&bytes_with(8 << 8), eight, false), (8, false));
+    }
+
+    /// Half floats as little-endian bytes.
+    fn halves(values: &[u16]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    /// The pictures the guide dumps add, on 2x1 buffers: motion vectors with
+    /// their sign, the alpha of 8-bit colour, our normals and roughness, and
+    /// our albedos through the sRGB curve, with what each counts.
+    #[test]
+    fn signed_alpha_and_srgb_pictures_map_their_values() {
+        // RG16F: (0.5, -1) and (0.25, 0); the largest magnitude, 1, is full scale
+        let motion = halves(&[0x3800, 0xbc00, 0x3400, 0x0000]);
+        let (suffix, rgba) = super::extra_picture(34, 2, 1, 8, &motion).expect("a signed picture");
+        assert_eq!(suffix, "-signed");
+        assert_eq!(rgba, vec![191, 0, 128, 255, 159, 128, 128, 255]);
+        // 8-bit colour: the alpha byte as grey
+        let (suffix, rgba) = super::extra_picture(28, 2, 1, 8, &[1, 2, 3, 4, 5, 6, 7, 200]).expect("an alpha picture");
+        assert_eq!(suffix, "-alpha");
+        assert_eq!(rgba, vec![4, 4, 4, 255, 200, 200, 200, 255]);
+        // other formats have none
+        assert!(super::extra_picture(10, 2, 1, 16, &[0; 16]).is_none());
+
+        // RGBA16F: the sky's zero normal is black; +x with roughness 0.5
+        let normals = halves(&[0, 0, 0, 0, 0x3c00, 0, 0, 0x3800]);
+        let (rgb, alpha, counts) = super::normal_pictures(2, 1, 16, &normals);
+        assert_eq!(rgb, vec![0, 0, 0, 255, 255, 128, 128, 255]);
+        assert_eq!(alpha, vec![0, 0, 0, 255, 128, 128, 128, 255]);
+        assert_eq!((counts.sky, counts.unit, counts.other, counts.non_finite), (1, 1, 0, 0));
+        assert_eq!((counts.rough_low, counts.rough_sum, counts.rough_high), (0.5, 0.5, 0.5));
+        // a half-length normal is not unit; an infinity is not finite
+        let odd = halves(&[0x3800, 0, 0, 0, 0x7c00, 0, 0, 0]);
+        let (_, _, counts) = super::normal_pictures(2, 1, 16, &odd);
+        assert_eq!((counts.unit, counts.other, counts.non_finite), (0, 1, 1));
+
+        // R11G11B10F: (1, 0, 0.5) and (2, 2, 2), through the sRGB curve
+        let word = |r: u32, g: u32, b: u32| r | g << 11 | b << 22;
+        let mut colours = word(0x3c0, 0, 0x1c0).to_le_bytes().to_vec();
+        colours.extend(word(0x400, 0x400, 0x200).to_le_bytes());
+        let (rgb, counts) = super::colour_picture(2, 1, 8, &colours, [0.0; 3]);
+        assert_eq!(rgb, vec![255, 0, 188, 255, 255, 255, 255, 255]);
+        assert_eq!((counts.counted, counts.sky_default, counts.non_finite), (2, 0, 0));
+        assert_eq!(counts.sum, [3.0, 2.0, 2.5]);
+        // the sky's grey albedo is not counted with the surfaces
+        let mut sky = word(0x380, 0x380, 0x1c0).to_le_bytes().to_vec();
+        sky.extend(word(0x3c0, 0x3c0, 0x1e0).to_le_bytes());
+        let (_, counts) = super::colour_picture(2, 1, 8, &sky, super::sky_default("albedo"));
+        assert_eq!((counts.counted, counts.sky_default), (1, 1));
+        assert_eq!((counts.low, counts.high), ([1.0; 3], [1.0; 3]));
+        // the curve: black, the linear toe and white
+        assert_eq!([super::srgb_byte(0.0), super::srgb_byte(0.002), super::srgb_byte(1.0)], [0, 7, 255]);
     }
 }

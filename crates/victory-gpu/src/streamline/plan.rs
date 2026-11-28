@@ -282,8 +282,14 @@ impl Camera {
     /// clip-to-previous-clip matrices stay the identity and the camera stands
     /// at the origin looking down +z.
     pub fn constants(&self, jitter_multiplier: [f32; 2], mvec_multiplier: [f32; 2]) -> abi::Constants {
+        // The planes in order, here where every feature's constants are
+        // made: the title names the far plane first, and Streamline names
+        // them as they are, so cameraViewToClip took 10000 as the near plane
+        // of an endless range for SR, RR and frame generation alike. All
+        // else is read from the camera as the title gave it.
+        let c = self.planes_in_order();
         let aspect = self.render[0].max(1) as f32 / self.render[1].max(1) as f32;
-        let view_to_clip = projection(self.near, self.far, self.fov_y, aspect, self.depth_inverted());
+        let view_to_clip = projection(c.near, c.far, self.fov_y, aspect, self.depth_inverted());
         let clip_to_view = invert(&view_to_clip).unwrap_or(IDENTITY);
         abi::Constants {
             base: abi::BaseStructure::new(abi::CONSTANTS, 2),
@@ -299,8 +305,8 @@ impl Camera {
             camera_up: [0.0, 1.0, 0.0],
             camera_right: [1.0, 0.0, 0.0],
             camera_fwd: [0.0, 0.0, 1.0],
-            camera_near: self.near,
-            camera_far: self.far,
+            camera_near: c.near,
+            camera_far: c.far,
             camera_fov: self.fov_y,
             camera_aspect_ratio: aspect,
             motion_vectors_invalid_value: 0.0,
@@ -590,8 +596,10 @@ mod tests {
     }
 
     /// The title names the far plane first (inverted depth): in order, the
-    /// projection puts the nearer plane at depth 1 and the farther at 0; as
-    /// named, it took the farther for the near plane of an endless range.
+    /// projection puts the nearer plane at depth 1 and the farther at 0; the
+    /// constants put them in order themselves, so the camera as named gives
+    /// the same planes and projection (once it took the farther for the near
+    /// plane of an endless range).
     #[test]
     fn planes_named_far_first_are_put_in_order() {
         let mut named = camera(FFX_DEPTH_INVERTED);
@@ -606,9 +614,11 @@ mod tests {
             (z * m[2][2] + m[3][2]) / (z * m[2][3] + m[3][3])
         };
         assert!((depth(0.15) - 1.0).abs() < 1e-5 && depth(10_000.0).abs() < 1e-5);
-        // As named: an endless range from 10000 on.
-        let wrong = named.constants([1.0, 1.0], [1.0, 1.0]);
-        assert_eq!(wrong.camera_view_to_clip[3][2], 10_000.0);
+        // As named: the same planes and projection, not an endless range
+        // from 10000 on.
+        let as_named = named.constants([1.0, 1.0], [1.0, 1.0]);
+        assert_eq!((as_named.camera_near, as_named.camera_far), (c.camera_near, c.camera_far));
+        assert_eq!(as_named.camera_view_to_clip, c.camera_view_to_clip);
         // An endless far plane, or a plane at 0, is left alone.
         let mut endless = camera(FFX_DEPTH_INVERTED);
         (endless.near, endless.far) = (0.15, f32::MAX);

@@ -34,7 +34,10 @@
 //!   world space (z up) as an octahedral pair of 12 bits each in one 24-bit
 //!   word;
 //! - target 2 rgb: the reflectance at normal incidence a channel, stored as
-//!   e with F0 = e * e * (2 - e * e);
+//!   e with F0 = e * e * (2 - e * e); for the shading models the title's
+//!   lighting takes red alone for (skin, models 21 and 22 of target 0's
+//!   alpha & 31), red's F0 in all three, as that lighting does
+//!   (`VICTORY_RR_GREY_F0`);
 //! - target 3: amounts of the shading model and a table index, not read here.
 //!
 //! No channel marks the sky, so it is told from the depth's far value and
@@ -44,8 +47,10 @@
 //! (`<albedo>,<normals>,<roughness>,<fourth>`, the default `0,1,gloss:1.r,f0:2`;
 //! roughness is `<i>.<c>` or `gloss:<i>.<c>`, the fourth `f0:<i>`, a metalness
 //! channel `<i>.<c>` or `none`) and `VICTORY_RR_ALBEDO` (`view`, `srgb` or
-//! `linear`). The reading used before the shaders were read stays reachable
-//! as `VICTORY_RR_NORMALS=view-xyz VICTORY_RR_GBUFFER=0,1,2.r,2.g
+//! `linear`), with `VICTORY_RR_GREY_F0` beside them (the models whose
+//! reflectance is red's alone: a comma list of 0 to 31, or `none`; the
+//! default `21,22`). The reading used before the shaders were read stays
+//! reachable as `VICTORY_RR_NORMALS=view-xyz VICTORY_RR_GBUFFER=0,1,2.r,2.g
 //! VICTORY_RR_ALBEDO=srgb`. The line logged by [`prepare`] says what is in
 //! use; the numbers of a run are what confirm it.
 //!
@@ -206,13 +211,30 @@ pub(super) struct Reading {
     gloss: bool,
     fourth: Fourth,
     encoding: Albedo,
+    /// The shading models (target 0's alpha & 31, a bit each) whose
+    /// reflectance is target 2's red alone, in all three channels: the
+    /// title's subsurface lighting reads green and blue as something else
+    /// for them (docs/dlss.md). Used with [`Fourth::F0`] only.
+    grey_f0: u32,
 }
 
 /// The `VICTORY_RR_GBUFFER` default, what the title's shaders show.
 const DEFAULT_GBUFFER: &str = "0,1,gloss:1.r,f0:2";
+/// The `VICTORY_RR_GREY_F0` default: models 21 and 22, the two the title's
+/// subsurface lighting (the tiled lighting's subsurface class) gives one
+/// feature bit that makes its reflectance red's F0 in all three channels;
+/// every other model there, and the tiled lighting's other classes, decode
+/// the three channels each (docs/dlss.md, "The title's G-buffer"). The
+/// runs of 28 November 2026 add no model: of the models their survey
+/// samples list, none has a reflectance not grey on nearly all its pixels
+/// (model 18 the most, 33% on 1.1% of the surface; model 0 at most 14%; the
+/// face measured in their dumps is model 29, grey on all its pixels in
+/// every sample), and 21 and 22 never had 0.5% of the surface, so the
+/// default stands on the shaders alone, the writer's and the reader's.
+const DEFAULT_GREY_F0: u32 = 1 << 21 | 1 << 22;
 /// Why no guides are made when a reading switch holds something else than
 /// what is listed in the module doc.
-const NOT_UNDERSTOOD: &str = "a VICTORY_RR_NORMALS, VICTORY_RR_GBUFFER or VICTORY_RR_ALBEDO value is not understood";
+const NOT_UNDERSTOOD: &str = "a VICTORY_RR_NORMALS, VICTORY_RR_GBUFFER, VICTORY_RR_ALBEDO or VICTORY_RR_GREY_F0 value is not understood";
 
 /// A channel as `<i>.<c>`, in lower case.
 fn parse_channel(text: &str) -> Option<Channel> {
@@ -271,7 +293,37 @@ fn parse_reading(normals: Option<&str>, gbuffer: Option<&str>, albedo: Option<&s
         gloss,
         fourth,
         encoding,
+        // VICTORY_RR_GREY_F0 is read beside the three ([`parse_grey_f0`])
+        grey_f0: DEFAULT_GREY_F0,
     })
+}
+
+/// The models of `VICTORY_RR_GREY_F0` as a mask, a bit a model: a comma list
+/// of 0 to 31 (trimmed), or `none` for no model. None or empty: the default
+/// ([`DEFAULT_GREY_F0`]). Anything else is an error naming the value.
+fn parse_grey_f0(value: Option<&str>) -> Result<u32, String> {
+    let Some(text) = value.map(|v| v.trim().to_ascii_lowercase()).filter(|v| !v.is_empty()) else {
+        return Ok(DEFAULT_GREY_F0);
+    };
+    if text == "none" {
+        return Ok(0);
+    }
+    let bad = || format!("VICTORY_RR_GREY_F0={text}");
+    // every part a model number under 32; an empty part is not one
+    text.split(',').try_fold(0u32, |mask, part| {
+        let model = part.trim().parse::<u32>().ok().filter(|m| *m < 32).ok_or_else(bad)?;
+        Ok(mask | 1 << model)
+    })
+}
+
+/// A mask of models as the reading line writes it: "models 21, 22", or
+/// "none".
+fn model_list(mask: u32) -> String {
+    if mask == 0 {
+        return "none".to_string();
+    }
+    let listed: Vec<String> = (0..32).filter(|m| mask >> m & 1 != 0).map(|m| m.to_string()).collect();
+    format!("models {}", listed.join(", "))
 }
 
 static READING: OnceLock<Result<Reading, String>> = OnceLock::new();
@@ -286,7 +338,12 @@ fn reading() -> Result<&'static Reading, &'static str> {
                 var("VICTORY_RR_NORMALS").as_deref(),
                 var("VICTORY_RR_GBUFFER").as_deref(),
                 var("VICTORY_RR_ALBEDO").as_deref(),
-            );
+            )
+            .and_then(|mut r| {
+                // the grey-reflectance models, read beside the three
+                r.grey_f0 = parse_grey_f0(var("VICTORY_RR_GREY_F0").as_deref())?;
+                Ok(r)
+            });
             if let Err(e) = &read {
                 tracing::warn!("DLSS Ray Reconstruction: {e} is not understood");
             }
@@ -308,7 +365,11 @@ pub(super) fn defines(r: &Reading) -> String {
     );
     // the reflectance: a target of its own, or from a metalness (0 for none)
     match r.fourth {
-        Fourth::F0(t) => out.push_str(&format!("#define F0_TARGET target{t}\n")),
+        Fourth::F0(t) => {
+            out.push_str(&format!("#define F0_TARGET target{t}\n"));
+            // the models whose reflectance is red's alone
+            out.push_str(&format!("#define GREY_F0_MODELS 0x{:08x}u\n", r.grey_f0));
+        }
         Fourth::Metalness(c) => out.push_str(&format!("#define METALNESS(p) {}\n", sample(c))),
         Fourth::Dielectric => out.push_str("#define METALNESS(p) 0.0\n"),
     }
@@ -386,9 +447,26 @@ static MOTION_TARGET: AtomicUsize = AtomicUsize::new(0);
 /// count: it is written only when it changes, so the G-buffer's draws on
 /// every recording thread read one shared line and never fight over it.
 static GBUFFER_DRAWN: AtomicBool = AtomicBool::new(false);
+/// The same, for the jitter gathering alone: set by the G-buffer's draws
+/// beside [`GBUFFER_DRAWN`] and cleared by every [`upscaling`] that reads it,
+/// so a menu or a load is never counted as the world even on a run where
+/// [`make`] stops running (no mode for the render size, no depth, the
+/// reading refuted) and [`GBUFFER_DRAWN`] is left as the last draw set it.
+static JITTER_DRAWN: AtomicBool = AtomicBool::new(false);
 /// Upscalings in a row that found no draw had written the G-buffer since the
 /// one before (see [`QUIET_LIMIT`]).
 static QUIET: AtomicU32 = AtomicU32::new(0);
+/// The jitter of the upscalings in the world, gathered by [`upscaling`] until
+/// [`JITTER_UPSCALINGS`] of them are seen and then said once. Only the
+/// title's thread takes it, at the upscale, so the lock is never contended.
+static JITTER: Mutex<Jitter> = Mutex::new(Jitter::new());
+/// The jitter line has been said: later upscalings do not take the lock.
+static JITTER_SAID: AtomicBool = AtomicBool::new(false);
+/// Distinct jitter pairs kept and counted at most (a fixed array, no
+/// allocation on the title's thread).
+const JITTER_PAIRS: usize = 64;
+/// Upscalings in the world whose jitter is gathered before it is said.
+const JITTER_UPSCALINGS: u32 = 256;
 /// The G-buffer the draws wrote last, with references of ours on its four
 /// title resources for as long as it is named here.
 static LATEST: Mutex<Option<(GBuffer, Held)>> = Mutex::new(None);
@@ -480,6 +558,111 @@ pub(crate) fn upscaling(up: &Upscale) {
         return;
     }
     MOTION_TARGET.store(up.resources[MOTION].0 as usize, Relaxed);
+    // the jitter, once the draws show the world is being drawn (a menu or a
+    // load writes no G-buffer): how many phases it takes decides how much
+    // Ray Reconstruction and Super Resolution can put back, and only the
+    // first upscaling's was ever logged. Gathered here and said once; the
+    // title's phase count is not changed by this. The flag is taken per
+    // upscaling, so only an upscaling whose own frame wrote the G-buffer counts
+    if JITTER_SAID.load(Relaxed) || !JITTER_DRAWN.swap(false, Relaxed) {
+        return;
+    }
+    let mut jitter = lock(&JITTER);
+    if !jitter.see(up.camera.jitter) {
+        return;
+    }
+    JITTER_SAID.store(true, Relaxed);
+    tracing::info!("DLSS Ray Reconstruction: {}", jitter.line());
+}
+
+/// The jitter pairs of the upscalings seen in the world, by their bits, and
+/// the range each axis took. Fixed in size: [`JITTER_PAIRS`] distinct pairs
+/// are kept, any more are only counted as more.
+struct Jitter {
+    /// The distinct pairs seen, x's bits in the high half, y's in the low;
+    /// the first `kept` are in use.
+    pairs: [u64; JITTER_PAIRS],
+    kept: usize,
+    /// A pair was not among the kept ones once the array was full.
+    more: bool,
+    /// Upscalings seen, and those whose jitter was not a finite pair (left
+    /// out of the pairs and the ranges).
+    seen: u32,
+    not_finite: u32,
+    /// Per axis, the least and the greatest value.
+    low: [f32; 2],
+    high: [f32; 2],
+}
+
+impl Jitter {
+    const fn new() -> Self {
+        Jitter {
+            pairs: [0; JITTER_PAIRS],
+            kept: 0,
+            more: false,
+            seen: 0,
+            not_finite: 0,
+            low: [f32::INFINITY; 2],
+            high: [f32::NEG_INFINITY; 2],
+        }
+    }
+
+    /// Takes one upscaling's jitter; true once [`JITTER_UPSCALINGS`] have
+    /// been seen (the line is due), and on every call after, which then
+    /// takes nothing more.
+    fn see(&mut self, jitter: [f32; 2]) -> bool {
+        if self.seen >= JITTER_UPSCALINGS {
+            return true;
+        }
+        self.seen += 1;
+        if !jitter.iter().all(|v| v.is_finite()) {
+            self.not_finite += 1;
+            return self.seen >= JITTER_UPSCALINGS;
+        }
+        // minus zero and zero are the same offset: adding zero makes -0 into
+        // +0, so a title that gives either is not taken for two phases
+        let [x, y] = jitter.map(|v| v + 0.0);
+        for (axis, v) in [x, y].into_iter().enumerate() {
+            self.low[axis] = self.low[axis].min(v);
+            self.high[axis] = self.high[axis].max(v);
+        }
+        // a pair already kept is not kept again; a new one goes in while
+        // there is room, and after that is only noted as more
+        let bits = u64::from(x.to_bits()) << 32 | u64::from(y.to_bits());
+        if !self.pairs[..self.kept].contains(&bits) {
+            if self.kept < JITTER_PAIRS {
+                self.pairs[self.kept] = bits;
+                self.kept += 1;
+            } else {
+                self.more = true;
+            }
+        }
+        self.seen >= JITTER_UPSCALINGS
+    }
+
+    /// What was seen, for the log.
+    fn line(&self) -> String {
+        let distinct = if self.more { format!("more than {JITTER_PAIRS}") } else { self.kept.to_string() };
+        // no finite pair at all leaves the ranges empty
+        let range = |axis: usize| {
+            if self.low[axis] <= self.high[axis] {
+                format!("[{}, {}]", self.low[axis], self.high[axis])
+            } else {
+                "[none]".to_string()
+            }
+        };
+        let not_finite =
+            if self.not_finite > 0 { format!(", {} not a finite pair", self.not_finite) } else { String::new() };
+        format!(
+            "the title's jitter over {} upscalings in the world: {} distinct ({} at most counted), x in {}, y in {}{} (NVIDIA's guide asks for 32 phases or more; 1 distinct is no jitter, and DLSS then only smooths edges)",
+            self.seen,
+            distinct,
+            JITTER_PAIRS,
+            range(0),
+            range(1),
+            not_finite,
+        )
+    }
 }
 
 /// The G-buffer's four resources from the resources of a draw's render
@@ -512,7 +695,14 @@ fn accept(targets: [usize; 4], motion_size: [u32; 2], seen: [([u32; 2], i32); 4]
 /// a table only where it is walked. Draws whose slot 4 is the motion target
 /// are counted, and the G-buffer they write is kept when it changes.
 pub(crate) fn pass(compute: bool, targets: &[usize], handles: &[u64]) {
-    if !on() || compute || targets.len() < 5 || super::RR_OFF.load(Relaxed) {
+    if !on() || compute || targets.len() < 5 {
+        return;
+    }
+    // a refuted reading does no G-buffer work, but the jitter gathering
+    // still counts the world until its line is said; after that nothing here
+    // is wanted, and the draw goes back at once
+    let off = super::RR_OFF.load(Relaxed);
+    if off && JITTER_SAID.load(Relaxed) {
         return;
     }
     let motion = MOTION_TARGET.load(Relaxed);
@@ -529,6 +719,16 @@ pub(crate) fn pass(compute: bool, targets: &[usize], handles: &[u64]) {
     // store only by the first draw after the upscaling cleared it
     if !GBUFFER_DRAWN.load(Relaxed) {
         GBUFFER_DRAWN.store(true, Relaxed);
+    }
+    // the jitter's own flag, written the same way and only until the jitter
+    // line is said (after that nothing reads it)
+    if !JITTER_SAID.load(Relaxed) && !JITTER_DRAWN.load(Relaxed) {
+        JITTER_DRAWN.store(true, Relaxed);
+    }
+    // the reading refuted: Ray Reconstruction is off for the run, so the set
+    // is neither described nor kept
+    if off {
+        return;
     }
     if LAST.with(|l| l.get() == set) {
         return;
@@ -590,7 +790,7 @@ pub(crate) fn prepare() {
     };
     let name = |c: Channel| format!("{}.{}", c.target, ['r', 'g', 'b', 'a'][c.channel]);
     tracing::info!(
-        "DLSS Ray Reconstruction: the G-buffer is read as: albedo target {} ({}), normals target {} ({}, passed on in the space they are stored in), roughness {}{} (linear), reflectance {} (VICTORY_RR_GBUFFER, VICTORY_RR_NORMALS, VICTORY_RR_ALBEDO; the defaults are what the title's shaders write and read, docs/dlss.md; the survey line confirms the normals layout in a run; roughness, albedo and reflectance are logged by it, not judged)",
+        "DLSS Ray Reconstruction: the G-buffer is read as: albedo target {} ({}), normals target {} ({}, passed on in the space they are stored in), roughness {}{} (linear), reflectance {} (VICTORY_RR_GBUFFER, VICTORY_RR_NORMALS, VICTORY_RR_ALBEDO, VICTORY_RR_GREY_F0; the defaults are what the title's shaders write and read, docs/dlss.md; the survey line confirms the normals layout in a run; roughness, albedo and reflectance are logged by it, not judged)",
         r.albedo,
         match r.encoding {
             Albedo::View => "as the title's view reads it",
@@ -606,7 +806,7 @@ pub(crate) fn prepare() {
         if r.gloss { "1 - " } else { "" },
         name(r.roughness),
         match r.fourth {
-            Fourth::F0(t) => format!("F0 in target {t}"),
+            Fourth::F0(t) => format!("F0 in target {t}, grey F0 for target 0 {}", model_list(r.grey_f0)),
             Fourth::Metalness(c) => format!("from metalness {}", name(c)),
             Fourth::Dielectric => "0.04 (no metalness)".to_string(),
         }
@@ -966,6 +1166,13 @@ fn record(host: &HostList, up: &Upscale, depth: &(ID3D12Resource, u32), bound: &
         l.ResourceBarrier(&[uav_barrier]);
         l.ResourceBarrier(&states(UNORDERED, NON_PIXEL_READ));
     }
+    // With diagnostics, a frame whose targets are dumped saves these three
+    // as well, as they are at its present: reached only when Ray
+    // Reconstruction is given them, the state the dump has to show.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    for (name, t) in [("normal-roughness", &made.textures[0]), ("albedo", &made.textures[1]), ("specular-albedo", &made.textures[2])] {
+        crate::capture::note_own(name, t);
+    }
     let [normal_roughness, albedo, specular_albedo] = made.textures.map(|t| (t, NON_PIXEL_READ));
     Ok(Guides { normal_roughness, albedo, specular_albedo })
 }
@@ -1111,6 +1318,11 @@ void main(uint3 at : SV_DispatchThreadID) {
         // the title's reflectance, F0 = e * e * (2 - e * e) a channel; its
         // albedo is the diffuse part already
         float3 e2 = F0_TARGET.Load(p).rgb;
+        // for the models the title's subsurface lighting takes red alone for
+        // (green and blue hold other amounts there), red's in all three; the
+        // model's number is in target 0 whichever target holds the albedo
+        uint model = min(uint(target0.Load(p).a * 255.0 + 0.5), 255u) & 31u;
+        if (((GREY_F0_MODELS >> model) & 1u) != 0u) e2 = e2.rrr;
         e2 *= e2;
         float3 f0 = e2 * (2.0 - e2);
 #else
@@ -1145,6 +1357,9 @@ pub(super) fn test_readings() -> Vec<Reading> {
         read(None, Some("0,1,gloss:1.r,2.g"), None),
         read(Some("xyz"), Some("0,1,gloss:1.r,none"), Some("linear")),
         read(Some("octahedral"), Some("3,0,gloss:1.a,none"), Some("linear")),
+        // the title's reading with no grey-reflectance model, and with every one
+        Reading { grey_f0: 0, ..read(None, None, None) },
+        Reading { grey_f0: u32::MAX, ..read(None, None, None) },
     ]
 }
 
@@ -1176,6 +1391,50 @@ mod tests {
         let mut one_off = seen([27, 28, 28, 28], MOTION_SIZE);
         one_off[3].0 = [64, 35];
         assert!(accept(set, MOTION_SIZE, one_off, views).is_none());
+    }
+
+    #[test]
+    fn the_jitter_is_counted_by_its_distinct_pairs_and_said_at_256() {
+        // the same pair every upscaling, as minus zero and zero: one phase
+        let mut still = Jitter::new();
+        for i in 0..JITTER_UPSCALINGS - 1 {
+            let z = if i % 2 == 0 { -0.0 } else { 0.0 };
+            assert!(!still.see([z, z]));
+        }
+        assert!(still.see([0.0, -0.0]));
+        assert_eq!((still.kept, still.more, still.seen), (1, false, JITTER_UPSCALINGS));
+        assert!(still.line().contains("over 256 upscalings in the world: 1 distinct (64 at most counted), x in [0, 0], y in [0, 0] ("));
+        // once due it stays due and takes nothing more
+        assert!(still.see([0.25, 0.25]));
+        assert_eq!((still.kept, still.seen), (1, JITTER_UPSCALINGS));
+
+        // eight phases repeated, with a pair that is not finite now and then
+        let mut eight = Jitter::new();
+        let mut due = false;
+        for i in 0..JITTER_UPSCALINGS {
+            let phase = (i % 8) as f32;
+            let jitter = if i % 50 == 49 { [f32::NAN, 0.0] } else { [phase / 8.0 - 0.5, 0.5 - phase / 16.0] };
+            due = eight.see(jitter);
+        }
+        assert!(due);
+        assert_eq!((eight.kept, eight.more, eight.not_finite), (8, false, 5));
+        assert_eq!((eight.low, eight.high), ([-0.5, 0.0625], [0.375, 0.5]));
+        assert!(eight.line().contains("8 distinct (64 at most counted), x in [-0.5, 0.375], y in [0.0625, 0.5], 5 not a finite pair"));
+
+        // every upscaling a new pair: 64 kept, the rest only said as more
+        let mut many = Jitter::new();
+        for i in 0..JITTER_UPSCALINGS {
+            many.see([i as f32 / 256.0 - 0.5, 0.0]);
+        }
+        assert_eq!((many.kept, many.more), (JITTER_PAIRS, true));
+        assert!(many.line().contains("more than 64 distinct (64 at most counted)"));
+
+        // nothing finite at all: no range
+        let mut broken = Jitter::new();
+        for _ in 0..JITTER_UPSCALINGS {
+            broken.see([f32::INFINITY, 0.0]);
+        }
+        assert!(broken.line().contains("0 distinct (64 at most counted), x in [none], y in [none], 256 not a finite pair"));
     }
 
     #[test]
@@ -1239,6 +1498,8 @@ mod tests {
             gloss: true,
             fourth: Fourth::Dielectric,
             encoding: Albedo::Linear,
+            // the default; unused without a reflectance target
+            grey_f0: DEFAULT_GREY_F0,
         }
     }
 
@@ -1260,6 +1521,7 @@ mod tests {
                 gloss: true,
                 fourth: Fourth::F0(2),
                 encoding: Albedo::View,
+                grey_f0: 1 << 21 | 1 << 22,
             }
         );
         // empty values are the defaults too, and so are the names spelled out
@@ -1279,6 +1541,7 @@ mod tests {
                 gloss: false,
                 fourth: Fourth::Metalness(Channel { target: 2, channel: 1 }),
                 encoding: Albedo::Srgb,
+                grey_f0: DEFAULT_GREY_F0,
             }
         );
         // world-xyz is no longer refused: it is the same reading of the bytes
@@ -1301,18 +1564,43 @@ mod tests {
     }
 
     #[test]
+    fn the_grey_f0_models() {
+        // unset or empty: 21 and 22, the two the title's subsurface lighting
+        // takes red alone for
+        assert_eq!(parse_grey_f0(None), Ok(1 << 21 | 1 << 22));
+        assert_eq!(parse_grey_f0(Some("  ")), Ok(DEFAULT_GREY_F0));
+        assert_eq!(parse_grey_f0(Some("None")), Ok(0));
+        assert_eq!(parse_grey_f0(Some(" 0, 31 ,5")), Ok(1 | 1 << 31 | 1 << 5));
+        assert_eq!(parse_grey_f0(Some("21,21")), Ok(1 << 21));
+        // out of range, not a number, an empty part: named in the error
+        assert_eq!(parse_grey_f0(Some("32")), Err("VICTORY_RR_GREY_F0=32".to_string()));
+        assert!(parse_grey_f0(Some("21,x")).is_err());
+        assert!(parse_grey_f0(Some("21,,22")).is_err());
+        assert!(parse_grey_f0(Some("-1")).is_err());
+        assert!(parse_grey_f0(Some("all")).is_err());
+        // as the reading line writes the mask
+        assert_eq!(model_list(DEFAULT_GREY_F0), "models 21, 22");
+        assert_eq!(model_list(0), "none");
+        assert_eq!(model_list(1 | 1 << 31), "models 0, 31");
+        // the mask follows the reading into the defines
+        let none = Reading { grey_f0: 0, ..parse_reading(None, None, None).unwrap() };
+        assert!(defines(&none).contains("#define GREY_F0_MODELS 0x00000000u\n"));
+    }
+
+    #[test]
     fn the_defines_follow_the_reading() {
         let d = defines(&parse_reading(None, None, None).unwrap());
         assert!(d.contains("#define ALBEDO_TARGET target0\n"));
         assert!(d.contains("#define NORMAL_TARGET target1\n"));
         assert!(d.contains("#define ROUGHNESS(p) (1.0 - target1.Load(p).r)\n"));
         assert!(d.contains("#define F0_TARGET target2\n"));
+        assert!(d.contains("#define GREY_F0_MODELS 0x00600000u\n"));
         assert!(d.contains("#define NORMALS_OCT24 1\n"));
         assert!(!d.contains("METALNESS"));
         let d = defines(&old_default());
         assert!(d.contains("#define ROUGHNESS(p) target2.Load(p).r\n"));
         assert!(d.contains("#define METALNESS(p) target2.Load(p).g\n"));
-        assert!(!d.contains("NORMALS_") && !d.contains("F0_TARGET"));
+        assert!(!d.contains("NORMALS_") && !d.contains("F0_TARGET") && !d.contains("GREY_F0_MODELS"));
         let d = defines(&view_gloss_none_linear());
         assert!(d.contains("#define ROUGHNESS(p) (1.0 - target1.Load(p).a)\n"));
         assert!(d.contains("#define METALNESS(p) 0.0\n"));
