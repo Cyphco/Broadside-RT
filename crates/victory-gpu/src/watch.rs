@@ -287,6 +287,11 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         if let Some(at) = in_ask {
             ASK_ONCE[2].fetch_add(1, Ordering::Relaxed);
             ASK_ONCE[3].fetch_add(at.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            // The kernel's answer is `count` pages of 4 KiB; a call that
+            // failed named none.
+            if !failed {
+                ASK_ONCE[4].fetch_add(count as u64, Ordering::Relaxed);
+            }
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -569,8 +574,10 @@ thread_local! {
 }
 
 /// Per [`ask_line`]: askings made, their nanoseconds, kernel calls inside
-/// them, and the nanoseconds those took.
-static ASK_ONCE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// them, the nanoseconds those took, and the 4 KiB pages those calls found
+/// written (kernel-watched memory only: `Shadow::asked_ahead` keeps view
+/// memory and unwatched memory out of the asking).
+static ASK_ONCE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// Logs what [`ask_once`] took over `frames` frames and starts counting
 /// again; says nothing if it was not called.
@@ -579,18 +586,47 @@ pub(crate) fn ask_line(frames: f64) {
     let total = ASK_ONCE[1].swap(0, Ordering::Relaxed);
     let kernel_calls = ASK_ONCE[2].swap(0, Ordering::Relaxed);
     let kernel = ASK_ONCE[3].swap(0, Ordering::Relaxed);
+    let pages = ASK_ONCE[4].swap(0, Ordering::Relaxed);
     if calls == 0 {
         return;
     }
     let frames = frames.max(1.0);
     let ms = |ns: u64| ns as f64 / 1e6 / frames;
     tracing::info!(
-        "asking once per submission, per frame: {:.0} askings in {:.2} ms, of which {:.2} ms in {:.0} kernel calls and {:.2} ms elsewhere (the ranges held, the journal's locks, noting the answer)",
+        "asking once per submission, per frame: {:.0} askings in {:.2} ms, of which {:.2} ms in {:.0} kernel calls ({:.0} pages of 4 KiB found written) and {:.2} ms elsewhere (the ranges held, the journal's locks, noting the answer)",
         calls as f64 / frames,
         ms(total),
         ms(kernel),
         kernel_calls as f64 / frames,
+        pages as f64 / frames,
         ms(total.saturating_sub(kernel)),
+    );
+}
+
+/// Per [`guard_line`], what [`guard`] found in view memory: [0] askings that
+/// got past "nothing written, mapped or new", [1] the blocks of 64 KiB they
+/// told written, [2] of those the ones left open because they rest
+/// (`Guards::rests`, `VICTORY_GUARD_REST`), told written at every asking
+/// with no write known, and [3] the runs made read-only again
+/// ([`protect`]). Counted in locals and added once per asking: no clock.
+static GUARD_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Logs what [`guard`] found over `frames` frames and starts counting
+/// again; says nothing if no asking got past its first look.
+pub(crate) fn guard_line(frames: f64) {
+    let [askings, blocks, resting, runs] = [0, 1, 2, 3].map(|i| GUARD_STATS[i].swap(0, Ordering::Relaxed));
+    if askings == 0 {
+        return;
+    }
+    let frames = frames.max(1.0);
+    let per = |n: u64| n as f64 / frames;
+    tracing::info!(
+        "view memory asked of the guards, per frame: {:.0} askings, {:.0} blocks told written ({:.1} MB), {:.0} of them resting open and told written with no write known (VICTORY_GUARD_REST), {:.0} runs made read-only again",
+        per(askings),
+        per(blocks),
+        per(blocks) * BLOCK as f64 / 1e6,
+        per(resting),
+        per(runs),
     );
 }
 
@@ -2099,12 +2135,16 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         let known = (g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word)) & !OPENING.word(word) & !TOLD.word(word);
         written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
     }
+    // For [`guard_line`]: blocks resting open, and runs made read-only
+    // again, summed here and added once below.
+    let (mut resting, mut runs) = (0u64, 0u64);
     let mut run: Option<(usize, usize)> = None;
     for &block in &written {
         if let Some((from, to)) = run
             && to != block
         {
             protect(&mut g, from, to);
+            runs += 1;
             run = None;
             // Faults of the title's wait for the lock: each block is done on
             // its own, and looked at anew below.
@@ -2117,6 +2157,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         if unsettled(block, block + 1) {
             if let Some((from, to)) = run.take() {
                 protect(&mut g, from, to);
+                runs += 1;
             }
             continue;
         }
@@ -2130,6 +2171,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             // in beside the guard: it stays.)
             if let Some((from, to)) = run.take() {
                 protect(&mut g, from, to);
+                runs += 1;
             }
             if g.clean.contains(block) {
                 continue;
@@ -2137,16 +2179,36 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             if cover(&mut g, block, block + 1) {
                 g.clean.insert(block);
             }
-        } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
-            run = Some((run.map_or(block, |r| r.0), block + 1));
-        } else if let Some((from, to)) = run.take() {
-            protect(&mut g, from, to);
+        } else {
+            // Foreign or left alone is asked once: under the guards' lock,
+            // which the title's write faults wait for, and the count of the
+            // resting blocks below reuses it.
+            let kept_out = g.foreign.contains(&block) || g.left_alone(block);
+            if !kept_out && !g.rests(block, rest) {
+                run = Some((run.map_or(block, |r| r.0), block + 1));
+            } else {
+                // Neither foreign nor left alone, the block is here because
+                // it rests: `rests` said so above and is not asked again.
+                if !kept_out {
+                    resting += 1;
+                }
+                if let Some((from, to)) = run.take() {
+                    protect(&mut g, from, to);
+                    runs += 1;
+                }
+            }
         }
     }
     if let Some((from, to)) = run {
         protect(&mut g, from, to);
+        runs += 1;
     }
     drop(g);
+    // One add each for the whole asking.
+    GUARD_STATS[0].fetch_add(1, Ordering::Relaxed);
+    GUARD_STATS[1].fetch_add(written.len() as u64, Ordering::Relaxed);
+    GUARD_STATS[2].fetch_add(resting, Ordering::Relaxed);
+    GUARD_STATS[3].fetch_add(runs, Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Asked, first, last, written.len() as u64);
     Some(written)

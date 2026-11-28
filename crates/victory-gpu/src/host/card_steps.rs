@@ -74,6 +74,12 @@ use crate::shadow::Shadow;
 /// found the bytes at once; now it finds them when the flight has landed.
 /// The landing tells the guards (`crate::watch::landing`), so a texture
 /// made from older bytes is made again. This is why stage 2 is its own.
+///
+/// How much one submission may give the card: [`MOST`] steps and [`BETWEEN`]
+/// bytes of our buffer between, unless `VICTORY_CARD_STEPS_MOST` asks for
+/// more steps ([`most`]); the buffer then grows with them ([`between_most`]).
+/// Its bytes are card memory, one buffer for each submission of ours in the
+/// air, and a larger one is made only for a submission that needs it.
 pub(super) fn stage() -> u32 {
     static STAGE: OnceLock<u32> = OnceLock::new();
     *STAGE.get_or_init(|| match std::env::var("VICTORY_CARD_STEPS").ok().as_deref() {
@@ -212,11 +218,64 @@ fn placed_read_on_cpu(does: &[Does], written: &[(usize, usize)]) -> bool {
 const BEHIND_PLACED: &str = "a copy at its place in a list writes what it reads, or reads or writes what it writes";
 
 /// The bytes of our buffer between reading and writing: what one submission
-/// may do this way (each place read once, however many fills take it).
+/// may do this way (each place read once, however many fills take it), with
+/// the steps at [`MOST`]. With more steps allowed the limit grows with them
+/// ([`between_for`]); a buffer is made as large as its submission needs, in
+/// card memory, one for each submission of ours in the air ([`Own`]).
 const BETWEEN: u64 = 4 << 20;
 
-/// The most steps of a submission done this way.
+/// The most steps of a submission done this way, unless
+/// `VICTORY_CARD_STEPS_MOST` asks for more ([`most`]).
+///
+/// Past it the submission is refused ("too many steps depend on it") and
+/// waits for the flights. In the ray-traced runs that was the second reason
+/// by count (3.4, 18.1 and 5.4 refusals over runs 003424, 011642 and 014105,
+/// against 32.8, 25.9 and 29.0 for a copy at its place), and in run 011642
+/// its intervals carried 35 % of the waiting for flights: 58.8 ms a frame at
+/// 0.55 refusals. With the switches for a copy at its place on, more
+/// submissions are taken, so it is met more often.
 const MOST: usize = 12288;
+
+/// The most steps of a submission done on the card (`VICTORY_CARD_STEPS_MOST`,
+/// read once; [`MOST`] when unset or not a number, and kept within
+/// `MOST..=65536`).
+///
+/// What it costs: planning takes 1.5-2.7 us a fill on the submitting thread,
+/// so 49152 steps are some 75-130 ms of planning at worst, and the levels of
+/// [`plan`] walk every step taken for each copy taken: their product is kept
+/// at most `MOST * MOST`, as it is at the default ([`too_many`]).
+fn most() -> usize {
+    static MOST_STEPS: OnceLock<usize> = OnceLock::new();
+    *MOST_STEPS.get_or_init(|| {
+        std::env::var("VICTORY_CARD_STEPS_MOST")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(MOST, |n| n.clamp(MOST, 65536))
+    })
+}
+
+/// The bytes of the buffer between for at most `most` steps: [`BETWEEN`] for
+/// every [`MOST`] of them, rounded up to a power of two times it (12288: 4 MiB,
+/// 49152: 16 MiB).
+fn between_for(most: usize) -> u64 {
+    BETWEEN * (most.div_ceil(MOST) as u64).next_power_of_two()
+}
+
+/// The bytes one submission may put in the buffer between ([`between_for`]
+/// of [`most`]).
+fn between_most() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| between_for(most()))
+}
+
+/// Whether `taken` steps, `copies` of them buffer copies, are more than a
+/// submission may give the card: more than `most`, or more than the levels
+/// of [`plan`] walk at the default (each copy walks every step taken ahead of
+/// it). At the default the first bound keeps the second, so it adds nothing
+/// there; at 49152 steps it allows 3072 copies among them.
+fn too_many(taken: usize, copies: usize, most: usize) -> bool {
+    taken > most || copies.saturating_mul(taken) > MOST * MOST
+}
 
 /// How a fill's bytes get where its list reads them, if the card brings
 /// them.
@@ -409,7 +468,14 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         if writes.iter().any(|w| w.0 < w.1) {
             join_ranges(&mut written, writes);
         }
-        if taken.iter().filter(|t| **t).count() > MOST {
+        // (Counted in one pass: the steps taken, and the copies among them,
+        // which alone walk all of them in the levels below.)
+        let (mut count, mut copies) = (0usize, 0usize);
+        for (d, _) in does.iter().zip(&taken).filter(|(_, t)| **t) {
+            count += 1;
+            copies += usize::from(matches!(d, Does::Copy { .. }));
+        }
+        if too_many(count, copies, most()) {
             return Err("too many steps depend on it");
         }
         for (i, d) in does.iter().enumerate() {
@@ -752,10 +818,13 @@ fn record(
     }
 }
 
-/// The list in front of a submission's, and its buffer ([`BETWEEN`] bytes).
+/// The list in front of a submission's, and its buffer ([`BETWEEN`] bytes, or
+/// a power of two times it for a submission that needed more, [`between_most`]).
 struct Own {
     list: HostList,
     between: ID3D12Resource,
+    /// The bytes of `between`.
+    size: u64,
 }
 
 // SAFETY: D3D12 objects are free-threaded, and the list is touched by one
@@ -767,9 +836,11 @@ unsafe impl Send for Own {}
 static POOL: Mutex<Vec<Own>> = Mutex::new(Vec::new());
 
 /// Since the last frame-rate line: fills and copies done on the card, their
-/// bytes, submissions that waited instead, refused by a check, and fills that read where a
-/// copy at its place ahead of them takes its bytes from ([`read_behind_placed`]).
-static DONE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+/// bytes, submissions that waited instead, refused by a check, fills that read where a
+/// copy at its place ahead of them takes its bytes from ([`read_behind_placed`]), and
+/// [5] the places read into the buffer between for them, over all levels (each place
+/// once a level, however many steps read it: the reads handed to [`record`]).
+static DONE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// Every reason [`plan`], [`holder`], [`take_steps`] and [`Host::card_steps`]
 /// give for leaving a submission to the wait, in the words they return them
@@ -777,7 +848,7 @@ static DONE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::Ato
 /// line says what keeps the card from taking the steps (a test keeps this
 /// list and the places that refuse in step). The last place of [`WHY`] is
 /// for a reason that is not listed.
-const REASONS: [&str; 20] = [
+const REASONS: [&str; 21] = [
     "a buffer copy (VICTORY_CARD_STEPS=2 does it on the card)",
     "a fill of memory the card cannot be given the bytes of",
     "a step of ours runs",
@@ -785,6 +856,7 @@ const REASONS: [&str; 20] = [
     "a copy onto itself",
     "too many steps depend on it",
     BEHIND_PLACED,
+    PLACED_READER,
     "a texture or expanded vertices read what it writes",
     "a fill of memory the card cannot be given the bytes of reads what it writes",
     "a read-back or a value behind a flight is written there",
@@ -804,6 +876,14 @@ const REASONS: [&str; 20] = [
 /// (a fixed table, so the counting is bounded), and the last place for a
 /// reason that is not in it. Counted in release, beside `DONE[3]`.
 static WHY: [std::sync::atomic::AtomicU64; REASONS.len() + 1] = [const { std::sync::atomic::AtomicU64::new(0) }; REASONS.len() + 1];
+
+/// Since the last frame-rate line: the refusals of [`take_steps`](Host::take_steps) for
+/// [`BEHIND_PLACED`], split by what [`plan`] found behind the first such copy in its way.
+/// `[0]`: no step done on the card stands behind it (only the order of the steps is in the
+/// way, what `VICTORY_PLACED_ORDER=1` lets the card keep); `[1]`: one does (what [`cut_for`]
+/// cuts the submission for, or `VICTORY_PLACED_READS=1` takes when it is a fill that reads
+/// only what the copy writes). Counted in release, beside [`WHY`].
+static PLACED_WHY: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Counts one refusal for `why`.
 fn count_refusal(why: &str) {
@@ -844,7 +924,19 @@ impl Taken {
         // The host copies its steps held go; its commands stay until the
         // next use resets it.
         drop(std::mem::take(&mut *self.own.list.deferred()));
-        POOL.lock().unwrap_or_else(|e| e.into_inner()).push(self.own);
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        // A buffer larger than the default is kept only while two such are
+        // not kept already: few submissions need one, and each is card memory.
+        // The fills' slots were made to show bytes of it and are not made
+        // again here, so it is let go only while those slots hold what they
+        // show; with VICTORY_SLOT_HOLDS=0 it is pooled as before, never freed.
+        if self.own.size > BETWEEN
+            && crate::descriptor::host::slot_holds()
+            && pool.iter().filter(|o| o.size > BETWEEN).count() >= 2
+        {
+            return;
+        }
+        pool.push(self.own);
     }
 }
 
@@ -857,6 +949,10 @@ impl Host {
         if stage() == 0 || !relay_exact() {
             return None;
         }
+        // Everything up to `take_steps` is one part of the planning's split
+        // (`lean::PlanPart`), the line's lock with it: a return on the way
+        // counts it as it is dropped.
+        let before = lean::planning(lean::PlanPart::Before);
         let (written, copies) = {
             let line = line();
             if line.written.is_empty() {
@@ -865,7 +961,9 @@ impl Host {
             (line.written.clone(), copies(&line))
         };
         blocked_by(&written, runs, false)?;
-        let taken = if copied_read(&copies, runs) {
+        let read = copied_read(&copies, runs);
+        drop(before);
+        let taken = if read {
             Err("a copy done on the card is read through another host copy")
         } else {
             self.take_steps(&written, runs)
@@ -885,16 +983,28 @@ impl Host {
 
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
+        // The parts of the planning, for the release line (`lean::PlanPart`):
+        // each `spent.next` begins the next, and a return from a part,
+        // refusals and "nothing chosen" among them, counts that part.
+        let mut planning = lean::planning(lean::PlanPart::Choose);
         let (mut does, steps) = does_of(written, runs);
         let by_source = placed_reads() && read_behind_placed(&mut does, written) > 0;
         if by_source && placed_read_on_cpu(&does, written) {
             return Err(PLACED_READER);
         }
-        let chosen = plan(&does, stage(), placed_order() || by_source, &mut None)?;
+        // What stands behind a copy at its place that refuses the submission,
+        // kept for the split of that reason (plan finds it anyway).
+        let mut behind = None;
+        let chosen = plan(&does, stage(), placed_order() || by_source, &mut behind);
+        if chosen == Err(BEHIND_PLACED) {
+            PLACED_WHY[usize::from(behind.is_some())].fetch_add(1, Ordering::Relaxed);
+        }
+        let chosen = chosen?;
         if chosen.is_empty() {
             return Ok(None);
         }
         spent.next("steps on the card: what holds their bytes");
+        planning.next(lean::PlanPart::Hold);
         let mut writers = {
             let line = line();
             let mut all = writers(&line.line);
@@ -935,7 +1045,7 @@ impl Host {
             let at = match places.get(&place) {
                 Some(&at) => at,
                 None => {
-                    if end + len as u64 > BETWEEN {
+                    if end + len as u64 > between_most() {
                         return Err("too much at once");
                     }
                     if !mapped(src, src + len, &mut room) {
@@ -982,7 +1092,9 @@ impl Host {
             });
         }
         spent.next("steps on the card: the list");
-        let Some(own) = self.own_list() else {
+        planning.next(lean::PlanPart::List);
+        // (A buffer that holds every place read: `end` bytes.)
+        let Some(own) = self.own_list(end) else {
             return Err("no host list or buffer for it");
         };
         // First every refresh, then the writes: the bytes compared with are
@@ -1013,6 +1125,8 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         own.list.note_op(|| format!("{} copies of title memory done on the card, {end} bytes (VICTORY_CARD_STEPS)", ops.len()));
         let levels = ops.iter().map(|op| op.level).max().unwrap_or(0);
+        // The places read over all levels, added once (`DONE[5]`).
+        let mut read_once = 0u64;
         for level in 0..=levels {
             let mut reads = Vec::new();
             let mut writes = Vec::new();
@@ -1029,12 +1143,14 @@ impl Host {
                     To::Slot(..) => {}
                 }
             }
+            read_once += reads.len() as u64;
             record(level == 0, &own.list.list, &own.between, &reads, &writes);
         }
         own.list.close();
         // SAFETY: a live buffer.
         let gpu = unsafe { own.between.GetGPUVirtualAddress() };
         spent.next("steps on the card: the slots");
+        planning.next(lean::PlanPart::Slots);
         // (11,000 slots a frame in a street, two descriptors each: on
         // several threads, a slot always on the same one, in the steps'
         // order.)
@@ -1049,10 +1165,12 @@ impl Host {
                 }
             }
         });
+        drop(planning);
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
         DONE[2].fetch_add(ops.iter().map(|op| op.len as u64).sum(), Ordering::Relaxed);
+        DONE[5].fetch_add(read_once, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         noted(&ops);
         spent.end();
@@ -1063,17 +1181,25 @@ impl Host {
         }))
     }
 
-    /// A list of ours open for recording, and its buffer.
-    fn own_list(&self) -> Option<Own> {
-        let pooled = POOL.lock().unwrap_or_else(|e| e.into_inner()).pop();
+    /// A list of ours open for recording, and its buffer of at least `bytes`
+    /// (at least [`BETWEEN`], a power of two).
+    fn own_list(&self, bytes: u64) -> Option<Own> {
+        let pooled = {
+            let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+            // The smallest that holds them: a default one for most, so the
+            // larger ones stay for the submissions that need them.
+            let fit = pool.iter().enumerate().filter(|(_, o)| o.size >= bytes).min_by_key(|(_, o)| o.size).map(|(i, _)| i);
+            fit.map(|i| pool.swap_remove(i))
+        };
         if let Some(own) = pooled {
             own.list.reset();
             return Some(own);
         }
-        let between = self.uav_buffer(BETWEEN)?;
+        let size = bytes.max(BETWEEN).next_power_of_two();
+        let between = self.uav_buffer(size)?;
         name(&between, || "copies of title memory on the card".into());
         let list = self.new_list().ok()?;
-        Some(Own { list, between })
+        Some(Own { list, between, size })
     }
 }
 
@@ -1115,6 +1241,11 @@ pub(super) fn log(frames: f64) {
         d[3],
         d[4],
     );
+    // How many reads of title bytes the steps came to: fills of one place
+    // read it once a level.
+    if d[0] + d[1] > 0.0 {
+        tracing::info!("of the steps done on the card, per frame: {:.1} places read once for them", d[5]);
+    }
     // The refusals by reason, most often first (release too): what keeps
     // the rest of the steps from being done on the card.
     let mut why: Vec<(f64, &str)> = WHY
@@ -1127,6 +1258,20 @@ pub(super) fn log(frames: f64) {
     if !why.is_empty() {
         let said: Vec<String> = why.iter().take(6).map(|(n, r)| format!("{n:.2} {r}")).collect();
         tracing::info!("submissions refused by the card's steps, per frame, by reason: {}", said.join("; "));
+    }
+    // The refusals for a copy at its place, by which switch would take them.
+    // The first is an upper bound: with VICTORY_PLACED_ORDER off, plan stops
+    // at the first copy in the way and never looks at later ones, so one of
+    // those may still have a step behind it that only the cut can take.
+    let placed: Vec<f64> = PLACED_WHY.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    if placed.iter().any(|n| *n > 0.0) {
+        tracing::info!(
+            "of the refusals for a copy at its place, per frame: {:.2} with no step done on the card behind the first such copy \
+             in its way (at most these VICTORY_PLACED_ORDER=1 takes), {:.2} with one (the cut behind the copy's list, or \
+             VICTORY_PLACED_READS=1 for fills that read only what it writes)",
+            placed[0],
+            placed[1],
+        );
     }
     #[cfg(feature = "diagnostics")]
     {
@@ -1188,6 +1333,33 @@ mod tests {
         plan(does, 2, true, &mut None).unwrap()
     }
 
+    /// The buffer between grows with the steps allowed, a power of two times
+    /// the default, and the levels' walk is kept at the default's worst case.
+    #[test]
+    fn the_limits_grow_together() {
+        assert_eq!(between_for(MOST), 4 << 20);
+        assert_eq!(between_for(MOST + 1), 8 << 20);
+        assert_eq!(between_for(4 * MOST), 16 << 20);
+        assert_eq!(between_for(65536), 32 << 20);
+        // At the default only the count of steps refuses.
+        assert!(!too_many(MOST, MOST, MOST));
+        assert!(too_many(MOST + 1, 0, MOST));
+        // With more allowed, copies times steps stays within the default's.
+        assert!(!too_many(4 * MOST, MOST / 4, 4 * MOST));
+        assert!(too_many(4 * MOST, MOST / 4 + 1, 4 * MOST));
+        assert!(!too_many(4 * MOST, 0, 4 * MOST));
+        assert!(too_many(4 * MOST + 1, 0, 4 * MOST));
+    }
+
+    /// One fill more than the limit asked for refuses the submission; as
+    /// many as the limit are taken.
+    #[test]
+    fn too_many_steps_are_refused() {
+        let does: Vec<Does> = (0..=most()).map(|i| fill(i * 64, 64, true)).collect();
+        assert_eq!(plan(&does, 2, true, &mut None), Err("too many steps depend on it"));
+        assert_eq!(planned(&does[..most()]).len(), most());
+    }
+
     /// Only what is asked for is taken, all of it, and a step that stands
     /// in none of their ways stays where it is.
     /// Every reason this file refuses with has a place in [`REASONS`], and
@@ -1206,8 +1378,10 @@ mod tests {
                 assert!(REASONS.contains(&text), "not in REASONS: {text}");
             }
         }
-        assert!(found >= REASONS.len() - 1, "{found}");
+        // Two reasons are consts, not literals: BEHIND_PLACED and PLACED_READER.
+        assert!(found >= REASONS.len() - 2, "{found}");
         assert!(REASONS.contains(&BEHIND_PLACED));
+        assert!(REASONS.contains(&PLACED_READER));
         let (first, last) = (WHY[0].load(Ordering::Relaxed), WHY[REASONS.len()].load(Ordering::Relaxed));
         count_refusal(REASONS[0]);
         count_refusal("a reason nobody listed");
@@ -1463,7 +1637,7 @@ mod tests {
             (*x, *y) = (i as u8 ^ (i >> 8) as u8, 0xee);
         }
         let was = a_bytes.to_vec();
-        let own = host.own_list().unwrap();
+        let own = host.own_list(BETWEEN).unwrap();
         // Within `a` (there and back), from `a` to `b`, and a read alone.
         record(
             true,
@@ -1500,7 +1674,7 @@ mod tests {
         assert_eq!(a_bytes, &was[..]);
         // As the landing does: its next use records anew.
         POOL.lock().unwrap().push(own);
-        let own = host.own_list().unwrap();
+        let own = host.own_list(BETWEEN).unwrap();
         own.list.close();
     }
 

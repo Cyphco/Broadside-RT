@@ -2409,6 +2409,30 @@ fn back_piece(
 /// the reading and nothing else.
 static MERGED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
+/// Since the last frame-rate line, of [`Shadow::merge_under_writes`], the
+/// nanoseconds of each range's turn by the calling thread's clock, in four
+/// phases: [0] from the top of the turn to just before `merging` is taken
+/// (the asking of what was written, the stale pages under the lock of
+/// `copied`, the parts written), [1] from there until `before` is locked
+/// (waiting for the copy-back that holds them), [2] the compare and the
+/// putting in of the pages (`each_under` or this thread alone), [3] from
+/// there to the end of the turn (the runs noted for the card in
+/// `card_changed_runs`, 11,000-24,000 a frame on this thread alone, and the
+/// pages marked taken). A turn that ends early counts the phase it was in.
+/// What comes before the turns (the lock of `pending`, the declared ranges
+/// joined) is in none of them. Five clock reads a turn, never one a page.
+static UNDER_NS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Adds the time since `since` to phase `phase` of [`UNDER_NS`] and gives the
+/// clock read, at which the next phase begins.
+fn under_phase(phase: usize, since: std::time::Instant) -> std::time::Instant {
+    let now = std::time::Instant::now();
+    if let Some(cell) = UNDER_NS.get(phase) {
+        cell.fetch_add(now.saturating_duration_since(since).as_nanos() as u64, Ordering::Relaxed);
+    }
+    now
+}
+
 /// Whether `VICTORY_UNDER_PARTS=1`: off by default. With it a page the copy
 /// took before is read in [`Shadow::merge_under_writes`] only for the 4 KiB
 /// parts `crate::watch::parts_written` shows written since (the journal gives
@@ -2550,6 +2574,11 @@ fn apply_piece(
 /// [`MERGED`], taken.
 pub(crate) fn merged_stats() -> [u64; 5] {
     std::array::from_fn(|i| MERGED[i].swap(0, Ordering::Relaxed))
+}
+
+/// [`UNDER_NS`], taken: the nanoseconds of the four phases.
+pub(crate) fn merged_times() -> [u64; 4] {
+    std::array::from_fn(|i| UNDER_NS[i].swap(0, Ordering::Relaxed))
 }
 
 /// The runs of bytes where `now` differs from `was` (of one length), as
@@ -4445,6 +4474,8 @@ impl Shadow {
         let busy = if crate::watch::light() { joined(busy) } else { busy };
         let base = start / PAGE;
         for (a, e) in busy {
+            // The turn's phases are timed for the release line ([`UNDER_NS`]).
+            let turn = std::time::Instant::now();
             // As the refresh itself asks (`update_free`): the journal if
             // the submission's asking covered the range, else the kernel,
             // else the guards. The journal alone said nothing for copies
@@ -4452,6 +4483,7 @@ impl Shadow {
             // those were all of run 99's cases: the flights were settled
             // 4-5 times a frame for "0 pages looked at".
             let Some((now, written)) = crate::watch::writes(a, e, true) else {
+                under_phase(0, turn);
                 note_stale(1);
                 return true;
             };
@@ -4464,6 +4496,7 @@ impl Shadow {
                 (stale, took)
             };
             if stale.is_empty() {
+                under_phase(0, turn);
                 continue;
             }
             // The parts of each page the title wrote since the copy took it:
@@ -4486,14 +4519,17 @@ impl Shadow {
             // reference under the same lock, and a page read before
             // such a merge and compared after it would take the card's
             // bytes for the title's.
+            let locking = under_phase(0, turn);
             let merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
             let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
+            let comparing = under_phase(1, locking);
             let held = if self.card.is_some() {
                 self.data as usize
             } else {
                 before.as_mut().map_or(0, |snapshot| snapshot.as_mut_ptr() as usize)
             };
             if held == 0 {
+                under_phase(2, comparing);
                 note_stale(3);
                 return true;
             }
@@ -4532,6 +4568,7 @@ impl Shadow {
             } else {
                 (0..stale.len()).for_each(one);
             }
+            let noting = under_phase(2, comparing);
             *runs_left = left.into_inner().max(0) as usize;
             let mut taken = Vec::new();
             for (i, runs) in done.into_iter().enumerate() {
@@ -4559,6 +4596,7 @@ impl Shadow {
                     }
                 }
             }
+            under_phase(3, noting);
             if over.into_inner() {
                 note_stale(2);
                 return true;

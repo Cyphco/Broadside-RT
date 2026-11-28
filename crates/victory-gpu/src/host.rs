@@ -2738,6 +2738,11 @@ struct Deferred {
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    /// With [`refresh_spans`]: per copy (by address), the place in `copies`
+    /// of the `Step::Refresh` that its later refreshes are joined into,
+    /// until title memory is written, shaders are given a range of the copy
+    /// or the places move.
+    open: ByCopy<usize>,
     /// Ranges declared written by shaders since the list last wrote title
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
@@ -2786,7 +2791,89 @@ impl Deferred {
         self.refreshed.clear();
         self.gpu_written.clear();
         self.filled.clear();
+        // A refresh behind the write must see what it wrote: it is a step of
+        // its own.
+        self.open.clear();
     }
+
+    /// Brings `[address, address + len)` of `shadow`'s host copy up to date
+    /// when the list is submitted, once per range until title memory is
+    /// written. With `spans` ([`refresh_spans`]) a refresh of a copy that
+    /// already has one since the last title write widens that step to the
+    /// span of both, instead of being a step of its own.
+    ///
+    /// Why the result is the same: between two refreshes of a copy in one
+    /// list, with no title write and no range of the copy given to shaders
+    /// between them, nothing brings that copy up to date (the flushes are at
+    /// title writes, at a `Step::GpuWrite` of the copy and at the end), and
+    /// what is pending of it is one range already, the span of all
+    /// (`Batch::add`). `front_spans`, `written_spans`, `Batch::copy_spans` and
+    /// `stale_under_flights` take the same span per copy; `Batch::add` finds
+    /// the span inside `ahead` exactly when every range is. Where only some
+    /// are, the span is refreshed where the plain steps would have left the
+    /// ranges inside alone: the same title bytes, found again. What sees
+    /// more: `card_steps::elsewhere` and `card_steps::copied_read` are given
+    /// the span the flush really refreshes, so they may refuse more, never
+    /// less; the diagnostics of host/upcheck.rs (`reads`, `order`) see spans
+    /// and may warn more.
+    fn refresh(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize, spans: bool) {
+        let copy = std::sync::Arc::as_ptr(shadow) as usize;
+        // The same range again would find the same bytes.
+        if !self.refreshed.insert((copy, address, len)) {
+            return;
+        }
+        if spans && let Some(&place) = self.open.get(&copy) {
+            // The step noted must still be this copy's refresh; anything
+            // else and the place is forgotten, the range a step of its own.
+            if let Some(Step::Refresh(was, at, bytes)) = self.copies.get_mut(place)
+                && std::sync::Arc::ptr_eq(was, shadow)
+            {
+                let from = (*at).min(address);
+                let to = (*at + *bytes).max(address + len);
+                (*at, *bytes) = (from, to - from);
+                return;
+            }
+            self.open.remove(&copy);
+        }
+        self.copies.push(Step::Refresh(shadow.clone(), address, len));
+        if spans {
+            self.open.insert(copy, self.copies.len() - 1);
+        }
+    }
+
+    /// Shaders write `[address, address + len)` of `shadow`'s host copy:
+    /// declared once until title memory is written, or every time without
+    /// `once` (`VICTORY_DECLARE_ONCE=0`).
+    fn gpu_write(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize, once: bool) {
+        let copy = std::sync::Arc::as_ptr(shadow) as usize;
+        if self.gpu_written.insert((copy, address, len)) || !once {
+            self.copies.push(Step::GpuWrite(shadow.clone(), address, len));
+            // The copy is brought up to date here (`Batch::flush_one`), and
+            // what is refreshed of it behind is around what the shaders
+            // write: a later refresh of it is a step of its own. The other
+            // copies' refreshes stay pending across it, as their spans do.
+            self.open.remove(&copy);
+        }
+    }
+}
+
+/// Whether a list's refreshes of one copy between two title writes are one
+/// step, of the span of them all (`VICTORY_REFRESH_SPANS=1`; off by
+/// default), as `VICTORY_REFRESH_SET` (host/sets.rs) makes one step of a
+/// copy set's.
+///
+/// A list pushed one `Step::Refresh` for every distinct range of a copy it
+/// binds (some 23,000 to 26,500 a frame among 35,000 to 46,000 steps), and
+/// every walk over a submission's steps (the copies' spans, the front
+/// refreshes, `run_deferred`, the card's plan, the joins) went over each,
+/// where all of them take one span per copy. How many refreshes one list
+/// repeats of a copy no log says: the gain is at most the refreshes' share
+/// of those walks, and the census of the steps (`steps run by run_deferred`)
+/// with and without the switch gives the factor. See [`Deferred::refresh`]
+/// for why the copies get the same bytes.
+fn refresh_spans() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_REFRESH_SPANS"))
 }
 
 impl Drop for Deferred {
@@ -3609,6 +3696,7 @@ fn joins_asked() -> (usize, usize) {
 pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> bool {
     let _walk = lean::walking(lean::Walk::Joinable);
     if next.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Run(_)))) {
+        JOIN_NO[0].fetch_add(1, Ordering::Relaxed);
         return false;
     }
     let ahead: Vec<&HostList> = ahead.collect();
@@ -3620,7 +3708,21 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
     }
     let mut joined = Vec::new();
     join_ranges(&mut joined, written);
-    blocked_by(&joined, next, false).is_none()
+    let free = blocked_by(&joined, next, false).is_none();
+    if !free {
+        JOIN_NO[1].fetch_add(1, Ordering::Relaxed);
+    }
+    free
+}
+
+/// Why [`joinable`] said no, since [`join_refusals`] last took them: [0] the
+/// next part changes title memory on the CPU ([`Step::Copy`], [`Step::Run`]),
+/// [1] something done on the CPU for it reads what those ahead write.
+static JOIN_NO: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// [`JOIN_NO`], counted again from zero (for the line's join line).
+pub(crate) fn join_refusals() -> [u64; 2] {
+    [0, 1].map(|i| JOIN_NO[i].swap(0, Ordering::Relaxed))
 }
 
 /// Whether a bottom-of-pipe write of `list` meets `wait`.
@@ -4245,6 +4347,12 @@ fn late_line(frames: f64) {
             bytes / (1 << 20) as f64,
             read / (1 << 20) as f64,
             in_parts / (1 << 20) as f64
+        );
+        // The frame-rate line's "putting the title's bytes under flights'
+        // writes", split by the phases of each range's turn.
+        let [asking, locks, comparing, noting] = crate::shadow::merged_times().map(|ns| ns as f64 / 1e6 / frames);
+        tracing::info!(
+            "of that, per frame, by the submitting thread's clock: {asking:.2} ms asking what was written and listing the pages, {locks:.2} ms waiting for the locks of the copies' references, {comparing:.2} ms comparing and putting in, {noting:.2} ms noting the changed runs"
         );
     }
 }
@@ -7003,6 +7111,9 @@ impl HostList {
         deferred
             .copies
             .splice(at..at, found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)));
+        // The steps behind `at` moved: the places noted for joining are
+        // not theirs any more ([`refresh_spans`]).
+        deferred.open.clear();
     }
 
     /// A new host list for one of the title's lists (`crate::list::detach`),
@@ -7227,6 +7338,23 @@ impl HostList {
                 (before != wanted).then_some((texture, before))
             }
         }
+    }
+
+    /// Whether title texture `resource`'s host copy is in this list at
+    /// `wanted` (a host state, made legal for the copy as in
+    /// [`HostList::transition`]): false if it has no host copy or the list
+    /// has not used it. For the check of draws that leave their targets as
+    /// they are (`VICTORY_TARGETS_ONCE`, `crate::draw`).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn holds_state(&self, resource: crate::object::This, wanted: u32) -> bool {
+        let Some(copy) = crate::resource::made_copy(resource) else {
+            return false;
+        };
+        let wanted = legal_for(copy.flags(), wanted);
+        let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        states
+            .get(&(std::sync::Arc::as_ptr(&copy) as usize))
+            .is_some_and(|&(_, now, _)| now == wanted)
     }
 
     /// Moves host texture `copy` to `wanted` (a host state) in this list,
@@ -7776,13 +7904,9 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
-        let mut deferred = self.deferred();
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        if deferred.refreshed.insert(key) {
-            deferred
-                .copies
-                .push(Step::Refresh(shadow.clone(), address, len));
-        }
+        // (With `VICTORY_REFRESH_SPANS=1` joined into the copy's refresh
+        // since the last title write: [`Deferred::refresh`].)
+        self.deferred().refresh(shadow, address, len, refresh_spans());
     }
 
     /// Brings every member of `set` up to date when the list is submitted
@@ -7808,11 +7932,9 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
-        let mut deferred = self.deferred();
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        if deferred.gpu_written.insert(key) || !declare_once() {
-            deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
-        }
+        // (Where the copy's refreshes stop being joined too:
+        // [`Deferred::gpu_write`].)
+        self.deferred().gpu_write(shadow, address, len, declare_once());
     }
 
     /// A read back: once the list has run, `rows` rows of `row` bytes go
@@ -8585,12 +8707,25 @@ fn submit_split_line(frames: f64) {
     sets::line(frames);
     send_thread::line(frames);
     crate::watch::ask_line(frames);
+    crate::watch::guard_line(frames);
     crate::shadow::wide_line(frames);
     let [first, again] = [0, 1].map(|i| HEAP_SYNC_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if first + again > 0.0 {
         tracing::info!(
             "the heaps' records begun as a submission took the lock, per frame (VICTORY_HEAP_SYNC_FIRST=1): {first:.1}, and \
              {again:.1} begun again after a wait for flights"
+        );
+    }
+    // The title's view and sampler writes into shader-visible heaps, on its
+    // own recording threads: those past the host heap's publishing take no
+    // lock, the rest wait in the heap's list to be replayed. The first is
+    // added by each thread 1024 at a time, so it is approximate.
+    let [straight, waited] =
+        [0, 1].map(|i| crate::descriptor::MIRRORED[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if straight + waited > 0.0 {
+        tracing::info!(
+            "descriptor writes mirrored to shader-visible heaps, per frame, on the title's threads: about {straight:.0} straight to \
+             the published host heap with no lock, {waited:.0} under the lock of the heap's waiting list"
         );
     }
 }
@@ -8978,6 +9113,154 @@ mod written_spans_tests {
         );
         found.sort_unstable();
         assert_eq!(found, [(1, 10, 40), (4, 7, 9)]);
+    }
+}
+
+#[cfg(test)]
+mod refresh_spans_tests {
+    use super::{Deferred, Step, Touch, front_spans, written_spans};
+    use crate::shadow::Shadow;
+    use std::sync::Arc;
+
+    /// What a list records, as the tests write it.
+    #[derive(Clone, Copy)]
+    enum Rec {
+        /// A refresh of copy number `.0`, at, bytes.
+        Refresh(usize, usize, usize),
+        /// Shaders write copy number `.0`, at, bytes.
+        Write(usize, usize, usize),
+        /// A title buffer copy, as `HostList::defer_copy` records one.
+        Title,
+    }
+
+    /// Three copies with no host buffer behind them, of title memory that
+    /// does not overlap.
+    fn copies() -> Vec<Arc<Shadow>> {
+        (0..3).map(|i| Shadow::unbacked(0x10_0000 * (i + 1), std::ptr::null_mut(), 0x1_0000, false)).collect()
+    }
+
+    /// The steps a list records for `recs`, its refreshes joined if `spans`.
+    fn record(copies: &[Arc<Shadow>], recs: &[Rec], spans: bool) -> Deferred {
+        let mut deferred = Deferred::default();
+        for &rec in recs {
+            match rec {
+                Rec::Refresh(c, at, len) => deferred.refresh(&copies[c], at, len, spans),
+                Rec::Write(c, at, len) => deferred.gpu_write(&copies[c], at, len, true),
+                Rec::Title => {
+                    deferred.copies.push(Step::Copy(0, 0, 0));
+                    deferred.title_written();
+                }
+            }
+        }
+        deferred
+    }
+
+    /// The refreshes among the steps, as (copy number, from, to).
+    fn refreshes(copies: &[Arc<Shadow>], deferred: &Deferred) -> Vec<(usize, usize, usize)> {
+        deferred
+            .copies
+            .iter()
+            .filter_map(|step| match step {
+                Step::Refresh(shadow, at, len) => {
+                    Some((copies.iter().position(|c| Arc::ptr_eq(c, shadow))?, *at, *at + *len))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The steps as the walks over a submission see them.
+    fn touches(deferred: &Deferred) -> Vec<Touch> {
+        deferred
+            .copies
+            .iter()
+            .map(|step| match step {
+                Step::Refresh(shadow, at, len) => Touch::Refresh(Arc::as_ptr(shadow) as usize, *at, *at + *len),
+                Step::GpuWrite(shadow, ..) => Touch::Write(Arc::as_ptr(shadow) as usize),
+                Step::Copy(..) | Step::Run(_) | Step::Placed(_) => Touch::Title,
+                _ => Touch::Nothing,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn refreshes_of_one_copy_are_one_step_of_their_span() {
+        let copies = copies();
+        let recs = [Rec::Refresh(0, 0x100, 0x10), Rec::Refresh(0, 0x40, 0x20), Rec::Refresh(0, 0x300, 0x8)];
+        let joined = record(&copies, &recs, true);
+        assert_eq!(refreshes(&copies, &joined), [(0, 0x40, 0x308)]);
+        assert_eq!(joined.copies.len(), 1);
+        // Without the switch: a step for each range, as before.
+        let plain = record(&copies, &recs, false);
+        assert_eq!(refreshes(&copies, &plain), [(0, 0x100, 0x110), (0, 0x40, 0x60), (0, 0x300, 0x308)]);
+    }
+
+    #[test]
+    fn a_title_write_ends_the_join() {
+        let copies = copies();
+        let recs = [Rec::Refresh(0, 0x100, 0x10), Rec::Title, Rec::Refresh(0, 0x200, 0x10), Rec::Refresh(0, 0x180, 0x10)];
+        let joined = record(&copies, &recs, true);
+        assert_eq!(refreshes(&copies, &joined), [(0, 0x100, 0x110), (0, 0x180, 0x210)]);
+    }
+
+    #[test]
+    fn shaders_writing_the_copy_end_its_join_and_only_its() {
+        let copies = copies();
+        let recs = [
+            Rec::Refresh(0, 0x100, 0x10),
+            Rec::Refresh(1, 0x100, 0x10),
+            Rec::Write(0, 0x0, 0x40),
+            Rec::Refresh(0, 0x200, 0x10),
+            Rec::Refresh(1, 0x200, 0x10),
+        ];
+        let joined = record(&copies, &recs, true);
+        // Copy 0 refreshed again behind its write is a step of its own; copy
+        // 1, which the shaders do not write, stays one step.
+        assert_eq!(refreshes(&copies, &joined), [(0, 0x100, 0x110), (1, 0x100, 0x210), (0, 0x200, 0x210)]);
+        // A write declared again pushes no step and ends nothing.
+        let again = record(&copies, &[Rec::Write(0, 0x0, 0x40), Rec::Refresh(0, 0x80, 0x8), Rec::Write(0, 0x0, 0x40), Rec::Refresh(0, 0x90, 0x8)], true);
+        assert_eq!(refreshes(&copies, &again), [(0, 0x80, 0x98)]);
+    }
+
+    #[test]
+    fn a_range_asked_again_adds_nothing() {
+        let copies = copies();
+        let recs = [Rec::Refresh(2, 0x100, 0x10), Rec::Refresh(2, 0x100, 0x10), Rec::Refresh(2, 0x100, 0x10)];
+        for spans in [false, true] {
+            let deferred = record(&copies, &recs, spans);
+            assert_eq!(refreshes(&copies, &deferred), [(2, 0x100, 0x110)], "spans {spans}");
+        }
+    }
+
+    #[test]
+    fn the_walks_find_the_same_spans_joined_or_not() {
+        let copies = copies();
+        let recs = [
+            Rec::Refresh(0, 0x100, 0x10),
+            Rec::Refresh(1, 0x0, 0x8),
+            Rec::Refresh(0, 0x20, 0x10),
+            Rec::Write(1, 0x0, 0x8),
+            Rec::Refresh(1, 0x40, 0x8),
+            Rec::Refresh(0, 0x400, 0x4),
+            Rec::Refresh(2, 0x10, 0x10),
+            Rec::Write(0, 0x100, 0x10),
+            Rec::Refresh(0, 0x800, 0x10),
+            Rec::Refresh(2, 0x90, 0x10),
+            Rec::Title,
+            Rec::Refresh(2, 0x1000, 0x10),
+            Rec::Refresh(1, 0x10, 0x8),
+            Rec::Write(2, 0x1000, 0x10),
+            Rec::Refresh(1, 0x20, 0x8),
+        ];
+        let joined = record(&copies, &recs, true);
+        let plain = record(&copies, &recs, false);
+        assert!(joined.copies.len() < plain.copies.len(), "something was joined");
+        let mut spans = [&joined, &plain].map(|d| written_spans(touches(d).into_iter()));
+        for s in &mut spans {
+            s.sort_unstable();
+        }
+        assert_eq!(spans[0], spans[1], "written_spans");
+        assert_eq!(front_spans(touches(&joined).into_iter()), front_spans(touches(&plain).into_iter()), "front_spans");
     }
 }
 
@@ -9384,6 +9667,9 @@ impl Batch {
         // The time counted is the time it took, not the threads' sum.
         let took = started.elapsed().as_micros() as u64;
         let summed = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed)).iter().zip(before).map(|(now, was)| now.saturating_sub(was)).collect::<Vec<_>>();
+        // The threads' sums are taken out of the line below; the release
+        // line keeps them beside the thread's clock.
+        lean::front_threads(summed[0], summed[1], took);
         PREPARING[2].fetch_sub(summed[1], Ordering::Relaxed);
         PREPARING[0].fetch_sub(summed[0], Ordering::Relaxed);
         PREPARING[0].fetch_add(took, Ordering::Relaxed);

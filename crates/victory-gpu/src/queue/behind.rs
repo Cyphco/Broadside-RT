@@ -571,6 +571,7 @@ impl Work for Job {
                 let met = wait.met();
                 let ahead = !met && crate::host::late_met_known(wait) == Some(true);
                 if !met && !ahead && !hosts().any(|list| crate::host::will_meet(list, wait)) {
+                    NOT_JOINED[VALUE_NOT_MET].fetch_add(1, Relaxed);
                     return Err(next);
                 }
                 // Met by a flight in the air: on a queue of its own the
@@ -581,13 +582,26 @@ impl Work for Job {
             }
             &Job::Wait(fence, value) => {
                 if crate::fence::completed(fence as This) < value && !signals.iter().any(|&(f, v)| f == fence && v >= value) {
+                    NOT_JOINED[FENCE_NOT_REACHED].fetch_add(1, Relaxed);
                     return Err(next);
                 }
             }
             Job::Signal(..) => {}
             Job::Run(_, more, order) => {
                 let runs: Vec<&crate::host::HostList> = order.iter().map(|&i| more[i].host()).collect();
-                if count >= most || lists.1.len() + runs.len() > most_lists || !crate::host::joinable(hosts(), &runs) {
+                // Asked in this order, as one test before: `joinable` walks
+                // the parts' steps and is asked only within the limits.
+                let stood = if count >= most {
+                    Some(MOST_PARTS)
+                } else if lists.1.len() + runs.len() > most_lists {
+                    Some(MOST_LISTS)
+                } else if !crate::host::joinable(hosts(), &runs) {
+                    Some(NOT_JOINABLE)
+                } else {
+                    None
+                };
+                if let Some(why) = stood {
+                    NOT_JOINED[why].fetch_add(1, Relaxed);
                     return Err(next);
                 }
             }
@@ -722,6 +736,23 @@ const JOINED: usize = 10;
 /// Microseconds of [`Lane::unfold`] (the lists detached, new host lists
 /// given to the title's lists), under the line's lock and not in [`BUSY`].
 const UNFOLDING: usize = 11;
+
+/// Since the last frame-rate line: what stood between a part and the one
+/// before it when [`Job::take_along`] did not take it (with
+/// `VICTORY_JOIN_PARTS` above 1), one count per refusal by the places below.
+static NOT_JOINED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// A memory value the part waits for is not met, nor met by the lists
+/// ahead or a flight in the air.
+const VALUE_NOT_MET: usize = 0;
+/// A fence the part waits for has not reached its value, nor is signalled
+/// by those ahead.
+const FENCE_NOT_REACHED: usize = 1;
+/// The most parts are joined already (`VICTORY_JOIN_PARTS`).
+const MOST_PARTS: usize = 2;
+/// The lists would be more than the most (`VICTORY_JOIN_LISTS`).
+const MOST_LISTS: usize = 3;
+/// [`crate::host::joinable`] said no.
+const NOT_JOINABLE: usize = 4;
 
 /// How many submissions may be in the line when a submit call returns
 /// (`VICTORY_SUBMIT_DEPTH`; 64: about two frames of the title's).
@@ -964,6 +995,23 @@ pub(super) fn line(frames: f64) {
         s[FORCED] / frames,
         s[JOINED] / frames
     );
+    // Why the parts that stood alone did: the line's own tests, and inside
+    // the last of them `joinable`'s two.
+    let not: Vec<f64> = NOT_JOINED.iter().map(|n| n.swap(0, Relaxed) as f64 / frames).collect();
+    let [copies, reads] = crate::host::join_refusals().map(|n| n as f64 / frames);
+    if not.iter().any(|&n| n > 0.0) {
+        tracing::info!(
+            "parts not prepared with the one before them, per frame, by what stood between: {:.1} a memory value not met, \
+             {:.1} a fence not reached, {:.1} the most parts (VICTORY_JOIN_PARTS), {:.1} the most lists (VICTORY_JOIN_LISTS), \
+             {:.1} the parts could not be prepared together ({copies:.1} as the next changes title memory on the CPU, \
+             {reads:.1} as it reads what those ahead write)",
+            not[VALUE_NOT_MET],
+            not[FENCE_NOT_REACHED],
+            not[MOST_PARTS],
+            not[MOST_LISTS],
+            not[NOT_JOINABLE],
+        );
+    }
 }
 
 #[cfg(test)]

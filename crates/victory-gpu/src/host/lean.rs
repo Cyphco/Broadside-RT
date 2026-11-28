@@ -536,6 +536,97 @@ pub(super) fn card_part(part: CardPart, began: std::time::Instant) {
     cell[1].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
 }
 
+/// The parts of planning the steps done on the card (`Host::card_steps`),
+/// which the frame-rate line gives as one number, "planning steps done on the
+/// card" (1.4-9.1 ms a frame in the logs, 1.5-2.7 us a fill). Every way out
+/// of the planning is in one of them, the refusals and "nothing chosen" (the
+/// common case) too, so the five add up to that number but for the few
+/// atomic adds around them.
+#[derive(Clone, Copy)]
+pub(super) enum PlanPart {
+    /// From the line of flights in the air to the call of `take_steps`: the
+    /// line's lock and what it holds copied out, `blocked_by` and
+    /// `copied_read`.
+    Before,
+    /// Choosing the steps: `does_of`, `read_behind_placed` and `plan`, up to
+    /// a refusal, "nothing chosen" or the steps chosen.
+    Choose,
+    /// Finding the host copy that holds the bytes of each chosen step, and
+    /// its place in the buffer between, up to a refusal or the last step.
+    Hold,
+    /// The list: its buffer, the refreshes and writes declared to it, and
+    /// recording each level, up to its close.
+    List,
+    /// Pointing the descriptor slots of the fills at the buffer between.
+    Slots,
+}
+
+/// How many [`PlanPart`]s there are.
+const PLAN_PARTS: usize = 5;
+
+/// Since the last frame-rate line: for each [`PlanPart`], the calls and their
+/// nanoseconds. `[Before]` counts every planning past the switches' check,
+/// `[Choose]` every one that got to `take_steps`, the last three those that
+/// got that far.
+static PLAN: [[AtomicU64; 2]; PLAN_PARTS] = [const { [const { AtomicU64::new(0) }; 2] }; PLAN_PARTS];
+
+/// Counts a part of the planning that began at `began` and ends at `now`.
+fn plan_part(part: PlanPart, began: std::time::Instant, now: std::time::Instant) {
+    let cell = &PLAN[part as usize];
+    cell[0].fetch_add(1, Ordering::Relaxed);
+    cell[1].fetch_add(now.saturating_duration_since(began).as_nanos() as u64, Ordering::Relaxed);
+}
+
+/// A part of the planning in progress: [`Planning::next`] ends it and begins
+/// the next at the same clock read, and dropping it ends the last, so a
+/// return from anywhere in a part (a `?`, a refusal) is counted under it.
+pub(super) struct Planning {
+    /// Which part this is.
+    part: PlanPart,
+    /// When it began.
+    began: std::time::Instant,
+}
+
+/// Begins timing `part` of the planning. One clock read a part, never one a
+/// step: the planning is some hundreds of calls a frame.
+pub(super) fn planning(part: PlanPart) -> Planning {
+    Planning { part, began: std::time::Instant::now() }
+}
+
+impl Planning {
+    /// Ends this part and begins `part` at the same moment.
+    pub(super) fn next(&mut self, part: PlanPart) {
+        let now = std::time::Instant::now();
+        plan_part(self.part, self.began, now);
+        self.part = part;
+        self.began = now;
+    }
+}
+
+impl Drop for Planning {
+    fn drop(&mut self) {
+        plan_part(self.part, self.began, std::time::Instant::now());
+    }
+}
+
+/// Since the last frame-rate line, of the flushes of refreshes in front of
+/// the steps (`Batch::refresh_front`), microseconds: [0] the copies'
+/// refreshes and [1] the textures', each summed over every thread that did
+/// them, and [2] the flushes' time by the submitting thread's clock (what the
+/// frame-rate line's "refreshes" holds of them). The sums are what the
+/// flush takes back out of that line to count its own clock instead; the
+/// checks of "nothing new" are in neither sum, only in [2].
+static FRONT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Counts one flush in front of the steps: what its copies' and textures'
+/// refreshes took on all threads together and what it took on the
+/// submitting thread, all in microseconds.
+pub(super) fn front_threads(copies_us: u64, textures_us: u64, wall_us: u64) {
+    FRONT[0].fetch_add(copies_us, Ordering::Relaxed);
+    FRONT[1].fetch_add(textures_us, Ordering::Relaxed);
+    FRONT[2].fetch_add(wall_us, Ordering::Relaxed);
+}
+
 /// Since the last frame-rate line (step 1): refreshes done ahead that a title
 /// write left standing, those it dropped, and the violations the check found.
 static RETAINED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -567,6 +658,8 @@ pub(super) fn walks_line(frames: f64) {
     let polls = take_pairs(&POLLED, frames);
     let flushes = take_pairs(&FLUSHED, frames);
     let card = take_pairs(&CARD, frames);
+    let plan = take_pairs(&PLAN, frames);
+    let front: [f64; 3] = std::array::from_fn(|i| FRONT[i].swap(0, Ordering::Relaxed) as f64 / frames);
     let kinds: [f64; KINDS] = std::array::from_fn(|i| CENSUS[i].swap(0, Ordering::Relaxed) as f64 / frames);
     let kept: [f64; 3] = std::array::from_fn(|i| RETAINED[i].swap(0, Ordering::Relaxed) as f64 / frames);
 
@@ -615,6 +708,29 @@ pub(super) fn walks_line(frames: f64) {
         let names = ["what changed on the CPU side", "the take out of the CPU sides", "recording the sync list", "executing it", "recording the compare"];
         let parts: Vec<String> = names.iter().zip(&card).map(|(name, c)| format!("{name} {:.1} calls {:.2} ms", c[0], c[1] / 1e6)).collect();
         tracing::info!("the sync list ahead of a submission (card_before), per frame: {}", parts.join("; "));
+    }
+    // The frame-rate line's "planning steps done on the card", split: the
+    // five add up to it but for a few atomic adds.
+    if plan.iter().any(|p| p[0] > 0.0) {
+        let names = [
+            "before choosing",
+            "choosing them",
+            "finding what holds their bytes",
+            "recording the list",
+            "pointing the slots",
+        ];
+        let parts: Vec<String> = names.iter().zip(&plan).map(|(name, p)| format!("{name} {:.1} calls {:.2} ms", p[0], p[1] / 1e6)).collect();
+        tracing::info!("planning the steps done on the card, per frame: {}", parts.join("; "));
+    }
+    // The flushes in front of the steps: the thread's clock against what the
+    // kept threads did for them together.
+    if front.iter().any(|f| *f > 0.0) {
+        tracing::info!(
+            "the refreshes in front of the steps, per frame: {:.2} ms by the submitting thread's clock; inside them the copies' refreshes took {:.2} ms and the textures' {:.2} ms on all threads together (the checks of 'nothing new' not counted)",
+            front[2] / 1000.0,
+            front[0] / 1000.0,
+            front[1] / 1000.0,
+        );
     }
     if title_write_range() {
         tracing::info!(
@@ -775,6 +891,46 @@ mod tests {
     }
 
     #[test]
+    fn every_part_of_the_planning_is_counted_however_it_ends() {
+        let _turn = counters();
+        let calls: [u64; PLAN_PARTS] = std::array::from_fn(|i| PLAN[i][0].load(Ordering::Relaxed));
+        // Through every part, as a planning that records a list does.
+        {
+            let mut planning = planning(PlanPart::Choose);
+            planning.next(PlanPart::Hold);
+            planning.next(PlanPart::List);
+            planning.next(PlanPart::Slots);
+        }
+        // Left in the middle, as a refusal is: the part it was in is counted.
+        let refused = |refuse: bool| -> Result<(), ()> {
+            let mut planning = planning(PlanPart::Choose);
+            planning.next(PlanPart::Hold);
+            if refuse {
+                return Err(());
+            }
+            planning.next(PlanPart::List);
+            Ok(())
+        };
+        assert!(refused(true).is_err());
+        drop(planning(PlanPart::Before));
+        let now: [u64; PLAN_PARTS] = std::array::from_fn(|i| PLAN[i][0].load(Ordering::Relaxed));
+        assert!(now[PlanPart::Before as usize] >= calls[PlanPart::Before as usize] + 1);
+        assert!(now[PlanPart::Choose as usize] >= calls[PlanPart::Choose as usize] + 2);
+        assert!(now[PlanPart::Hold as usize] >= calls[PlanPart::Hold as usize] + 2);
+        assert!(now[PlanPart::List as usize] >= calls[PlanPart::List as usize] + 1);
+        assert!(now[PlanPart::Slots as usize] >= calls[PlanPart::Slots as usize] + 1);
+    }
+
+    #[test]
+    fn the_front_flushes_add_their_three_clocks() {
+        let _turn = counters();
+        let before: [u64; 3] = std::array::from_fn(|i| FRONT[i].load(Ordering::Relaxed));
+        front_threads(5, 7, 3);
+        let now: [u64; 3] = std::array::from_fn(|i| FRONT[i].load(Ordering::Relaxed));
+        assert!(now[0] >= before[0] + 5 && now[1] >= before[1] + 7 && now[2] >= before[2] + 3);
+    }
+
+    #[test]
     fn the_line_runs_on_zeroed_and_filled_counters() {
         let _turn = counters();
         walks_line(1.0);
@@ -782,6 +938,8 @@ mod tests {
         flushed(Cause::Front, 2);
         retained(3, 1);
         retained_violation();
+        drop(planning(PlanPart::Slots));
+        front_threads(1, 2, 3);
         // Frames below one are clamped, as `line` does.
         walks_line(0.0);
     }
