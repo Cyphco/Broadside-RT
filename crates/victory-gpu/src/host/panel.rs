@@ -410,8 +410,9 @@ const NOTICE_FOR: Duration = Duration::from_secs(30);
 const NOTICE_COLUMNS: u32 = 52;
 
 /// What this card does for frame generation, said at the top of the picture
-/// for the first [`NOTICE_FOR`] of a run (`crate::streamline::notice`); in
-/// every build, nothing without a notice.
+/// for the first [`NOTICE_FOR`] of a run (`crate::streamline::notice`), and
+/// what HDR output was chosen and why (`crate::hdr::notice`); in every
+/// build, nothing without a notice.
 pub(super) struct Notice {
     lines: Vec<String>,
     shape: Shape,
@@ -425,8 +426,13 @@ impl Notice {
     pub(super) fn new() -> Notice {
         // The first start of a new victory.exe says first that it restarts by itself (menu.rs).
         let warmup = super::menu::warmup_seconds().map(super::menu::warmup_notice).unwrap_or_default();
-        let lines: Vec<String> =
-            warmup.into_iter().chain(crate::streamline::notice()).map(|l| l.to_ascii_uppercase()).collect();
+        // HDR last: made in `presenter` after the swap chain answered, so it says what the chain is.
+        let lines: Vec<String> = warmup
+            .into_iter()
+            .chain(crate::streamline::notice())
+            .chain(crate::hdr::notice())
+            .map(|l| l.to_ascii_uppercase())
+            .collect();
         let columns = lines.iter().map(|l| l.len() as u32).max().unwrap_or(0).min(NOTICE_COLUMNS);
         let shape = Shape { columns, lines: lines.len() as u32 };
         Notice { done: lines.is_empty(), lines, shape, since: None, buffers: None, written: false }
@@ -481,6 +487,17 @@ mod tests {
             assert!(glyph(*a).iter().all(|row| row >> GLYPH.0 == 0));
             for b in &used[i + 1..] {
                 assert_ne!(glyph(*a), glyph(*b), "{} {}", *a as char, *b as char);
+            }
+        }
+    }
+
+    /// Every HDR line of the notice fits its box and has its letters.
+    #[test]
+    fn hdr_notice_fits() {
+        for status in crate::hdr::every_status() {
+            for line in crate::hdr::notice_of(&status) {
+                assert!(line.len() <= NOTICE_COLUMNS as usize, "{line}");
+                assert!(line.bytes().all(|c| glyph(c) != glyph(b'#')), "{line}");
             }
         }
     }

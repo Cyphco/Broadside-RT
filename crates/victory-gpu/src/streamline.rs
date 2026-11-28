@@ -392,6 +392,12 @@ static FG_OFF: AtomicU64 = AtomicU64::new(0);
 static FG_SHOWN: AtomicU64 = AtomicU64::new(0);
 static EVALUATED_ALL: AtomicU64 = AtomicU64::new(0);
 static FG_STATUS: AtomicU32 = AtomicU32::new(0);
+/// The status bit frame generation sets when it does not take the back
+/// buffer's HDR format or colour space ("4 HDR format" in the status line).
+const FG_STATUS_HDR_FORMAT: u32 = 4;
+/// The back buffer's format at the last present frame generation saw (its
+/// `DXGI_FORMAT`), for the status line read after the present.
+static FG_BACK_FORMAT: AtomicU32 = AtomicU32::new(0);
 /// Presents with frame generation on, and frames it showed, in all.
 static FG_ON_ALL: AtomicU64 = AtomicU64::new(0);
 static FG_SHOWN_ALL: AtomicU64 = AtomicU64::new(0);
@@ -2275,8 +2281,9 @@ pub(crate) fn hudless_submitted(id: u64) {
 
 /// At a present of host texture `shown`: it is one the title presents
 /// ([`SHOWN`]), and the first copy of it submitted since its last present,
-/// if any, is the frame's colour without the interface.
-fn hudless_for(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
+/// if any, is the frame's colour without the interface. (Also taken by the
+/// host when the HDR output converts the frame, to convert the copy too.)
+pub(crate) fn hudless_for(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
     let shown = shown.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Relaxed) == shown) {
         SHOWN[SHOWN_NEXT.fetch_add(1, Relaxed) as usize % SHOWN.len()].store(shown, Relaxed);
@@ -2293,12 +2300,56 @@ pub(crate) struct Planes<'a> {
     pub base: (&'a ID3D12Resource, u32),
     pub overlay: Option<(&'a ID3D12Resource, u32)>,
     pub size: [u32; 2],
-    /// The back buffer is HDR10 and holds a conversion or a blend of the
-    /// title's planes, so they are not in its colour space and are not
-    /// tagged (the frame generation guide wants the hudless colour and the
-    /// interface in the back buffer's colour space, and
-    /// Blend(Hudless, UI) = FinalColor).
+    /// The format the swap chain's buffers are made as (24, R10G10B10A2,
+    /// for HDR10 output), for the lines that say what frame generation was
+    /// given.
+    pub back_format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    /// The back buffer holds what our composer made of the title's planes
+    /// for the HDR output (`VICTORY_HDR`): converted to PQ or blended in PQ
+    /// on an HDR10 chain, or brought down to SDR on an SDR one. The planes
+    /// are then not in its colour space and are not tagged (the frame
+    /// generation guide wants the hudless colour and the interface in the
+    /// back buffer's colour space, and Blend(Hudless, UI) = FinalColor).
     pub hdr_blend: bool,
+    /// With [`Planes::hdr_blend`]: the scene without the interface, put
+    /// through the same conversion as the back buffer by the host (the
+    /// scene plane on Series S, the copy taken in front of the interface
+    /// composite on Series X), and its state. Tagged as the colour without
+    /// the interface in place of the title's own planes; no interface plane
+    /// is tagged then (the hudless colour alone is a whole input to frame
+    /// generation). `None` when there is none this frame.
+    pub converted_hudless: Option<(&'a ID3D12Resource, u32)>,
+}
+
+/// In words, for the log: whether a present gives frame generation a colour
+/// without the interface, and why not when it does not. `upscaled`: the
+/// present has an upscaling (only then is anything tagged); `plane`: the
+/// interface is a plane of its own; `copy`: the copy taken in front of the
+/// title's interface composite was found, or with `converted` the scene
+/// converted into the back buffer's colour space
+/// ([`Planes::converted_hudless`]); `converted`: the HDR output converts the
+/// planes ([`Planes::hdr_blend`]).
+fn interface_free_words(upscaled: bool, plane: bool, copy: bool, converted: bool) -> &'static str {
+    if !upscaled {
+        "none tagged (no upscaling this frame)"
+    } else if plane {
+        "tagged: the scene plane under the interface plane"
+    } else if converted && copy {
+        "tagged: the scene without the interface, converted by the HDR output into the back buffer's colour space"
+    } else if copy {
+        "tagged: the copy taken in front of the interface"
+    } else if converted {
+        "not tagged: the HDR output converts the planes, which are then not in the back buffer's colour space, and no converted copy of the scene was made this frame"
+    } else {
+        "not tagged: no copy taken in front of the interface this frame"
+    }
+}
+
+/// A status from frame generation says it refuses the HDR10 back buffer:
+/// the HDR format bit, with the output HDR10 (an SDR chain has no HDR
+/// format to refuse, so the bit is left to the plain status line there).
+fn refuses_hdr10(status: u32, hdr10: bool) -> bool {
+    hdr10 && status & FG_STATUS_HDR_FORMAT != 0
 }
 
 /// What [`present_begins`] began, for [`present_ends`].
@@ -2331,6 +2382,8 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     // Where the interface is no plane of its own (Series X): the copy of
     // this texture taken in front of the title's interface composite.
     let hudless = if planes.overlay.is_none() && !planes.hdr_blend && hudless_wanted() { hudless_for(planes.base.0) } else { None };
+    // (For the status read after the present.)
+    FG_BACK_FORMAT.store(planes.back_format.0 as u32, Relaxed);
     let (sl, functions) = (SL.get()?, FUNCTIONS.get()?);
     let (set_options, marker) = (functions.dlssg_set_options?, functions.pcl_set_marker?);
     let began = std::time::Instant::now();
@@ -2392,6 +2445,14 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     let kept = if marking { Some(frame_token(sl, frame)?) } else { None };
     let token = kept.as_ref().map_or(made_first, |kept| kept.token);
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+    // What this present gives as the colour without the interface, in words
+    // (the first tagged frame's line and the switch line say it).
+    let interface_free = interface_free_words(
+        fresh.is_some(),
+        planes.overlay.is_some(),
+        hudless.is_some() || planes.converted_hudless.is_some(),
+        planes.hdr_blend,
+    );
     let on = if let Some((id, depth, motion, camera)) = fresh {
         PRESENTED_ID.store(id, Relaxed);
         let plan = PLAN.get()?;
@@ -2421,6 +2482,13 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
             // go).
             resources.push((abi::Resource::texture(copy.as_raw(), COPY_DEST), abi::BUFFER_HUDLESS_COLOR, planes.size));
             HUD_COUNTS[HUD_TAGGED].fetch_add(1, Relaxed);
+        } else if let Some((converted, state)) = planes.converted_hudless.filter(|_| planes.hdr_blend) {
+            // The HDR output converted the planes: the scene the host put
+            // through the same conversion (ours, of the back buffer's size
+            // and format; held by the host until its back buffer comes round
+            // again), so it is in the back buffer's colour space.
+            resources.push((abi::Resource::texture(converted.as_raw(), state), abi::BUFFER_HUDLESS_COLOR, planes.size));
+            HUD_COUNTS[HUD_TAGGED].fetch_add(1, Relaxed);
         } else if hudless_wanted() && !planes.hdr_blend {
             HUD_COUNTS[HUD_MISSING].fetch_add(1, Relaxed);
         }
@@ -2442,6 +2510,10 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
             interface_plane = planes.overlay.is_some(),
             interface_free_copy = hudless.is_some(),
             hdr_blend = planes.hdr_blend,
+            converted_hudless = planes.converted_hudless.is_some(),
+            back_format = planes.back_format.0,
+            hdr10 = crate::hdr::output_hdr10(),
+            colour_without_interface = interface_free,
             depth_state = format_args!("{:#x}", resources[0].0.state),
             motion_state = format_args!("{:#x}", resources[1].0.state),
             near = constants.camera_near,
@@ -2509,7 +2581,17 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         options.on_error_callback = Some(present_error);
         // SAFETY: filled options for viewport 0, on the presenting thread.
         let code = unsafe { set_options(&viewport, &options) };
-        tracing::info!(frame, on, times = generated + 1, code, result = abi::result_name(code), "DLSS Frame Generation switched");
+        tracing::info!(
+            frame,
+            on,
+            times = generated + 1,
+            code,
+            result = abi::result_name(code),
+            back_format = planes.back_format.0,
+            hdr10 = crate::hdr::output_hdr10(),
+            colour_without_interface = interface_free,
+            "DLSS Frame Generation switched"
+        );
         // 39, "warning: out of VRAM": the options are set all the same, with the card's memory
         // past its budget. Taken as set: asked again at every present (1,828 times in one
         // run, after the menu's 3X on a full 12 GB card) it showed no generated frame at all.
@@ -2613,7 +2695,10 @@ static FG_WANTED: AtomicU32 = AtomicU32::new(u32::MAX);
 /// Frames frame generation showed for the last frame presented (1 while it is off).
 static FG_PER: AtomicU32 = AtomicU32::new(1);
 
-fn framegen_wanted() -> u32 {
+/// What is asked of frame generation now (0: off), with the start's amount
+/// until something asks otherwise. (The host reads it too: the HDR output's
+/// converted colour without the interface is recorded only while it is on.)
+pub(crate) fn framegen_wanted() -> u32 {
     match FG_WANTED.load(Relaxed) {
         u32::MAX => framegen_times(),
         n => n,
@@ -2706,6 +2791,16 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
                     status = format_args!("{:#x}", state.status),
                     "DLSS Frame Generation status changed (0 ok, 1 output too small, 2 Reflex not seen, 4 HDR format, 8 constants invalid, 16 back buffer index not asked)"
                 );
+                // The HDR10 chain is ours: say in words what was refused.
+                if refuses_hdr10(state.status, crate::hdr::output_hdr10()) {
+                    tracing::warn!(
+                        status = format_args!("{:#x}", state.status),
+                        back_format = FG_BACK_FORMAT.load(Relaxed),
+                        colour_space = 12,
+                        "DLSS Frame Generation refuses this back buffer's format or colour space: format {} in colour space 12 (G2084, P2020, HDR10); it generates no frames on it",
+                        FG_BACK_FORMAT.load(Relaxed)
+                    );
+                }
             }
         }
     }
@@ -2823,13 +2918,27 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
         flags: plan::FFX_HIGH_DYNAMIC_RANGE | plan::FFX_DEPTH_INVERTED | plan::FFX_AUTO_EXPOSURE,
     };
     let device = &host.device;
+    // With HDR10 output (`VICTORY_HDR=1` on an HDR display) the plane shown
+    // is what a title rendering HDR presents: one 10-bit plane it calls PQ
+    // (colour space 12, G2084 on P2020), copied untouched into the HDR10
+    // back buffer, and the stand-in colour without the interface is of the
+    // same format. So the check runs frame generation on the HDR10 proxy
+    // chain with a PQ hudless tagged, as the title's presents would. Without
+    // HDR10 the 8-bit plane with no colour space stated, as always.
+    let hdr10 = crate::hdr::output_hdr10();
+    let shown_format = if hdr10 {
+        windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R10G10B10A2_UNORM
+    } else {
+        windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM
+    };
+    let spaces = if hdr10 { [12, crate::hdr::UNKNOWN_SPACE] } else { [crate::hdr::UNKNOWN_SPACE; 2] };
     let made = (|| -> windows::core::Result<_> {
         use windows::Win32::Graphics::Dxgi::Common::*;
         let depth = texture(device, render, DXGI_FORMAT_D32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, SHADER_READ)?;
         let motion = texture(device, render, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE, SHADER_READ)?;
         let colour = texture(device, render, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, SHADER_READ)?;
         let out = texture(device, output, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, UNORDERED)?;
-        let base = texture(device, output, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, 0)?;
+        let base = texture(device, output, shown_format, D3D12_RESOURCE_FLAG_NONE, 0)?;
         Ok((depth, motion, colour, out, base))
     })();
     let (depth, motion, colour, out, base) = match made {
@@ -2862,7 +2971,7 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
         let hooked = present && asked.present_hook && !framegen;
         for round in 0..if hooked { 120 } else { 3 } {
             if hooked && round > 0 {
-                host.present_planes(&base, 0, None, round);
+                host.present_planes_with(&base, 0, None, spaces, round);
             }
             let id = NEXT_ID.fetch_add(1, Relaxed) + 1;
             let list = match host.new_list() {
@@ -2909,11 +3018,9 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
         let (on, shown) = (FG_ON_ALL.load(Relaxed), FG_SHOWN_ALL.load(Relaxed));
         // A stand-in for the colour without the interface, tagged as the
         // copies in front of the title's interface composite are: ours, a
-        // copy's destination, of the back buffer's size and format.
-        let copy = {
-            use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
-            texture(device, output, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, COPY_DEST).ok()
-        };
+        // copy's destination, of the back buffer's size and format (10-bit
+        // PQ with HDR10 output, as the plane shown).
+        let copy = texture(device, output, shown_format, D3D12_RESOURCE_FLAG_NONE, COPY_DEST).ok();
         let tagged = HUD_COUNTS[HUD_TAGGED].load(Relaxed);
         for frame in 1..=180u64 {
             // With `VICTORY_REFLEX`: the frame as the title's go, so that
@@ -2938,12 +3045,21 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
             if let Some(copy) = &copy {
                 lock(&HUD_SUBMITTED).push(Copied { id: frame, target: base.as_raw() as usize, texture: copy.clone() });
             }
-            host.present_planes(&base, 0, None, frame);
+            host.present_planes_with(&base, 0, None, spaces, frame);
             std::thread::sleep(std::time::Duration::from_millis(16));
         }
         crate::host::settle_for_fence();
+        // What the presents went to, said only with HDR asked for: decided
+        // now, as a chain refusing HDR10 is only known once it was made.
+        let output_said = if !crate::hdr::asked() {
+            ""
+        } else if crate::hdr::output_hdr10() {
+            " (HDR10 back buffer)"
+        } else {
+            " (HDR10 was asked but the output is SDR)"
+        };
         lines.push(format!(
-            "frame generation: 180 presents, {} with it on, {} frames shown by it, {} presents tagged with a colour without the interface, status {:#x} (0 is fine){}",
+            "frame generation: 180 presents, {} with it on, {} frames shown by it, {} presents tagged with a colour without the interface, status {:#x} (0 is fine){}{output_said}",
             FG_ON_ALL.load(Relaxed) - on,
             FG_SHOWN_ALL.load(Relaxed) - shown,
             HUD_COUNTS[HUD_TAGGED].load(Relaxed) - tagged,

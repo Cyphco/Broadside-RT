@@ -515,6 +515,17 @@ unsafe extern "C" fn generate(params: *mut Header, user: *mut c_void) -> u32 {
 /// of the title's interface composite. FidelityFX tells the interface (and our
 /// panel and menu, drawn after) from the scene by it and does not move it with
 /// the scene.
+///
+/// `converted`: the back buffer holds what our composer made of the title's
+/// planes for the HDR output (`VICTORY_HDR`: converted to PQ, blended in PQ,
+/// or brought down to SDR). Then neither the scene plane nor the copy is
+/// given: they are in the title's colour space while the back buffer is in
+/// ours, and FidelityFX compares the two pixel by pixel, so it would take
+/// the whole picture for interface. `converted_hudless` is given in their
+/// place: the scene without the interface put through the same conversion
+/// by the host (recorded into `list` before this), in the back buffer's
+/// format and size. Without it the interface moves with the scene.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn before_present(
     device: &ID3D12Device,
     swap_chain: &IDXGISwapChain3,
@@ -523,13 +534,38 @@ pub(crate) fn before_present(
     format: DXGI_FORMAT,
     base: (&ID3D12Resource, u32),
     two_planes: bool,
+    converted: bool,
+    converted_hudless: Option<(&ID3D12Resource, u32)>,
 ) {
     if !SWAP_CHAIN.load(Acquire) {
         return;
     }
     let Some(ffx) = FFX.get() else { return };
+    if converted {
+        // said once each way: a run may go from frames without the copy (a
+        // menu, a load) to frames with it
+        if converted_hudless.is_some() {
+            once!(
+                info,
+                format = format.0,
+                hdr10 = crate::hdr::output_hdr10(),
+                "FSR 3 frame generation: the HDR output converts the title's planes; the colour without the interface given is the scene put through the same conversion, in the back buffer's colour space"
+            );
+        } else {
+            once!(
+                info,
+                format = format.0,
+                hdr10 = crate::hdr::output_hdr10(),
+                "FSR 3 frame generation: the HDR output converts the title's planes and no converted scene was made, so no colour without the interface is given (the title's is in its own colour space, the back buffer in ours, and FidelityFX compares the two pixel by pixel); the interface moves with the scene"
+            );
+        }
+    }
     // (Taken at every present: the copies of a texture not presented go.)
-    let hudless: Option<(ID3D12Resource, u32)> = if two_planes {
+    let hudless: Option<(ID3D12Resource, u32)> = if converted {
+        // the title's planes are in another colour space than the back buffer:
+        // only the host's converted scene is given (the host took the copy)
+        converted_hudless.map(|(texture, state)| (texture.clone(), state))
+    } else if two_planes {
         Some((base.0.clone(), base.1))
     } else if super::hudless_wanted() {
         super::hudless_for(base.0).map(|copy| (copy, D3D12_RESOURCE_STATE_COPY_DEST.0 as u32))
@@ -945,5 +981,37 @@ mod tests {
         assert_eq!(surface_format(DXGI_FORMAT_R8G8B8A8_UNORM), 10);
         assert_eq!(surface_format(DXGI_FORMAT_R10G10B10A2_UNORM), 17);
         assert_eq!(surface_format(DXGI_FORMAT_R32_TYPELESS), 37);
+    }
+
+    /// What the frame generation lines say about the colour without the
+    /// interface, and when the HDR format bit of DLSS Frame Generation's
+    /// status is a refusal of our HDR10 chain.
+    #[test]
+    fn hdr_output_is_said_for_frame_generation() {
+        use super::super::{interface_free_words, refuses_hdr10};
+        // Nothing is tagged without an upscaling, whatever else holds.
+        for (plane, copy, converted) in [(false, false, false), (true, false, false), (false, true, true)] {
+            assert!(interface_free_words(false, plane, copy, converted).starts_with("none tagged"));
+        }
+        // Tagged: the plane first, then the copy.
+        assert!(interface_free_words(true, true, false, false).starts_with("tagged: the scene plane"));
+        assert!(interface_free_words(true, false, true, false).starts_with("tagged: the copy"));
+        // The HDR output converts the planes and the scene was converted the
+        // same way: tagged, said as the converted scene, not the title's copy.
+        let given = interface_free_words(true, false, true, true);
+        assert!(given.starts_with("tagged: the scene without the interface, converted"), "{given}");
+        // Not tagged because the HDR output converts the planes, said as such.
+        let converted = interface_free_words(true, false, false, true);
+        assert!(converted.starts_with("not tagged") && converted.contains("HDR output converts"), "{converted}");
+        let missing = interface_free_words(true, false, false, false);
+        assert!(missing.starts_with("not tagged") && !missing.contains("HDR"), "{missing}");
+        // The bit is 4 ("4 HDR format"), and a refusal only on an HDR10 output.
+        assert!(refuses_hdr10(4, true));
+        assert!(refuses_hdr10(4 | 2 | 16, true));
+        assert!(!refuses_hdr10(4, false));
+        assert!(!refuses_hdr10(0, true));
+        assert!(!refuses_hdr10(1 | 2 | 8 | 16, true));
+        assert!(!refuses_hdr10(u32::MAX & !4, true));
+        assert!(refuses_hdr10(u32::MAX, true));
     }
 }

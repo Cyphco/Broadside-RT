@@ -32,6 +32,7 @@ set "C_WIDE="
 set "C_DLSS=quality"
 set "C_FG=ready"
 set "C_HDR=0"
+set "C_HDRW=203"
 set "C_FPS=1000"
 set "C_FAST=1"
 set "C_RT=0"
@@ -157,6 +158,7 @@ set "A="
 set /p A=Choice [1]:
 set "C_HDR=0"
 if "%A%"=="2" set "C_HDR=1"
+if "%C_HDR%"=="1" call :hdrwhite
 
 rem ---- 6. frame rate cap ----
 cls
@@ -207,6 +209,7 @@ if not exist "%HOME_V%" mkdir "%HOME_V%" >nul 2>nul
   echo set "C_DLSS=%C_DLSS%"
   echo set "C_FG=%C_FG%"
   echo set "C_HDR=%C_HDR%"
+  echo set "C_HDRW=%C_HDRW%"
   echo set "C_FPS=%C_FPS%"
   echo set "C_FAST=%C_FAST%"
   echo set "C_RT=%C_RT%"
@@ -222,7 +225,11 @@ if "%C_CONSOLE%"=="s" set "ARGS=!ARGS! --series-s"
 if "%C_FG%"=="none" set "ARGS=!ARGS! --no-framegen-ready"
 if not "%C_FG%"=="ready" if not "%C_FG%"=="none" set "ARGS=!ARGS! --framegen %C_FG%"
 if not "%C_WIDE%"=="" set "ARGS=!ARGS! --set VICTORY_DISPLAY_WIDE=%C_WIDE%"
-set "ARGS=!ARGS! --set VICTORY_HDR=%C_HDR%"
+set "A=%C_HDRW%"
+call :hdrnits
+rem (203 is the default white: not passed, so the log names it as the default)
+if "%C_HDR%"=="1" set "ARGS=!ARGS! --hdr"
+if "%C_HDR%"=="1" if not "%C_HDRW%"=="203" set "ARGS=!ARGS! --hdr-white %C_HDRW%"
 if "%C_UI%"=="stretch" set "ARGS=!ARGS! --set VICTORY_UI_LETTERBOX=0"
 if not "%C_REFLEX%"=="off" set "ARGS=!ARGS! --set VICTORY_REFLEX=%C_REFLEX%"
 if "%C_WIN%"=="full" (set "ARGS=!ARGS! --set VICTORY_FULLSCREEN=1") else (set "ARGS=!ARGS! --set VICTORY_FULLSCREEN=0")
@@ -231,12 +238,12 @@ rem the official release's loading fix, always
 set "ARGS=!ARGS! --set VICTORY_PIPELINE_SAMPLER_TABLE=1"
 if "%C_FAST%"=="1" call :fast
 
-rem The F1 menu saves its own resolution, DLSS, frame generation and frame
-rem rate choices, and those would win over this launcher's: drop them, keep
-rem every other F1 choice.
+rem The F1 menu saves its own resolution, DLSS, frame generation, frame
+rem rate and HDR (with its white) choices, and those would win over this
+rem launcher's: drop them, keep every other F1 choice.
 set "SETS=%HOME_V%\victory-settings.txt"
 if exist "%SETS%" (
-  findstr /v /b /i /c:"VICTORY_MENU_RES=" /c:"VICTORY_MENU_DLSS=" /c:"VICTORY_MENU_FRAMEGEN=" /c:"VICTORY_MENU_FPS=" /c:"VICTORY_MENU_CONSOLE=" /c:"VICTORY_HDR=" /c:"VICTORY_DISPLAY_WIDE=" /c:"VICTORY_RT_NATIVE=" /c:"VICTORY_UI_LETTERBOX=" /c:"VICTORY_FULLSCREEN=" /c:"VICTORY_REFLEX=" "%SETS%" > "%SETS%.tmp" 2>nul
+  findstr /v /b /i /c:"VICTORY_MENU_RES=" /c:"VICTORY_MENU_DLSS=" /c:"VICTORY_MENU_FRAMEGEN=" /c:"VICTORY_MENU_FPS=" /c:"VICTORY_MENU_CONSOLE=" /c:"VICTORY_HDR=" /c:"VICTORY_HDR_WHITE=" /c:"VICTORY_DISPLAY_WIDE=" /c:"VICTORY_RT_NATIVE=" /c:"VICTORY_UI_LETTERBOX=" /c:"VICTORY_FULLSCREEN=" /c:"VICTORY_REFLEX=" "%SETS%" > "%SETS%.tmp" 2>nul
   if exist "%SETS%.tmp" move /y "%SETS%.tmp" "%SETS%" >nul
 )
 
@@ -274,6 +281,27 @@ set "ARGS=!ARGS! --set VICTORY_PIPELINE_PIECES=1 --set VICTORY_PIPELINE_PIECES_R
 set "ARGS=!ARGS! --set VICTORY_REFRESH_SET=1 --set VICTORY_TITLE_WRITE_RANGE=1 --set VICTORY_UNDER_PARTS=1 --set VICTORY_SEND_THREAD=1"
 exit /b 0
 
+:hdrwhite
+echo.
+echo   HDR paper white, in nits: how bright the menus, text and any SDR picture are
+echo   80, 100, 120, 160, 203 (recommended), 250, 300 or 400; any from 80 to 1000
+set "A="
+set /p A=Nits [203]:
+call :hdrnits
+exit /b 0
+
+:hdrnits
+rem A whole number from 80 to 1000 in A becomes C_HDRW; anything else is 203.
+rem (More than four digits, or a leading 0, which cmd reads as octal: 203.)
+set "C_HDRW=203"
+if "!A!"=="" exit /b 0
+if not "!A:~4!"=="" exit /b 0
+if "!A:~0,1!"=="0" exit /b 0
+for /f "delims=0123456789" %%X in ("!A!") do exit /b 0
+set /a "N=!A!" 2>nul
+if !N! GEQ 80 if !N! LEQ 1000 set "C_HDRW=!N!"
+exit /b 0
+
 :show
 set "S_RES=%C_RES%"
 if "%C_RES%"=="1440" set "S_RES=2560x1440"
@@ -290,7 +318,7 @@ set "S_REFLEX=on + boost"
 if "%C_REFLEX%"=="on" set "S_REFLEX=on"
 if "%C_REFLEX%"=="off" set "S_REFLEX=off (on with frame generation)"
 set "S_HDR=off"
-if "%C_HDR%"=="1" set "S_HDR=on"
+if "%C_HDR%"=="1" set "S_HDR=on, paper white %C_HDRW% nits"
 set "S_SPEED=plain"
 if "%C_FAST%"=="1" set "S_SPEED=fast"
 if "%C_RT%"=="1" set "S_SPEED=fast + ray tracing (experimental)"

@@ -125,6 +125,13 @@ const KEPT: &[&str] = &[
 
 const FG_TYPES: [&str; 3] = ["auto", "dlss", "fsr"];
 
+/// The options' defaults, named once: the restart's command line
+/// (`restart_args`) leaves out what is the default anyway.
+const DEFAULT_RES: &str = "1440";
+const DEFAULT_DLSS: &str = "quality";
+const DEFAULT_FG_TYPE: &str = "auto";
+const DEFAULT_FPS: u32 = 1000;
+
 const RESOLUTIONS: [&str; 5] = ["1440", "1080to1440", "4k", "wide", "ultrawide"];
 const DLSS_MODES: [&str; 5] = ["off", "dlaa", "quality", "balanced", "performance"];
 
@@ -141,10 +148,10 @@ pub(crate) struct Play {
     /// output and scene made for 5120x1440 (32:9), the interface kept 16:9 in the
     /// middle (VICTORY_DISPLAY_WIDE; another size: --set VICTORY_DISPLAY_WIDE=2560x1080
     /// with --res 1440); ultrawide: the same at 3440x1440 (21:9).
-    #[arg(long, default_value = "1440", value_parser = RESOLUTIONS)]
+    #[arg(long, default_value = DEFAULT_RES, value_parser = RESOLUTIONS)]
     res: String,
     /// DLSS in place of the title's upscaling (needs NVIDIA's files).
-    #[arg(long, default_value = "quality", value_parser = DLSS_MODES)]
+    #[arg(long, default_value = DEFAULT_DLSS, value_parser = DLSS_MODES)]
     dlss: String,
     /// DLSS frame generation on from the start: frames shown for each one
     /// rendered, 2 to 6. Without it, it is ready and the F1 menu switches it.
@@ -157,11 +164,19 @@ pub(crate) struct Play {
     /// it, RTX 40 and later, else AMD FSR 3), dlss, or fsr (2X at most). FSR 3
     /// needs AMD's FidelityFX DLLs (`VICTORY_FIDELITYFX_DIR`, else a
     /// `fidelityfx` folder beside this program) and, on Series X, DLSS.
-    #[arg(long, default_value = "auto", value_parser = FG_TYPES)]
+    #[arg(long, default_value = DEFAULT_FG_TYPE, value_parser = FG_TYPES)]
     fg_type: String,
     /// Frames a second at most (30: the title's own rate; 1000: no cap).
-    #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u32).range(1..=1000))]
+    #[arg(long, default_value_t = DEFAULT_FPS, value_parser = clap::value_parser!(u32).range(1..=1000))]
     fps: u32,
+    /// HDR10 output (VICTORY_HDR=1). Turn Windows HDR on for the display
+    /// first; without it the start stays SDR and says so.
+    #[arg(long)]
+    hdr: bool,
+    /// HDR paper white in nits, 80 to 1000 (VICTORY_HDR_WHITE; without it
+    /// 203): where the interface, the F1/F3 text and any SDR picture sit.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(80..=1000))]
+    hdr_white: Option<u32>,
     /// Add or override a switch, as often as needed: `--set VICTORY_X=1`.
     #[arg(long = "set", value_name = "NAME=VALUE")]
     more: Vec<String>,
@@ -342,6 +357,14 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     }
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     set("VICTORY_FRAME_INTERVAL_US", &(1_000_000.0 / f64::from(fps)).round().to_string());
+    // HDR10 output and its paper white: before the menu's file, so an F1 choice saved goes
+    // over them (an empty VICTORY_HDR there turns it off), and `--set` over both.
+    if o.hdr {
+        set("VICTORY_HDR", "1");
+    }
+    if let Some(white) = o.hdr_white {
+        set("VICTORY_HDR_WHITE", &white.to_string());
+    }
     for (k, v) in menu.iter().filter(|(k, _)| !k.starts_with("VICTORY_MENU_")) {
         if v.is_empty() {
             s.remove(k);
@@ -775,6 +798,47 @@ fn warmup_mark(home: &Path, program: &Path) -> Option<PathBuf> {
     Some(home.join("warmed").join(&hash.as_str()[..16]))
 }
 
+/// The `play` command line the F1 menu's "SAVE AND RESTART" and the warm-up's
+/// restart run (`VICTORY_MENU_ARGS`, read by PowerShell): the title and this
+/// start's named options, each only when it is not the default. Before this
+/// only the exe and `--no-framegen-ready` were carried, so a restart lost the
+/// rest and HDR went off without a word (2026-11-27). The menu's saved choices
+/// still win, as at any start: options are applied before the menu's file.
+/// `--set` is not carried: it would go over what the menu saved.
+fn restart_args(o: &Play, exe: &Path) -> String {
+    // a single-quoted PowerShell string: its only special character is the quote itself
+    let mut args = format!("play '{}'", exe.to_string_lossy().replace('\'', "''"));
+    if o.series_s {
+        args.push_str(" --series-s");
+    }
+    // the chosen values come from clap's fixed lists, so they need no quoting
+    if o.res != DEFAULT_RES {
+        args.push_str(&format!(" --res {}", o.res));
+    }
+    if o.dlss != DEFAULT_DLSS {
+        args.push_str(&format!(" --dlss {}", o.dlss));
+    }
+    if let Some(times) = o.framegen {
+        args.push_str(&format!(" --framegen {times}"));
+    }
+    if o.no_framegen_ready {
+        args.push_str(" --no-framegen-ready");
+    }
+    if o.fg_type != DEFAULT_FG_TYPE {
+        args.push_str(&format!(" --fg-type {}", o.fg_type));
+    }
+    if o.fps != DEFAULT_FPS {
+        args.push_str(&format!(" --fps {}", o.fps));
+    }
+    if o.hdr {
+        args.push_str(" --hdr");
+    }
+    if let Some(white) = o.hdr_white {
+        args.push_str(&format!(" --hdr-white {white}"));
+    }
+    args
+}
+
 /// What a start needs once its settings are in the environment.
 pub(crate) struct Ready {
     pub(crate) exe: PathBuf,
@@ -863,13 +927,9 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         s.insert("VICTORY_WARMUP_MARK".to_owned(), mark.to_string_lossy().into_owned());
     }
     // Where the menu saves, and how it starts the title again (`--set` is not carried over).
-    let quoted = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "''"));
     s.insert("VICTORY_MENU_FILE".to_owned(), menu_file.to_string_lossy().into_owned());
     s.insert("VICTORY_MENU_PLAY".to_owned(), program.to_string_lossy().into_owned());
-    s.insert(
-        "VICTORY_MENU_ARGS".to_owned(),
-        format!("play {}{}", quoted(&exe), if o.no_framegen_ready { " --no-framegen-ready" } else { "" }),
-    );
+    s.insert("VICTORY_MENU_ARGS".to_owned(), restart_args(o, &exe));
     let log = log_file(&home.join("logs"))?;
     let console = if series_s { "series-s" } else { "series-x" };
     let line: Vec<String> = s.iter().map(|(k, v)| format!("{k}={v}")).collect();
@@ -924,6 +984,8 @@ mod tests {
             no_framegen_ready: false,
             fg_type: "auto".to_owned(),
             fps: 1000,
+            hdr: false,
+            hdr_white: None,
             more: Vec::new(),
             preload: false,
         }
@@ -1054,6 +1116,67 @@ mod tests {
         let menu = parse_menu("VICTORY_MENU_RES=ultrawide\r\n");
         let (s, _) = settings(&options(), &menu, Some(Path::new("x")));
         assert_eq!(s.get("VICTORY_DISPLAY_WIDE").map(String::as_str), Some("3440x1440"));
+    }
+
+    #[test]
+    fn hdr_is_an_option_the_menu_and_set_go_over() {
+        // not asked: no HDR switch at all
+        let (s, _) = settings(&options(), &[], Some(Path::new("x")));
+        assert_eq!((s.get("VICTORY_HDR"), s.get("VICTORY_HDR_WHITE")), (None, None));
+        let mut o = options();
+        (o.hdr, o.hdr_white) = (true, Some(160));
+        let (s, _) = settings(&o, &[], Some(Path::new("x")));
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert_eq!((get("VICTORY_HDR"), get("VICTORY_HDR_WHITE")), (Some("1"), Some("160")));
+        // HDR switched off in F1 (saved empty) and another white saved: the menu wins
+        let menu = parse_menu("VICTORY_HDR=\r\nVICTORY_HDR_WHITE=250\r\n");
+        let (s, _) = settings(&o, &menu, Some(Path::new("x")));
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert_eq!((get("VICTORY_HDR"), get("VICTORY_HDR_WHITE")), (None, Some("250")));
+        // `--set` wins over both
+        o.more = vec!["VICTORY_HDR=0".to_owned()];
+        let menu = parse_menu("VICTORY_HDR=1\r\n");
+        let (s, _) = settings(&o, &menu, Some(Path::new("x")));
+        assert_eq!(s.get("VICTORY_HDR").map(String::as_str), Some("0"));
+    }
+
+    #[test]
+    fn a_restart_names_every_option_given() {
+        let exe = Path::new(r"C:\games\it's here\game.exe");
+        // defaults only: the exe alone (its quote doubled for PowerShell)
+        assert_eq!(restart_args(&options(), exe), r"play 'C:\games\it''s here\game.exe'");
+        let mut o = options();
+        o.series_s = true;
+        (o.res, o.dlss, o.framegen, o.no_framegen_ready) = ("wide".to_owned(), "dlaa".to_owned(), Some(4), true);
+        (o.fg_type, o.fps, o.hdr, o.hdr_white) = ("fsr".to_owned(), 120, true, Some(160));
+        // `--set` is not carried
+        o.more = vec!["VICTORY_AMBIENT=0".to_owned()];
+        assert_eq!(
+            restart_args(&o, exe),
+            r"play 'C:\games\it''s here\game.exe' --series-s --res wide --dlss dlaa --framegen 4 --no-framegen-ready --fg-type fsr --fps 120 --hdr --hdr-white 160"
+        );
+        // HDR alone, with its default white
+        let mut o = options();
+        o.hdr = true;
+        assert_eq!(restart_args(&o, exe), r"play 'C:\games\it''s here\game.exe' --hdr");
+        // what was named parses back into the same options
+        let mut o = options();
+        (o.res, o.hdr, o.hdr_white) = ("ultrawide".to_owned(), true, Some(400));
+        let line = restart_args(&o, Path::new("game.exe"));
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            command: Command,
+        }
+        #[derive(clap::Subcommand)]
+        enum Command {
+            Play(Play),
+        }
+        use clap::Parser;
+        let words = std::iter::once("victory").chain(line.split(' ').map(|w| w.trim_matches('\'')));
+        let Command::Play(back) = Cli::try_parse_from(words).expect("parses").command;
+        assert_eq!((back.res.as_str(), back.hdr, back.hdr_white), ("ultrawide", true, Some(400)));
+        assert_eq!((back.dlss.as_str(), back.fps, back.framegen), (DEFAULT_DLSS, DEFAULT_FPS, None));
     }
 
     #[test]

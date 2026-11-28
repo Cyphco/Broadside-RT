@@ -57,19 +57,29 @@ pub const INTERFACES: &[Interface] = &[
 
 type This = *const Object;
 
-/// The result for "HDR is on". GUESS: the first value of the public result
-/// enum; never confirmed against a run. Disabled stays the 2 answered before.
-const HDR_ENABLED: u32 = 0;
+/// The results of the HDR query. The public result enum is unknown 0,
+/// enabled 1, disabled 2. Only 1 means HDR is on: the title compares the
+/// result with 1 and only then lists its 10-bit and float display formats
+/// (worked out from the title outside this repository; a run shows it by the
+/// formats `victory_gpu::dxgi` logs the mode list being asked for). 0 is what
+/// a title gets when the query fails. This layer answered 0 for "on" until
+/// 2026-11-27, and in all five runs of that on an HDR10 display the title
+/// kept presenting one 8-bit plane it called SDR, as after a failed query.
+const HDR_ENABLED: u32 = 1;
+/// The display stays in SDR and the title renders SDR.
+const HDR_DISABLED: u32 = 2;
 
-/// The title's info struct as we fill it: three f32 in nits, the minimum
-/// tone-map luminance, the maximum tone-map luminance and the maximum
-/// full-frame luminance. GUESS: layout taken from the public GDK header, not
-/// seen in a run. Written only when the title passes a non-null pointer.
-// HDR is answered only when VICTORY_HDR=1 and the display reports it
-// (`victory_gpu::hdr::display`); otherwise the title is told SDR so it
-// renders SDR, which is what the swap chain presents.
-extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -> u32 {
-    match victory_gpu::hdr::display() {
+/// The answer to the HDR query for a title that is shown `shown`: `Some` with
+/// the display's luminances when it is told HDR is on, `None` when it is told
+/// SDR. The info struct is the public one, three f32 in nits that the title
+/// copies out: the minimum tone-map luminance, the maximum tone-map luminance
+/// and the maximum full-frame luminance. It is written where it lies in the
+/// title's memory (12 bytes, once a query, no copy of ours), and only for the
+/// enabled answer and a non-null pointer. `preference` (the public enum:
+/// 0 prefers HDR, 1 prefers the refresh rate) changes nothing here, since the
+/// host display does not trade one for the other; it is logged.
+fn hdr_answer(shown: Option<victory_gpu::hdr::Display>, preference: u32, info: *mut c_void) -> u32 {
+    match shown {
         Some(d) => {
             if !info.is_null() {
                 let nits = [d.min_nits, d.max_nits, d.max_full_frame_nits];
@@ -81,15 +91,23 @@ extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -
                 min_nits = d.min_nits,
                 max_nits = d.max_nits,
                 max_full_frame_nits = d.max_full_frame_nits,
-                "HDR mode: enabled"
+                "HDR mode: the title was told enabled (1)"
             );
             HDR_ENABLED
         }
         None => {
-            tracing::info!(preference, "HDR mode: disabled (SDR presentation)");
-            2
+            tracing::info!(preference, "HDR mode: the title was told disabled (2), SDR presentation");
+            HDR_DISABLED
         }
     }
+}
+
+// The title is told HDR only when VICTORY_HDR=1, the display reports HDR10
+// and VICTORY_HDR_TITLE is not 0 (`victory_gpu::hdr::title`); otherwise it is
+// told SDR so it renders SDR, which the host shows as it is or places at
+// paper white in an HDR10 output.
+extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -> u32 {
+    hdr_answer(victory_gpu::hdr::title(), preference, info)
 }
 
 /// Nothing launches URIs for the title: no store, browser or console app
@@ -220,5 +238,35 @@ mod tests {
             NOT_SUPPORTED => assert!(handle.is_null()),
             hr => panic!("unexpected display deferral HRESULT {:#010x}", hr as u32),
         }
+    }
+
+    /// Luminances no display reports, so a write of them cannot be mistaken
+    /// for anything else.
+    const SHOWN: victory_gpu::hdr::Display =
+        victory_gpu::hdr::Display { min_nits: 0.25, max_nits: 1234.0, max_full_frame_nits: 567.0 };
+
+    #[test]
+    fn told_hdr_answers_enabled_and_fills_the_info() {
+        // one f32 more than the struct, to see the write stops after three
+        let mut info = [-1.0_f32; 4];
+        assert_eq!(hdr_answer(Some(SHOWN), 0, info.as_mut_ptr().cast()), 1);
+        assert_eq!(info, [0.25, 1234.0, 567.0, -1.0]);
+        // the preference does not change the answer
+        let mut info = [-1.0_f32; 4];
+        assert_eq!(hdr_answer(Some(SHOWN), 1, info.as_mut_ptr().cast()), 1);
+        assert_eq!(info, [0.25, 1234.0, 567.0, -1.0]);
+    }
+
+    #[test]
+    fn told_hdr_without_an_info_pointer_still_answers_enabled() {
+        assert_eq!(hdr_answer(Some(SHOWN), 0, std::ptr::null_mut()), 1);
+    }
+
+    #[test]
+    fn told_sdr_answers_disabled_and_leaves_the_info_alone() {
+        let mut info = [-1.0_f32; 3];
+        assert_eq!(hdr_answer(None, 0, info.as_mut_ptr().cast()), 2);
+        assert_eq!(info, [-1.0; 3]);
+        assert_eq!(hdr_answer(None, 0, std::ptr::null_mut()), 2);
     }
 }

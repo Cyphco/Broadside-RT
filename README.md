@@ -37,13 +37,20 @@ Enter starts with the recommended settings, or with your last ones. **C** walks 
 4. **DLSS:** Quality, Balanced, Performance, DLAA or off.
 5. **Frame generation:** ready to switch on in F1, **2x to 6x** from the start (3x and up need an RTX 50), or not loaded.
 6. **NVIDIA Reflex:** on + boost (default), on, or off (frame generation turns it on anyway).
-7. **HDR10** on or off (turn Windows HDR on first).
+7. **HDR10** on or off (turn Windows HDR on first), and when on its **paper white**: how bright the menus, text and
+   any SDR picture sit, 203 nits unless you pick 80 to 1000. On a display without Windows HDR the game stays SDR and
+   says so at the top of the picture.
 8. **Frame cap:** none, 30, 60, 120, 144 or any.
 9. **Interface on ultrawide screens:** kept 16:9 in the middle, or stretched.
 10. **Speed:** fast (recommended), plain (the official release's settings), or fast with the title's own ray tracing (experimental, 14-17 fps at 2560x1440 on an RTX 5090 with its card stamps on; the switch alone is still to be measured).
 
 The choices are remembered; `PLAY.cmd last` starts with no questions. The launcher's resolution, DLSS, frame
-generation and HDR choices win over the ones the F1 menu saved; every other F1 choice is kept.
+generation and HDR choices (paper white included) win over the ones the F1 menu saved; every other F1 choice is kept,
+and SAVE AND RESTART in F1 keeps the launcher's choices. F1 has three HDR rows, each applied at the next start:
+**HDR10 OUTPUT** (on or off), **HDR PAPER WHITE (NITS)**, and **HDR PICTURE** (the game renders HDR itself, or its
+SDR picture is placed at paper white). While one is picked, the lines under the list say what the output is now and
+why. HDR10+ is HDR10 with per-scene metadata the game does not make, so HDR10 is what is sent. How HDR works here,
+its switches and log lines: [docs/hdr.md](docs/hdr.md).
 
 ## What this fork adds
 
@@ -484,6 +491,7 @@ delete that file to go back to them. Full screen: start the game, then run
 - [docs/architecture.md](docs/architecture.md): the layer's parts.
 - [docs/findings.md](docs/findings.md): measurements behind the choices.
 - [docs/dlss.md](docs/dlss.md): DLSS and Frame Generation.
+- [docs/hdr.md](docs/hdr.md): HDR10 output, what the title is told, and what DLSS and frame generation see.
 - [docs/fork-ray-tracing.md](docs/fork-ray-tracing.md): the title's ray tracing
   and the light estimate.
 - [docs/asset-policy.md](docs/asset-policy.md): what may and may not be in this

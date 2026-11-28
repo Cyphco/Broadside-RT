@@ -10326,6 +10326,161 @@ struct Presenter {
     notice: panel::Notice,
     /// The F1 settings menu.
     menu: menu::Menu,
+    /// With `VICTORY_HDR`: the display the window is on, followed so the
+    /// output leaves HDR10 when that display does (`hdr::Follow`).
+    follow: crate::hdr::Follow,
+    /// With `VICTORY_HDR` and frame generation: the scene without the
+    /// interface converted as the back buffer is ([`ConvertedHudless`]).
+    converted_hudless: ConvertedHudless,
+}
+
+/// When the HDR output converts the frame (`VICTORY_HDR`: an interface plane,
+/// an SDR picture at paper white, the way down to SDR) the title's planes are
+/// in another colour space than the back buffer, and frame generation, which
+/// compares its colour without the interface with the back buffer pixel by
+/// pixel, cannot be given them. This is that colour made right: the scene
+/// without the interface (the scene plane on Series S, the copy taken in
+/// front of the interface composite on Series X) put through the very same
+/// conversion, with no interface plane, into a texture of the back buffer's
+/// size and format. Made only while frame generation runs on the chain.
+#[derive(Default)]
+struct ConvertedHudless {
+    /// A composer of its own: its descriptor slots are not the frame's
+    /// composite's, which the same list still reads when it runs.
+    composer: Option<crate::compose::Composer>,
+    /// One texture for each back buffer, in the pixel shader resource state
+    /// between frames. The one of a back buffer is written again only when
+    /// that back buffer comes round again, after the present that read it.
+    textures: Vec<ID3D12Resource>,
+    /// The (width, height, format) the composer and textures are made for.
+    made_for: Option<(u32, u32, DXGI_FORMAT)>,
+}
+
+impl ConvertedHudless {
+    /// The state the textures are tagged in and left in.
+    const STATE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+
+    /// Records into `list` the scene `source` (in the pixel shader resource
+    /// state, sampled as the given format) converted by `compose` with no
+    /// interface plane, into the texture of back buffer `index`, and returns
+    /// that texture (left in [`Self::STATE`]). `None` when the composer or a
+    /// texture cannot be made (said once): the frame then goes without a
+    /// colour without the interface, as before.
+    #[allow(clippy::too_many_arguments)]
+    fn record(
+        &mut self,
+        host: &Host,
+        slot: usize,
+        list: &ID3D12GraphicsCommandList,
+        index: u32,
+        source: (&ID3D12Resource, DXGI_FORMAT),
+        (width, height): (u32, u32),
+        format: DXGI_FORMAT,
+        compose: crate::hdr::Compose,
+    ) -> Option<ID3D12Resource> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        // Another size or format: what is in the air is waited for before
+        // the old textures go (the buffers were made again just before).
+        if self.made_for != Some((width, height, format)) {
+            if self.made_for.is_some() {
+                settle_now(WHY_SYNC);
+            }
+            self.composer = None;
+            self.textures.clear();
+            self.made_for = Some((width, height, format));
+        }
+        if self.composer.is_none() {
+            match crate::compose::Composer::new(host, format) {
+                Ok(c) => self.composer = Some(c),
+                Err(e) => {
+                    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !WARNED.swap(true, Ordering::Relaxed) {
+                        tracing::warn!(error = %e, "HDR output: no composer for frame generation's colour without the interface; none is given");
+                    }
+                    return None;
+                }
+            }
+        }
+        while self.textures.len() < BUFFERS as usize {
+            match render_texture(&host.device, (width, height), format, Self::STATE) {
+                Ok(t) => self.textures.push(t),
+                Err(e) => {
+                    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !WARNED.swap(true, Ordering::Relaxed) {
+                        tracing::warn!(error = %e, width, height, format = format.0, "HDR output: no texture for frame generation's colour without the interface; none is given");
+                    }
+                    return None;
+                }
+            }
+            if self.textures.len() == BUFFERS as usize {
+                tracing::info!(
+                    width,
+                    height,
+                    format = format.0,
+                    "HDR output: frame generation's colour without the interface is the scene converted as the back buffer is"
+                );
+            }
+        }
+        let target = self.textures.get(index as usize % self.textures.len())?.clone();
+        let composer = self.composer.as_mut()?;
+        // SAFETY: an open list; our texture, live, in its resting state.
+        unsafe {
+            list.ResourceBarrier(&[transition(&target, Self::STATE, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+        }
+        let recorded = composer.record(
+            host,
+            slot,
+            list,
+            [source, source],
+            &target,
+            (width, height),
+            Some(crate::hdr::Compose { over_on: false, ..compose }),
+        );
+        // SAFETY: as above; back to its resting state whatever was recorded.
+        unsafe {
+            list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_RENDER_TARGET, Self::STATE)]);
+        }
+        if let Err(e) = recorded {
+            static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                tracing::warn!(error = %e, "HDR output: frame generation's colour without the interface was not converted; none is given");
+            }
+            return None;
+        }
+        Some(target)
+    }
+}
+
+/// A plain 2D texture of `size` and `format` that can be drawn into, made in
+/// `state`.
+fn render_texture(
+    device: &ID3D12Device,
+    (width, height): (u32, u32),
+    format: DXGI_FORMAT,
+    state: D3D12_RESOURCE_STATES,
+) -> windows::core::Result<ID3D12Resource> {
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(width),
+        Height: height,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ..Default::default()
+    };
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation; the out pointer is ours.
+    unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made)? };
+    made.ok_or_else(windows::core::Error::empty)
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -10861,8 +11016,20 @@ impl Host {
     /// plane (`spaces`: the console's value for the base plane and the
     /// overlay, or `hdr::UNKNOWN_SPACE`). They only matter with `VICTORY_HDR`:
     /// then the swap chain is HDR10 and every plane but a single one that is
-    /// already PQ goes through the composer. Saved frames are not written in
-    /// that mode (`capture` refuses frames that are not 8-bit).
+    /// already PQ goes through the composer. How a plane is read follows the
+    /// word the title states for it, and for a plane without one what the
+    /// title was told about HDR (`hdr::title`, `hdr::plane_space`). Saved
+    /// frames are written in that mode too: this call tells `capture`
+    /// whether what it read back is PQ (a frame composed for the HDR10
+    /// output, or the title's own plane read as PQ), and `capture` brings
+    /// 10-bit frames to 8-bit by it; the black-frame probe reads 10-bit
+    /// planes by the same word.
+    ///
+    /// Whether the swap chain is HDR10 is its own answer (`hdr::output_hdr10`,
+    /// `hdr::set_swap_chain`), not what was meant at start. When it is not
+    /// and the title, told HDR, presents an HDR plane, the composer converts
+    /// the picture down into an 8-bit chain. When the chain answers otherwise
+    /// than this call decided, the call starts over once from the answer.
     pub(crate) fn present_planes_with(
         &self,
         texture: &ID3D12Resource,
@@ -10883,17 +11050,45 @@ impl Host {
                 crate::compose::view(over_desc.as_ref()?)?,
             ))
         });
-        // HDR10 output (`VICTORY_HDR`, off by default): the swap chain is
-        // R10G10B10A2 whatever the planes are, and anything that is not a
-        // single plane already in PQ is converted by the composer.
-        let hdr = crate::hdr::active();
         let over_format = over_desc.as_ref().map_or(desc.Format, |d| d.Format);
+        // decided before the log line below, so that line can say how each
+        // plane was read as well as what the title stated for it
+        let told_hdr = crate::hdr::title().is_some();
+        let base_space = crate::hdr::plane_space(spaces[0], desc.Format, told_hdr);
+        let over_space = crate::hdr::plane_space(spaces[1], over_format, told_hdr);
         if crate::hdr::asked() {
-            crate::hdr::note_planes(1 + overlay.is_some() as u32, spaces, [desc.Format, over_format]);
+            crate::hdr::note_planes(
+                1 + overlay.is_some() as u32,
+                spaces,
+                [desc.Format, over_format],
+                [base_space, over_space],
+            );
         }
-        let base_space = crate::hdr::plane_space(spaces[0], desc.Format);
-        let over_space = crate::hdr::plane_space(spaces[1], over_format);
-        let hdr_compose = hdr && !(overlay.is_none() && crate::hdr::passthrough(base_space, desc.Format));
+        // HDR output (`VICTORY_HDR`, off by default), decided for each present
+        // from the one live fact, whether the swap chain is HDR10:
+        // - it is: the swap chain is R10G10B10A2 whatever the planes are, and
+        //   anything that is not a single plane already in PQ is converted by
+        //   the composer;
+        // - it is not, though the title was told HDR and presents an HDR
+        //   plane (the chain refused HDR10, or `VICTORY_HDR_OUTPUT=sdr`): the
+        //   composer converts the picture down into an 8-bit chain, so PQ
+        //   codes are never shown as SDR;
+        // - anything else is a run without HDR, every path of it untouched.
+        let hdr_plane = |space| matches!(space, crate::hdr::Space::Pq2020 | crate::hdr::Space::Linear709);
+        let out = if crate::hdr::output_hdr10() {
+            Some(crate::hdr::Out::Pq)
+        } else if told_hdr && (hdr_plane(base_space) || (overlay.is_some() && hdr_plane(over_space))) {
+            Some(crate::hdr::Out::Sdr)
+        } else {
+            None
+        };
+        // what this call wants the swap chain to be; the chain may answer otherwise below
+        let want_hdr10 = out == Some(crate::hdr::Out::Pq);
+        let hdr_compose = match out {
+            Some(crate::hdr::Out::Pq) => !(overlay.is_none() && crate::hdr::passthrough(base_space, desc.Format)),
+            Some(crate::hdr::Out::Sdr) => true,
+            None => false,
+        };
         // The base plane's view when it is converted alone (no overlay).
         // (also when only the overlay's view failed: the title's frame still shows)
         let single = if hdr_compose && planes.is_none() {
@@ -10903,11 +11098,13 @@ impl Host {
         };
         if hdr_compose && planes.is_none() && single.is_none() {
             // a plain copy of an unrelated format into the HDR10 buffer would be invalid
+            // (and on the way down a plain copy would show the title's HDR codes as SDR)
             static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !WARNED.swap(true, Ordering::Relaxed) {
                 tracing::warn!(
                     format = desc.Format.0,
                     overlay_format = over_format.0,
+                    out = ?out,
                     "HDR10 output cannot convert these planes; nothing shown"
                 );
             }
@@ -10918,9 +11115,10 @@ impl Host {
             Some((over, over_state, base_fmt, over_fmt)) => Some((Some((over, over_state)), base_fmt, over_fmt)),
             None => single.map(|base_fmt| (None, base_fmt, base_fmt)),
         };
-        let format = if hdr {
+        let format = if want_hdr10 {
             DXGI_FORMAT_R10G10B10A2_UNORM
-        } else if planes.is_some() {
+        } else if out.is_some() || planes.is_some() {
+            // (the way down from HDR writes 8-bit as two blended planes do)
             DXGI_FORMAT_R8G8B8A8_UNORM
         } else {
             let Some(format) = swap_format(desc.Format) else {
@@ -10932,16 +11130,43 @@ impl Host {
         let (width, height) = (desc.Width as u32, desc.Height);
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         if presenter.is_none() {
-            *presenter = match self.presenter(width, height, format) {
+            *presenter = match self.presenter(width, height, format, want_hdr10) {
                 Ok(p) => Some(p),
                 Err(e) => {
                     tracing::warn!(error = %e, "no swap chain");
                     return None;
                 }
             };
+            // The swap chain has the last word. When the new chain refused
+            // HDR10 (latched for the run, so this happens once), the frame is
+            // decided again from its answer and goes down the SDR way: PQ is
+            // never written into a chain that is shown as SDR. The same when
+            // the first look at the window's display changed the output
+            // (`hdr::Follow`: the window is on another display than the
+            // start's probe read).
+            if crate::hdr::asked() && crate::hdr::output_hdr10() != want_hdr10 {
+                drop(presenter);
+                return self.present_planes_with(texture, state, overlay, spaces, frame);
+            }
         }
         let state_u32 = state;
         let p = presenter.as_mut()?;
+        // HDR output follows the display the window is on (`hdr::Follow`):
+        // a counter on most presents, a look at the window's monitor on
+        // every 32nd. When the output must change (Windows HDR switched for
+        // that display, the window moved), it is set (out of HDR10 at once,
+        // while the buffers are still what they were; into it at once only
+        // on 10-bit buffers) and the frame is decided again from it, so a
+        // change of format goes through the change of buffers below.
+        if crate::hdr::asked()
+            && let Some(hdr10) = p.follow.check(p.hwnd)
+        {
+            // presents sent ahead run before the colour space changes under them
+            settle_now(WHY_SYNC);
+            crate::hdr::follow_output(&p.swap_chain, p.format, hdr10);
+            drop(presenter);
+            return self.present_planes_with(texture, state_u32, overlay, spaces, frame);
+        }
         if compose_in.is_some() && p.composer.is_none() {
             match crate::compose::Composer::new(self, format) {
                 Ok(c) => p.composer = Some(c),
@@ -10959,6 +11184,15 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            // Out of HDR10 before the buffers change: G2084 is not a colour
+            // space for an 8-bit buffer, and what ResizeBuffers does with it
+            // then is not documented. Only a chain that was put in HDR10 is
+            // touched (`hdr::set_swap_chain`). One that will not leave is
+            // still HDR10, and the frame is decided again as PQ.
+            if crate::hdr::asked() && !want_hdr10 && crate::hdr::set_swap_chain(&p.swap_chain, false) {
+                drop(presenter);
+                return self.present_planes_with(texture, state_u32, overlay, spaces, frame);
+            }
             crate::streamline::resizing();
             crate::streamline::fsr::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.
@@ -10972,10 +11206,9 @@ impl Host {
                         p.composer = None;
                     }
                     (p.width, p.height, p.format) = (width, height, format);
-                    // a format change may reset the colour space on some drivers (a guess); setting it again is cheap
-                    if hdr {
-                        crate::hdr::set_swap_chain(&p.swap_chain);
-                    }
+                    // a format change may reset the colour space on some drivers (a guess); setting it again is cheap.
+                    // into HDR10 only after the buffers are 10-bit, as on the way out it is before they are 8-bit
+                    let hdr10 = want_hdr10 && crate::hdr::set_swap_chain(&p.swap_chain, true);
                     tracing::info!(
                         width,
                         height,
@@ -10984,6 +11217,11 @@ impl Host {
                         "the swap chain's buffers were made again for another size or format"
                     );
                     self.log_video_memory("right after the swap chain's buffers were made again");
+                    // refused on buffers made again (as at the making of the chain above): decided again, as SDR
+                    if hdr10 != want_hdr10 {
+                        drop(presenter);
+                        return self.present_planes_with(texture, state_u32, overlay, spaces, frame);
+                    }
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, width, height, "swap chain not resized");
@@ -11036,6 +11274,17 @@ impl Host {
             copy.reset();
             copy.keep(texture);
             let list = &copy.list;
+            // One bit for each way the picture is put together that has been
+            // said, so a run that changes its way (the intro's SDR plane, then
+            // the title's HDR one) says each once. One load a frame after that.
+            static SAID_OUTPUT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+            let first_time = |bit: u8| {
+                SAID_OUTPUT.load(Ordering::Relaxed) & bit == 0 && SAID_OUTPUT.fetch_or(bit, Ordering::Relaxed) & bit == 0
+            };
+            // With the HDR output converting this frame and frame generation
+            // on the chain: the scene without the interface, converted as the
+            // back buffer is (`ConvertedHudless`), recorded with the composite.
+            let mut converted_hudless: Option<ID3D12Resource> = None;
             let composed = if let Some((over_in, base_fmt, over_fmt)) = compose_in {
                 if let Some((over, _)) = over_in {
                     copy.keep(over);
@@ -11060,11 +11309,12 @@ impl Host {
                         [(texture, base_fmt), (over_in.map_or(texture, |o| o.0), over_fmt)],
                         &back,
                         (width, height),
-                        hdr.then(|| crate::hdr::Compose {
+                        out.map(|out| crate::hdr::Compose {
                             base: base_space,
                             over: over_space,
                             over_on: over_in.is_some(),
                             paper_nits: crate::hdr::paper_white_nits(),
+                            out,
                         }),
                     ) {
                         copy.close();
@@ -11076,22 +11326,120 @@ impl Host {
                         }
                         return self.present_planes_with(texture, state_u32, None, spaces, frame);
                     }
-                    static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-                    if !ONCE.swap(true, Ordering::Relaxed) {
+                    let (bit, line) = match (out, over_in.is_some()) {
+                        (Some(crate::hdr::Out::Sdr), _) => {
+                            (4, "display output: converting the title's HDR picture to SDR (the output is not HDR10)")
+                        }
+                        (Some(crate::hdr::Out::Pq), false) => (1, "display output: converting one plane to HDR10"),
+                        _ => (2, "display output: compositing two planes (overlay active)"),
+                    };
+                    if first_time(bit) {
                         tracing::info!(
                             frame,
                             width,
                             height,
-                            hdr,
+                            hdr = want_hdr10,
+                            out = ?out,
                             base_format = base_fmt.0,
                             overlay_format = over_fmt.0,
-                            "{}",
-                            if hdr && over_in.is_none() {
-                                "display output: converting one plane to HDR10"
-                            } else {
-                                "display output: compositing two planes (overlay active)"
-                            }
+                            "{line}"
                         );
+                    }
+                    // Frame generation's colour without the interface, in the
+                    // back buffer's colour space: the same conversion, no
+                    // interface plane. Series S: the scene plane, still in
+                    // the pixel shader resource state here. Series X: the
+                    // copy taken in front of the interface composite (a
+                    // copy's destination between frames), when one is asked
+                    // for and was taken. Only while frame generation is on
+                    // (F1 can switch it off with the chain still ready): the
+                    // presents give it to frame generation only then, and it
+                    // is a second full-size composite each frame.
+                    if hdr_compose
+                        && crate::streamline::framegen_live()
+                        && let Some(compose) = out.map(|out| crate::hdr::Compose {
+                            base: base_space,
+                            over: over_space,
+                            over_on: false,
+                            paper_nits: crate::hdr::paper_white_nits(),
+                            out,
+                        })
+                    {
+                        // (the value the presents read below for this same frame)
+                        let framegen_on = crate::streamline::framegen_wanted() != 0;
+                        // (`index`: the back buffer this frame is composed into)
+                        converted_hudless = if over_in.is_some() && framegen_on {
+                            p.converted_hudless.record(
+                                self,
+                                compose_slot,
+                                list,
+                                index,
+                                (texture, base_fmt),
+                                (width, height),
+                                format,
+                                compose,
+                            )
+                        } else if crate::streamline::hudless_wanted()
+                            && let Some(scene) = crate::streamline::hudless_for(texture)
+                            // (taken off the list even while frame generation is
+                            // off, as the presents do without HDR, so the first
+                            // frame with it on never gets an older copy)
+                            && framegen_on
+                        {
+                            // The copy is made in the swap chain's family of the
+                            // presented format (`swap_format`), which folds _SRGB
+                            // into plain UNORM and the 16-bit UNORM/UINT/SNORM
+                            // planes into half floats. `compose` holds the space
+                            // the plane's own view gives (an _SRGB view is read
+                            // already linear), so the copy is only converted when
+                            // its view is that same view; otherwise its bits would
+                            // be decoded in a space they are not in and frame
+                            // generation would take the whole picture for interface.
+                            let view = crate::compose::view(&scene.GetDesc()).filter(|&view| {
+                                let same = view == base_fmt;
+                                if !same {
+                                    static WARNED: std::sync::atomic::AtomicBool =
+                                        std::sync::atomic::AtomicBool::new(false);
+                                    if !WARNED.swap(true, Ordering::Relaxed) {
+                                        tracing::warn!(
+                                            plane_view = base_fmt.0,
+                                            copy_view = view.0,
+                                            "HDR: the copy without the interface is not in the plane's view format; frame generation is given no colour without the interface"
+                                        );
+                                    }
+                                }
+                                same
+                            });
+                            view.and_then(|view| {
+                                copy.keep(&scene);
+                                list.ResourceBarrier(&[transition(
+                                    &scene,
+                                    D3D12_RESOURCE_STATE_COPY_DEST,
+                                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                )]);
+                                let made = p.converted_hudless.record(
+                                    self,
+                                    compose_slot,
+                                    list,
+                                    index,
+                                    (&scene, view),
+                                    (width, height),
+                                    format,
+                                    compose,
+                                );
+                                list.ResourceBarrier(&[transition(
+                                    &scene,
+                                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                    D3D12_RESOURCE_STATE_COPY_DEST,
+                                )]);
+                                made
+                            })
+                        } else {
+                            None
+                        };
+                        if let Some(made) = &converted_hudless {
+                            copy.keep(made);
+                        }
                     }
                     let mut post = Vec::with_capacity(3);
                     if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
@@ -11127,7 +11475,24 @@ impl Host {
                 ));
                 list.ResourceBarrier(&pre);
                 list.CopyResource(&back, texture);
+                // an HDR10 chain and nothing converted: the one plane is PQ in a 10-bit format already
+                if want_hdr10 && !hdr_compose && first_time(8) {
+                    tracing::info!(
+                        frame,
+                        width,
+                        height,
+                        format = desc.Format.0,
+                        "display output: the title's HDR10 plane is copied untouched"
+                    );
+                }
             }
+            // What a read back holds, for `capture`: the back buffer of a
+            // frame composed for the HDR10 output is PQ; otherwise the
+            // title's own plane is read, PQ when it was read as PQ above.
+            #[cfg(feature = "diagnostics")]
+            let base_pq = base_space == crate::hdr::Space::Pq2020;
+            #[cfg(feature = "diagnostics")]
+            let capture_pq = if composed { out == Some(crate::hdr::Out::Pq) } else { base_pq };
             #[cfg(feature = "diagnostics")]
             let capture = crate::capture::wanted(frame)
                 .then(|| {
@@ -11149,9 +11514,24 @@ impl Host {
                     }
                 })
                 .flatten();
+            // The black-frame probe reads the title's base plane. A frame the
+            // composer converted alone (the HDR output, no overlay) is probed
+            // too: the plane went back to its own state after the composite,
+            // so it is put in the copy-source state for the probe and back.
+            // Two planes blended stay unprobed, as does a present sent ahead.
             #[cfg(feature = "diagnostics")]
-            let probe = if slot.is_some() || composed {
+            let probe = if slot.is_some() || (composed && overlay.is_some()) {
                 None
+            } else if composed {
+                let moved = state != D3D12_RESOURCE_STATE_COPY_SOURCE;
+                if moved {
+                    list.ResourceBarrier(&[transition(texture, state, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                }
+                let probed = crate::capture::probe(&self.device, list, texture);
+                if moved {
+                    list.ResourceBarrier(&[transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state)]);
+                }
+                probed
             } else {
                 crate::capture::probe(&self.device, list, texture)
             };
@@ -11184,6 +11564,13 @@ impl Host {
                 ));
                 list.ResourceBarrier(&post);
             }
+            // The back buffer holds what the composer made of the title's
+            // planes for the HDR output (converted, or blended in PQ, or
+            // brought down to SDR): neither plane is in the back buffer's
+            // colour space then. Known before the list closes, so that both
+            // kinds of frame generation leave out the colour without the
+            // interface on such a frame.
+            let hdr_blend = composed && hdr_compose;
             // FSR 3 frame generation: this frame's prepare dispatch, last in
             // the list before the Present (its own descriptor heaps).
             crate::streamline::fsr::before_present(
@@ -11194,6 +11581,10 @@ impl Host {
                 format,
                 (texture, state_u32),
                 composed && overlay.is_some(),
+                hdr_blend,
+                converted_hudless
+                    .as_ref()
+                    .map(|t| (t, ConvertedHudless::STATE.0 as u32)),
             );
             copy.close();
             let flown = match slot {
@@ -11215,7 +11606,7 @@ impl Host {
             let _ = flown;
             #[cfg(feature = "diagnostics")]
             if let Some((buffer, footprint)) = capture {
-                crate::capture::save_read_back(frame, &buffer, &footprint);
+                crate::capture::save_read_back(frame, &buffer, &footprint, capture_pq);
             }
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
@@ -11224,12 +11615,22 @@ impl Host {
             // Planes we converted or blended are not in the back buffer's
             // colour space, so they must not be tagged (the guide wants the
             // hudless and interface tags in the same space as the back buffer).
-            let hdr_blend = composed && hdr && (overlay.is_some() || !crate::hdr::passthrough(base_space, desc.Format));
-            if hdr_blend {
+            // (the same holds on the way down: the back buffer is SDR and the
+            // title's planes are HDR.) `hdr_blend` was decided above, before
+            // FidelityFX's configuration went into the list. (Said once frame
+            // generation is on, when the chain has it: while F1 has it off
+            // nothing is converted for it, and the line would say so for good.)
+            if hdr_blend && !(crate::streamline::framegen_live() && crate::streamline::framegen_wanted() == 0) {
                 static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                 if !SAID.swap(true, Ordering::Relaxed) {
                     tracing::info!(
-                        "HDR10 output converts or blends the planes: frame generation reads the composed frame, without the interface tagged"
+                        "{}",
+                        match (want_hdr10, converted_hudless.is_some()) {
+                            (true, true) => "HDR10 output converts or blends the planes: frame generation is given the scene without the interface converted the same way",
+                            (false, true) => "the SDR output converts the title's HDR planes: frame generation is given the scene without the interface converted the same way",
+                            (true, false) => "HDR10 output converts or blends the planes: frame generation reads the composed frame, without the interface tagged",
+                            (false, false) => "the SDR output converts the title's HDR planes: frame generation reads the composed frame, without the interface tagged",
+                        }
                     );
                 }
             }
@@ -11239,7 +11640,12 @@ impl Host {
                     base: (texture, state_u32),
                     overlay: overlay.filter(|_| composed && !hdr_blend),
                     size: [width, height],
+                    // what the swap chain's buffers are made as (24, R10G10B10A2, for HDR10)
+                    back_format: format,
                     hdr_blend,
+                    converted_hudless: converted_hudless
+                        .as_ref()
+                        .map(|t| (t, ConvertedHudless::STATE.0 as u32)),
                 },
             );
             // The copy into the back buffer went to the send thread
@@ -11260,7 +11666,7 @@ impl Host {
             p.meter.frame(p.hwnd);
             showing.end();
             #[cfg(feature = "diagnostics")]
-            return Some(probe.is_some_and(|b| crate::capture::black(&b)));
+            return Some(probe.is_some_and(|(b, probed)| crate::capture::black(&b, probed, base_pq)));
             #[cfg(not(feature = "diagnostics"))]
             Some(false)
         }
@@ -11274,11 +11680,15 @@ impl Host {
         *self.presenter.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
+    /// Makes the window's swap chain. `hdr10` is whether the caller wants it
+    /// in HDR10; whether it is afterwards is the chain's answer, which the
+    /// caller reads from `hdr::output_hdr10`.
     fn presenter(
         &self,
         width: u32,
         height: u32,
         format: DXGI_FORMAT,
+        hdr10: bool,
     ) -> windows::core::Result<Presenter> {
         let hwnd = match title_window() {
             Some(hwnd) => hwnd,
@@ -11311,6 +11721,8 @@ impl Host {
                     .CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None)
                     .and_then(|s| s.cast::<IDXGISwapChain3>())
             });
+            // (whether the chain below is Streamline's proxy, which takes Alt+Enter off itself)
+            let streamline_chain = matches!(proxied, Some(Ok(_)));
             let swap_chain = if let Some(swap_chain) = fsr { swap_chain } else { match proxied {
                 Some(Ok(swap_chain)) => {
                     crate::streamline::swap_chain_made(true, None);
@@ -11332,9 +11744,35 @@ impl Host {
                     factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?,
                 ),
             } };
-            // HDR10 output (`VICTORY_HDR`): colour space and metadata for the chain just made
-            if crate::hdr::active() {
-                crate::hdr::set_swap_chain(&swap_chain);
+            // Full screen here is a borderless window, which is also the mode
+            // HDR10 is right in on a flip-model chain; exclusive full screen is
+            // never entered. With the HDR output asked for (`VICTORY_HDR`),
+            // DXGI's own Alt+Enter would enter it on the plain and FidelityFX
+            // chains too, with no change of buffers after it, so it is not
+            // taken for this window on those either (the Streamline chain's
+            // arm above does the same for its own reason). Without the switch
+            // those chains keep DXGI's Alt+Enter as they always had it.
+            if !streamline_chain
+                && crate::hdr::asked()
+                && let Ok(parent) = swap_chain.GetParent::<IDXGIFactory1>()
+            {
+                let _ = parent.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+            }
+            // HDR output (`VICTORY_HDR`): colour space and metadata for the
+            // chain just made when HDR10 is wanted; when it is not, the call
+            // only notes that this chain is SDR (a new chain is never touched
+            // on the way out). Its answer is the output's state from here on.
+            let mut follow = crate::hdr::Follow::new();
+            if crate::hdr::asked() {
+                crate::hdr::set_swap_chain(&swap_chain, hdr10);
+                // The first look at the display the window is on, before the
+                // notice says what the output is: the start's probe read the
+                // (0,0) display before this window existed. A change is set
+                // here as in a present, and the caller then decides its frame
+                // again from it (as after a refusal).
+                if let Some(hdr10) = follow.check(hwnd) {
+                    crate::hdr::follow_output(&swap_chain, format, hdr10);
+                }
             }
             let copy = self.new_list()?;
             copy.close();
@@ -11353,6 +11791,8 @@ impl Host {
                 panel: panel::Panel::new(),
                 notice: panel::Notice::new(),
                 menu: menu::Menu::new(),
+                follow,
+                converted_hudless: ConvertedHudless::default(),
             })
         }
     }

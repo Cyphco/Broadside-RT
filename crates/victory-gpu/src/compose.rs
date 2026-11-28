@@ -15,11 +15,15 @@ const SOURCE: &str = r#"
 // The share of the screen width the interface may use (its aspect over the
 // output's): 0 leaves both planes full-frame exactly as before; below 1 the
 // interface is kept at its console aspect and the world keeps the bars.
-// The rest is the HDR10 output (VICTORY_HDR): out_pq 0 keeps the original
-// gamma-space blend; 1 blends in linear light and writes PQ/Rec.2020.
+// The rest is the HDR output (VICTORY_HDR). out_kind 0 keeps the original
+// gamma-space blend. 1 blends in linear light and writes PQ/Rec.2020, for the
+// HDR10 swap chain. 2 blends the same way and writes gamma 2.2/Rec.709: the
+// way down for a title that renders HDR when the swap chain is not HDR10.
 // Spaces: 0 gamma 2.2 / Rec.709, 1 linear scRGB (1.0 = 80 nits), 2 PQ / Rec.2020,
 // 3 linear Rec.709 with 1.0 = paper white (what an _SRGB view samples as).
-cbuffer Fit : register(b0) { float ui_fit; uint out_pq; uint base_space; uint over_space; float paper_nits; uint over_on; };
+// The curve, the two matrices and the knee are hdr.rs's; the tests under this
+// file compare this text with the numbers there.
+cbuffer Fit : register(b0) { float ui_fit; uint out_kind; uint base_space; uint over_space; float paper_nits; uint over_on; };
 Texture2D<float4> scene : register(t0);
 Texture2D<float4> over : register(t1);
 SamplerState smooth_ : register(s0);
@@ -33,16 +37,30 @@ static const float3x3 p709_to_p2020 = float3x3(
     0.6274039, 0.3292830, 0.0433131,
     0.0690973, 0.9195404, 0.0113623,
     0.0163914, 0.0880133, 0.8955953);
+// And back, for the SDR output: a Rec.2020 colour outside Rec.709 comes out
+// with a negative channel.
+static const float3x3 p2020_to_p709 = float3x3(
+    1.6604910, -0.5876411, -0.0728499,
+    -0.1245505, 1.1328999, -0.0083494,
+    -0.0181508, -0.1005789, 1.1187297);
+// Where the SDR output's shoulder starts, with 1.0 = SDR white.
+static const float sdr_knee = 0.75;
 // One colour of a plane to linear light in Rec.2020, in nits.
 float3 decode(float3 c, uint space) {
-    // half-float planes may carry negatives or NaN; neither is light
-    c = isnan(c) ? float3(0, 0, 0) : max(c, 0);
+    // half-float planes may carry NaN, which is not light
+    c = isnan(c) ? float3(0, 0, 0) : c;
+    if (space == 1) {
+        // scRGB states the colours outside Rec.709 with negative channels.
+        // they are real colours until the matrix has run; only what is still
+        // negative in Rec.2020 is no light (cut before the matrix, every
+        // wide colour fell back onto the edge of Rec.709)
+        return max(mul(p709_to_p2020, c * 80.0), 0);
+    }
+    // in the other spaces a negative is no light
+    c = max(c, 0);
     if (space == 2) {
         float3 p = pow(saturate(c), 1.0 / m2);
         return pow(max(p - c1, 0) / (c2 - c3 * p), 1.0 / m1) * 10000.0;
-    }
-    if (space == 1) {
-        return mul(p709_to_p2020, c * 80.0);
     }
     if (space == 3) {
         return mul(p709_to_p2020, c * paper_nits);
@@ -53,6 +71,28 @@ float3 decode(float3 c, uint space) {
 float3 pq_encode(float3 nits) {
     float3 p = pow(saturate(nits / 10000.0), m1);
     return pow((c1 + c2 * p) / (1.0 + c3 * p), m2);
+}
+// One colour of a plane as the output takes it. For the HDR10 output that is
+// its light in Rec.2020, in nits. For the SDR output the same light goes back
+// to Rec.709 with 1.0 = paper white: BT.2408 puts HDR reference white on SDR
+// white, so dividing by the paper white is the standard mapping. A plane
+// decoded from an HDR space (1 or 2) then gets the shoulder per channel, which
+// leaves everything up to the knee as it is and only shapes what is above; a
+// plane from an SDR space (0 or 3) gets none, so an 8-bit interface over an
+// HDR scene keeps its exact colours (the shoulder over the whole blend would
+// put its white at 244).
+float3 light(float3 c, uint space) {
+    float3 nits = decode(c, space);
+    if (out_kind != 2) {
+        return nits;
+    }
+    float3 x = max(mul(p2020_to_p709, nits) / max(paper_nits, 1.0), 0);
+    if (space == 1 || space == 2) {
+        // the value itself up to the knee, then the rest of the range
+        // approached and never reached
+        x = min(x, sdr_knee) + (1.0 - sdr_knee) * (1.0 - exp(-max(x - sdr_knee, 0) / (1.0 - sdr_knee)));
+    }
+    return x;
 }
 struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
 [RootSignature(RS)]
@@ -74,16 +114,20 @@ float4 ps(V v) : SV_Target {
         inside = (ouv.x >= 0.0 && ouv.x <= 1.0) ? 1.0 : 0.0;
     }
     float4 o = over.SampleLevel(smooth_, ouv, 0) * inside;
-    if (out_pq == 0) {
+    if (out_kind == 0) {
         return float4(saturate(o.rgb + s.rgb * (1 - saturate(o.a))), 1);
     }
     float a = over_on != 0 ? saturate(o.a) : 0;
-    float3 over_nits = float3(0, 0, 0);
+    float3 over_light = float3(0, 0, 0);
     if (over_on != 0) {
         if (over_space == 1 || over_space == 3) {
             // linear light is homogeneous: the premultiplied value decodes
-            // as it is, additive pixels (alpha 0, colour above 0) included
-            over_nits = decode(o.rgb, over_space);
+            // as it is, additive pixels (alpha 0, colour above 0) included.
+            // (on the way to SDR a scRGB interface gets its shoulder on the
+            // premultiplied value: exact up to the knee, and a half-covered
+            // pixel brighter than that comes out a little brighter than the
+            // curve over its straight colour would make it.)
+            over_light = light(o.rgb, over_space);
         } else {
             // the interface plane is premultiplied; a gamma curve over a
             // premultiplied value would darken its edges, so decode the
@@ -92,11 +136,17 @@ float4 ps(V v) : SV_Target {
             // branch, and is decoded on its own.
             float3 covered = saturate(o.rgb / max(a, 1e-4));
             float3 extra = max(o.rgb - covered * a, 0);
-            over_nits = decode(covered, over_space) * a + decode(extra, over_space);
+            over_light = light(covered, over_space) * a + light(extra, over_space);
         }
     }
-    float3 scene_nits = decode(s.rgb, base_space);
-    return float4(pq_encode(over_nits + scene_nits * (1 - a)), 1);
+    float3 scene_light = light(s.rgb, base_space);
+    // the same blend in linear light for both outputs
+    float3 sum = over_light + scene_light * (1 - a);
+    if (out_kind == 2) {
+        // dxgi's G22 again: a pure 2.2 power
+        return float4(pow(saturate(sum), 1.0 / 2.2), 1);
+    }
+    return float4(pq_encode(sum), 1);
 }
 "#;
 
@@ -287,11 +337,13 @@ impl Composer {
             // (the same band maths places the series x interface draw.)
             // the six constants of the shader's Fit block; all zero but the fit
             // with hdr off, which leaves the shader on its original path. with
-            // hdr on and no interface plane the caller passes the base twice.
+            // hdr on the second says what is written (PQ for the HDR10 chain,
+            // or SDR on the way down), and with no interface plane the caller
+            // passes the base twice.
             let constants: [u32; 6] = match hdr {
                 Some(h) => [
                     fit.to_bits(),
-                    1,
+                    h.out as u32,
                     h.base as u32,
                     h.over as u32,
                     h.paper_nits.to_bits(),
@@ -525,6 +577,7 @@ mod tests {
                 over: crate::hdr::Space::Gamma22,
                 over_on: false,
                 paper_nits: 203.0,
+                out: crate::hdr::Out::Pq,
             };
             // no interface plane: the base stands in for both views
             compositor
@@ -562,6 +615,220 @@ mod tests {
                 "red code {red}, expected {expected}"
             );
         }
+    }
+
+    /// One pixel of a `plane` format texture cleared to `colour`, alone
+    /// through the composer into one pixel of an `out` format texture: the
+    /// little-endian word read back from it.
+    fn one_pixel(
+        host: &Host,
+        plane: DXGI_FORMAT,
+        colour: [f32; 4],
+        out: DXGI_FORMAT,
+        hdr: crate::hdr::Compose,
+    ) -> u32 {
+        let texture = |format: DXGI_FORMAT| -> ID3D12Resource {
+            let mut resource = None;
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 1,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ..Default::default()
+            };
+            // SAFETY: a valid description and an out pointer of ours.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_DEFAULT,
+                            ..Default::default()
+                        },
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        None,
+                        &mut resource,
+                    )
+                    .unwrap()
+            };
+            resource.unwrap()
+        };
+        let mut compositor = Composer::new(host, out).unwrap();
+        let list = host.new_list().unwrap();
+        let (base, output) = (texture(plane), texture(out));
+        let cmds = &list.list;
+        let target = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        // SAFETY: an open list over textures made above, alive to the end.
+        unsafe {
+            cmds.ClearRenderTargetView(host.rtv(Some(&base), None), &colour, None);
+            cmds.ResourceBarrier(&[crate::host::transition(
+                &base,
+                target,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            )]);
+            // no interface plane: the base stands in for both views
+            compositor
+                .record(
+                    host,
+                    0,
+                    cmds,
+                    [(&base, plane), (&base, plane)],
+                    &output,
+                    (1, 1),
+                    Some(hdr),
+                )
+                .unwrap();
+            cmds.ResourceBarrier(&[crate::host::transition(
+                &output,
+                target,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            let (buffer, footprint) =
+                crate::capture::read_back(&host.device, cmds, &output).unwrap();
+            list.close();
+            host.execute(&[&list]);
+            host.device.GetDeviceRemovedReason().unwrap();
+            let mut mapped = std::ptr::null_mut();
+            buffer.Map(0, None, Some(&mut mapped)).unwrap();
+            let start = mapped.cast::<u8>().add(footprint.Offset as usize);
+            let word = u32::from_le_bytes(std::slice::from_raw_parts(start, 4).try_into().unwrap());
+            buffer.Unmap(0, None);
+            word
+        }
+    }
+
+    /// The way down: the title's HDR plane into an SDR back buffer.
+    #[test]
+    fn converts_hdr_down_to_sdr_on_gpu() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("skipping sdr-out compose readback: no D3D12 device");
+            return;
+        };
+        let sdr = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let down = |space: crate::hdr::Space| crate::hdr::Compose {
+            base: space,
+            over: space,
+            over_on: false,
+            paper_nits: 203.0,
+            out: crate::hdr::Out::Sdr,
+        };
+        // PQ code 594 of 1023 is HDR reference white, 203 nits: it lands on
+        // SDR white, which the shoulder puts at 0.908, code 244
+        let white = 594.0 / 1023.0;
+        let word = one_pixel(
+            host,
+            DXGI_FORMAT_R10G10B10A2_UNORM,
+            [white, white, white, 1.0],
+            sdr,
+            down(crate::hdr::Space::Pq2020),
+        );
+        for channel in &word.to_le_bytes()[..3] {
+            assert!(channel.abs_diff(244) <= 1, "hdr white came down as {:?}", word.to_le_bytes());
+        }
+        // an SDR plane on the same way gets no shoulder: white stays white
+        let word = one_pixel(host, sdr, [1.0; 4], sdr, down(crate::hdr::Space::Gamma22));
+        assert_eq!(word.to_le_bytes(), [255; 4]);
+        // and a grey keeps its code through both matrices and both curves
+        let grey = 128.0 / 255.0;
+        let word = one_pixel(host, sdr, [grey, grey, grey, 1.0], sdr, down(crate::hdr::Space::Gamma22));
+        for channel in &word.to_le_bytes()[..3] {
+            assert!(channel.abs_diff(128) <= 1, "sdr grey came down as {:?}", word.to_le_bytes());
+        }
+    }
+
+    /// A scRGB colour outside Rec.709 reaches the HDR10 output as it is.
+    #[test]
+    fn keeps_scrgb_colours_outside_rec709_on_gpu() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("skipping scrgb compose readback: no D3D12 device");
+            return;
+        };
+        // Rec.2020's own green at 80 nits, as scRGB states it: red and blue negative
+        let m = crate::hdr::P2020_TO_P709;
+        let green = [m[0][1] as f32, m[1][1] as f32, m[2][1] as f32, 1.0];
+        let word = one_pixel(
+            host,
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            green,
+            DXGI_FORMAT_R10G10B10A2_UNORM,
+            crate::hdr::Compose {
+                base: crate::hdr::Space::Linear709,
+                over: crate::hdr::Space::Linear709,
+                over_on: false,
+                paper_nits: 203.0,
+                out: crate::hdr::Out::Pq,
+            },
+        );
+        let (r, g, b) = (word & 0x3ff, (word >> 10) & 0x3ff, (word >> 20) & 0x3ff);
+        // green alone at 80 nits is code 497. with the negatives cut before
+        // the matrix, red came out near code 400 and blue near 290; what a
+        // half float cannot hold of the colour stays under 1 nit (code 153)
+        assert!(g.abs_diff(497) <= 2, "green code {g}");
+        assert!(r < 153 && b < 153, "red {r} and blue {b} should be next to nothing");
+    }
+}
+
+/// The shader's text against the reference numbers in hdr.rs; no card needed.
+#[cfg(test)]
+mod shader_tests {
+    use super::SOURCE;
+
+    /// The nine numbers of a `float3x3` constant of the shader, by its name.
+    fn matrix(name: &str) -> [[f64; 3]; 3] {
+        let head = format!("{name} = float3x3(");
+        let start = SOURCE.find(&head).unwrap_or_else(|| panic!("no {name} in the shader")) + head.len();
+        let end = start + SOURCE[start..].find(')').expect("the constant is closed");
+        let numbers: Vec<f64> = SOURCE[start..end]
+            .split(',')
+            .map(|n| n.trim().parse().unwrap_or_else(|_| panic!("{name}: {n:?} is not a number")))
+            .collect();
+        assert_eq!(numbers.len(), 9, "{name}");
+        std::array::from_fn(|r| std::array::from_fn(|c| numbers[r * 3 + c]))
+    }
+
+    #[test]
+    fn the_matrices_are_the_reference_ones() {
+        let pairs = [
+            ("p709_to_p2020", crate::hdr::P709_TO_P2020),
+            ("p2020_to_p709", crate::hdr::P2020_TO_P709),
+        ];
+        for (name, reference) in pairs {
+            let shader = matrix(name);
+            for r in 0..3 {
+                for c in 0..3 {
+                    assert!((shader[r][c] - reference[r][c]).abs() < 1e-6, "{name} [{r}][{c}]");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_curve_and_the_knee_stand_as_the_standard_writes_them() {
+        // SMPTE ST 2084's five constants, as fractions
+        for expression in [
+            "m1 = 2610.0 / 16384.0;",
+            "m2 = 2523.0 / 4096.0 * 128.0;",
+            "c1 = 3424.0 / 4096.0;",
+            "c2 = 2413.0 / 4096.0 * 32.0;",
+            "c3 = 2392.0 / 4096.0 * 32.0;",
+        ] {
+            assert!(SOURCE.contains(expression), "the shader lost {expression}");
+        }
+        // the knee is hdr.rs's
+        let knee = format!("sdr_knee = {};", crate::hdr::SDR_KNEE);
+        assert!(SOURCE.contains(&knee), "the shader's knee is not {knee}");
+        // and the way down is taken by the code hdr.rs gives it
+        assert_eq!(crate::hdr::Out::Sdr as u32, 2);
+        assert!(SOURCE.contains("out_kind == 2") && SOURCE.contains("out_kind != 2"));
+        assert_eq!(crate::hdr::Out::Pq as u32, 1);
     }
 }
 

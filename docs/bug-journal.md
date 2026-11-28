@@ -1,5 +1,11 @@
 # GPU residency bug journal
 
+## 2026-11-27, Pacific time
+
+- **00:58-02:28, five HDR runs logged "enabled" and presented 8-bit.** With `VICTORY_HDR=1` on the owner's HDR10 display (colour space 12, 0.01 to 400 nits, 160 full frame) each run logged "HDR mode: enabled" with those nits, set the swap chain to HDR10 and logged one plane from the title, colour space 0 (SDR), format 28 (8-bit): the title never rendered HDR. The layer placed that SDR picture at paper white, so the picture looked right and was SDR.
+- **Cause: 0 is "unknown".** The HLE display module answered the title's HDR query with 0 for "on". The public result enum is unknown 0, enabled 1, disabled 2, and 0 is what a title gets when the query fails, so the title took HDR as not available. The log said "enabled" because the line was written next to the constant, not from what the value means.
+- **Fix.** The query is answered 1 (enabled) with the display's nits, 2 when the title is told SDR, and the log line names the number: "HDR mode: the title was told enabled (1)". `VICTORY_HDR_TITLE=0` keeps the old behaviour (SDR placed at paper white) as a choice. The title's planes are read by the colour space it states for them. Tests in `display.rs` pin both answers and the info struct. Not yet run in the game: the next HDR run's "HDR: the title presents ..." line shows whether the title now presents 10-bit PQ. Details: `docs/hdr.md`.
+
 ## 2026-11-25, Pacific time
 
 - **15:38, source verification.** The default `Play-VIctory.cmd` and its `fast` selector use the same local release. Its SHA-256 matches the build from `pareto-rtx-fast` at `fabb872`. The live window showed 81.4 ms/frame for an interval with 4,463 draws/frame. This observation has no controlled scene match.

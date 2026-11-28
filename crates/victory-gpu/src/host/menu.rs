@@ -63,6 +63,10 @@ const ABOUT_MFG: [&str; 3] = [
     "ON: DOWNLOADED FROM ITS GITHUB AT THE NEXT START, THEN RUN.",
     "NVIDIA DOES NOT SUPPORT IT. IF THE GAME FAILS, TURN IT OFF.",
 ];
+/// The HDR rows: while one is picked, the about lines are the run's HDR
+/// state from `crate::hdr::about` (what the output is now and why, what
+/// the title renders, what HDR10+ is here).
+const HDR_ROWS: [&str; 3] = ["VICTORY_HDR", "VICTORY_HDR_WHITE", "VICTORY_HDR_TITLE"];
 /// The note after the first Enter on it: the second one does it.
 const CONFIRM_PRELOAD: &str = "ENTER AGAIN: SAVE, CLOSE THE GAME AND PRELOAD";
 /// The last line of the box: where this build comes from.
@@ -102,10 +106,16 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_MENU_CONSOLE", label: "CONSOLE", values: &[("series-x", "SERIES X"), ("series-s", "SERIES S (FASTER)")], live: false },
     Item { var: "VICTORY_MENU_RES", label: "SERIES X PICTURE", values: &[("1440", "2560X1440"), ("1080to1440", "1080P TO 1440P"), ("4k", "3840X2160"), ("wide", "5120X1440 (32:9)"), ("ultrawide", "3440X1440 (21:9)")], live: false },
     // The layer's switches.
-    // Both HDR items apply at the next start: the title is asked about HDR once at start and the swap chain's
-    // format is fixed then. The paper white is the level the interface, intro videos and F1/F3 text sit at.
-    Item { var: "VICTORY_HDR", label: "HDR10 (WINDOWS HDR ON)", values: UNSET_ON, live: false },
-    Item { var: "VICTORY_HDR_WHITE", label: "HDR PAPER WHITE (NITS)", values: &[("", "203"), ("120", "120"), ("160", "160"), ("250", "250"), ("300", "300")], live: false },
+    // All three HDR items apply at the next start: the title asks about HDR at start and sets up its own picture by
+    // the answer, the swap chain's format is fixed then, and all three are read once (`crate::hdr`). The paper white
+    // is the level the F1/F3 text and any SDR picture sit at. The third is who makes the HDR picture: the game itself
+    // (it is told HDR is on and renders HDR; the default), or this layer from the game's SDR picture, placed at
+    // paper white (`VICTORY_HDR_TITLE=0`, what every build before 2026-11-27 did). It does nothing with HDR10 off.
+    // While any of the three is picked, the lines under the list say what this run's output is (`HDR_ROWS`).
+    // The launcher's `--hdr` and `--hdr-white` set the first two; a value saved here goes over them.
+    Item { var: "VICTORY_HDR", label: "HDR10 OUTPUT", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_HDR_WHITE", label: "HDR PAPER WHITE (NITS)", values: &[("", "203"), ("80", "80"), ("100", "100"), ("120", "120"), ("160", "160"), ("250", "250"), ("300", "300"), ("400", "400")], live: false },
+    Item { var: "VICTORY_HDR_TITLE", label: "HDR PICTURE", values: &[("", "THE GAME RENDERS HDR"), ("0", "SDR PLACED IN HDR10")], live: false },
     // the wide picture's runner defaults this to 16x9, and an empty saved value means unset, so the launcher drops the
     // key and the runner's default stands (16x9 is what the runner exports, so it shows the same); 0 is read by compose::ui_aspect as no letterbox.
     Item { var: "VICTORY_UI_LETTERBOX", label: "INTERFACE ON A WIDE PICTURE", values: &[("", "16:9 IN THE MIDDLE"), ("0", "STRETCHED"), ("16x9", "16:9 IN THE MIDDLE")], live: false },
@@ -529,14 +539,18 @@ impl Menu {
             out.push(String::new());
         }
         out.push(String::new());
-        let about = if self.at == ITEMS.len() + BINDS.len() + PRELOAD {
-            ABOUT_PRELOAD
+        let about: [String; 3] = if self.at == ITEMS.len() + BINDS.len() + PRELOAD {
+            ABOUT_PRELOAD.map(String::from)
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == MFG) {
-            ABOUT_MFG
+            ABOUT_MFG.map(String::from)
+        } else if ITEMS.get(self.at).is_some_and(|i| HDR_ROWS.contains(&i.var)) {
+            // read at each repaint, so it is the state of the swap chain as it answered last
+            crate::hdr::about()
         } else {
-            [""; 3]
+            Default::default()
         };
-        out.extend(about.iter().map(|l| (*l).to_owned()));
+        // (each fits by its test; cut all the same, so a line never runs out of the box)
+        out.extend(about.into_iter().map(|l| l.chars().take(COLUMNS as usize).collect::<String>()));
         out.push(if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.chars().take(COLUMNS as usize).collect() });
         out.push(REPO.to_owned());
         out
@@ -974,12 +988,15 @@ mod tests {
                 let n = lines.len();
                 assert!(lines[n - 2].starts_with("* = CHANGED") || lines[n - 2] == note, "{}", lines[n - 2]);
                 assert_eq!(lines[n - 1], REPO);
-                // What a preload costs, and what MFG Unlocker is, is said while it is picked, and only then.
+                // What a preload costs, what MFG Unlocker is, and what HDR is doing now, is said
+                // while its line is picked, and only then.
                 let about = &lines[n - 5..n - 2];
                 if at == ITEMS.len() + BINDS.len() + PRELOAD {
                     assert_eq!(about, ABOUT_PRELOAD);
                 } else if at < ITEMS.len() && ITEMS[at].var == MFG {
                     assert_eq!(about, ABOUT_MFG);
+                } else if at < ITEMS.len() && HDR_ROWS.contains(&ITEMS[at].var) {
+                    assert_eq!(about, crate::hdr::about());
                 } else {
                     assert!(about.iter().all(String::is_empty), "{about:?}");
                 }
@@ -989,6 +1006,28 @@ mod tests {
         assert!(CONFIRM_PRELOAD.len() <= COLUMNS as usize);
         assert!(ABOUT_MFG.iter().all(|l| l.len() <= COLUMNS as usize));
         assert_eq!(ITEMS.iter().filter(|i| i.var == MFG).count(), 1);
+        // each HDR row is in the menu once
+        for var in HDR_ROWS {
+            assert_eq!(ITEMS.iter().filter(|i| i.var == var).count(), 1, "{var}");
+        }
+    }
+
+    #[test]
+    fn every_hdr_line_fits_and_has_a_picture() {
+        for status in crate::hdr::every_status() {
+            for line in crate::hdr::about_of(&status) {
+                assert!(line.len() <= COLUMNS as usize, "{line}");
+                assert!(line.bytes().all(|c| glyph(c) != glyph(b'#')), "{line}");
+            }
+        }
+        // every value of the HDR rows fits beside the longest label
+        for item in ITEMS.iter().filter(|i| HDR_ROWS.contains(&i.var)) {
+            for (_, shown) in item.values {
+                let line = format!("> {:<27} < {shown} > *", item.label);
+                assert!(line.len() <= COLUMNS as usize, "{line}");
+                assert!(line.bytes().all(|c| glyph(c) != glyph(b'#')), "{line}");
+            }
+        }
     }
 
     #[test]

@@ -317,33 +317,139 @@ fn read_back_of(
     }
 }
 
-/// Saves a frame read back by [`read_back`] (8-bit color only).
+/// Saves a frame read back by [`read_back`]: 8-bit color as it is, and
+/// 10:10:10:2 color (the HDR10 swap chain's buffers, or the title's own
+/// 10-bit plane) brought to 8-bit first ([`ten_bit_rows`]). `pq` is the
+/// caller's word for what was read: PQ on Rec.2020 (a frame composed for
+/// the HDR10 output, or a title plane read as `hdr::Space::Pq2020`), else
+/// plain 10-bit codes. The caller knows it; the format alone does not say.
 pub(crate) fn save_read_back(
     frame: u64,
     buffer: &ID3D12Resource,
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    pq: bool,
 ) {
     let f = footprint.Footprint;
-    let bgra = match f.Format {
-        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => false,
-        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => true,
+    // (BGRA order, 10:10:10:2 words)
+    let (bgra, ten_bit) = match f.Format {
+        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => (false, false),
+        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => (true, false),
+        DXGI_FORMAT_R10G10B10A2_TYPELESS | DXGI_FORMAT_R10G10B10A2_UNORM | DXGI_FORMAT_R10G10B10A2_UINT => {
+            (false, true)
+        }
         other => {
-            tracing::warn!(format = other.0, "frame not saved: not 8-bit color");
+            tracing::warn!(format = other.0, "frame not saved: not 8-bit or 10:10:10:2 color");
             return;
         }
     };
+    let (width, height, pitch) = (f.Width as usize, f.Height as usize, f.RowPitch as usize);
+    // a footprint that cannot hold its own rows would read past the mapping
+    if width == 0 || height == 0 || pitch < width * 4 {
+        tracing::warn!(width, height, pitch, "frame not saved: an empty or short footprint");
+        return;
+    }
+    // What the read-back buffer holds (`read_back_of` sizes it by the
+    // footprint's total): every row at its pitch but the last, which ends
+    // with its own pixels, not the padding after them. A slice of
+    // `pitch * height` would run past the buffer by that padding whenever
+    // the pitch is wider than a row (3440 pixels of 10:10:10:2 are 13760
+    // bytes on a 13824-byte pitch).
+    let len = pitch * (height - 1) + width * 4;
     let mut data = std::ptr::null_mut();
     // SAFETY: the copy finished (every submission is waited for); the
-    // mapping spans the footprint's rows.
+    // mapping spans the footprint's rows, the last without its padding.
     unsafe {
         if buffer.Map(0, None, Some(&mut data)).is_err() {
             return;
         }
-        let len = f.RowPitch as usize * f.Height as usize;
+        if data.is_null() {
+            buffer.Unmap(0, None);
+            return;
+        }
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
-        save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
+        if ten_bit {
+            // The PNG writer takes 8-bit rows, so a 10-bit frame is turned
+            // into a buffer of ours first. Diagnostics only, and the bytes
+            // were read back already: this is the one pass over them.
+            let eight = ten_bit_rows(rows, width, height, pitch, pq);
+            save(frame, f.Width, f.Height, width * 4, false, &eight);
+        } else {
+            save(frame, f.Width, f.Height, pitch, bgra, rows);
+        }
         buffer.Unmap(0, None);
     }
+}
+
+/// The 1024 codes of a 10-bit PQ channel as absolute nits (SMPTE ST 2084,
+/// `hdr::pq_decode`), worked out once: a saved frame then costs a lookup
+/// per channel in place of two powers.
+fn pq_nits() -> &'static [f32; 1024] {
+    static NITS: std::sync::OnceLock<[f32; 1024]> = std::sync::OnceLock::new();
+    NITS.get_or_init(|| std::array::from_fn(|code| crate::hdr::pq_decode(code as f64 / 1023.0) as f32))
+}
+
+/// One 10:10:10:2 word (red in the low bits, as the card stores it) as
+/// 8-bit RGBA. Not `pq`: the top eight bits of each channel. `pq`: the
+/// way the composer brings an HDR picture down to an SDR output, so a
+/// saved HDR10 frame looks as that output would show it: the code's nits
+/// (`nits`, [`pq_nits`]), Rec.2020 to Rec.709 (`hdr::P2020_TO_P709`),
+/// divided by `paper` (the paper white lands on SDR white), the SDR
+/// shoulder (`hdr::sdr_shoulder`) and the 2.2 curve. Colours outside
+/// Rec.709 come out of the matrix with a negative channel, which is cut
+/// at 0.
+fn ten_bit_rgba(word: u32, pq: bool, nits: &[f32; 1024], paper: f64) -> [u8; 4] {
+    let codes = [word & 0x3ff, word >> 10 & 0x3ff, word >> 20 & 0x3ff];
+    if !pq {
+        let [r, g, b] = codes.map(|c| (c >> 2) as u8);
+        return [r, g, b, 255];
+    }
+    // a white that is not a positive number would make every pixel NaN: the default reference white then
+    let paper = if paper.is_finite() && paper > 0.0 { paper } else { 203.0 };
+    let light = codes.map(|c| f64::from(nits[c as usize]) / paper);
+    let m = &crate::hdr::P2020_TO_P709;
+    let [r, g, b] = [0, 1, 2].map(|row| {
+        let v = m[row][0] * light[0] + m[row][1] * light[1] + m[row][2] * light[2];
+        let shown = crate::hdr::sdr_shoulder(v.max(0.0)).powf(1.0 / 2.2);
+        // (the card's UNORM writes round to the nearest code)
+        (shown * 255.0).round().clamp(0.0, 255.0) as u8
+    });
+    [r, g, b, 255]
+}
+
+/// `height` rows of 10:10:10:2 words, `pitch` bytes apart, as tightly
+/// packed 8-bit RGBA rows ([`ten_bit_rgba`]). The rows are split into
+/// bands, one thread each: a 5120x1440 frame is 7.4 million pixels with an
+/// exponential and a power per channel. The caller checked that `pitch`
+/// holds `width` words; a short `rows` leaves the rest black.
+fn ten_bit_rows(rows: &[u8], width: usize, height: usize, pitch: usize, pq: bool) -> Vec<u8> {
+    let row_out = width * 4;
+    let mut out = vec![0u8; row_out * height];
+    if row_out == 0 || height == 0 {
+        return out;
+    }
+    let nits = pq_nits();
+    let paper = f64::from(crate::hdr::paper_white_nits());
+    // one band per core, at least 64 rows each (fewer rows are not worth a thread)
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let band_rows = height.div_ceil(threads).max(64);
+    std::thread::scope(|scope| {
+        for (band, part) in out.chunks_mut(band_rows * row_out).enumerate() {
+            scope.spawn(move || {
+                for (i, line) in part.chunks_exact_mut(row_out).enumerate() {
+                    let y = band * band_rows + i;
+                    // a short mapping leaves the rest of the picture black, never a read past it
+                    let Some(src) = rows.get(y * pitch..y * pitch + row_out) else {
+                        return;
+                    };
+                    for (pixel, word) in line.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                        let word = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+                        pixel.copy_from_slice(&ten_bit_rgba(word, pq, nits, paper));
+                    }
+                }
+            });
+        }
+    });
+    out
 }
 
 /// With `VICTORY_DUMP_TARGETS` set: title textures the frames listed in
@@ -721,16 +827,19 @@ const GRID: u32 = 4;
 /// alignment).
 const SLOT: u64 = 512;
 
-/// Records copies of a grid of pixels of `texture` (8-bit color, in the
-/// copy-source state) into a readback buffer, to tell black frames.
+/// Records copies of a grid of pixels of `texture` (8-bit or 10:10:10:2
+/// color, in the copy-source state) into a readback buffer, to tell black
+/// frames. Returns the buffer with the texture's format, which [`black`]
+/// reads the pixels by.
 pub(crate) fn probe(
     device: &ID3D12Device,
     list: &ID3D12GraphicsCommandList,
     texture: &ID3D12Resource,
-) -> Option<ID3D12Resource> {
+) -> Option<(ID3D12Resource, DXGI_FORMAT)> {
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
-    if !matches!(d.Format.0, 27..=29 | 87 | 90 | 91) {
+    // (23..=25: the 10-bit plane a title rendering HDR presents, copied untouched to an HDR10 output)
+    if !matches!(d.Format.0, 23..=25 | 27..=29 | 87 | 90 | 91) {
         return None;
     }
     let desc = D3D12_RESOURCE_DESC {
@@ -802,33 +911,59 @@ pub(crate) fn probe(
             };
             list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&pixel));
         }
-        Some(buffer)
+        Some((buffer, d.Format))
     }
 }
 
-/// Whether every pixel [`probe`] read is (near) black.
-pub(crate) fn black(buffer: &ID3D12Resource) -> bool {
+/// Whether every pixel [`probe`] read is (near) black. `format` is what
+/// `probe` returned with the buffer; `pq` is the caller's word that a
+/// 10-bit plane is PQ (`hdr::Space::Pq2020`), unused for 8-bit ones.
+pub(crate) fn black(buffer: &ID3D12Resource, format: DXGI_FORMAT, pq: bool) -> bool {
     let mut data = std::ptr::null_mut();
     // SAFETY: the copies finished (every submission is waited for).
     unsafe {
         if buffer.Map(0, None, Some(&mut data)).is_err() {
             return false;
         }
+        if data.is_null() {
+            buffer.Unmap(0, None);
+            return false;
+        }
         let bytes =
             std::slice::from_raw_parts(data.cast::<u8>(), (SLOT * u64::from(GRID * GRID)) as usize);
-        let level = bytes
-            .chunks(SLOT as usize)
-            .flat_map(|pixel| pixel[..3].iter().copied())
-            .max()
-            .unwrap_or(0);
+        let (level, black) = level_of(bytes, format, pq);
         buffer.Unmap(0, None);
         let mut levels = LEVELS.lock().unwrap_or_else(|e| e.into_inner());
         if levels.len() == 12 {
             levels.pop_front();
         }
         levels.push_back(level);
-        level < 8
+        black
     }
+}
+
+/// The brightest channel of the grid [`probe`] read (`bytes`, one pixel
+/// every `SLOT` bytes), as kept in `LEVELS` (8 bits: a 10-bit code's top
+/// eight), and whether that is black. 8-bit: below 8. A 10-bit PQ plane:
+/// below code 64, 0.1 nit, the light 8 of 255 is at a 203-nit white. A
+/// 10-bit plane that is not PQ: below 32, the 8-bit threshold in 10 bits.
+fn level_of(bytes: &[u8], format: DXGI_FORMAT, pq: bool) -> (u8, bool) {
+    if matches!(format.0, 23..=25) {
+        let code = bytes
+            .chunks(SLOT as usize)
+            .filter_map(|pixel| pixel.get(..4))
+            .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+            .flat_map(|w| [w & 0x3ff, w >> 10 & 0x3ff, w >> 20 & 0x3ff])
+            .max()
+            .unwrap_or(0);
+        return ((code >> 2) as u8, code < if pq { 64 } else { 32 });
+    }
+    let level = bytes
+        .chunks(SLOT as usize)
+        .flat_map(|pixel| pixel.iter().take(3).copied())
+        .max()
+        .unwrap_or(0);
+    (level, level < 8)
 }
 
 /// The brightest probed channel of the last frames, oldest first: a fade
@@ -860,5 +995,73 @@ mod tests {
         assert_eq!(super::to_rgba(89, 1, 1, 4, &xr), Some(vec![255, 127, 0, 255]));
         // B8G8R8A8 still swaps to RGBA.
         assert_eq!(super::to_rgba(87, 1, 1, 4, &[1, 2, 3, 4]), Some(vec![3, 2, 1, 255]));
+    }
+
+    /// A 10:10:10:2 word with the same code in red, green and blue.
+    fn grey(code: u32) -> u32 {
+        code | code << 10 | code << 20 | 3 << 30
+    }
+
+    /// A saved HDR10 frame: PQ code 0 is black, the code of a 203-nit paper
+    /// white (594) is SDR white after the shoulder (244, as the composer's
+    /// way down gives it), the full code is full white; grey stays grey
+    /// through the Rec.2020 to Rec.709 matrix.
+    #[test]
+    fn ten_bit_pq_words_become_what_the_sdr_output_shows() {
+        let nits = super::pq_nits();
+        assert_eq!(super::ten_bit_rgba(grey(0), true, nits, 203.0), [0, 0, 0, 255]);
+        assert_eq!(super::ten_bit_rgba(grey(594), true, nits, 203.0), [244, 244, 244, 255]);
+        assert_eq!(super::ten_bit_rgba(grey(1023), true, nits, 203.0), [255, 255, 255, 255]);
+        // a pure Rec.2020 green is outside Rec.709: red and blue are cut at 0, not wrapped
+        let green = super::ten_bit_rgba(594 << 10, true, nits, 203.0);
+        assert_eq!((green[0], green[2]), (0, 0));
+        assert!(green[1] > 244);
+        // a white that is no number falls back to 203 nits, never NaN pixels
+        assert_eq!(super::ten_bit_rgba(grey(594), true, nits, f64::NAN), [244, 244, 244, 255]);
+        assert_eq!(super::ten_bit_rgba(grey(594), true, nits, -1.0), [244, 244, 244, 255]);
+    }
+
+    /// A 10-bit frame that is not PQ keeps the top eight bits of each channel.
+    #[test]
+    fn ten_bit_words_that_are_not_pq_keep_their_top_bits() {
+        let nits = super::pq_nits();
+        let word = 0x3ff | 0x200 << 10 | 0x003 << 20;
+        assert_eq!(super::ten_bit_rgba(word, false, nits, 203.0), [255, 128, 0, 255]);
+        // the rows: pitch padding is skipped and the output is packed
+        let mut rows = vec![0u8; 2 * 12];
+        rows[..4].copy_from_slice(&word.to_le_bytes());
+        rows[12..16].copy_from_slice(&grey(1023).to_le_bytes());
+        let out = super::ten_bit_rows(&rows, 2, 2, 12, false);
+        assert_eq!(out.len(), 16);
+        assert_eq!(&out[..4], &[255, 128, 0, 255]);
+        assert_eq!(&out[4..8], &[0, 0, 0, 255]);
+        assert_eq!(&out[8..12], &[255, 255, 255, 255]);
+    }
+
+    /// The black-frame probe on 10-bit words: PQ below code 64 (0.1 nit) is
+    /// black and 64 is not; a 10-bit plane that is not PQ is black below 32;
+    /// 8-bit is black below 8 as before.
+    #[test]
+    fn black_frames_are_told_on_ten_bit_planes() {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let slot = super::SLOT as usize;
+        let grid = (super::GRID * super::GRID) as usize;
+        // the whole grid dark, one pixel at `word`
+        let bytes_with = |word: u32| {
+            let mut bytes = vec![0u8; slot * grid];
+            bytes[slot * 5..slot * 5 + 4].copy_from_slice(&word.to_le_bytes());
+            bytes
+        };
+        let ten = DXGI_FORMAT_R10G10B10A2_UNORM;
+        assert_eq!(super::level_of(&bytes_with(63 << 20), ten, true), (15, true));
+        assert_eq!(super::level_of(&bytes_with(64 << 10), ten, true), (16, false));
+        assert_eq!(super::level_of(&bytes_with(31), ten, false), (7, true));
+        assert_eq!(super::level_of(&bytes_with(32), ten, false), (8, false));
+        // alpha alone is no light
+        assert!(super::level_of(&bytes_with(3 << 30), ten, true).1);
+        // 8-bit: below 8, whatever `pq` says
+        let eight = DXGI_FORMAT_R8G8B8A8_UNORM;
+        assert_eq!(super::level_of(&bytes_with(7), eight, true), (7, true));
+        assert_eq!(super::level_of(&bytes_with(8 << 8), eight, false), (8, false));
     }
 }
