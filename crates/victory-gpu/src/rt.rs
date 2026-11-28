@@ -591,6 +591,15 @@ pub(crate) struct Alloc {
 pub(crate) struct Entry {
     /// Bytes of title memory the title's structure takes from its start.
     pub title_len: u64,
+    /// Whether [`Entry::title_len`] is only an upper bound of what the
+    /// title's structure takes: a build's is the builder's size of a fresh
+    /// build (the structure need not fill it), and a compaction's is what the
+    /// size slot held when the copy was recorded (often an older structure's
+    /// size: the compacted-size race). False for a static, whose length is
+    /// what its packed header says it takes. One of these that a structure
+    /// put in begins inside is cut short to end there instead of being
+    /// dropped ([`StructureMap::take_overlapping`]).
+    pub len_bound: bool,
     pub alloc: Alloc,
     /// What its geometry was built of (whether an update may be done).
     pub signature: Signature,
@@ -646,6 +655,9 @@ impl Entry {
         let allows_update = flags & ALLOW_UPDATE != 0;
         Entry {
             title_len,
+            // (A static's length is its packed header's; every other is the
+            // most the title's structure can take.)
+            len_bound: !static_,
             alloc,
             signature,
             flags,
@@ -770,6 +782,12 @@ pub(crate) struct StructureMap {
     /// The frames of the tables built on the card whose verdicts (which of ours
     /// their passes named) have not come in yet, with how many each ([`StructureMap::card_marks`]).
     card_pending: BTreeMap<u64, u32>,
+    /// Since the stats line last took them ([`StructureMap::take_cuts`]):
+    /// ours cut short to end where a structure put in begins instead of
+    /// being dropped (one below it, or a compaction cut at ours inside it),
+    /// and compactions cut to their source's own length.
+    trimmed: u64,
+    clamped: u64,
 }
 
 impl StructureMap {
@@ -782,6 +800,12 @@ impl StructureMap {
     /// How many are held.
     pub(crate) fn len(&self) -> usize {
         self.map.len()
+    }
+
+    /// Ours cut short instead of dropped, and compactions cut to their
+    /// source's length, since the last call (back to zero).
+    pub(crate) fn take_cuts(&mut self) -> (u64, u64) {
+        (std::mem::take(&mut self.trimmed), std::mem::take(&mut self.clamped))
     }
 
     /// Bytes of pool memory those held take.
@@ -908,8 +932,29 @@ impl StructureMap {
     }
 
     /// Takes out every one whose title extent overlaps `start..end`: one
-    /// that begins inside it (the same start too) and one that reaches into
-    /// it from below.
+    /// that begins inside it (the same start too), and one that reaches into
+    /// it from below whose length is exact (a static's). One below whose
+    /// length is only an upper bound ([`Entry::len_bound`]) is cut short to
+    /// end at `start` and kept.
+    ///
+    /// Why the cut keeps the veto's guarantee (a top level of ours never
+    /// misses what the title's would hit). The title packs its compacted
+    /// structures back to back at their real sizes, and ours below took
+    /// the slot's size, or the builder's size of a fresh build: both can be
+    /// longer than the structure (the trace: a compaction at 0xd6ca7cc00
+    /// of 0x30ac0, the title's next one at +0xc200). What begins at `start`
+    /// writes title memory from `start` on, never at ours' own start, so the
+    /// title's structure there, if a top level still names it, is the one
+    /// ours was built (or moved) for: the title placed the new one at
+    /// `start` because its own ends there (or it is dead, and then nothing
+    /// names it until a build or copy at its start replaces ours). Ours is
+    /// a whole DXR structure of all of its geometry in memory of ours; its
+    /// title length is only where the title's bytes are said to be, so
+    /// shortening it takes nothing away from what ours can hit. Were the
+    /// title's structure longer after all, the new one has written over its
+    /// tail, and ours still holds all of it: more than the title's, never
+    /// less. One whose start is covered is dropped as before: its first
+    /// bytes are the new structure's now.
     pub(crate) fn take_overlapping(&mut self, start: u64, end: u64) -> Vec<Entry> {
         // (An empty or upside-down range overlaps nothing, and a range of
         // the map's would panic on it.)
@@ -918,8 +963,20 @@ impl StructureMap {
         }
         // Those that begin inside it.
         let inside: Vec<u64> = self.map.range(start..end).map(|(&at, _)| at).collect();
-        // The one below it that reaches into it (at most one: they do not overlap).
-        let below = self.map.range(..start).next_back().filter(|(at, e)| at.saturating_add(e.title_len) > start).map(|(&at, _)| at);
+        // The one below it that reaches into it (at most one: they do not
+        // overlap); cut short when its length is only an upper bound.
+        let mut below = self.map.range(..start).next_back().filter(|(at, e)| at.saturating_add(e.title_len) > start).map(|(&at, _)| at);
+        if let Some(at) = below
+            && let Some(e) = self.map.get_mut(&at).filter(|e| e.len_bound)
+        {
+            // (`at` is below `start`: the cut leaves at least a byte.)
+            e.title_len = start - at;
+            self.trimmed += 1;
+            self.generation += 1;
+            // (With the trace on: noted as cut, with what cut it.)
+            missing_trace::note(missing_trace::Kind::Trim, 0, at, start - at, start, end - start);
+            below = None;
+        }
         // (With the trace on, each one let go is noted by its address.)
         if missing_trace::on() {
             for &at in inside.iter().chain(below.iter()) {
@@ -937,19 +994,87 @@ impl StructureMap {
         dropped
     }
 
+    /// The length a compaction of `dest_len` bytes (its slot's size) from
+    /// `source` to `dest` is keyed by, by [`StructureMap::alias`]'s bounds:
+    /// no longer than ours at `source`, and no further than the first of
+    /// ours that begins above `dest` inside it (ours at `source` aside: that
+    /// is what the compaction moves). Gives the length, whether ours at
+    /// `source` shortened it, and the start and length of ours that cut it.
+    /// None when `dest` and `dest_len` do not read. Changes nothing, so the
+    /// copy's other bookkeeping can be bounded by the same length first.
+    pub(crate) fn compacted_len(&self, dest: u64, dest_len: u64, source: u64) -> Option<(u64, bool, Option<(u64, u64)>)> {
+        if dest == 0 || dest_len == 0 || dest.checked_add(dest_len).is_none() {
+            return None;
+        }
+        // (No longer than what it is a copy of.)
+        let mut len = dest_len;
+        let mut clamped = false;
+        if let Some(from) = self.map.get(&source)
+            && from.title_len != 0
+            && from.title_len < len
+        {
+            len = from.title_len;
+            clamped = true;
+        }
+        // (No further than ours that begins above `dest`, inside it; `dest`
+        // plus `len` was checked above, and `len` only got shorter.)
+        let next = self.map.range(dest + 1..dest + len).find(|(at, _)| **at != source).map(|(&at, e)| (at, e.title_len));
+        if let Some((at, _)) = next {
+            len = at - dest;
+        }
+        Some((len, clamped, next))
+    }
+
     /// The title copied its structure at `source` to `dest` and took
     /// `dest_len` bytes there for it (a compaction): ours is not copied but
     /// moves to `dest` with that extent, and `source` has none from now on
     /// (its memory is free for the title's next structure, which is built
     /// anew). Gives back what the move dropped at `dest`; None when there is
     /// nothing of ours at `source`, or `dest` and `dest_len` do not read.
+    ///
+    /// `dest_len` is the size the compaction's slot held when the copy was
+    /// recorded, and that is often not this structure's: the title asks the
+    /// card for the compacted size, reads the slot a frame or two later on
+    /// its CPU, and what is in the slot by then can be an older structure's
+    /// size (the compacted-size race; the run's trace has the same lengths,
+    /// 0x26380 and 0x19f240, on copies of unrelated structures frames apart,
+    /// and lengths many times the title's own spacing of its next copy). The
+    /// real size is not on the CPU at the call (the structure's bytes are the
+    /// card's), so the length is bounded by what is known to be true:
+    ///
+    /// - never more than ours at `source` takes: a compaction is never longer
+    ///   than the structure it compacts (counted as clamped);
+    /// - never past the start of another of ours above `dest`: the title
+    ///   packs its compactions back to back and does not hand a compaction
+    ///   memory where a structure it still names begins; one that is dead
+    ///   there is named by nothing until a build or copy at its start
+    ///   replaces it (counted as trimmed). This is the cut of
+    ///   [`StructureMap::take_overlapping`] seen from the other side: a
+    ///   compaction's own length is no more than an upper bound, so ours
+    ///   that begins inside it is not taken as written over. Only ours at
+    ///   `dest` itself is (that is the memory the copy writes first).
+    ///
+    /// The veto's guarantee holds for the same reason as there: ours moved
+    /// here is the whole structure, whatever length it is keyed by, and ours
+    /// kept above it is the structure the title's at that start is, or one
+    /// nothing names.
     pub(crate) fn alias(&mut self, dest: u64, dest_len: u64, source: u64) -> Option<Vec<Entry>> {
-        if dest == 0 || dest_len == 0 || dest.checked_add(dest_len).is_none() {
-            return None;
-        }
+        // The length it is keyed by, worked out before anything changes.
+        let (len, clamped, next) = self.compacted_len(dest, dest_len, source)?;
         let mut entry = self.map.remove(&source)?;
         self.generation += 1;
-        entry.title_len = dest_len;
+        // (Counted only for a move that happens: ours at `source` was there.)
+        if clamped {
+            self.clamped += 1;
+        }
+        if let Some((at, at_len)) = next {
+            self.trimmed += 1;
+            // (With the trace on: the copy's length as cut, and what cut it.)
+            missing_trace::note(missing_trace::Kind::Trim, 0, dest, len, at, at_len);
+        }
+        entry.title_len = len;
+        // (A compaction's length is never more than an upper bound.)
+        entry.len_bound = true;
         // (Taken out first, so the source is never among what is dropped.)
         match self.insert(dest, entry) {
             Ok(dropped) => Some(dropped),
@@ -1796,8 +1921,11 @@ struct Mirrored {
     wide_strides: AtomicU64,
     /// The title's own builds (not updates) that waited for room.
     built_waited: AtomicU64,
-    /// Compactions of a size that did not read: ours at both ends let go.
+    /// Compactions of a size that did not read: ours at both ends let go
+    /// (nothing of ours at the source), and ours at the source moved by its
+    /// own length.
     unsized_: AtomicU64,
+    unsized_moved: AtomicU64,
     /// Compactions whose source held nothing of ours, by what was known of
     /// it: a build waiting there, a refusal noted there, or neither.
     from_waiting: AtomicU64,
@@ -1829,6 +1957,7 @@ static MIRRORED: Mirrored = Mirrored {
     wide_strides: AtomicU64::new(0),
     built_waited: AtomicU64::new(0),
     unsized_: AtomicU64::new(0),
+    unsized_moved: AtomicU64::new(0),
     from_waiting: AtomicU64::new(0),
     from_refused: AtomicU64::new(0),
     from_none: AtomicU64::new(0),
@@ -1906,8 +2035,10 @@ impl Tally {
 /// frame (built, updated in place, rebuilt where an update could not be
 /// done), the updates that found nothing of ours, the statics since the last line (built, built later from the
 /// queue, lost, still waiting), the refusals a frame by reason, the copies,
-/// and what is held: `held` structures in `bytes` of pool memory.
-fn mirrored_said(frames: f64, held: usize, bytes: u64, waiting: usize) -> String {
+/// ours cut short instead of dropped and compactions cut to their source
+/// (`cuts`, [`StructureMap::take_cuts`]), and what is held: `held`
+/// structures in `bytes` of pool memory.
+fn mirrored_said(frames: f64, held: usize, bytes: u64, waiting: usize, cuts: (u64, u64)) -> String {
     let take = |a: &AtomicU64| a.swap(0, Relaxed);
     let m = &MIRRORED;
     let frames = frames.max(1.0);
@@ -1923,7 +2054,7 @@ fn mirrored_said(frames: f64, held: usize, bytes: u64, waiting: usize) -> String
     // (Compactions of nothing of ours, by what was known of the source.)
     let (gone_w, gone_r, gone_n) = (per(&m.from_waiting), per(&m.from_refused), per(&m.from_none));
     format!(
-        "bottom built {:.1}, updated {:.1}, rebuilt {:.1} a frame; updates over nothing {:.1} a frame; statics built {}, retried {}, lost {}, waiting {waiting} (of the title's builds {});          refused a frame: {refused}; room short a frame: scratch {:.1}, pool {:.1}; copies aliased {:.1}, cloned {:.1}, dropped {:.1} a frame (unsized {}); compacted from nothing {:.1} (waiting {:.1}, refused {:.1}, none {:.1}) a frame; wide strides built {:.1} a frame; let go for room {};          held {held} structures, {:.0} MiB",
+        "bottom built {:.1}, updated {:.1}, rebuilt {:.1} a frame; updates over nothing {:.1} a frame; statics built {}, retried {}, lost {}, waiting {waiting} (of the title's builds {});          refused a frame: {refused}; room short a frame: scratch {:.1}, pool {:.1}; copies aliased {:.1} (unsized {}), cloned {:.1}, dropped {:.1} a frame (unsized {}); trimmed {:.1} a frame (compactions cut to their source {:.1}); compacted from nothing {:.1} (waiting {:.1}, refused {:.1}, none {:.1}) a frame; wide strides built {:.1} a frame; let go for room {};          held {held} structures, {:.0} MiB",
         per(&m.built),
         per(&m.updated),
         per(&m.rebuilt),
@@ -1935,9 +2066,12 @@ fn mirrored_said(frames: f64, held: usize, bytes: u64, waiting: usize) -> String
         per(&m.short_scratch),
         per(&m.short_pool),
         per(&m.aliased),
+        take(&m.unsized_moved),
         per(&m.cloned),
         per(&m.dropped),
         take(&m.unsized_),
+        cuts.0 as f64 / frames,
+        cuts.1 as f64 / frames,
         gone_w + gone_r + gone_n,
         gone_w,
         gone_r,
@@ -5240,9 +5374,21 @@ mod mirror {
         {
             let frame = crate::frame::current();
             let mut m = mirror();
-            m.slots.spoil(dest, dest_len.unwrap_or(1));
+            // What the copy writes over: a compaction's length is only an
+            // upper bound, so it is bounded as ours will be keyed
+            // (`StructureMap::compacted_len`, the length `alias` settles
+            // on; an unsized one by ours at its source), and a waiting static
+            // or a slot that begins past the cut is the title's next
+            // structure, not one the copy took. Other modes by their length.
+            let written = if mode == COPY_COMPACT {
+                let keyed = dest_len.or_else(|| m.map.get(source).map(|e| e.title_len).filter(|&len| len != 0));
+                keyed.map(|len| m.map.compacted_len(dest, len, source).map_or(len, |(len, _, _)| len))
+            } else {
+                dest_len
+            };
+            m.slots.spoil(dest, written.unwrap_or(1));
             // (A copy writes over a build still waiting there: it is gone.)
-            m.retry.forget_overlapping(dest, dest_len.unwrap_or(1));
+            m.retry.forget_overlapping(dest, written.unwrap_or(1));
             // (Slots whose top level named ours at `dest` name what the copy
             // writes over; a compaction's at `source` as well, the title's
             // memory there being free for its next structure: not traced
@@ -5297,13 +5443,34 @@ mod mirror {
                 noted(missing_trace::COPY_CLONED);
                 clone(list, dest, dest_len, source);
             }
-            // A compaction of an unknown length, or a mode that writes
-            // another layout: ours at both ends are let go.
+            // A compaction of an unknown length: ours at the source moves by
+            // its own length. A compaction is never longer than what it
+            // compacts, so that is an upper bound as a slot's size is, and
+            // `alias` cuts it at ours above `dest` the same way. With
+            // nothing of ours at the source, ours at both ends is let go.
             (COPY_COMPACT, None) => {
-                noted(missing_trace::COPY_UNSIZED);
-                MIRRORED.unsized_.fetch_add(1, Relaxed);
-                dropped([dest, source]);
+                let moved = {
+                    let mut m = mirror();
+                    let len = m.map.get(source).map(|e| e.title_len);
+                    len.and_then(|len| m.map.alias(dest, len, source))
+                };
+                match moved {
+                    Some(dropped) => {
+                        noted(missing_trace::COPY_UNSIZED_MOVED);
+                        let_go(dropped);
+                        MIRRORED.aliased.fetch_add(1, Relaxed);
+                        MIRRORED.unsized_moved.fetch_add(1, Relaxed);
+                        // (Read again, as a sized compaction's is.)
+                        refill(list, dest);
+                    }
+                    None => {
+                        noted(missing_trace::COPY_UNSIZED);
+                        MIRRORED.unsized_.fetch_add(1, Relaxed);
+                        dropped([dest, source]);
+                    }
+                }
             }
+            // A mode that writes another layout: ours at `dest` is let go.
             _ => {
                 noted(missing_trace::COPY_OTHER);
                 dropped([dest]);
@@ -5375,11 +5542,11 @@ mod mirror {
     /// (bottom levels, statics, refusals by reason, copies, what is held),
     /// and its counts back to zero.
     pub fn rt_bottom_said(frames: f64) -> String {
-        let (held, bytes, waiting) = {
-            let m = mirror();
-            (m.map.len(), m.map.bytes(), m.retry.len())
+        let (held, bytes, waiting, cuts) = {
+            let mut m = mirror();
+            (m.map.len(), m.map.bytes(), m.retry.len(), m.map.take_cuts())
         };
-        format!("{}; {}", mirrored_said(frames, held, bytes, waiting), leaves::said(frames))
+        format!("{}; {}", mirrored_said(frames, held, bytes, waiting, cuts), leaves::said(frames))
     }
 
     /// The top levels' part of the builder's stats line over `frames`
@@ -5607,20 +5774,29 @@ mod tests {
         assert!(!Signature::of(&[]).same(&Signature::of(&[])));
     }
 
-    /// A structure put in drops those its extent overlaps, from inside and
-    /// from below, and none it only touches.
+    /// A structure put in drops those its extent overlaps from inside, and
+    /// a static that reaches into it from below; a build below (its length
+    /// only an upper bound) is cut short to end where it begins; none it
+    /// only touches.
     #[test]
     fn the_map_drops_what_a_structure_overlaps() {
         let mut map = StructureMap::default();
         assert_eq!(map.insert(0x1000, entry(0x100, 1, false)), Ok(vec![]));
-        assert_eq!(map.insert(0x1100, entry(0x100, 1, false)), Ok(vec![]));
+        assert_eq!(map.insert(0x1100, entry(0x100, 1, true)), Ok(vec![]));
         assert_eq!(map.insert(0x1200, entry(0x200, 1, false)), Ok(vec![]));
         assert_eq!(map.insert(0x2000, entry(0x100, 1, false)), Ok(vec![]));
-        // Over the second (from inside) and the third (it reaches into it from below).
+        // Over the third (from inside) and the second (a static reaching into it from below).
         let dropped = map.insert(0x1180, entry(0x100, 2, false)).unwrap();
         assert_eq!(dropped.iter().map(|e| e.title_len).collect::<Vec<_>>(), vec![0x200, 0x100]);
         assert!(map.get(0x1000).is_some() && map.get(0x2000).is_some() && map.get(0x1180).is_some());
         assert_eq!(map.len(), 3);
+        assert_eq!(map.take_cuts(), (0, 0));
+        // A build below reaching in: kept, cut to end where the new one begins.
+        assert!(map.insert(0x1240, entry(0x40, 3, false)).unwrap().is_empty());
+        assert_eq!(map.get(0x1180).map(|e| e.title_len), Some(0xC0));
+        assert_eq!(map.take_cuts(), (1, 0));
+        assert_eq!(map.len(), 4);
+        map.remove(0x1240);
         // The same start again replaces it.
         assert_eq!(map.insert(0x2000, entry(0x80, 3, false)).unwrap().len(), 1);
         assert_eq!(map.get(0x2000).unwrap().title_len, 0x80);
@@ -6302,8 +6478,134 @@ mod tests {
         assert!(map.take_overlapping(0x3000, 0x3000).is_empty());
         assert!(map.take_overlapping(0x3000, 0x2000).is_empty());
         let gone = map.take_overlapping(0x1400, 0x2800);
-        assert_eq!(gone.iter().map(|e| e.title_len).collect::<Vec<_>>(), vec![0x1000, 0x800]);
-        assert_eq!((map.len(), map.get(0x4000).map(|e| e.title_len)), (1, Some(0x100)));
+        // (The one inside goes; the build below it is cut short, kept.)
+        assert_eq!(gone.iter().map(|e| e.title_len).collect::<Vec<_>>(), vec![0x1000]);
+        assert_eq!((map.len(), map.get(0x1000).map(|e| e.title_len), map.get(0x4000).map(|e| e.title_len)), (2, Some(0x400), Some(0x100)));
+        // Over its start: gone.
+        let gone = map.take_overlapping(0x0800, 0x1100);
+        assert_eq!(gone.iter().map(|e| e.title_len).collect::<Vec<_>>(), vec![0x400]);
+        assert_eq!(map.len(), 1);
+    }
+
+    /// The run's trace, frame 10828: the title compacts its dynamic bottom
+    /// levels back to back at their real sizes, and each copy's length was
+    /// the size its slot held then, longer than the title's spacing (0x30ac0
+    /// where the next copy came 0xc200 on). Every address the title's records
+    /// named after it is ours now: the compactions are cut where the next one
+    /// begins and at ours that begins inside them, the build below is cut
+    /// where the first compaction begins, and nothing the title still names
+    /// is dropped.
+    #[test]
+    fn compactions_packed_back_to_back_keep_every_structure() {
+        let mut map = StructureMap::default();
+        // Frame 10825's builds, the second still named in 10828.
+        map.insert(0xd_6ca4_9c00, entry(0x5_6800, 10825, false)).unwrap();
+        map.insert(0xd_6caa_0400, entry(0x6_9c00, 10825, false)).unwrap();
+        // Ours at the compactions' sources (built at the builder's size of a fresh build).
+        for (source, len) in [(0xd_72b5_3400, 0x4_0000), (0xd_72bc_e400, 0x8000), (0xd_72c1_e000, 0x1000), (0xd_72f7_1000, 0x4000), (0xd_7300_0000, 0x1000)] {
+            map.insert(source, entry(len, 10827, false)).unwrap();
+        }
+        // The copies of frame 10828, in the trace's order, with its lengths.
+        for (dest, len, source) in [
+            (0xd_6ca7_cc00, 0x3_0ac0, 0xd_72b5_3400),
+            (0xd_6ca8_8e00, 0x7040, 0xd_72bc_e400),
+            (0xd_6ca8_ba00, 0xc40, 0xd_7300_0000),
+            (0xd_6ca9_f800, 0x8c0, 0xd_72c1_e000),
+            (0xd_6ca9_fc00, 0x3680, 0xd_72f7_1000),
+        ] {
+            assert!(map.alias(dest, len, source).unwrap().is_empty(), "{dest:#x}");
+        }
+        // The lengths the trace's extents read afterwards, and the build below cut.
+        for (start, len) in [
+            (0xd_6ca4_9c00, 0x3_3000),
+            (0xd_6ca7_cc00, 0xc200),
+            (0xd_6ca8_8e00, 0x2c00),
+            (0xd_6ca8_ba00, 0xc40),
+            (0xd_6ca9_f800, 0x400),
+            (0xd_6ca9_fc00, 0x800),
+            (0xd_6caa_0400, 0x6_9c00),
+        ] {
+            assert_eq!(map.get(start).map(|e| e.title_len), Some(len), "{start:#x}");
+        }
+        // What the records named: never built #1, #2 and #4, inside another #1.
+        for named in [0xd_6ca7_cc00, 0xd_6ca8_8e00, 0xd_6ca9_f800, 0xd_6caa_0400] {
+            assert!(map.lookup(named, 10828, 0).is_ok(), "{named:#x}");
+        }
+        // Cut: the build below, the first copy at 0xd6caa0400 and again by the
+        // second, the second by the third, the fourth by the fifth and the
+        // fifth at 0xd6caa0400 (none of them clamped: each fits its source).
+        assert_eq!(map.take_cuts(), (6, 0));
+    }
+
+    /// The run's trace, frame 10830: a compaction into 0xd6d5ce000 took the
+    /// slot's 0x6fd00 bytes, over the start of the title's structure at
+    /// +0x15400 that the records named after it, and the update in place
+    /// that followed kept that length. The copy is cut at ours there, the
+    /// update keeps the cut length, and the structure above stays ours.
+    #[test]
+    fn a_compaction_longer_than_its_room_is_cut_at_ours_above() {
+        let (dest, above, source) = (0xd_6d5c_e000u64, 0xd_6d5e_3400u64, 0xd_75e3_1000u64);
+        let mut map = StructureMap::default();
+        // Frame 10825: the structure that stood at `dest`, and the one above it.
+        map.insert(dest, entry(0x1_5400, 10825, false)).unwrap();
+        map.insert(above, entry(0x8_4c00, 10825, false)).unwrap();
+        map.insert(source, entry(0x8_0000, 10829, false)).unwrap();
+        // The copy replaces what stood at `dest` and nothing else.
+        let dropped = map.alias(dest, 0x6_fd00, source).unwrap();
+        assert_eq!(dropped.iter().map(|e| e.title_len).collect::<Vec<_>>(), vec![0x1_5400]);
+        assert_eq!(map.get(dest).map(|e| (e.title_len, e.len_bound)), Some((0x1_5400, true)));
+        // The update in place: keyed by the shorter, the cut length.
+        let up = PERFORM_UPDATE | ALLOW_UPDATE;
+        let held = map.remove(dest);
+        let len = kept_title_len(held.as_ref(), up, dest, dest, 0x6_fd00);
+        assert_eq!(len, 0x1_5400);
+        assert!(map.insert(dest, entry(len, 10830, false)).unwrap().is_empty());
+        // What the records named: inside another #2, ours now.
+        assert!(map.lookup(above, 10830, 0).is_ok());
+        assert_eq!(map.get(above).map(|e| e.title_len), Some(0x8_4c00));
+        assert_eq!(map.take_cuts(), (1, 0));
+        // A compaction longer than its source: cut to the source's length.
+        map.insert(0x10_0000, entry(0x2000, 10830, false)).unwrap();
+        assert!(map.alias(0x20_0000, 0x9000, 0x10_0000).unwrap().is_empty());
+        assert_eq!(map.get(0x20_0000).map(|e| e.title_len), Some(0x2000));
+        assert_eq!(map.take_cuts(), (0, 1));
+        // A static moved by a compaction takes the copy's length: an upper bound.
+        map.insert(0x30_0000, entry(0x800, 10830, true)).unwrap();
+        assert!(!map.get(0x30_0000).unwrap().len_bound);
+        assert!(map.alias(0x40_0000, 0x400, 0x30_0000).unwrap().is_empty());
+        assert!(map.get(0x40_0000).unwrap().len_bound);
+    }
+
+    /// The run's trace, frame 10919: compactions whose slot did not read
+    /// dropped ours at both ends, and the title named the copies after. Ours
+    /// at the source now moves by its own length, bounded as a slot's size
+    /// is: cut at ours above the copy, never by ours at the source itself.
+    #[test]
+    fn an_unsized_compaction_moves_ours_by_its_own_length() {
+        let (dest, above, source) = (0x10_0000u64, 0x10_3000u64, 0x20_0000u64);
+        let mut map = StructureMap::default();
+        map.insert(above, entry(0x1000, 1, false)).unwrap();
+        map.insert(source, entry(0x8000, 1, false)).unwrap();
+        // The bound, worked out before anything changes: cut at ours above.
+        assert_eq!(map.compacted_len(dest, 0x8000, source), Some((0x3000, false, Some((above, 0x1000)))));
+        assert_eq!(map.compacted_len(dest, 0x1_0000, source), Some((0x3000, true, Some((above, 0x1000)))));
+        // Ours at the source is what moves, not what cuts it.
+        assert_eq!(map.compacted_len(source - 0x1000, 0x4000, source), Some((0x4000, false, None)));
+        // Lengths that do not read.
+        assert_eq!(map.compacted_len(0, 0x100, source), None);
+        assert_eq!(map.compacted_len(dest, 0, source), None);
+        assert_eq!(map.compacted_len(u64::MAX - 0x10, 0x100, source), None);
+        // Nothing counted until a move happens.
+        assert_eq!(map.take_cuts(), (0, 0));
+        // The move, by ours' own length: cut where ours above begins, kept.
+        let len = map.get(source).map(|e| e.title_len).unwrap();
+        assert!(map.alias(dest, len, source).unwrap().is_empty());
+        assert_eq!(map.get(dest).map(|e| (e.title_len, e.len_bound)), Some((0x3000, true)));
+        assert!(map.get(source).is_none());
+        assert_eq!(map.get(above).map(|e| e.title_len), Some(0x1000));
+        assert_eq!(map.take_cuts(), (1, 0));
+        // Nothing of ours at the source: nothing moves.
+        assert!(map.alias(0x30_0000, 0x1000, source).is_none());
     }
 
     /// First fit in aligned steps; memory let go is taken again only `HOLD`
@@ -6682,15 +6984,19 @@ mod tests {
         assert_eq!((nowhere.built, nowhere.lost, nowhere.refused[Refused::NoRoom.index()]), (0, 2, 1));
         tally.add();
         nowhere.add();
-        let said = mirrored_said(2.0, 3, 5 << 20, 4);
+        let said = mirrored_said(2.0, 3, 5 << 20, 4, (3, 1));
         assert!(said.starts_with("bottom built 0.5, updated 1.0, rebuilt 0.5 a frame; updates over nothing 0.0 a frame; statics built 1, retried 0, lost 2, waiting 4"), "{said}");
         assert!(said.contains("refused a frame: no copy 0.5, no room 0.5;"), "{said}");
         assert!(said.contains("; room short a frame: scratch 0.0, pool 0.0; copies aliased"), "{said}");
+        assert!(said.contains(" (unsized 0), cloned "), "{said}");
         assert!(said.contains("waiting 4 (of the title's builds 0);"), "{said}");
-        assert!(said.contains("(unsized 0); compacted from nothing 0.0 (waiting 0.0, refused 0.0, none 0.0) a frame; wide strides built 0.0 a frame;"), "{said}");
+        assert!(
+            said.contains("(unsized 0); trimmed 1.5 a frame (compactions cut to their source 0.5); compacted from nothing 0.0 (waiting 0.0, refused 0.0, none 0.0) a frame; wide strides built 0.0 a frame;"),
+            "{said}"
+        );
         assert!(said.ends_with("held 3 structures, 5 MiB"), "{said}");
         // Taken: the next says nothing happened.
-        assert!(mirrored_said(1.0, 0, 0, 0).contains("bottom built 0.0, updated 0.0, rebuilt 0.0 a frame; updates over nothing 0.0 a frame; statics built 0, retried 0, lost 0"));
+        assert!(mirrored_said(1.0, 0, 0, 0, (0, 0)).contains("bottom built 0.0, updated 0.0, rebuilt 0.0 a frame; updates over nothing 0.0 a frame; statics built 0, retried 0, lost 0"));
     }
 
     /// A build waiting for room moves with its structure's compaction, and

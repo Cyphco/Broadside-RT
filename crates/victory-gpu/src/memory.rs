@@ -2219,6 +2219,18 @@ fn structure_extent_over(page: u64) -> Option<(u64, u64)> {
 /// (`VICTORY_RT_TRACE` logs them), since a size that is not is the title
 /// having read its slot before our submission landed there
 /// ([`sizes_wait`]).
+///
+/// A size that reads can still be another structure's: in the run's trace
+/// (VICTORY_RT_MISSING_TRACE) the same lengths come back on copies of
+/// unrelated structures frames apart, and are often many times the title's
+/// own spacing of its next copy. The real one is the card's, not on the CPU
+/// at this call. So it is taken as an upper bound: the extent noted here,
+/// and the size given back, end where the first extent that begins above
+/// `dest` inside it begins ([`copied_len`]: that one is kept, not replaced
+/// as a build's would be), and [`structure_extent`] cuts the one below. Ours
+/// is bounded the same way again (`crate::rt`'s `StructureMap::alias` and
+/// `take_overlapping`, which also never key a copy longer than ours at its
+/// source). Only the extent at `dest` itself is replaced.
 pub fn structure_copied(dest: u64, source: u64, size_at: u64) -> Option<u64> {
     let whole = structure_extent_from(source)?;
     if size_at < 1 << 32 {
@@ -2233,8 +2245,30 @@ pub fn structure_copied(dest: u64, source: u64, size_at: u64) -> Option<u64> {
     if size == 0 || size > whole || size % 64 != 0 {
         return None;
     }
+    // Cut where the next extent begins: what the slot held is only an upper
+    // bound, and an extent that begins inside it is the title's next
+    // structure, not one the copy wrote over. (Read, then noted under the
+    // write lock: a call in between is ordered as any two calls are.)
+    let size = copied_len(&EXTENTS.read().unwrap_or_else(|e| e.into_inner()), dest, size);
     structure_extent(dest, size);
     Some(size)
+}
+
+/// A copy's `size` bytes at `dest` as [`structure_copied`] keys them: no
+/// further than the first of `extents` that begins above `dest` inside them
+/// (one at `dest` itself is what the copy replaces). `size` as it is when
+/// none does, or when `dest` plus `size` does not add up.
+fn copied_len(extents: &std::collections::BTreeMap<u64, u64>, dest: u64, size: u64) -> u64 {
+    // (Past the end of the address space: not looked into, nor cut.)
+    let Some(end) = dest.checked_add(size) else {
+        return size;
+    };
+    // (`dest + 1` cannot overflow here: `size` is at least 1 when it adds up
+    // below `u64::MAX`, and an empty range finds nothing.)
+    if size == 0 {
+        return size;
+    }
+    extents.range(dest + 1..end).next().map_or(size, |(&at, _)| at - dest)
 }
 
 /// Reads title memory at `src` into `dst` through the kernel, so that an
@@ -3341,6 +3375,26 @@ mod tests {
         // Unpacked: not a packed one's header any more.
         at.0[0] = 0x8006_0006;
         assert_eq!(packed_structure_len(std::hint::black_box(&at).0.as_ptr() as u64), None);
+    }
+
+    /// The run's trace, frame 10828: a compaction into 0xd6ca7cc00 whose slot
+    /// said 0x30ac0 removed the extent of the structure at 0xd6caa0400 that
+    /// the title still named, and a later compaction from there was unsized
+    /// for it. A copy's extent now ends where the next one begins, and the
+    /// one there is kept; one at the copy's own address is replaced.
+    #[test]
+    fn a_copys_extent_ends_where_the_next_begins() {
+        let extents: std::collections::BTreeMap<u64, u64> = [(0xd_6ca7_cc00, 0x4000), (0xd_6caa_0400, 0x6_9c00)].into_iter().collect();
+        // Cut at the structure above, inside the slot's length.
+        assert_eq!(copied_len(&extents, 0xd_6ca7_cc00, 0x3_0ac0), 0x2_3800);
+        // None inside it: as long as the slot said.
+        assert_eq!(copied_len(&extents, 0xd_6caa_0400, 0x6_9c00), 0x6_9c00);
+        assert_eq!(copied_len(&extents, 0xd_0000_0000, 0x1000), 0x1000);
+        // One that begins just past its end is not inside it.
+        assert_eq!(copied_len(&extents, 0xd_6caa_0400 - 0x400, 0x400), 0x400);
+        // Lengths that do not add up are given back as they are.
+        assert_eq!(copied_len(&extents, u64::MAX - 0x10, 0x100), 0x100);
+        assert_eq!(copied_len(&extents, 0xd_6ca7_cc00, 0), 0);
     }
 
     #[test]

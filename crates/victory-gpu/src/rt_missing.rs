@@ -133,12 +133,29 @@ pub(crate) enum Kind {
     Free,
     /// The title allocated `len` bytes from `at`.
     Alloc,
+    /// Ours for the title's structure at `at` cut short to `len` bytes
+    /// instead of being let go: `other` (`other_len` bytes) is what begins
+    /// inside it (a structure put in above its start, or ours above a
+    /// compaction whose slot's size reached over it).
+    Trim,
 }
 
 impl Kind {
     /// Every kind, in the order of their bits in [`Ever::kinds`].
-    pub(crate) const ALL: [Kind; 11] =
-        [Kind::Build, Kind::Update, Kind::Unpack, Kind::Retry, Kind::Top, Kind::Copy, Kind::Rehydrate, Kind::Gone, Kind::Extent, Kind::Free, Kind::Alloc];
+    pub(crate) const ALL: [Kind; 12] = [
+        Kind::Build,
+        Kind::Update,
+        Kind::Unpack,
+        Kind::Retry,
+        Kind::Top,
+        Kind::Copy,
+        Kind::Rehydrate,
+        Kind::Gone,
+        Kind::Extent,
+        Kind::Free,
+        Kind::Alloc,
+        Kind::Trim,
+    ];
 
     /// Its place in [`Kind::ALL`].
     pub(crate) fn index(self) -> usize {
@@ -159,6 +176,7 @@ impl Kind {
             Kind::Extent => "extent",
             Kind::Free => "free",
             Kind::Alloc => "alloc",
+            Kind::Trim => "trim",
         }
     }
 
@@ -212,6 +230,7 @@ pub(crate) const COPY_FROM_NONE: u32 = 4;
 pub(crate) const COPY_CLONED: u32 = 5;
 pub(crate) const COPY_UNSIZED: u32 = 6;
 pub(crate) const COPY_OTHER: u32 = 7;
+pub(crate) const COPY_UNSIZED_MOVED: u32 = 8;
 
 /// The detail of a copy's event: the title's mode in the low byte (as a
 /// byte), what became of ours in the next.
@@ -290,6 +309,7 @@ impl Event {
                     COPY_FROM_NONE => "nothing of ours to move",
                     COPY_CLONED => "a clone (of ours, if ours was there)",
                     COPY_UNSIZED => "unsized, ours dropped",
+                    COPY_UNSIZED_MOVED => "unsized, ours moved by its own length",
                     _ => "ours dropped",
                 };
                 format!("mode {} {outcome}", self.detail & 0xFF)
@@ -300,6 +320,8 @@ impl Event {
                 1 => "evicted for room".to_string(),
                 _ => "dropped".to_string(),
             },
+            // (A cut says what cut it as its second range.)
+            Kind::Trim => "ours cut short, kept".to_string(),
             Kind::Extent | Kind::Free | Kind::Alloc => String::new(),
         };
         // (Kinds with nothing more to say end at the range.)
@@ -1223,6 +1245,12 @@ mod tests {
         assert_eq!(e.said(), "[copy f5 0x200+0x0 from 0x100+0x0 mode 1 nothing of ours to move]");
         let e = Event { frame: 6, kind: Kind::Rehydrate, detail: rehydrate_detail(1, true), at: 0x300, len: 0, other: 0x300, other_len: 0 };
         assert_eq!(e.said(), "[rehydrate f6 0x300+0x0 from 0x300+0x0 level 1 ok]");
+        // A cut: ours at the trace's 0xd6ca7cc00 kept as 0xc200 bytes, the next copy what cut it.
+        let e = Event { frame: 10828, kind: Kind::Trim, detail: 0, at: 0xd_6ca7_cc00, len: 0xc200, other: 0xd_6ca8_8e00, other_len: 0x7040 };
+        assert_eq!(e.said(), "[trim f10828 0xd6ca7cc00+0xc200 from 0xd6ca88e00+0x7040 ours cut short, kept]");
+        // (Its own bit among the kinds, after every older one.)
+        assert_eq!(Kind::ALL[Kind::Trim.index()], Kind::Trim);
+        assert!(Kind::ALL.iter().enumerate().all(|(n, k)| k.index() == n));
         assert_eq!(float(1.5), "1.500");
         assert_eq!(float(0.0), "0.000");
         assert_eq!(float(1e-20), "1e-20");

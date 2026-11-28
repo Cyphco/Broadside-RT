@@ -458,6 +458,44 @@ In `crates/victory-gpu/src/rt.rs` and `rt_leaves.rs`, hooks in
    that). A compaction moves ours, or a build waiting at its source, or
    carries the source's refusal to its destination; a clone clones it; a copy
    forgets any build waiting where it writes; any other copy lets ours go.
+   A compaction's length is the size its slot holds when the copy is
+   recorded, and that is often an older structure's (the compacted-size
+   race; the real size is the card's, not on the CPU at the call): in the
+   first `VICTORY_RT_MISSING_TRACE` run the title packed its compactions
+   back to back at 0xc200, 0x2c00, 0x400 bytes while the slots said
+   0x30ac0, 0x7040, 0x8c0, the same slot lengths (0x26380, 0x19f240) came
+   back on unrelated copies frames apart, and each over-long one dropped
+   its neighbours: most of the `never built` and `inside another` addresses
+   of the vetoed top levels (55 of the 64 never built were built, copied or
+   updated again a frame later).
+   So every length but a static's (its packed header's) is taken as an
+   upper bound (`Entry::len_bound`): a compaction is never keyed longer than
+   ours at its source (`compactions cut to their source`), nor past ours
+   that begins inside it, and ours below a structure put in (a build, a
+   copy, a top level) is cut to end where it begins instead of dropped
+   (`trimmed`). Only ours whose start is covered by a build or a top level,
+   or at the copy's own address, is dropped. Why that keeps the veto's
+   guarantee: what is put in writes from its own start on, never at ours'
+   start, so the title's structure there, if anything names it, is the one
+   ours was built for (or it is dead, and nothing names it until a build or
+   copy at its start replaces ours); ours is the whole structure in memory
+   of ours, so a shorter title length takes nothing from what it can hit
+   (`StructureMap::take_overlapping`, `StructureMap::alias`).
+   `memory.rs`'s extents are bounded the same way, and they do drive drops:
+   a compaction from a structure whose extent is gone reads no size (it is
+   checked against the source's extent) and is unsized, and a clone takes
+   its source's extent as its length. So a compaction's extent ends where
+   the first extent that begins inside it begins, which is kept
+   (`memory::copied_len`; in the run a copy into 0xd6ca7cc00 of 0x30ac0
+   had removed the extent of the structure at 0xd6caa0400 that the title
+   still named), and only the one at its own address is replaced; the one
+   below is cut as before. An unsized compaction moves ours at its source
+   by ours' own length (a compaction is never longer than what it
+   compacts), cut by `alias` as any is; only with nothing of ours at the
+   source is ours at both ends let go. What a compaction is taken to write
+   over (top-level slots no longer traced, waiting builds forgotten) is
+   bounded by the same length (`StructureMap::compacted_len`), so a
+   waiting static past the cut, never rebuilt by the title, is not lost.
    The stride limit is DXR's 32 bits (`STRIDE_MOST`); that is read from the
    title's v16 stride of 0x8008 as a literal stride, an inference (it could
    be 8 with a flag bit), so in ON a stride past 4096 stays refused, and in
@@ -558,9 +596,14 @@ after world entry), `compacted from nothing F (waiting w, refused r, none n)
 a frame` (compactions whose source held nothing of ours: a build waited
 there and moved, a refusal was carried to the destination, or neither),
 `waiting W (of the title's builds T)` (T the title's own builds that waited
-for room), `(unsized u)` after `dropped` (compactions whose size did not
-read: ours let go at both ends, the compacted-size race), and `wide strides
-built W a frame` (bottom levels built with a stride past 4096).
+for room), `(unsized u)` after `aliased` (compactions whose size did not
+read, ours at the source moved by its own length) and after `dropped`
+(those with nothing of ours at the source: ours let go at both ends, the
+compacted-size race), `trimmed T a frame
+(compactions cut to their source C)` (ours cut short where a structure put
+in begins instead of being dropped, and compactions keyed no longer than
+ours at their source), and `wide strides built W a frame` (bottom levels
+built with a stride past 4096).
 
 The other veto reasons are the build's own refusals; `instances` is a top
 level whose count is 0 or above the slot's 32,768, `not in upload` one whose
@@ -625,6 +668,14 @@ What is said:
   bytes) with the vertices' range under it and among the title's buffers and
   the 64 bytes of vertices 1 and 2 as floats. For the first 16 bottom levels
   refused for their stride.
+- In the histories, `[trim fF A+L from S+M ours cut short, kept]`: ours at
+  A cut to L bytes instead of being let go, S what begins inside it.
+
+The first run said what the wide strides are: stride 0x8008, vertex format
+16 (R32G32_FLOAT), index format 53, and index and vertex bytes that are not
+plain indices or floats (they read as a packed header: a vertex count of
+104, counts, offsets). That is the title's own compressed geometry, not
+Direct3D's; it is not decoded and stays refused (`refused (stride)`).
 
 ### The instance order
 
