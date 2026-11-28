@@ -135,23 +135,40 @@ fn shader_keyed(stage: &'static str, bytes: std::borrow::Cow<[u8]>, find_program
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            Arc::new(Shader {
-                stage,
-                hash: full.to_hex()[..16].to_owned(),
-                #[cfg(windows)]
-                ambient: (stage == "compute").then(|| crate::ambient::role(&bytes)).flatten(),
-                // the hash above stays the container's own: the pipeline library and the shader
-                // cache key on it, and a pipeline from pieces must not share a key with a stock one
-                #[cfg(windows)]
-                program: find_program.then(|| victory_shader::pieces::program_of_pieces(&bytes)).flatten(),
-                #[cfg(windows)]
-                stock: OnceLock::new(),
-                container: bytes.into_owned(),
-                #[cfg(windows)]
-                translated: OnceLock::new(),
-            })
+            Arc::new(shader_made(stage, bytes, find_program, &full))
         })
         .clone()
+}
+
+/// The shader of `bytes`, whose BLAKE3 is `full`, as the table keeps it.
+#[cfg_attr(not(windows), allow(unused_variables))]
+fn shader_made(stage: &'static str, bytes: std::borrow::Cow<[u8]>, find_program: bool, full: &blake3::Hash) -> Shader {
+    Shader {
+        stage,
+        hash: full.to_hex()[..16].to_owned(),
+        #[cfg(windows)]
+        ambient: (stage == "compute").then(|| crate::ambient::role(&bytes)).flatten(),
+        // the hash above stays the container's own: the pipeline library and the shader
+        // cache key on it, and a pipeline from pieces must not share a key with a stock one
+        #[cfg(windows)]
+        program: find_program.then(|| victory_shader::pieces::program_of_pieces(&bytes)).flatten(),
+        #[cfg(windows)]
+        stock: OnceLock::new(),
+        container: bytes.into_owned(),
+        #[cfg(windows)]
+        translated: OnceLock::new(),
+    }
+}
+
+/// The shader of `bytes` as [`shader`] makes it (the same stage and hash, so
+/// the same pipeline key), but kept by the caller alone: a tool that only
+/// writes a pipeline down ahead of a run (`known::note_compute`) lets the
+/// container go after it, where the table would hold every one of them (some
+/// 60 MB of compute containers) until the process ends.
+#[cfg(windows)]
+fn shader_alone(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
+    let full = blake3::hash(bytes);
+    Arc::new(shader_made(stage, std::borrow::Cow::Borrowed(bytes), pieces::asked(), &full))
 }
 
 impl Shader {
@@ -1190,5 +1207,34 @@ mod tests {
         assert!(lone.is(&lone.hash));
         assert!(!lone.is(&stock.hash));
         assert!(!lone.is(&made.hash));
+    }
+
+    /// A compute container found in the title's files is written down under
+    /// the key the title's own creation of its pipeline gets: one "compute"
+    /// shader, no graphics state, by the same constructor. A container with
+    /// no native part holds no compute program and gives none.
+    #[cfg(windows)]
+    #[test]
+    fn a_compute_program_is_noted_under_the_title_s_key() {
+        // (a digest of its own: the other test's containers are in the shared table)
+        let digest: [u8; 16] = std::array::from_fn(|i| 0x40 + i as u8);
+        let c = container_from_pieces(digest);
+        let (noted, key, left_out) = known::compute_key(&c).expect("a compute program");
+        let created = make::Pending::new(vec![shader("compute", &c)], None);
+        assert_eq!(key, created.key());
+        assert_eq!(key.len(), 32);
+        assert_eq!((noted.stage, noted.container.as_slice()), ("compute", c.as_slice()));
+        // the same shader a creation of the same bytes gets, kept by no table
+        let shared = shader("compute", &c);
+        assert_eq!(noted.hash, shared.hash);
+        assert!(!Arc::ptr_eq(&noted, &shared));
+        assert!(!left_out);
+        // a graphics state makes another pipeline with another key
+        let graphics = make::Pending::new(vec![shader("compute", &c)], Some(Box::default()));
+        assert_ne!(graphics.key(), key);
+        // no native part, no program, no pipeline
+        assert!(known::compute_key(&container_of_title(digest)).is_none());
+        assert!(known::compute_key(b"not a container").is_none());
+        assert!(known::compute_key(&[]).is_none());
     }
 }

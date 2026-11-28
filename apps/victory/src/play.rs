@@ -616,7 +616,8 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     // menu's file is left out, as `--res wide` is above (run.rs otherwise ends the start with
     // "1440p output needs the Series X profile"; a restart after CONSOLE was changed to
     // Series S in F1 hands on the first start's wide size). Said here, where it is known:
-    // only `prepare` asks for these settings outside the tests.
+    // only `prepare` and a precompile's `settle` ask for these settings outside the tests,
+    // each in a process of its own.
     if series_s && let Some(size) = s.remove("VICTORY_DISPLAY_WIDE") {
         println!("VICTORY_DISPLAY_WIDE={size} is left out: the Series S profile has no wide picture (it needs Series X).");
     }
@@ -1139,14 +1140,11 @@ pub(crate) struct Ready {
     pub(crate) series_s: bool,
 }
 
-/// Finds the title, puts the settings into the environment and names the
-/// log file (`VICTORY_LOG_FILE`). Called first thing, before any thread of
-/// ours is started and before logging is set up.
-pub(crate) fn prepare(o: &Play) -> Result<Ready> {
-    let program = std::env::current_exe().context("this program's own path")?;
-    let here = program.parent().map(Path::to_path_buf).unwrap_or_default();
-    let exe = match &o.exe {
-        Some(exe) => exe.clone(),
+/// The title's executable: the one `named`, else `GAME` beside this
+/// program (`here`), else in the current folder; in its plain form.
+fn title(named: Option<&Path>, here: &Path) -> Result<PathBuf> {
+    let exe = match named {
+        Some(exe) => exe.to_path_buf(),
         None => [here.join(GAME), PathBuf::from(GAME)].into_iter().find(|p| p.is_file()).with_context(|| {
             format!(
                 "no {GAME} beside this program ({}): put the program into your own dump's folder, \
@@ -1158,7 +1156,88 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     anyhow::ensure!(exe.is_file(), "no {}", exe.display());
     let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
     // (Windows' own long form `\\?\C:\...` back to the plain one.)
-    let exe = PathBuf::from(exe.to_string_lossy().trim_start_matches(r"\\?\").to_owned());
+    Ok(PathBuf::from(exe.to_string_lossy().trim_start_matches(r"\\?\").to_owned()))
+}
+
+/// Puts a start's settings into the environment: every `VICTORY_...`
+/// variable but the paths in `KEPT` is cleared first, then `s` is set.
+/// Called first thing, before any thread of ours is started.
+fn put(s: &BTreeMap<String, String>) {
+    let leftover: Vec<String> = std::env::vars_os()
+        .filter_map(|(k, _)| k.into_string().ok())
+        .filter(|k| k.starts_with("VICTORY_") && !KEPT.contains(&k.as_str()))
+        .collect();
+    // SAFETY: the first thing this process does: no other thread of ours runs yet.
+    unsafe {
+        for k in leftover {
+            std::env::remove_var(k);
+        }
+        for (k, v) in s {
+            std::env::set_var(k, v);
+        }
+    }
+}
+
+/// `victory precompile`: what a start with the same options translates and
+/// builds, made before the title is started.
+#[derive(clap::Args, Clone, Debug)]
+pub(crate) struct Precompile {
+    /// Every option of `play`, so that the settings (some are in the shader
+    /// cache's key) are the ones the game then starts with. The title's
+    /// executable may be named by its folder here too.
+    #[command(flatten)]
+    pub(crate) play: Play,
+    /// Translation threads (default: every logical core).
+    #[arg(long)]
+    pub(crate) jobs: Option<usize>,
+    /// Every file of the title's folder read for shaders, as `victory
+    /// shaders` does, not only its programs and its shader files.
+    #[arg(long)]
+    pub(crate) deep: bool,
+    /// Only the shaders: no host pipelines.
+    #[arg(long)]
+    pub(crate) shaders_only: bool,
+    /// Every pipeline the title ever created on this PC, not only those
+    /// earlier runs drew with.
+    #[arg(long)]
+    pub(crate) every_pipeline: bool,
+    /// Says whether a precompile is worth offering, once per build and
+    /// translator settings: exit status 10 when it is, 0 when not. Does
+    /// nothing else (no device is opened): PLAY.cmd asks with it at a start.
+    #[arg(long)]
+    pub(crate) offer: bool,
+}
+
+/// The settings a start with these options would run with, put into the
+/// environment, and the title's executable: nothing else a start does.
+/// Called first thing, as `prepare` is. What `prepare` adds after
+/// `settings` (AMD's folder, MFG Unlocker, the warm-up restart, the menu's
+/// and the log's names) changes neither a translation nor a pipeline, and
+/// nothing is asked or fetched here.
+pub(crate) fn settle(o: &Play) -> Result<PathBuf> {
+    let program = std::env::current_exe().context("this program's own path")?;
+    let here = program.parent().map(Path::to_path_buf).unwrap_or_default();
+    // A folder stands for the title's executable in it (`play` itself takes
+    // only the executable, and goes on doing so).
+    let named = o.exe.as_ref().map(|p| if p.is_dir() { p.join(GAME) } else { p.clone() });
+    let exe = title(named.as_deref(), &here)?;
+    // What the F1 menu saved goes over the options, as at a start.
+    let home = home()?;
+    let menu = parse_menu(&std::fs::read_to_string(home.join("victory-settings.txt")).unwrap_or_default());
+    // NVIDIA's files where they already are; nothing is offered here.
+    let streamline = streamline_dir(&here);
+    let (s, _) = settings(o, &menu, streamline.as_deref());
+    put(&s);
+    Ok(exe)
+}
+
+/// Finds the title, puts the settings into the environment and names the
+/// log file (`VICTORY_LOG_FILE`). Called first thing, before any thread of
+/// ours is started and before logging is set up.
+pub(crate) fn prepare(o: &Play) -> Result<Ready> {
+    let program = std::env::current_exe().context("this program's own path")?;
+    let here = program.parent().map(Path::to_path_buf).unwrap_or_default();
+    let exe = title(o.exe.as_deref(), &here)?;
 
     let home = home()?;
     std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
@@ -1259,19 +1338,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     println!("Log: {}", log.display());
     s.insert("VICTORY_LOG_FILE".to_owned(), log.to_string_lossy().into_owned());
 
-    let leftover: Vec<String> = std::env::vars_os()
-        .filter_map(|(k, _)| k.into_string().ok())
-        .filter(|k| k.starts_with("VICTORY_") && !KEPT.contains(&k.as_str()))
-        .collect();
-    // SAFETY: the first thing this process does: no other thread of ours runs yet.
-    unsafe {
-        for k in leftover {
-            std::env::remove_var(k);
-        }
-        for (k, v) in &s {
-            std::env::set_var(k, v);
-        }
-    }
+    put(&s);
     Ok(Ready { exe, series_s })
 }
 
@@ -1731,6 +1798,54 @@ mod tests {
         let (s, _) = settings(&read, &parse_menu("VICTORY_HDR=\r\nVICTORY_HDR_WHITE=250\r\n"), Some(Path::new("x")));
         let get = |k: &str| s.get(k).map(String::as_str);
         assert_eq!((get("VICTORY_HDR"), get("VICTORY_HDR_WHITE")), (None, Some("250")));
+    }
+
+    /// A precompile given PLAY.cmd's options translates under the settings
+    /// the start with them runs with (`VICTORY_EARLY_DEPTH` is in the key),
+    /// HDR, its paper white, Ray Reconstruction and the F1 menu's file among
+    /// them.
+    #[test]
+    fn a_precompile_takes_a_starts_options() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct AsPlay {
+            #[command(flatten)]
+            o: Play,
+        }
+        #[derive(Parser)]
+        struct AsPrecompile {
+            #[command(flatten)]
+            o: Precompile,
+        }
+        let line = [
+            "victory", "--res", "1440", "--dlss", "quality", "--ray-reconstruction", "--fps", "1000", "--hdr",
+            "--hdr-white", "250", "--set", "VICTORY_FULLSCREEN=1", "--set", "VICTORY_PIPELINE_SAMPLER_TABLE=1",
+            "--set", "VICTORY_PIPELINE_PIECES=1", "--set", "VICTORY_PIPELINE_PIECES_ONLY=graphics",
+        ];
+        let a = AsPlay::try_parse_from(line).expect("a start's options").o;
+        let b = AsPrecompile::try_parse_from(line.iter().copied().chain(["--jobs", "8"])).expect("a precompile's").o;
+        // its own options, beside the start's
+        assert_eq!(b.jobs, Some(8));
+        assert!(!b.shaders_only && !b.every_pipeline);
+        // the same settings, those in the cache's key among them, with what
+        // the F1 menu saved laid over the options as at the start
+        let menu = parse_menu("VICTORY_LOOPS_WAVE=1
+VICTORY_HDR_WHITE=300
+");
+        let nvidia = Some(Path::new("x"));
+        let (s, _) = settings(&a, &menu, nvidia);
+        assert_eq!(s, settings(&b.play, &menu, nvidia).0);
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert_eq!((get("VICTORY_EARLY_DEPTH"), get("VICTORY_PIPELINE_BOOK")), (Some("1"), Some("1")));
+        assert_eq!((get("VICTORY_PIPELINE_SAMPLER_TABLE"), get("VICTORY_LOOPS_WAVE")), (Some("1"), Some("1")));
+        assert_eq!((get("VICTORY_HDR"), get("VICTORY_HDR_WHITE"), get("VICTORY_DLSS_RR")), (Some("1"), Some("300"), Some("1")));
+        assert!(!b.offer && !b.deep);
+        // PRECOMPILE.cmd's own flags and PLAY.cmd's question, after the same options
+        let c = AsPrecompile::try_parse_from(line.iter().copied().chain(["--offer", "--deep", "--every-pipeline"]))
+            .expect("an offer's")
+            .o;
+        assert!(c.offer && c.deep && c.every_pipeline && !c.shaders_only);
+        assert_eq!(s, settings(&c.play, &menu, nvidia).0);
     }
 
     #[test]

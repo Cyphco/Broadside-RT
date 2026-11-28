@@ -51,6 +51,37 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
     }
 }
 
+/// Whether the cache already holds `container`'s translation under the key
+/// a run asks for, without translating it (a tool's count of what is left
+/// to do). The entry is not read: one that is damaged is translated by
+/// [`precompile`] or by the run, as before.
+pub fn cached_already(container: &[u8]) -> bool {
+    #[cfg(windows)]
+    {
+        victory_gpu::shader_cache::cached_already(container)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = container;
+        false
+    }
+}
+
+/// Whether [`precompile`] can do anything useful here: the host's Direct3D
+/// 12 device opens (its facts are part of every key) and the cache folder
+/// is open ([`use_shader_cache`]); else a plain sentence saying which is
+/// missing.
+pub fn precompile_ready() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        victory_gpu::shader_cache::precompile_ready()
+    }
+    #[cfg(not(windows))]
+    {
+        Err("no host".into())
+    }
+}
+
 /// The fork's offline warm-up (`victory translate --warm`), by
 /// [`precompile`]: whether it was translated now.
 pub fn warm_shader(container: &[u8]) -> Result<bool, String> {

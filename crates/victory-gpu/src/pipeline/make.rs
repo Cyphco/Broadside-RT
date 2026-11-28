@@ -233,6 +233,13 @@ impl Pending {
         &self.key
     }
 
+    /// Why it is left out on purpose ([`left_out`]), as a run takes it: a
+    /// pipeline written down ahead of a run (`known::note_compute`) and left
+    /// out is never asked to be made, as a run never makes it.
+    pub(super) fn left_out(&self) -> Option<&'static str> {
+        self.left_out
+    }
+
     fn make(&self) {
         self.made.get_or_init(|| {
             let began = Instant::now();

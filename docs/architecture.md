@@ -97,3 +97,97 @@ the lanes take, from structurisation), and accessed with a non-uniform heap
 index in one pass. `victory translate`
 runs every shader it finds (containers, SGD5 files) through these and
 lists what they cannot handle yet.
+
+### Ahead of a run: `victory precompile`
+
+`victory precompile <exe or folder>` (`PRECOMPILE.cmd`, `PLAY.cmd
+precompile [all]`) takes a start's options, the F1 menu's file and
+NVIDIA's folder (`play::settle`), puts the settings into the environment
+as that start would, and then, without starting the title, does at idle
+priority on every core what a run would otherwise do while it plays
+(`precompile::steps`; `victory preload` and `victory shaders` take the
+same path). It stops with a plain sentence when no D3D12 device or no
+cache folder is there (`shader_cache::precompile_ready`): translations
+made under the default host facts, or kept nowhere, would be counted and
+never looked up.
+
+What can be known before the title runs comes from three sources, all
+found before the first translation so that the progress line has its
+total at once:
+
+1. **The title's files.** The quick look reads the first MiB of every
+   file under the folder and takes the programs and the files that start
+   with the shader file's magic; when no file starts with it, every file
+   is read whole (`--deep`, and `victory preload` and `victory shaders`,
+   always do that). This is every container the title passes itself.
+2. **The book's containers** (`known-shaders.bin`, read with
+   `known::kept`, which never cuts a torn end, so a game may be
+   appending): what earlier runs on this PC met, among them the
+   containers this layer builds from pieces, which exist nowhere else. A
+   record whose BLAKE3 is not its name is skipped.
+3. **The book's pipelines plus the files' compute pipelines.** Graphics
+   pipelines exist only in the book of earlier runs; the pipelines made
+   are those earlier runs drew with (the early and the slow list), or all
+   of them with `--every-pipeline`. A compute pipeline is its one
+   container, so `known::note_compute` writes each compute container of
+   the files into the book under the key the title's own creation gives
+   it (one compute shader, no graphics state, `make::Pending::new`), and
+   these are made too: a PC with no earlier run gets its compute
+   pipelines. They are made by `victory warm`'s processes, so that the
+   driver's cache keeps them. Those a run makes while it loads (the early
+   list) and the slow ones are then stored in the pipeline library the
+   runs start with (`warm::into_library`, written out at most once a
+   minute and at the end). A compute pipeline known from the files alone
+   is in the driver's cache, not in the library, until a run has made it
+   while loading or found it slow: the library is written out whole at
+   every save, and one that no run draws with would only make it bigger.
+
+Offline and run time share the code that decides what is stored: a
+translation goes through `shader_cache::looked_up`, the function behind
+`host_shader` (the run) and `precompile` (the tool), and a pipeline
+through `HostPipeline::new`. A cache entry is named by `CacheKey::new`
+over the translator's build key and the container. The build key is the
+BLAKE3 of the translator's sources (`victory-gpu`'s `build.rs`), the
+loop limit, the group barriers, `name=value` of every switch in `KEYED`,
+`VICTORY_EARLY_DEPTH=1` while it is on, the clean-up passes
+(`shader_opt`) and the host facts (`host_settings`). Two tests guard it:
+`an_entry_made_ahead_is_the_one_a_run_looks_up` (an entry made ahead is
+the one file a run reads, and no second one appears) and
+`every_switch_of_the_translator_is_keyed_or_named` (every switch the
+translator reads is in the key, keyed through its own reader, or named
+as one that does not change a translation).
+
+`warm-done.txt` says which pipelines were made under a fingerprint: the
+translator's build key, the driver's version, the static samplers' order
+and `name=value` of the two switches that shape a root signature
+(`VICTORY_PIPELINE_SAMPLER_TABLE`, `VICTORY_ROOT_SRV_DIRECT`). A new
+driver or another root signature form makes them again. Beside it, in
+the cache's `pipelines` folder, a whole precompile writes its mark into
+`precompile-done.txt`, and `victory precompile --offer` writes the mark
+it offered for into `precompile-asked.txt`. The mark needs no device:
+the BLAKE3 of the program's bytes and of `name=value` of every
+translator switch, so `PLAY.cmd` asks once for each build and settings,
+and again once the cache is emptied: the whole cache folder, or only the
+shader cache (`precompile::no_translations`; a precompile that ran to its
+end takes the offer's mark away, so only a "no" holds then).
+
+A run and a precompile hold the named mutex `Local\victory-cache-in-use`
+for as long as they live (`precompile::hold_cache`). A precompile that
+finds it held ends before it opens the cache: opening the book cuts a
+torn end off, which would cut the record a running game is writing.
+
+Exit statuses: 0 done (also when the pipelines were skipped because
+Direct3D 12 is below shader model 6.6; then no mark is written), 1 an
+error (no device, no cache folder), 3 stopped by Ctrl+C (nothing done is
+lost, and no pipeline of a stopped process is named bad), 4 the game or
+another precompile is using the cache (nothing done), 10 from
+`--offer` when a precompile is due.
+
+Measured on the 32-thread development PC at idle priority with a debug
+build of the tool (a release build translates faster), on a cache that
+already held 11,318 of the title's translations: the quick look found
+28,111 shaders in 20 files within about 8 s, then 16,176 were translated
+and 617 could not be in 2:50, about 99 a second on average. A second run
+found all 27,494 cached and ended in 20 s (the 617 are tried again each
+time). The pipelines earlier runs drew with, 3,102 of them, were made in
+4:24, 7 to 16 a second, and stored in the library in 10 s.

@@ -17,6 +17,13 @@
 //! `known-pipelines.bin` (length, then the key, the shaders' stages and
 //! hashes, and the graphics state). They hold the title's own code: they stay
 //! in the cache folder.
+//!
+//! A compute pipeline is its one container and nothing else, so those the
+//! title's files hold are written down ahead by `victory precompile`
+//! ([`note_compute`]) under the key the title's own creation gives them, and
+//! `warm` makes them on a PC no run has written anything down on yet. That
+//! opens the book in a tool, which cuts a torn end off as a run does: not
+//! while the game is running.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
@@ -126,6 +133,11 @@ pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&Graphic
 
 /// Writes what was noted.
 fn flush() {
+    // One writer at a time, from taking the notes to their end on disk: the
+    // 2 s writer and `write_noted` both come here, each appends to two files,
+    // and `write_noted` must not return while the other is still writing.
+    static WRITING: Mutex<()> = Mutex::new(());
+    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
     let Some(Some(book)) = BOOK.get() else { return };
     let (dir, new, added) = {
         let mut book = book.lock().unwrap_or_else(|e| e.into_inner());
@@ -146,6 +158,58 @@ fn flush() {
         }
     }
     tracing::info!(pipelines = added, "title pipelines written down");
+}
+
+/// Writes what was noted now, for a process that ends (or reads the files
+/// back) before the 2 s writer comes round: `victory precompile`.
+pub fn write_noted() {
+    flush();
+}
+
+/// The shader, the key and whether it is left out on purpose of the compute
+/// pipeline the title creates from `container` alone; `None` unless the
+/// container holds a compute program. The key is the one the title's own
+/// creation gets (`create_compute` hands out one "compute" shader and no
+/// graphics state), by the same constructor.
+pub(super) fn compute_key(container: &[u8]) -> Option<(Arc<Shader>, String, bool)> {
+    use victory_shader::{Container, DxilProgram, FourCC, HwStage, ShaderKind};
+    // the programs found as a translation finds them (pipeline.rs's `translate`)
+    let c = Container::parse(container).ok()?;
+    let part = c.native_part()?;
+    // A DXIL part names its kind in its program's head: an amplification
+    // program runs as a compute program on the console's hardware too, and
+    // is no compute pipeline. (An ACCC part or one from pieces has no head.)
+    if part.fourcc == FourCC::DXIL
+        && let Ok(program) = DxilProgram::parse(part.data)
+        && program.kind != ShaderKind::Compute
+    {
+        return None;
+    }
+    let programs = victory_shader::native_programs(part.data).ok()?;
+    // compute programs only, and at least one
+    if programs.is_empty() || programs.iter().any(|p| p.stage != HwStage::Cs) {
+        return None;
+    }
+    // kept by no table: the caller lets the container go once it is written down
+    let shader = super::shader_alone("compute", container);
+    let pending = super::make::Pending::new(vec![shader.clone()], None);
+    let left_out = pending.left_out().is_some();
+    Some((shader, pending.key().to_owned(), left_out))
+}
+
+/// Writes down the compute pipeline of `container` ahead of a run, as the
+/// title's creation of it would ([`note`]); its key, for the pipelines to
+/// make, unless it is left out on purpose (named in `VICTORY_LEAVE_OUT`, the
+/// ray-tracing resolves without the structure builder, ...): that one is
+/// written down as a run writes it, and never asked for, as a run never
+/// makes it. `None` too without a book (`VICTORY_PIPELINE_BOOK=1` and the
+/// cache folder), and for a container without a compute program.
+pub fn note_compute(container: &[u8]) -> Option<String> {
+    // no book: nothing is written down, and no container is read for it
+    book()?;
+    let (shader, key, left_out) = compute_key(container)?;
+    note(&key, std::slice::from_ref(&shader), None);
+    (!left_out).then_some(key)
 }
 
 /// Calls `f` with each container's stage, hash, place and length; where the
@@ -310,6 +374,43 @@ pub fn keys(dir: &Path) -> Vec<String> {
     all
 }
 
+/// The containers of the book in `dir`, to be read from any thread by a tool
+/// that runs while no game does (`victory precompile`). Only read: a torn end
+/// is left as it is (the next run's `book` cuts it off).
+pub struct Kept {
+    file: std::fs::File,
+    /// The container's BLAKE3 (as `note` writes it), its place in the file
+    /// and its length, for each whole record.
+    pub places: Vec<([u8; 32], u64, u32)>,
+}
+
+/// The book's containers in `dir`; `None` when there is no book.
+pub fn kept(dir: &Path) -> Option<Kept> {
+    let file = std::fs::File::open(dir.join(SHADERS)).ok()?;
+    let mut places = Vec::new();
+    walk_shaders(dir, |_, hash, at, len| places.push((hash, at, len)));
+    Some(Kept { file, places })
+}
+
+impl Kept {
+    /// The bytes of container `n` of `places`; `None` past the end, or when
+    /// the file gives fewer bytes than the record says.
+    pub fn read(&self, n: usize) -> Option<Vec<u8>> {
+        use std::os::windows::fs::FileExt;
+        let &(_, at, len) = self.places.get(n)?;
+        let mut buf = vec![0u8; len as usize];
+        let mut got = 0;
+        // (`seek_read` does not move a shared position: threads read side by side.)
+        while got < buf.len() {
+            match self.file.seek_read(&mut buf[got..], at + got as u64) {
+                Ok(0) | Err(_) => return None,
+                Ok(n) => got += n,
+            }
+        }
+        Some(buf)
+    }
+}
+
 /// What a driver's cached pipelines depend on besides the title's: the
 /// translator with its settings, and the driver.
 pub fn fingerprint() -> String {
@@ -319,6 +420,20 @@ pub fn fingerprint() -> String {
         h.update(&host.driver().to_le_bytes());
     }
     h.update(&super::samplers::order());
+    // The two switches that decide the form of a pipeline's root signature
+    // (pipeline/host.rs reads both): a driver's pipeline made under one form
+    // is no pipeline of the other. PLAY.cmd always sets the sampler table and
+    // a program started with a double click does not, so a done list written
+    // under one skipped the other's pipelines for good. Name and value, unset
+    // as nothing: the done lists of earlier fingerprints start again once.
+    for name in ["VICTORY_PIPELINE_SAMPLER_TABLE", "VICTORY_ROOT_SRV_DIRECT"] {
+        h.update(name.as_bytes());
+        h.update(b"=");
+        if let Some(value) = std::env::var_os(name) {
+            h.update(value.as_encoded_bytes());
+        }
+        h.update(b"\n");
+    }
     h.finalize().to_hex()[..16].to_owned()
 }
 
@@ -344,8 +459,10 @@ pub fn keep_library() {
 /// Makes the host pipelines of those of `which` (numbers in the file) and
 /// lets each go again: the driver's cache on disk keeps them. `each` is told
 /// the number before, and what came of it after: milliseconds and whether
-/// there is one.
-pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
+/// there is one. Told the number before, it says whether to go on: `false`
+/// ends the call there, with that pipeline not begun (a stop); what it says
+/// after a pipeline is not looked at.
+pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>) -> bool) {
     let mut places = HashMap::new();
     walk_shaders(dir, |stage, hash, at, len| {
         places.insert(hash, (stage, at, len));
@@ -367,12 +484,16 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
     };
     for n in which {
         let Some(entry) = entries.get(n) else { continue };
-        each(*n, None);
+        // a stop is taken between pipelines, never inside the compiler
+        if !each(*n, None) {
+            return;
+        }
         let began = std::time::Instant::now();
         let made = parse(entry, &mut read)
             .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
             .is_some();
-        each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
+        // (what it says here is not asked: the pipeline is made)
+        let _ = each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
     }
 }
 
@@ -673,6 +794,31 @@ mod tests {
         let mut seen = Vec::new();
         assert_eq!(walk_shaders(&dir, |stage, hash, at, len| seen.push((stage, hash[0], at, len))), one);
         assert_eq!(seen, [(5, 9, 37, 4)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What a precompile reads of the book: each whole record, by its hash,
+    /// from several threads at once; the torn end is not offered.
+    #[test]
+    fn the_kept_containers_read_back() {
+        let dir = std::env::temp_dir().join(format!("victory-kept-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(kept(&dir.join("missing")).is_none());
+        let (one, two) = (stock([0x44; 16]), stock_with([0x55; 16], b"a variant"));
+        let mut bytes = [record(0, &one), record(1, &two)].concat();
+        bytes.extend_from_slice(&record(5, &one)[..30]);
+        std::fs::write(dir.join(SHADERS), &bytes).unwrap();
+        let book = kept(&dir).unwrap();
+        assert_eq!(book.places.len(), 2);
+        assert_eq!(book.places[1].0, *blake3::hash(&two).as_bytes());
+        std::thread::scope(|s| {
+            let a = s.spawn(|| book.read(0));
+            let b = s.spawn(|| book.read(1));
+            assert_eq!(a.join().unwrap().as_deref(), Some(one.as_slice()));
+            assert_eq!(b.join().unwrap().as_deref(), Some(two.as_slice()));
+        });
+        assert!(book.read(2).is_none());
+        drop(book);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -6,7 +6,7 @@ tracing on the RTX cores.
 
 ![PLAY.cmd, the launcher: resolution, window, console, DLSS, frame generation, Reflex, HDR10, frame cap, wide interface and speed on one screen](https://github.com/Kemerd/VIctory-NVIDIA-RT/releases/download/rt-test-7/launcher.png)
 
-**Download:** [latest test build](https://github.com/Kemerd/VIctory-NVIDIA-RT/releases) (`victory.exe`, `victory-win10.exe` and `PLAY.cmd`).
+**Download:** [latest test build](https://github.com/Kemerd/VIctory-NVIDIA-RT/releases) (`victory.exe`, `victory-win10.exe`, `PLAY.cmd` and `PRECOMPILE.cmd`).
 Put them next to your own `random_xbox_game.exe` and double-click `PLAY.cmd`.
 
 | RTX 5090, 2560x1440, DLSS Quality, open world, no frame generation | official settings | this fork (fast) |
@@ -53,6 +53,25 @@ F1 has three HDR rows, each applied at the next start: **HDR10 OUTPUT** (on or o
 **HDR PICTURE** (the game renders HDR itself, or its SDR picture is placed at paper white). While one is picked, the
 lines under the list say what the output is now and why. HDR10+ is HDR10 with per-scene metadata the game does not
 make, so HDR10 is what is sent. How HDR works here, its switches and log lines: [docs/hdr.md](docs/hdr.md).
+
+### Shaders ahead of the first launch, `PRECOMPILE.cmd`
+
+`PRECOMPILE.cmd` translates the game's shaders and makes its pipelines before you play, with your `PLAY.cmd`
+choices, so the first launch stutters far less and leaves far less undrawn. The game is not started. It takes every
+core at idle priority (the PC stays usable), shows done / total, percent, shaders a second, elapsed and an ETA, and
+ends with what it translated, what was already cached, what could not be translated and how long it took. Choice 1
+makes the pipelines your earlier runs drew with; choice 2 (or `PRECOMPILE.cmd all`) makes every pipeline the game
+ever created on this PC, which takes much longer.
+
+- `PLAY.cmd` offers it once for each new version of `victory.exe` (and after a change to the shader settings), and
+  **P** on its first screen runs it right before the start.
+- Before the game has run once on this PC it knows the shaders in the game's files and the compute pipelines they
+  make. The shaders this layer builds from pieces and the graphics pipelines are only known once the game has run:
+  play once, then run `PRECOMPILE.cmd` again and those are covered too.
+- After a new version or a new graphics driver it brings back everything your earlier runs used. A new version
+  comes with the offer; after a driver update, run it by hand.
+- Stop it any time (Ctrl+C or close the window): what is done is kept, and the next run goes on from there.
+- Do not start the game while it runs: both write the same cache. Started while the game runs, it stops at once.
 
 ## What this fork adds
 

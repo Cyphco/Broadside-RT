@@ -3,6 +3,7 @@ rem VIctory-NVIDIA-RT launcher. Pick resolution, DLSS, frame generation, HDR and
 rem Put this file and victory.exe next to your own game_scarlett_master.exe. ASCII only.
 rem   PLAY.cmd        menu (Enter on the first screen starts with your last choices)
 rem   PLAY.cmd last   start with your last choices, no questions
+rem   PLAY.cmd precompile [all]   translate the shaders and make the pipelines ahead, no game (PRECOMPILE.cmd)
 setlocal EnableDelayedExpansion
 set "VX=%~dp0victory.exe"
 set "HOME_V=%LOCALAPPDATA%\victory"
@@ -46,6 +47,7 @@ set "C_RT=0"
 set "C_UI=band"
 set "C_WIN=full"
 set "C_REFLEX=boost"
+set "DO_PC="
 if exist "%LAST%" call "%LAST%"
 rem what was changed in the F1 menu since goes over the last choices, so its
 rem "SAVED. APPLIES AT THE NEXT START" holds through this launcher too
@@ -55,6 +57,7 @@ rem a cap victory.exe refuses: those are put right before anything is shown
 call :valid
 
 if /i "%~1"=="last" goto :go
+if /i "%~1"=="precompile" goto :go
 
 rem what :valid said stays on the screen above the summary
 if not defined V_SAID cls
@@ -65,9 +68,11 @@ call :show
 echo.
 echo   Enter  start with these
 echo   C      change them
+echo   P      precompile shaders first, then start (far less stutter; takes a while)
 echo.
 set "A="
 set /p A=Choice [Enter]:
+if /i "%A%"=="P" set "DO_PC=1"
 if /i not "%A%"=="C" goto :go
 
 rem ---- 1. resolution ----
@@ -285,6 +290,11 @@ if exist "%SETS%" (
   if exist "%SETS%.tmp" move /y "%SETS%.tmp" "%SETS%" >nul
 )
 
+rem ---- precompile: the very switches and folder of the start ----
+if /i "%~1"=="precompile" goto :pc_only
+if not defined DO_PC if /i not "%~1"=="last" call :pc_offer
+if defined DO_PC call :pc_run
+
 echo.
 call :show
 echo.
@@ -395,6 +405,34 @@ echo   Frame cap       !S_FPS!
 echo   Wide interface  !S_UI!
 echo   Speed           !S_SPEED!
 exit /b 0
+
+rem PLAY.cmd precompile [all]: only the precompile, its status passed on
+:pc_only
+set "PC_MORE="
+if /i "%~2"=="all" set "PC_MORE=--every-pipeline"
+"%VX%" precompile !ARGS! !PC_MORE!
+set "PC_RC=!errorlevel!"
+endlocal & exit /b %PC_RC%
+
+rem Asked once for each version of victory.exe and its shader settings
+rem (victory precompile --offer: status 10 when a precompile is due).
+:pc_offer
+"%VX%" precompile !ARGS! --offer >nul 2>nul
+if not "!errorlevel!"=="10" goto :eof
+echo.
+echo The shaders are not precompiled for this version yet.
+echo Doing it now means far less stutter and fewer things missing on the first launch.
+set "A="
+set /p A=Precompile now? [Y/n]:
+if /i not "!A!"=="n" set "DO_PC=1"
+goto :eof
+
+rem The precompile before the start; the game starts either way.
+:pc_run
+echo.
+"%VX%" precompile !ARGS!
+if not "!errorlevel!"=="0" echo The precompile did not finish. What it did is kept; the game starts anyway.
+goto :eof
 
 :win10
 rem victory.exe asks Windows for the runtime in D3D12 by itself, so the

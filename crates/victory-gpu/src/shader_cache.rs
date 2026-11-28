@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use victory_pipeline::{Cache, Converter};
+use victory_pipeline::{Cache, CacheKey, Converter};
 use victory_shader::emit::{HostShader, StaticSampler, UserData};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
@@ -39,6 +39,41 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
+/// The translator's switches whose values are part of the key ([`build`]),
+/// in the order they go into it: a name added, removed or moved here names
+/// every entry anew, so new ones go at the end.
+const KEYED: [&str; 19] = [
+    "VICTORY_WAVE_WIDE",
+    "VICTORY_WAVE_DEEP_SKIPS",
+    "VICTORY_WAVE_OWN_BITS",
+    "VICTORY_WAVE_LOCAL",
+    "VICTORY_F16_NEAREST",
+    "VICTORY_FILTER_3D",
+    "VICTORY_HELPER_OWN",
+    "VICTORY_FIRSTLANE_OWN",
+    "VICTORY_FIRST_HALF",
+    "VICTORY_STRICT_JOINS",
+    "VICTORY_MESH_OUTPUT_STRICT",
+    "VICTORY_BVH_FENCES",
+    "VICTORY_BVH_BOUNDS",
+    "VICTORY_THREAD_TICKET",
+    "VICTORY_LDS_LOOP_ATOMICS",
+    "VICTORY_LDS_BOUNDS",
+    // Three the translator reads that were not here, so a run with one set
+    // was served what a run without it had cached, and refused the pieces
+    // that run had listed (`pieces-untranslated.bin` is keyed here too):
+    // whether a program made from pieces gets the resource heap's base as a
+    // root parameter (`native/pieces.rs`, `heap_views_on`),
+    "VICTORY_HEAP_VIEW",
+    // which compute programs get their loops' branches taken by each host
+    // wave together (`emit/mod.rs`, `loops_wave`),
+    "VICTORY_LOOPS_WAVE",
+    // and whether the first thread sets up a group's shared memory
+    // (`emit/lower.rs`, `first_thread_init`). In this order, the one the
+    // key had when they were first added, so those entries keep their names.
+    "VICTORY_LDS_FIRST_INIT",
+];
+
 /// What identifies a translation beside its container: the translator
 /// (the BLAKE3 of its sources, `build.rs`), the settings it runs with, and
 /// what it was told of the host. Not our executable: a rebuild of anything
@@ -63,36 +98,9 @@ fn build() -> [u8; 32] {
         // So are the switches that pick the form of a wave64 program:
         // without them here a run with `VICTORY_WAVE_WIDE=0` was
         // served the translations an earlier run of the same
-        // executable had cached with the switch unset.
-        for name in [
-            "VICTORY_WAVE_WIDE",
-            "VICTORY_WAVE_DEEP_SKIPS",
-            "VICTORY_WAVE_OWN_BITS",
-            "VICTORY_WAVE_LOCAL",
-            "VICTORY_F16_NEAREST",
-            "VICTORY_FILTER_3D",
-            "VICTORY_HELPER_OWN",
-            "VICTORY_FIRSTLANE_OWN",
-            "VICTORY_FIRST_HALF",
-            "VICTORY_STRICT_JOINS",
-            "VICTORY_MESH_OUTPUT_STRICT",
-            "VICTORY_BVH_FENCES",
-            "VICTORY_BVH_BOUNDS",
-            "VICTORY_THREAD_TICKET",
-            "VICTORY_LDS_LOOP_ATOMICS",
-            "VICTORY_LDS_BOUNDS",
-            // and the ones that change how the same container translates
-            // elsewhere: a program with a view from the resource heap
-            // (`VICTORY_HEAP_VIEW`, pieces), the loops taken by each host
-            // wave together (`VICTORY_LOOPS_WAVE`), and which thread sets
-            // up the group memory (`VICTORY_LDS_FIRST_INIT`). Without them
-            // a run with one set was served what a run without it had
-            // cached, and refused the pieces that run had listed
-            // (`pieces-untranslated.bin` is keyed here too).
-            "VICTORY_HEAP_VIEW",
-            "VICTORY_LOOPS_WAVE",
-            "VICTORY_LDS_FIRST_INIT",
-        ] {
+        // executable had cached with the switch unset. The same holds for
+        // every other switch that changes what is emitted ([`KEYED`]).
+        for name in KEYED {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
             if let Some(value) = std::env::var_os(name) {
@@ -142,27 +150,80 @@ pub(crate) fn untranslated_key(container: &[u8]) -> [u8; 32] {
 /// Puts the translation of `container` into the cache before any title asks
 /// for it (`victory shaders`): whether it was there already, or why it does
 /// not translate. The host is opened first, as a run does: what the card
-/// can do decides the form of some programs.
+/// can do decides the form of some programs. The answer is this call's own
+/// (other threads' translations do not change it), and "not there" when no
+/// cache folder is open: nothing was kept then.
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
     let _ = crate::host::host();
-    let misses = MISSES.load(Ordering::Relaxed);
-    host_shader(container)?;
-    // (Counts other threads' misses too: the caller only adds them up.)
-    Ok(MISSES.load(Ordering::Relaxed) == misses)
+    let done = looked_up(container).map(|(_, there)| there);
+    // A container from pieces that does not translate goes into the list a
+    // run refuses from (`pipeline::pieces`), as a run's own failure does:
+    // the first run then refuses it at once instead of translating it again
+    // on the title's thread. Nothing is written unless the run refuses.
+    if done.is_err() {
+        crate::pipeline::pieces::note_untranslated(container);
+    }
+    done
+}
+
+/// Whether the cache holds an entry for `container` under the key a run
+/// with these settings on this card asks for, without translating it. The
+/// host is opened first, as [`precompile`] does: what it tells the
+/// translator is part of the key ([`build`]).
+///
+/// Only the entry's name is looked at. It is not decoded: one that does not
+/// read back is translated by the run, as before. Nor is the list of static
+/// samplers told (`pipeline::samplers::know`): it was written when the
+/// entry was made.
+pub fn cached_already(container: &[u8]) -> bool {
+    let _ = crate::host::host();
+    CACHE
+        .get()
+        .is_some_and(|cache| entry(cache, &build(), container).is_file())
+}
+
+/// Whether translating ahead of a run can be of any use here, or in a
+/// plain sentence why not. Opens the host, as [`precompile`] does.
+pub fn precompile_ready() -> Result<(), String> {
+    // Without a device the translator keeps its default host facts (wave
+    // width, view heap limit): translations would go under keys that no
+    // run on this PC asks for.
+    if crate::host::host().is_none() {
+        return Err(
+            "no Direct3D 12 device could be opened: shaders translated now would be stored under keys no run of the game looks up"
+                .to_owned(),
+        );
+    }
+    // Without a folder each shader would translate and be thrown away.
+    if CACHE.get().is_none() {
+        return Err(
+            "the shader cache folder is not open (it was not named, or could not be made): nothing translated now would be kept"
+                .to_owned(),
+        );
+    }
+    Ok(())
 }
 
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+    looked_up(container).map(|(shader, _)| shader)
+}
+
+/// [`host_shader`], and whether the translation came from the cache: the
+/// one way to a translation, for a run and for the tools that translate
+/// ahead of one, so both meet the same entries.
+fn looked_up(container: &[u8]) -> Result<(HostShader, bool), String> {
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
-    let shader = match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate),
-        None => translate(container),
-    }?;
+    let (shader, there) = match CACHE.get() {
+        Some(cache) => cached(cache, &build(), container, translate)?,
+        // No folder: translated, and kept nowhere.
+        None => (translate(container)?, false),
+    };
     // Its static samplers into the list every process makes them from.
     #[cfg(windows)]
     crate::pipeline::samplers::know(&shader.static_samplers);
-    Ok(shader)
+    Ok((shader, there))
 }
 
 /// The cache entry's converter: the build and the container in, the
@@ -187,12 +248,27 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
 }
 
+/// Where the cache keeps the translation of `container` under `build`,
+/// made or not: the file [`cached`] reads and writes. The key is the
+/// converter's name and version over the same input, so the converter here
+/// is the same type with a translation that never runs.
+fn entry(cache: &Cache, build: &[u8; 32], container: &[u8]) -> PathBuf {
+    let input = [&build[..], container].concat();
+    let converter = Translate {
+        translate: |_: &[u8]| Err::<HostShader, String>(String::new()),
+        ran: AtomicBool::new(false),
+    };
+    cache.path_for(&CacheKey::new(&converter, &input))
+}
+
+/// The translation of `container` under `build`, and whether it came from
+/// the cache (false when `translate` ran for it now).
 fn cached(
     cache: &Cache,
     build: &[u8; 32],
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
-) -> Result<HostShader, String> {
+) -> Result<(HostShader, bool), String> {
     let input = [&build[..], container].concat();
     let converter = Translate {
         translate,
@@ -203,20 +279,22 @@ fn cached(
             .get_or_convert(&converter, &input)
             .map_err(|e| format!("{e:#}"))?;
         if let Some(shader) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
-            let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
-                (&MISSES, "translated and cached")
-            } else {
+            let there = !converter.ran.load(Ordering::Relaxed);
+            let (counter, what) = if there {
                 (&HITS, "from the cache")
+            } else {
+                (&MISSES, "translated and cached")
             };
             counter.fetch_add(1, Ordering::Relaxed);
             tracing::debug!(path = %path.display(), "shader {what}");
-            return Ok(shader);
+            return Ok((shader, there));
         }
         tracing::debug!(path = %path.display(), "unreadable shader cache entry; translating again");
         let _ = std::fs::remove_file(&path);
     }
+    // Twice unreadable: translated for this call alone, kept nowhere.
     MISSES.fetch_add(1, Ordering::Relaxed);
-    (converter.translate)(container)
+    (converter.translate)(container).map(|shader| (shader, false))
 }
 
 const MAGIC: &[u8; 4] = b"VSH1";
@@ -436,21 +514,21 @@ mod tests {
             runs.fetch_add(1, Ordering::Relaxed);
             Ok(shader())
         };
-        assert_eq!(cached(&cache, &build, container, translate), Ok(shader()));
-        assert_eq!(cached(&cache, &build, container, translate), Ok(shader()));
+        assert_eq!(cached(&cache, &build, container, translate), Ok((shader(), false)));
+        assert_eq!(cached(&cache, &build, container, translate), Ok((shader(), true)));
         assert_eq!(runs.load(Ordering::Relaxed), 1, "the second came from disk");
 
         // Another build translates again.
-        assert_eq!(cached(&cache, &[8; 32], container, translate), Ok(shader()));
+        assert_eq!(cached(&cache, &[8; 32], container, translate), Ok((shader(), false)));
         assert_eq!(runs.load(Ordering::Relaxed), 2);
 
         // A damaged entry is a miss, translated and stored again.
         for e in walk(dir.path()) {
             std::fs::write(e, b"VSH1 broken").unwrap();
         }
-        assert_eq!(cached(&cache, &build, container, translate), Ok(shader()));
+        assert_eq!(cached(&cache, &build, container, translate), Ok((shader(), false)));
         assert_eq!(runs.load(Ordering::Relaxed), 3);
-        assert_eq!(cached(&cache, &build, container, translate), Ok(shader()));
+        assert_eq!(cached(&cache, &build, container, translate), Ok((shader(), true)));
         assert_eq!(runs.load(Ordering::Relaxed), 3);
 
         // Failures are not stored.
@@ -468,6 +546,122 @@ mod tests {
             }
         }
         files
+    }
+
+    /// What a tool translates ahead of a run is the entry the run then
+    /// reads: one file, named by the build and the container, found by
+    /// name alone before and after it is made.
+    #[test]
+    fn an_entry_made_ahead_is_the_one_a_run_looks_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let build = [7u8; 32];
+        let container = b"a console container".as_slice();
+        let runs = AtomicU64::new(0);
+        let translate = |_: &[u8]| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok(shader())
+        };
+        // Nothing yet, and looking does not translate or make anything.
+        let file = entry(&cache, &build, container);
+        assert!(!file.is_file());
+        assert_eq!(runs.load(Ordering::Relaxed), 0);
+        assert!(walk(dir.path()).is_empty());
+
+        // Ahead of the run: translated once, kept in exactly that file.
+        assert_eq!(cached(&cache, &build, container, translate), Ok((shader(), false)));
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+        assert!(file.is_file());
+        assert_eq!(walk(dir.path()), [file.clone()]);
+        assert_eq!(entry(&cache, &build, container), file);
+
+        // The run: the same translation, from that file, with no second
+        // translation and no second file.
+        assert_eq!(cached(&cache, &build, container, translate), Ok((shader(), true)));
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+        assert_eq!(walk(dir.path()), [file.clone()]);
+
+        // Another build (translator, switch or card) or another container
+        // has an entry of its own, not made yet.
+        let other = entry(&cache, &[8; 32], container);
+        assert_ne!(other, file);
+        assert!(!other.is_file());
+        let other = entry(&cache, &build, b"another container");
+        assert_ne!(other, file);
+        assert!(!other.is_file());
+    }
+
+    /// A switch the translator reads either goes into the key or is known
+    /// not to change a translation: one added there without a place here
+    /// fails this, instead of serving one setting's translations to the
+    /// other.
+    #[test]
+    fn every_switch_of_the_translator_is_keyed_or_named() {
+        // Keyed by the value their own reader gives ([`build`]: the loop
+        // limit, the group barriers, the early depth test, the clean-up
+        // passes), and `VICTORY_RDNA_FLOAT` among the host's facts
+        // (`host_settings`).
+        const OWN_READER: [&str; 5] = [
+            "VICTORY_EARLY_DEPTH",
+            "VICTORY_GROUP_SYNC",
+            "VICTORY_RDNA_FLOAT",
+            "VICTORY_SHADER_LOOP_LIMIT",
+            "VICTORY_SHADER_OPT",
+        ];
+        // Read where each is used: none of these changes what `translate`
+        // gives for a container.
+        const NOT_A_TRANSLATION: [&str; 17] = [
+            // Which card the device is made on, and the software one: what
+            // the card then tells the translator is keyed (`host_settings`).
+            "VICTORY_ADAPTER",
+            "VICTORY_WARP",
+            // The debug layer of the translator's own test device.
+            "VICTORY_D3D12_DEBUG",
+            // Lines on stderr about a refusal or a wave form, nothing else.
+            "VICTORY_DESC_WHY",
+            "VICTORY_WAVE_WHY",
+            // Counts of what was emitted, taken beside it.
+            "VICTORY_SHADER_CENSUS",
+            // Where `dxil.dll` is looked for, by tests and tools that
+            // validate; `translate` does not load it.
+            "VICTORY_DXIL",
+            // Read by the translator's tests only: compilers, references,
+            // dumps, and captured descriptions outside the repository.
+            "VICTORY_CONSOLE_DXC",
+            "VICTORY_DIFF_ONLY",
+            "VICTORY_EMIT_DUMP",
+            "VICTORY_PC_DXC",
+            "VICTORY_PIPELINE_DUMP",
+            "VICTORY_PROBE",
+            "VICTORY_REF_PS",
+            "VICTORY_REF_VS",
+            // Not switches: the two values its `build.rs` hands `env!`.
+            "VICTORY_SHADER_SOURCE_HASH",
+            "VICTORY_SHADER_SWITCHES",
+        ];
+        let mut read = 0;
+        for name in victory_shader::emit::switches() {
+            read += 1;
+            let places = [
+                KEYED.contains(&name),
+                OWN_READER.contains(&name),
+                NOT_A_TRANSLATION.contains(&name),
+            ];
+            assert_eq!(
+                places.iter().filter(|&&p| p).count(),
+                1,
+                "{name}: read by the translator; it belongs in KEYED if it changes emitted code, else in this test's list (keyed {}, own reader {}, no change {})",
+                places[0],
+                places[1],
+                places[2]
+            );
+        }
+        // (An empty list would pass everything above.)
+        assert!(read >= KEYED.len(), "the translator's list of switches is empty or cut short");
+        // And the key names nothing twice: each name once, in one order.
+        for (i, name) in KEYED.iter().enumerate() {
+            assert!(!KEYED[..i].contains(name), "{name} is keyed twice");
+        }
     }
 
     #[test]

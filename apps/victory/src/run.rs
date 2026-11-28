@@ -246,6 +246,10 @@ pub fn run(
     } else {
         cfg.cache_subdir("images")?
     };
+    // Held while the title runs, so that a precompile started meanwhile
+    // stops before it opens the book this run is writing to (a run goes on
+    // whatever the answer: a precompile already under way is the player's).
+    let _ = crate::precompile::hold_cache();
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let image = victory_loader::load(&prepared, &images)?;
     // Crash reports name the program as the title ships it, not as our copy.

@@ -7,6 +7,7 @@ mod census;
 mod inspect;
 #[cfg(windows)]
 mod play;
+mod precompile;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;
@@ -261,7 +262,8 @@ enum Command {
     },
     /// Translate every shader found (as `translate` finds them) into the
     /// shader cache, so that no run has to: a few minutes, once per change
-    /// of the translator.
+    /// of the translator. It translates for the settings of the shell it is
+    /// typed in; `precompile` is the one for players (a start's settings).
     Shaders {
         paths: Vec<PathBuf>,
         /// Worker threads (default: every logical core).
@@ -307,6 +309,14 @@ enum Command {
     /// menu, F3 the stats panel.
     #[cfg(windows)]
     Play(play::Play),
+    /// Precompile: before a start, every shader in the title's folder
+    /// translated into the shader cache and the pipelines earlier runs made
+    /// built, without starting the title. It takes every option of `play`
+    /// (and the title's folder in place of its executable), so that the
+    /// settings are the ones the game then starts with; at idle priority.
+    /// Stopped, it goes on where it was the next time.
+    #[cfg(windows)]
+    Precompile(play::Precompile),
     /// Fetch NVIDIA's DLSS and frame generation files from NVIDIA's GitHub
     /// (about 70 MB) to where `play` looks for them.
     #[cfg(windows)]
@@ -440,6 +450,30 @@ fn main() -> Result<()> {
         }
         return done;
     }
+    // A precompile puts a start's settings into the environment the same way,
+    // and only errors are logged: its own lines are what it says
+    // (`VICTORY_LOG` is kept by `settle` and still goes over this).
+    #[cfg(windows)]
+    if let Command::Precompile(options) = &cli.command {
+        let exe = play::settle(&options.play)?;
+        victory_core::logging::init("error");
+        return precompile::run(options, &exe);
+    }
+    // A preload is a precompile of the configured folder with every pipeline:
+    // its own lines are what it says, and a stop ends it with status 3.
+    // Every file is read (`deep`), as a preload always did: it is said to
+    // make every shader, and a container in a file the quick look passes
+    // over would be left to the game.
+    #[cfg(windows)]
+    if let Command::Preload { paths } = &cli.command {
+        play::explain_preload();
+        victory_core::logging::init("error");
+        let ended = precompile::steps(crate::default_paths(paths.clone())?, None, true, true, false)?;
+        if ended == precompile::Ended::Stopped {
+            precompile::exit_stopped();
+        }
+        return Ok(());
+    }
     victory_core::logging::init("info");
     match cli.command {
         Command::Inspect {
@@ -479,18 +513,22 @@ fn main() -> Result<()> {
             }
             translate::run(paths, validate, pipelines, list, jobs)
         }
-        Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
-        #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
-        #[cfg(windows)]
-        Command::Preload { paths } => {
-            play::explain_preload();
-            translate::precompile(paths, None)?;
-            warm::run(None, None, false, false, None)?;
-            warm::into_library(None)
+        // (Every file read, as it always was; no readiness check, at normal priority.)
+        Command::Shaders { paths, jobs } => {
+            precompile::shaders(crate::default_paths(paths)?, jobs, true)?.say();
+            Ok(())
         }
         #[cfg(windows)]
+        Command::Warm { jobs, limit, again, used, these } => {
+            let which = if used { warm::Which::Used } else { warm::Which::Every };
+            warm::run(jobs, limit, again, which, these).map(drop)
+        }
+        #[cfg(windows)]
+        Command::Preload { .. } => unreachable!("handled above"),
+        #[cfg(windows)]
         Command::Play(_) => unreachable!("handled above"),
+        #[cfg(windows)]
+        Command::Precompile(_) => unreachable!("handled above"),
         #[cfg(windows)]
         Command::GetDlss { ray_reconstruction } => play::get_dlss(ray_reconstruction),
         #[cfg(windows)]
@@ -605,6 +643,23 @@ mod tests {
         }
         assert_eq!(super::exported_sdk_version(&[0u8; 64]), None);
         assert_eq!(super::exported_sdk_version(b"MZ"), None);
+    }
+
+    /// PRECOMPILE.cmd's line (PLAY.cmd's options after `precompile`) is a precompile.
+    #[cfg(windows)]
+    #[test]
+    fn a_starts_options_make_a_precompile() {
+        use clap::Parser;
+        let line = [
+            "victory", "precompile", r"D:\a folder", "--res", "wide", "--dlss", "quality", "--fps", "1000",
+            "--set", "VICTORY_HDR=0", "--set", "VICTORY_PIPELINE_SAMPLER_TABLE=1", "--set", "VICTORY_PIPELINE_PIECES=1",
+            "--shaders-only",
+        ];
+        let cli = super::Cli::try_parse_from(line).expect("a precompile's options");
+        let super::Command::Precompile(o) = cli.command else { panic!("not a precompile") };
+        assert!(o.shaders_only && !o.every_pipeline && o.jobs.is_none());
+        // and nothing a start does not take
+        assert!(super::Cli::try_parse_from(["victory", "precompile", "--res", "8k"]).is_err());
     }
 }
 

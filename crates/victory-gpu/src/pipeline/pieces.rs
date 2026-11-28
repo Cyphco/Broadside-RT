@@ -249,9 +249,14 @@ pub(crate) fn note_untranslated(container: &[u8]) {
     if !refusing() || !is_pieces(container) {
         return;
     }
+    let key = crate::shader_cache::untranslated_key(container);
+    // one already in the list (a precompile run again finds the same ones) is not added twice
+    if untranslated().read().unwrap_or_else(|e| e.into_inner()).contains(&key) {
+        return;
+    }
     if let Some(dir) = super::library::folder() {
         let _ = std::fs::create_dir_all(&dir);
-        append_untranslated(&dir.join(UNTRANSLATED), &crate::shader_cache::untranslated_key(container));
+        append_untranslated(&dir.join(UNTRANSLATED), &key);
     }
 }
 
