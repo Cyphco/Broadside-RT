@@ -702,6 +702,9 @@ pub enum Root {
         srv: bool,
         data: Vec<u32>,
     },
+    /// A root UAV over a buffer of this many dwords, zeroed, read back after
+    /// the heap's UAVs ([`Host::dispatch`] only).
+    Uav(u32),
 }
 
 /// Bindings for [`Host::draw`]: root arguments and the heap contents.
@@ -939,7 +942,7 @@ impl Host {
                         at.ptr += (index * size) as u64;
                         list.SetGraphicsRootDescriptorTable(*param, at);
                     }
-                    Root::View { .. } => return Err("root views in a draw".into()),
+                    Root::View { .. } | Root::Uav(_) => return Err("root views in a draw".into()),
                 }
             }
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
@@ -1078,7 +1081,8 @@ pub enum View<'a> {
     UintTextureUav(u32, u32),
     /// A typed RGBA16F buffer UAV of this many elements, zeroed.
     HalfUav(u32),
-    /// A typed buffer UAV pre-filled with `data` (`format`, bytes per element).
+    /// A typed buffer UAV pre-filled with `data` (`format`, bytes per element);
+    /// with `DXGI_FORMAT_R32_TYPELESS` (and 4 bytes an element) a raw one.
     TypedUav {
         data: &'a [u32],
         format: DXGI_FORMAT,
@@ -1476,7 +1480,13 @@ impl Host {
                             Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                                 Buffer: D3D12_BUFFER_UAV {
                                     NumElements: elements,
-                                    Flags: D3D12_BUFFER_UAV_FLAG_NONE,
+                                    // (typeless words: viewed raw, as the
+                                    // host's raw unordered access views are)
+                                    Flags: if format == DXGI_FORMAT_R32_TYPELESS {
+                                        D3D12_BUFFER_UAV_FLAG_RAW
+                                    } else {
+                                        D3D12_BUFFER_UAV_FLAG_NONE
+                                    },
                                     ..Default::default()
                                 },
                             },
@@ -1762,6 +1772,22 @@ impl Host {
                             list.SetComputeRootConstantBufferView(*param, va);
                         }
                         keep.push(b);
+                    }
+                    Root::Uav(n) => {
+                        // (a committed buffer of the default heap starts zeroed)
+                        let bytes = u64::from(*n) * 4;
+                        let b = make(
+                            D3D12_HEAP_TYPE_DEFAULT,
+                            &buffer(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                            D3D12_RESOURCE_STATE_COMMON,
+                        )?;
+                        list.SetComputeRootUnorderedAccessView(*param, b.GetGPUVirtualAddress());
+                        let rb = make(
+                            D3D12_HEAP_TYPE_READBACK,
+                            &buffer(bytes, D3D12_RESOURCE_FLAG_NONE),
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )?;
+                        uavs.push((b, None, *n, rb));
                     }
                 }
             }

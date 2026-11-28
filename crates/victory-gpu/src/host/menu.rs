@@ -139,9 +139,16 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_RT_NATIVE", label: "RAY TRACING NATIVE (UNTESTED)", values: UNSET_ON, live: false },
     // The title's walks asking the card's ray tracing cores (`crate::rt`, VICTORY_RT_HW): DXR structures built from the
     // title's own builder calls, and the walks it recognises bounded by an inline trace of them first. Needs RAY TRACING
-    // NATIVE on and a card of ray tracing tier 1.1; without either the walks stay emulated. CHECK traces as ON does but
-    // keeps the title's full walk, to count what the hardware's answer would have changed.
-    Item { var: "VICTORY_RT_HW", label: "RAY TRACING HARDWARE (RTX)", values: &[("", "OFF"), ("1", "ON"), ("check", "CHECK (SLOW)")], live: false },
+    // NATIVE on and a card of ray tracing tier 1.1; without either the walks stay emulated. CHECK traces as BOUND ONLY does
+    // but keeps the title's full walk, to count what the bound would have changed. BOUND ONLY is the bound as
+    // ON first shipped it (the trace only says where the title's boxes begin), to measure ON against. CHECK GUIDED
+    // counts as CHECK does, with the walks the card ends or guides beside the full walk, to prove they answer the same.
+    Item {
+        var: "VICTORY_RT_HW",
+        label: "RAY TRACING HARDWARE (RTX)",
+        values: &[("", "OFF"), ("1", "ON"), ("bound", "BOUND ONLY"), ("check", "CHECK (SLOW)"), ("check-guided", "CHECK GUIDED (SLOW)")],
+        live: false,
+    },
     // Reflex by itself (`streamline::reflex`): its sleep and the frame's own markers. Needs DLSS or frame
     // generation on, which load Streamline.
     Item { var: "VICTORY_REFLEX", label: "REFLEX (UNTESTED)", values: &[("", "OFF"), ("on", "ON"), ("boost", "ON + BOOST")], live: false },

@@ -92,11 +92,16 @@ ever created on this PC, which takes much longer.
   2560x1440 on an RTX 5090 (59.4-70.9 ms a frame against 39.0 without it, measured with the card stamps of
   `VICTORY_BVH_STATS=1` on, against an off run that drew fewer draws; the switch alone is still to be measured);
   fifteen-minute, 21:9 and 32:9 runs are still to come. Of its ray-tracing work the card spends 18 ms a frame on the title's traces, 2.5 on the builds.
-  `VICTORY_RT_HW=1` (F1: RAY TRACING HARDWARE (RTX)) puts the RTX cores in front of the title's walks: DXR structures
-  built from the title's own builder calls, an inline trace per ray, and the title's own walk starting just short of
-  the card's nearest hit. Built, not yet run in the game.
+  `VICTORY_RT_HW=1` (F1: RAY TRACING HARDWARE (RTX), ON) puts the RTX cores in front of the title's walks: DXR
+  structures built from the title's own builder calls and an inline trace per ray. A walk whose trace misses ends on
+  the card at once (the shadow programs and the other hit-or-miss traces end there); a lane walk whose trace hits is
+  guided to the title's own leaf, through a table of the title's leaves the card fills after each of its builds, and
+  the title's own triangle test answers. Wave walks that hit, and every walk the guide cannot take, run bounded: the
+  title's own walk starting just short of the card's nearest hit. `VICTORY_RT_HW=bound` (BOUND ONLY) is that bound
+  alone, as ON first shipped, kept to measure ON against; `check` and `check-guided` (CHECK, CHECK GUIDED) count the
+  bound's and the guided walk's answers against the title's whole walk. Built, not yet measured in the game.
   Next: compacted sizes known on the CPU at the call (the race behind the lost accesses), from a builder of our own;
-  whole walks on RayQuery; then DLSS Ray Reconstruction. Shadow rays on RayQuery would save at most about 1.6 ms a frame.
+  then DLSS Ray Reconstruction. Shadow rays on RayQuery would save at most about 1.6 ms a frame.
   Details: `docs/fork-ray-tracing.md`.
 
 ## How the frame pipeline was rebuilt

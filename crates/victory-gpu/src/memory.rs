@@ -85,7 +85,7 @@ use crate::shadow::Shadow;
 /// Copies that can be numbered (the run of heap slots is one longer).
 const COPIES: u32 = (1 << 12) - 1;
 /// A directory page.
-const PAGE: u64 = 1 << 16;
+pub(crate) const PAGE: u64 = 1 << 16;
 /// An arena's bytes.
 const ARENA: u64 = 64 << 20;
 /// What is compared at a time.
@@ -2459,6 +2459,43 @@ pub(crate) fn asked_sizes<'a>(lists: impl Iterator<Item = &'a HostList>) -> bool
         }
     }
     asked
+}
+
+/// Where title memory by address holds each [`PAGE`] of `[start, start +
+/// len)` on the card, as the directory gives it to shaders: per page from
+/// the one `start` lies in (at most `most` of them), the copy (an arena, or
+/// a title buffer's copy) and the page's byte offset in the copy's buffer,
+/// or None for a page that has no place. Read under the lock, one entry a
+/// page; nothing is made ready, nothing is noted as asked for, nothing is
+/// brought up to date. Empty before the first shader that reads by address
+/// (no directory yet), and for a range that does not read.
+///
+/// For `crate::rt`'s tables of leaves: the title's structures lie here, on
+/// the card, where its builder wrote them (no window of title memory holds
+/// them: its CPU never writes them, so `crate::shadow::find_any` would make
+/// a copy of what the title's memory holds instead).
+pub(crate) fn card_pages(start: u64, len: u64, most: usize) -> Vec<Option<(Arc<Shadow>, u64)>> {
+    let Some(end) = start.checked_add(len).filter(|_| len != 0 && most != 0) else {
+        return Vec::new();
+    };
+    let first = start / PAGE;
+    let pages = ((end - 1) / PAGE - first + 1).min(most as u64);
+    let guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(m) = guard.as_ref() else {
+        return Vec::new();
+    };
+    (first..first + pages)
+        .map(|page| {
+            let n = m.copy_of(page)?;
+            let copy = m.copies.get(n)?;
+            // SAFETY: an entry of the directory (`copy_of` found the page
+            // inside it), under the mutex; its second dword is the offset.
+            let offset = unsafe { m.entry(page).add(1).read() };
+            // (A page the copy does not hold whole is not read.)
+            let offset = u64::from(offset);
+            (offset + PAGE <= copy.span().1).then(|| (copy.clone(), offset))
+        })
+        .collect()
 }
 
 /// [`fill`] of a page stores by address do not reach.

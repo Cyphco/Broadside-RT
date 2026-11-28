@@ -273,6 +273,17 @@ Every new switch is off (or at today's value) unless set, and has a row in the F
   rest open with no write known, and why parts were not prepared together (with
   `VICTORY_JOIN_PARTS` above 1).
 
+## The card's walks (`VICTORY_RT_HW`)
+
+- **A bottom level the title builds every frame never reached the card's top levels.**
+  Ours not yet named (8 frames after a move to new memory) was never built over, so each
+  of the title's builds moved it again and held it back another 8 frames: once moved it was
+  never named, and every top level over it got the veto (4 of 5 world top levels, some 330
+  instances each, in `victory-nvidia-play-20261128-100348-4400`). Since 23683a3 such memory
+  is reused unless a retried static's, and the veto says why each instance has no bottom
+  level of ours. Not yet seen in the world: the runs after it were all vetoed for
+  `instances` first (docs/fork-ray-tracing.md, "The card's ray tracing cores").
+
 ## What is next
 
 1. A trial of each switch against two runs without it, the same scene, through

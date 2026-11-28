@@ -48,6 +48,15 @@ const _: () = assert!(CALL_STAMP_TRACE < CALL_STAMP_HW_BOTTOM && CALL_STAMP_HW_T
 /// The bit of a key that says the dispatch's walk was helped by the
 /// hardware's structures; the rest of the key names the program.
 pub const CALL_STAMP_ASSISTED: u64 = 1 << 63;
+/// The bit of a key, beside [`CALL_STAMP_ASSISTED`], that says every walk of
+/// the dispatch's program is guided by the card (the trace ends the walk on
+/// its miss or hands it its leaf); assisted without it or
+/// [`CALL_STAMP_MIXED`], every walk is bound.
+pub const CALL_STAMP_WHOLE: u64 = 1 << 62;
+/// The bit of a key, beside [`CALL_STAMP_ASSISTED`], that says some walks of
+/// the dispatch's program are guided and the others bound, so its card time
+/// is said apart from the programs whose walks are all one or the other.
+pub const CALL_STAMP_MIXED: u64 = 1 << 61;
 /// Keys added up apart, at most; the pairs of any further key are added
 /// under key 0 (a run has some 64 walking programs).
 const KEYS_MOST: usize = 256;

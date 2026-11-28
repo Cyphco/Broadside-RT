@@ -210,7 +210,9 @@ seconds, per frame over the frames since the last line:
   written.
 - `trace by program`: the walking dispatches' time by program, the most
   first (`#` and the last 15 digits of the program's logged hash, with the
-  dispatches a frame; `hardware` or `emulated`, see `VICTORY_RT_HW`).
+  dispatches a frame; `hardware (guided)` (every walk of the program guided
+  by the card), `hardware (guided and bound)` (some of each),
+  `hardware (bound)` or `emulated`, see `VICTORY_RT_HW`).
 - `builds`: bottom levels, top levels and updates; `geometries`, `triangles`,
   `boxes` (procedural) and `instances`, as the descriptions say.
 - `ranges`: of the built geometries' index and vertex ranges, how many lie

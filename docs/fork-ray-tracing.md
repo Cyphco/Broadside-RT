@@ -15,9 +15,12 @@ no run lasted fifteen minutes, no 21:9 or 32:9 run reached the world, title
 memory reached its page cap in the longest run, and no picture was compared.
 
 Status, 2026-11-28: **`VICTORY_RT_HW=1`** (with `VICTORY_RT_NATIVE=1`) has
-the card's ray tracing cores bound the title's walks (below, "The card's ray
-tracing cores"). Built and unit-tested, not yet run in the game. Off by
-default.
+the card's ray tracing cores end every walk whose trace misses and guide
+each lane walk whose trace hits straight to the title's own instance and
+leaf, the title's code still testing that leaf (below, "The card's ray
+tracing cores"). Built and unit-tested, its pieces run on the card; in the
+game's runs so far every world top level got the veto, so the card's walks
+have not been measured yet. Off by default.
 
 ## What the title does
 
@@ -59,9 +62,11 @@ whether those read as Direct3D's is not known yet (the `statics` clause of
 `VICTORY_BVH_STATS`). This fork runs the title's builder and traversal as
 translated shaders and emulates the one instruction. With `VICTORY_RT_HW` the
 card's ray tracing cores go in front of that: DXR structures are built from
-the title's own builder calls, and each walk asks them first where along its
-ray its nearest hit can be. The title's own walk, shortened to start there,
-still finds the hit (below, "The card's ray tracing cores").
+the title's own builder calls, and each walk traces them first. A miss ends
+the walk; a lane walk's hit hands the title the instance and the leaf the
+card found, so the title's own code tests only that; anything else is the
+title's walk, begun just short of the card's hit (below, "The card's ray
+tracing cores").
 
 ## The title's two walks (read from the trace programs' listings)
 
@@ -93,7 +98,13 @@ wave walks (319 walks), none refused** (a first count off the listings said
   address, not by a binding (below).
 - **Any-hit (alpha) code** runs on the candidate inside the innermost loop
   in the shadow traces, the visibility buffer and collision (by a rough
-  reading); the others are opaque only.
+  reading), and in the lane walks of `CS_Primary_GatherVBuffer` (and its
+  `_WithFar` form): its triangle block loads from a buffer and from title
+  memory and compares the hit kind with 0xFE (front facing) before it
+  commits, and stores nothing but its stack. So no program is taken to be
+  opaque only: the guided walk runs that block on the leaf it hands over,
+  and a candidate the block lets go sends the walk on as the bounded walk
+  (below). The other programs have not been read for one, program by program.
 - **After a hit** the shading reads the title's own nodes: the instance
   node's dwords 12, 13 and 15, and the triangle node's dword 12 (geometry
   index and flags), dwords 13-14 (primitive index), dword 15 (which vertex
@@ -295,7 +306,9 @@ built; what was built is below, "The card's ray tracing cores"):
    it: its own data in the bytes of a triangle node's unused vertices, and
    the instance node above it (`crates/victory-shader/src/bvh.rs`). A
    hardware hit would have to be mapped back to a title node, so the title's
-   structures would still be needed.
+   structures would still be needed. (Done since: DXR's instance index is the
+   title's record index, and a table per bottom level gives the title's leaf
+   by geometry and primitive, below.)
 3. **The title's builder keeps running either way.** The title reads
    compacted sizes back and allocates by them on its CPU; a DXR structure
    would be a second set beside the title's, not a replacement, built from
@@ -316,14 +329,17 @@ ray, nothing is read behind it) were seen. In the dorm (timing run light-13,
 read what was hit and need the title's own traversal. So replacing walks
 saves at most about 1.6 ms a frame now.
 
-`VICTORY_RT_HW` does not replace them; it goes around points 1 to 3. The
-card's trace only tells each recognised walk where its nearest hit can be,
-and the title's own walk, started just short of there, still ends on a
-title node; the DXR structures are a second set, mirrored from the title's
-builder calls, while the title's builder keeps running. So it reaches every
-recognised walk, the large ones too, and what it saves is the box tests in
-front of the nearest hit. How much that is has not been measured (it was
-built, not yet run in the game).
+`VICTORY_RT_HW` goes around points 1 to 3 rather than replacing the
+title's code. The card's trace of a DXR structure (a second set, mirrored
+from the title's builder calls, while the title's builder keeps running)
+tells each recognised walk where its nearest hit is; a miss ends the walk
+at its root, and a lane walk's hit is handed to the title's code as the
+instance node and the triangle node it lies in (point 2), which the
+title's own instruction then tests. So it reaches every recognised walk,
+the large ones too, and what it saves is the walk down to the hit, not
+just the boxes in front of it; a walk it cannot guide keeps the bound
+(the boxes in front of the hit skipped). How much that is has not been
+measured: in the runs so far every world top level got the veto.
 
 The next step is correctness: the compacted-size race (docs/bug-journal.md),
 behind the accesses lost below 4 GiB. The interposer has the prebuild size at
@@ -388,16 +404,36 @@ dispatches, faults and what came.
 
 ## The card's ray tracing cores (`VICTORY_RT_HW`)
 
-`VICTORY_RT_HW=1` (or `on`), with `VICTORY_RT_NATIVE=1` and a card of ray
-tracing tier 1.1; the F1 row **RAY TRACING HARDWARE (RTX)**, OFF, ON or
-CHECK (SLOW), next to RAY TRACING NATIVE. Read at start: the translator is
-told at device creation, and its answer keys the shader cache. Without
-`VICTORY_RT_NATIVE` or the tier it says so once and the walks stay
-emulated. Off, nothing is built or bound and every program translates byte
-for byte as before.
+`VICTORY_RT_HW`, with `VICTORY_RT_NATIVE=1` and a card of ray tracing tier
+1.1; the F1 row **RAY TRACING HARDWARE (RTX)**, next to RAY TRACING NATIVE.
+Read at start: the translator is told at device creation, and its answer
+keys the shader cache. Without `VICTORY_RT_NATIVE` or the tier it says so
+once and the walks stay emulated. Off, nothing is built or bound and every
+program translates byte for byte as before.
 
-What is built (`crates/victory-gpu/src/rt.rs`, hooks in
-`crates/victory-hle/src/modules/bvh_builder.rs`):
+### The modes
+
+| F1 value | `VICTORY_RT_HW` | translator mode (`intersect.rs`) | what the walks do |
+|---|---|---|---|
+| OFF | unset or anything else | `RAY_QUERY_OFF` 0 | the title's walks, emulated; nothing of ours built |
+| ON | `1` or `on` | `RAY_QUERY_ON` 1 | a miss ends the walk (both shapes); a lane walk whose trace hit is guided to the title's instance and leaf; the rest bounded |
+| BOUND ONLY | `bound` | `RAY_QUERY_BOUND` 3 | the bound alone, exactly as ON first shipped (8c1286e): the baseline ON is measured against |
+| CHECK (SLOW) | `check` | `RAY_QUERY_CHECK` 2 | traces as the bound does, never begins past the origin, counts what the bound and the miss end would change |
+| CHECK GUIDED (SLOW) | `check-guided` | `RAY_QUERY_CHECK_GUIDED` 4 | as ON, but a guided walk that is done goes on as the title's whole walk, and counts where the two part |
+
+BOUND and CHECK are pinned byte for byte by the lowering tests
+(`hw_walks_tests.rs`: `bound_alone_is_the_walk_first_shipped_byte_for_byte`,
+and the CHECK pin in the miss end's test), so a change to ON never moves
+the baseline. The host side (`rt.rs`, `parse_mode`) builds and binds the
+same structures in the four modes that are not OFF; only the lowering and
+the counts buffer differ. The shader cache keys on the mode
+(`host_settings()[4]`) and on the translator's source, so a build with
+changed walks translates every program again on its first run.
+
+### What is built
+
+In `crates/victory-gpu/src/rt.rs` and `rt_leaves.rs`, hooks in
+`crates/victory-hle/src/modules/bvh_builder.rs`:
 
 1. **Bottom levels.** Each bottom level the title builds or updates is built
    again through DXR right after the title's call, in the same list
@@ -408,119 +444,450 @@ What is built (`crates/victory-gpu/src/rt.rs`, hooks in
    header says they take unpacked (statics ship compacted; the builder's
    size of a fresh build would reach over their neighbours), 256 bytes when
    the header is not there yet; one refused for room waits and is tried
-   again, 32 a call, but never where the same call builds. A static from
-   that queue, and a bottom level moved to new memory of ours, are named by
-   top levels only 8 frames on (until then a top level naming them gets the
-   veto): no build of the title's orders theirs ahead of a list on another
-   thread. A compaction moves ours, a clone clones it,
-   any other copy lets it go. A refusal (by reason: unread, boxes, index or
-   vertex format, stride, alignment, no host copy, no room, ...) leaves
-   nothing of ours at the address.
-2. **Top levels.** Every top level the title builds or updates gets one DXR
+   again, 32 a call, but never where the same call builds. A compaction
+   moves ours, a clone clones it, any other copy lets it go. A refusal (by
+   reason: unread, boxes, index or vertex format, stride, alignment, no host
+   copy, no room, ...) leaves nothing of ours at the address.
+2. **When a top level may name ours** (`Entry::named_from`). A static from
+   the retry queue, and ours moved to new memory, are named by top levels
+   only 8 frames (`HOLD`) on: no build of the title's orders theirs ahead of
+   a list on another thread. Ours built again over its own memory is named
+   at once, but never before what stood there was (`named_from_after`).
+   Whether a build may go into the memory ours already holds is `reusable`:
+   always, when it is large enough, unless that memory's build or the new
+   one is a retried static's and the hold has not run out (the title orders
+   its own successive builds of one structure, so ours, recorded right
+   after each, follow each other the same way; a retried static is recorded
+   into whatever list makes the next call). Until 23683a3 memory not yet
+   named was never reused: every build of a bottom level the title builds
+   each frame moved it again and held it back another 8 frames, so once
+   moved it was never named again, and every top level over it got the
+   veto (docs/bug-journal.md, 2026-11-28).
+3. **Top levels.** Every top level the title builds or updates gets one DXR
    build into a fixed slot of its own (16 slots, each as large as 32,768
    instances). Its 64-byte records are read where they lie in the list's
    upload memory, which only the title's CPU wrote before the call (records
    anywhere else get the veto: a list not yet submitted, or the CPU after
-   the call, may still write them) and written into the instance ring in one move, each
-   bottom level swapped for ours. On any refusal, or an instance that can
-   be hit naming a bottom level we lack, the slot gets the **veto** instead:
-   a top level of one procedural box over everything, made once, whose
-   trace answers "something at 0" and so bounds nothing.
-3. **The slot table** (root SRV t251, 16 rows of start, length and a traced
-   mark) and a run of 16 views of the slots in each view heap (host word
-   0x107). A row says traced only 8 frames after the slot's first recorded
-   build, while every build since was recorded and the last is under 7
-   frames old, so no list still to run traces stale or freed memory.
-4. **Memory**, made on a worker of its own (`victory-rt-memory`) from
+   the call, may still write them), and written into the instance ring in
+   one move (`patch_instances`): record i to place i, each one's bottom
+   level swapped for ours and its contribution (the low 24 bits of dword 13)
+   pointed at our table of its leaves; the matrix, id, mask and flags stay
+   the title's. On any refusal, or an instance that can be hit naming a
+   bottom level we lack, the slot gets the **veto** instead: a top level of
+   one procedural box over everything, made once, whose trace answers
+   "something at 0" and so bounds nothing.
+4. **The tables of the title's leaves** (`rt_leaves.rs`), one for each
+   bottom level of ours of triangles, below.
+5. **The slot table** (root SRV t251, 16 rows of start, length and a traced
+   mark) and a run of 17 views in each view heap (host word 0x107,
+   `views_base`): the 16 slots' structures, then the leaf tables' buffer as
+   view 16 (`LEAVES_VIEW`, the translator's `RT_LEAF_VIEW`, a raw unordered
+   access view), a null raw one where the tables were not made (it reads
+   zeros): in BOUND ONLY and CHECK, whose walks read no table, none is. A row says traced
+   only 8 frames after the slot's first recorded build, while every build
+   since was recorded and the last is under 7 frames old, so no list still
+   to run traces stale or freed memory.
+6. **Memory**, made on a worker of its own (`victory-rt-memory`) from
    device creation, never waited for by the title: pools of 64 MiB (4 at
    first, more when short, up to 8 GiB), 8 scratch and 8 instance regions,
-   the slots and the veto. Memory is freed 8 frames late; a structure is let
-   go for room only once no top level has named it for 8 frames, built ones
-   before statics.
+   the slots, the veto and, in ON and CHECK GUIDED only (`rt::guides`), the
+   leaf tables' 64 MiB. Memory is freed 8
+   frames late; a structure is let go for room only once no top level has
+   named it for 8 frames, built ones before statics.
 
-What the walks do (`crates/victory-shader/src/emit/walks.rs`, `lower.rs`,
-`intersect.rs`):
+### Why a top level is vetoed: the missing bottom levels
+
+`StructureMap::lookup` answers, for an instance that can be hit and names
+no bottom level of ours, why (`rt::Missing`): **not yet named** (ours is
+there, its `named_from` still to come: one moved, or, counted apart, a
+retried static), **inside another** (nothing of ours begins at the address,
+but ours for a structure below it reaches over it: a copy or an offset into
+one we did not alias), **refused** (our last build for it was refused, by
+reason), **never built** (none of these: never built for us, or let go
+since). `patch_instances` counts each cause, and the stats line's veto
+reasons give them as averages over the vetoed top levels:
+
+    bottom levels missing X (I instances each: not yet named N (retried R), inside another A,
+    refused F (no copy a, no room b, ...), never built B)
+
+The other veto reasons are the build's own refusals; `instances` is a top
+level whose count is 0 or above the slot's 32,768, `not in upload` one whose
+records are not inside one of the list's upload allocations
+(`upload::block`, `rt::records_in_upload`; the first such top level is
+logged once with its address, bytes and what `upload::block` answered),
+and `short records` one whose records were not all patched (none read, or
+fewer than its count for want of room in the instance ring). The runs of
+2026-11-28 said `instances` for all three, before they were told apart.
+
+### The instance order
+
+DXR's `InstanceIndex` of a hit is the title's own record index: the records
+go over record i to place i, and a top level is built whole only when every
+record was patched and no instance that can be hit lacks a bottom level
+(`top_as`); otherwise the slot holds the veto. The guided walk also proves
+it on the card, ray by ray: the title's instance nodes are 128 bytes each
+from the header's dword 13 on, and the `CommittedInstanceIndex`th must name
+itself (its dword 28, the second half's dword 12). A hit whose node does not
+is not guided, and counts as `INSTANCE_BAD` in check guided. (The plan of
+8c1286e left whole walks out because the console's order could not be
+confirmed without a run; built this way, nothing is assumed of that order,
+only that the title's nodes stand in the order of its records, which the
+check tests.)
+
+### The tables of the title's leaves (`rt_leaves.rs`)
+
+For every triangle the card can hit in a bottom level of ours, by DXR's
+geometry and primitive index, the node of the title's own structure that
+holds it. In one buffer of 64 MiB (`LEAF_TABLE_BYTES`, default heap) at
+256-byte steps (`STRUCTURE_ALIGN`):
+
+```text
+dword 0                      g, the bottom level's geometries
+dwords 1 .. g + 1            prefix[i], the triangles of the geometries before i (prefix[g] all)
+dword 2 + g + prefix[G] + P  geometry G, primitive P: the title's kind-0 pointer of the
+                             triangle node that holds it, as its box nodes store it, or
+                             NO_LEAF (0xffff_ffff)
+```
+
+A pair's second triangle has its first's entry: after triangle 0 of a pair
+the title's walk tests `pointer | 1` itself, so a pointer to triangle 1
+would pass over the title's own pair logic. Our instance record's
+contribution is the table's byte offset over 256, or `NO_LEAVES`
+(0xff_ffff) for none.
+
+The pass: after each builder call our bottom levels are built in (and
+after a compaction or clone of the title's, `mirror::refill`), one pass is
+recorded into the same title list, after the title's own work: one
+dispatch fills every table of the call (`g`, the prefix, `NO_LEAF` for
+every entry); then, after a barrier, one dispatch for each pair of
+title-memory copies the call's structures lie in (the copy with a
+structure's header, the copy with a page of its leaves) reads the header's
+element count (dword 3) and the elements' offset (dword 13), and each
+leaf's geometry and primitive indices (dwords 12-14), and writes its
+entries. The title's structures are read where its builder wrote them, in
+title memory by address on the card (`memory::card_pages`, through the
+directory the shaders use); nothing is refreshed, because the title's CPU
+never writes them. The CPU writes only the pass's job list, some 32 bytes
+a 64 KiB page of a structure and 4 a geometry, into this frame's region of
+the instance ring. An update keeps its table without a pass; a table moves
+with ours when its memory is reused and is let go with it. A table whose
+pass was not recorded (no room for its job list, or a list that records
+nowhere) is taken from ours at once and let go (`leaves::unfilled`), so the
+next build there, an update included, makes and fills one anew instead of
+keeping memory nobody filled. Written and read as a raw UAV, as the copies
+of title memory are: the one state the buffer is promoted to in a
+submission serves the pass and the walks, and the pass's closing UAV
+barrier orders them. Only ON and CHECK GUIDED make tables and record the
+pass; BOUND ONLY and CHECK build none, so their `hw bottom` time is the
+builds alone.
+
+A table can be stale (its memory held another table until its pass runs)
+or have entries left at `NO_LEAF` (a page with no copy when the pass ran),
+so a walk checks every entry against the bottom level and the node it
+names: the node must be one of the bottom level's elements (from its
+header's dword 13, fewer than dword 3 of them, on a 64-byte step, the
+pass's own test), and its dword 12 bits 31:8 the geometry, and dword 13 the
+primitive, or dword 14 with the pair bit (0x80 in dword 12). A bottom level
+with a geometry that asks its any-hit code once (Direct3D's
+NO_DUPLICATE_ANYHIT_INVOCATION, flag 2) gets no table, and a walk whose
+hit is in an instance with no table is not guided, only bound: a decline
+there would have the bounded walk test the triangle a second time, which
+that flag forbids (without it Direct3D allows a second candidate). The
+bottom stats line ends with `; leaves a frame: built X, unread X, no room
+X, not triangles X, any-hit once X`.
+
+### What the walks do
+
+In `crates/victory-shader/src/emit/walks.rs`, `lower.rs`, `intersect.rs`
+and `guide.rs` (whose module documentation has the state tables):
 
 - A program's walks are found before it is lowered (the two shapes above,
   on the lane's own control flow). One not recognised is refused with a
   reason and stays emulated, as is one whose lowering fails.
-- At a node test in world space the node's title address is matched against
-  the slot table. Once per walk and ray, the walk traces that slot's DXR
-  top level inline (FORCE_OPAQUE, every instance, from 0 to the ray's
-  extent; the veto committed at 0; a ray whose origin or direction is not
-  finite, whose direction is zero or whose extent is not above 0 is not
-  traced). A triangle hit at `t` gives the walk a start, `t - t/4096 -
-  1/1024` (`crate::bvh::hw_start`), kept per lane with the slot.
-- **The title's own walk still runs, shortened to start there.** Its box
-  tests, the bottom levels' too, take the start as their floor instead of 0
-  (with the title's own entry distances, so the same children are kept in
-  the same order); its triangle tests are untouched. The hit it ends on is
-  the title's own, bit for bit: the same instance, primitive, barycentrics,
-  distance and facing. The cores save the boxes in front of the nearest
-  hit, not the walk.
-- A miss of the card's bounds nothing: on the 5090 the card leaves out rays
-  exactly on a mesh's outer border that the console counts as hits
-  (`emit/rayquery_tests.rs`).
-- The wave walks' bottom levels read the start their top level's trace
-  left; they never trace.
+- **The trace.** At a node test in world space the node's title address is
+  matched against the slot table. Once per walk and ray the walk traces
+  that slot's DXR top level inline: every instance (mask 0xFF), every
+  triangle committed as found (FORCE_OPAQUE), no face culled, from 0 to the
+  ray's extent; the veto committed at 0. A ray whose origin or direction is
+  not finite, whose direction is zero or whose extent is not above 0 is not
+  traced. Outside the check modes the rows are read once a walk, at its
+  root; a walk with no row, or whose ray cannot be traced, is marked
+  unassisted, and its later node tests, the bottom levels' too, read only
+  the lane's slot and start.
+- **The bound** (every mode but OFF). A triangle hit at `t` gives the walk
+  a start, `t - t/4096 - 1/1024` (`bvh::hw_start`). Its box tests, the
+  bottom levels' too, take it as their floor instead of 0, with the title's
+  own entry distances, so the same children are kept in the same order; its
+  triangle tests are untouched. The wave walks' bottom levels read the
+  start their top level's trace left; they never trace.
+- **The miss end** (ON, CHECK GUIDED; lane and wave walks). A trace that
+  committed nothing tells the lane so (`walk_guide`, `bvh::GUIDE_MISS`),
+  and each of its box tests, top level and bottom, then enters no child and
+  reads no node word (`bvh::boxes_guided`): the title's own code sees a ray
+  that misses every box, nothing is pushed, and its walk ends at its root.
+  In the wave shape a lane told of a miss answers four `NONE` for the
+  wave's node, as a ray that misses its boxes does, and the wave walks on
+  for the other lanes. The walk's resets let it go. This is what makes the
+  hit-or-miss programs (the shadow traces, the irradiance cache's shadow
+  ray) cheap where most rays reach the sky. The one known exception is a
+  ray exactly on a mesh's outer border, which the console's test counts as
+  a hit and DXR's does not (`emit/rayquery_tests.rs`); CHECK's `on a miss`
+  counts those.
+- **The guided lane walk** (ON, CHECK GUIDED; lane walks only). At the
+  walk's first trace (only that one: a later one, at the root come back
+  to, could set the walk going round), a triangle hit is checked against
+  the title's own top level (`Lower::hw_guide`): the walk is at the
+  header's root (dword 12); the instance node of `CommittedInstanceIndex`
+  (the header's dword 13 plus 128 bytes an instance, `bvh::instance_child`,
+  inside what a 32-bit pointer names) says it is that one in dword 28; the
+  header, the instance and its second half have copies. The walk keeps the
+  card's `t`, the root, the instance's pointer (kind 6), its bottom level's
+  root (dword 14 & 0x3FFF_FFFF, on the base of dword 15 in 256-byte units)
+  and the leaf: the entry of (`CommittedGeometryIndex`,
+  `CommittedPrimitiveIndex`) in the table its contribution names
+  (`bvh::leaf_word`), checked against the node. Its box tests then go by
+  `bvh::guide_box`, the hit's end being `hw_end(t) = t + t/4096 + 1/1024`:
+
+  ```text
+  NONE                            the title's box test from the start (the bound)
+  MISS                            no child: the walk ends
+  ROOT at the root                [instance, root, NONE, NONE], no node read: the title enters
+                                  the instance itself (its mask, transform) and pushes the root
+  INSTANCE at the bottom root     [leaf, NONE, NONE, NONE]: the title tests its own leaf;
+                                  without one its box test capped at the hit's end (Capped)
+  INSIDE elsewhere                the box test capped at the hit's end
+  INSTANCE or INSIDE at the root  the title's extent below the one the walk was guided with
+                                  (a commit shortens it) and at the hit's end or nearer
+                                  (bvh::arrived): no child, DONE, the walk over; else NONE,
+                                  the bounded walk from here
+  DONE                            no child
+  ```
+
+  A hit the title's own code declines (an instance its mask or culling
+  skips, a triangle its candidate block lets through, a ray on the border
+  between two triangles) shows back at the root as an extent past the
+  hit's end, and the rest is the bounded walk from the root. That is right
+  because the card's trace is of a superset of what the title's walk can
+  hit (every instance, every triangle opaque, nothing culled), so no hit of
+  the title's is nearer than the start. A program that takes the first hit
+  it finds ends at its own commit. A trace whose hit does not check out
+  leaves the walk bounded. Programs with guided walks log
+  `hardware (guided)`: the title's own loop still runs the node tests the
+  card hands it, so this is not yet the whole nest on one RayQuery.
+- **Fallbacks, in order.** No leaf: the bottom level boxed in to the hit's
+  end (Capped). A decline: the bounded walk from the root. A hit that does
+  not check out, and every wave walk's hit: the bound. No row, a held or
+  stale row, an untraceable ray: the title's walk as it was. A walk not
+  recognised: emulated.
+- **The result is the title's own.** The card only chooses which nodes the
+  title's code is handed. Every node it is handed is tested by the title's
+  instruction as emulated (the float operations of `bvh.rs`, in the same
+  order), and the title's own code runs its pair logic, its candidate block,
+  its commit and its hit kind (`den > 0 ? 0xFE : 0xFF`, flipped by the
+  instance's facing flag) and writes the registers the nest's exit reads.
+  So the distance, barycentrics, facing, instance node and triangle node
+  the shading reads are the title's bit for bit; DXR's `t`, barycentrics
+  and face are never written into the title's registers, and how dword 15
+  orders a triangle's vertices does not enter the result. The one way the
+  guided walk can part from the whole walk is ending at the root on a hit
+  at the card's (within the slack) while the title's whole walk would have
+  found one nearer, in another instance, within that same slack: check
+  guided's `LATE_COMMIT` counts it.
+- The wave walks are not guided (their top level is walked by the whole
+  wave): they get the miss end and the bound.
 - Bound at dispatch (`draw.rs`): our table and views, or a table of no
   slots (nothing traces, the walk is as before) while the memory is not
   ready, the structures were turned off or the heap has no run free.
 
-Each translation's log line says where its walks run (`ray_tracing=` none,
-hardware with the walk count, or emulated and why). The device line says
-`host ray tracing: tier T, hardware walks B`. The ten-second line (`ray
+### What the log says
+
+Each translation's line says where its walks run (`ray_tracing=` none,
+`hardware (bound), N walks`, `hardware (guided), N walks` or `hardware
+(guided G, bound B), N walks`, or emulated and why); guided are the lane
+walks in ON and CHECK GUIDED, kept in the shader cache as `[3, (guided <<
+16) | walks]` (`[1, walks]` with none guided, as before). The device line
+says `host ray tracing: tier T, hardware walks B`. The ten-second line (`ray
 tracing (VICTORY_RT_HW), per frame ...`, or the end of the
 `VICTORY_BVH_STATS` line) gives the card's time by kind, ours as `hw
-bottom` and `hw top`, the trace time by program (`#` and the last 15 digits
-of its hash, `hardware` for dispatches given our slots while some traced
-row holds a top level built whole, `emulated` for the rest: the table of
-no slots, or rows all held, stale or the veto's), and the hardware clause: bottom levels built, updated, refused by
-reason, statics, copies, memory held; top levels whole or vetoed by reason;
-slots; walk dispatches bound to the slots or to none.
+bottom` and `hw top`, and the trace time by program (`#` and the last 15
+digits of its hash), each stamped apart: a dispatch given our slots while
+some traced row holds a top level built whole carries `CALL_STAMP_ASSISTED`
+(bit 63), and `CALL_STAMP_WHOLE` (bit 62) too when every walk of its program
+is guided, `CALL_STAMP_MIXED` (bit 61) when only some are; the line says
+`hardware (guided)`, `hardware (guided and bound)`, `hardware (bound)` for
+the assisted bit alone, `emulated` for none (the table of no slots, or rows
+all held, stale or the veto's; the guided bits alone are not believed,
+`bvh_builder::stamp_how`). Program keys clear all three bits. Then the hardware
+clause: bottom levels built, updated, refused by reason, statics, copies,
+memory held, the leaves; top levels whole or vetoed by reason, the missing
+bottom levels by cause; slots; walk dispatches bound to the slots or to
+none.
 
-**Check mode** (`VICTORY_RT_HW=check`, CHECK (SLOW)): the walks trace as ON
-but never begin past the origin, and count by program into a buffer of
-16 KiB of mapped card memory held for the run (root UAV u251, 64 bytes a
-program, 256 places): traces, misses and vetoes; walks that found no slot;
-the title's own triangle hits, those nearer than the start the walk would
-have had, and those in a walk whose trace missed; and traces of another
-slot within one walk. Counts are 64-bit, added up over the wave and added
-once a wave. They are never zeroed: every ten seconds the CPU reads them
-where they lie and takes away the last read. One line a program:
+### The check modes
+
+CHECK and CHECK GUIDED count by program into a buffer of mapped card memory
+held for the run (root UAV u251, 24 counts of 64 bits a program, 192 bytes,
+256 places: 48 KiB; `emit/shader.rs` `rt_count`), added up over the wave
+and added once a wave. They are never zeroed: every ten seconds the CPU
+reads them where they lie and takes away the last read. Neither ON, BOUND
+nor off emits or binds any of it.
+
+| # | count | what | must be |
+|---|---|---|---|
+| 0 | `TRACED` | traces of a slot | |
+| 1 | `MISSED` | of those, nothing committed | |
+| 2 | `VETOED` | of those, the veto's box | |
+| 3 | `CANDIDATES` | the title's own triangle hits short of the extent | |
+| 4 | `BEFORE_BOUND` | of those, nearer than the start the bound would give | 0 |
+| 5 | `ON_MISS` | of those, in a walk whose trace missed: what the miss end loses (border rays; read in CHECK: in CHECK GUIDED those walks end, so it is 0 by construction) | a small part of the hits |
+| 6 | `UNASSISTED` | walks whose first world test found no slot | |
+| 7 | `SLOT_CHANGES` | traces of another slot within one walk | 0 |
+| 8 | `GUIDED` | lane walks' first traces whose hit checked out, in an instance with a table | |
+| 9 | `INSTANCE_BAD` | first traces that hit and did not check out (dword 28, the root, the pointer's range, a page with no copy) | 0 |
+| 10 | `LEAF_REFUSED` | guided walks with no leaf to hand over | |
+| 11 | `ENTERED` | guided walks at the bottom level's root first | |
+| 12 | `LEAF_GIVEN` | of those, handed the leaf | |
+| 13 | `REVISIT_DONE` | back at the root with the title's hit at the card's | |
+| 14 | `DECLINED_INSTANCE` | the instance given up with no box test in it (mask, culling, or the root taken before the instance) | |
+| 15 | `DECLINED_TRIANGLE` | back from inside the instance with no hit at the card's (candidate block, culling, an edge) | |
+| 16 | `LATE_COMMIT` | done walks whose extent later falls below its value at done (once a walk): a nearer hit ending would have lost | 0 |
+| 17 | `LATE_CANDIDATE` | the title's hits short of the extent once done: work an ended walk skips | 0 for a program that commits its nearest hit |
+| 18 | `LEAF_TESTED` | the title's tests of the card's triangle in the leaf handed over, and again in the bounded walk after a decline (past `LEAF_GIVEN`: the candidate block ran twice for it) | |
+| 19 | `T_OFF` | of those, a distance off the card's by more than the slack (`bvh::hit_t_off`) | near 0 |
+| 20 | `UV_OFF` | barycentrics further than 1/1024 from the card's (`bvh::uv_off`) | near 0 |
+| 21 | `FACING_OFF` | a face the title's winding and the card's disagree on (`bvh::facing_off`) | near 0 |
+| 22 | `VISITS` | node tests of guided walks until done or declined | under 10 a walk |
+| 23 | `LONG` | guided walks past 64 node tests (`bvh::LONG_WALK`): a loop through the root handed back, or the title's restart | 0 |
+
+In CHECK the walks trace as the bound does but never begin past the origin
+and do not end on a miss: counts 0-7. In CHECK GUIDED they are guided as
+in ON, but a walk that is done goes on as the title's own box tests from
+the root, its extent the title's hit, so the rest of the whole walk runs
+behind the guided one and whatever it finds is what ending would have
+lost; counts 8-23 are its own (seven values a lane, in check guided only).
+`VISITS` and `LONG` count only the guided part (states ROOT, INSTANCE,
+INSIDE), so `VISITS / GUIDED` is what ON pays a walk. `T_OFF`, `UV_OFF` and
+`FACING_OFF` compare the card's attributes, kept at the guided trace, with
+the title's at its test of the same triangle: not what makes the result
+right (the title's own test is), but the evidence for the dword-15 vertex
+order and the facing convention. `FACING_OFF` reads no instance flags (no
+RayQuery call does): an instance with `TRIANGLE_FRONT_COUNTERCLOCKWISE`
+would count off on every hit, and the title's records seen set only 0x08
+and 0x09. On the card (the test
+`check_guided_counts_a_guided_walk_the_titles_on_the_card`) the title's
+convention, a positive denominator for a clockwise triangle, matched
+`CommittedTriangleFrontFace`, and its I and J matched DXR's barycentrics.
+
+One line a program, every ten seconds:
 
     ray tracing hardware check #key: traced T (missed M, vetoed V), walks with no slot U;
-    the title's hits C, before the bound B (x of them), on a miss O (y of them); slot changes in a walk S
+    the title's hits C, before the bound B (x of them), on a miss O (y of them); slot changes in a walk S;
+    guided G (instance bad I, no leaf L), entered E (leaf given F), done D, declined X instance and Y triangle
+    (z of the guided); after done nearer commits N, hits H; the card's triangle tested K (t off a, uv off b,
+    facing off c); visits W (w a walk), long Q
 
-`before the bound` and `slot changes` must be 0 for every program; `on a
-miss` measures the border rays the card misses. Neither ON nor off emits or
-binds any of it.
+For a program that commits its nearest hit, a guided walk equal to the
+title's whole walk shows as nearer commits and hits after done 0, done
+plus the two declines equal to the walks guided, instance bad 0 and long
+0.
 
-Open, for the first run:
+### Measured (2026-11-28)
 
+Four runs of the release build at 2953722 (the guided lane walk, before
+CHECK GUIDED's counts), 1440, DLSS performance, no frame generation,
+windowed, `VICTORY_WARMUP_RESTART=0`, the crews' fast set of switches, the
+same restored save, the F1 settings file moved aside (it is applied over
+`--set`); means over the last 24 frame lines:
+
+| run | frame | card | traces |
+|---|---|---|---|
+| ON | 79.9 ms | 51.9 ms | 46.0 ms |
+| BOUND | 77.5 | 35.8 | 45.8 |
+| emulated (`VICTORY_RT_NATIVE=1` alone) | 42.7 | | 12.6 |
+| rays off | 28.2 | | |
+
+**These do not measure the card's walks.** In every run all five world top
+levels got the veto for `instances` (`top built 5.0 a frame, whole 0.0 (0
+instances each), vetoed 5.0 (instances 5.0)`; walk dispatches bound to the
+slots 0.0, to none 16.0), so every program said `emulated`: nothing was
+traced, guided or ended, and ON against BOUND is noise around the same
+emulated walks. What they show is what the switch costs with nothing to
+show for it: some 35 ms a frame over emulated, `hw bottom` 1.9 to 3.5 ms of
+it, and trace programs' time about four times as high. The leaves were
+built (26 to 37 tables a frame, none unread, none without room). Without
+the fast set ON ended twice with an access violation in the title's own
+code (a write to 0), 76 and 154 s into the world while it was still
+streaming and no slot was bound yet; the same address is in older
+native-path logs from before this work, and BOUND survived one such run of
+240 s. An earlier log of the owner's
+(`victory-nvidia-play-20261128-100348-4400`) had one top level whole a
+frame and 4 of 5 vetoed for missing bottom levels, some 330 instances each:
+the cycle of item 2 above, fixed since and not run in the world yet.
+
+### Open
+
+- **The `instances` veto**: which of its causes (now said apart as
+  `instances`, `not in upload` and `short records`, with the once-logged
+  warning for the second) refuses the world's top levels in the runs
+  above, where the owner's earlier log had them whole. Until it is fixed no
+  frame time says anything about the card's walks.
+- Then, in the world: a CHECK GUIDED run read program by program against
+  the "must be" column (with the decline share per program), a CHECK run
+  for `on a miss`, and ON against BOUND, emulated and rays off on the same
+  scene, after the first run's translations settle.
 - Whether the statics can be mirrored at all: their geometry has to read as
   Direct3D's (`statics ... plausible P, unread U` on the `VICTORY_BVH_STATS`
   line, which runs without `VICTORY_RT_HW`). A top level that names a
-  static we lack is vetoed (`bottom levels missing`).
+  static we lack is vetoed (`bottom levels missing`, refused or never
+  built).
 - A bottom level of ours built again, moved or written over (a copy, a
   top level built in its memory) leaves every slot whose last build named
   it untraced until the next build into that slot is recorded, so a walk
-  is never bounded by the old geometry; a title that rebuilds a bottom
-  level without the top level over it runs those walks emulated meanwhile.
-  A top level built where another slot's stood spoils that slot at once.
-  Ours whose own build may not have run yet (a retried static, one moved)
-  is never cloned, updated or built over in place.
+  never meets the old geometry; a title that rebuilds a bottom level
+  without the top level over it runs those walks emulated meanwhile. A top
+  level built where another slot's stood spoils that slot at once. Ours
+  whose own build may not have run yet (a retried static, one moved) is
+  never cloned before its `named_from`, and a retried static's memory is
+  neither updated nor built over before its hold.
 - A triangle grazing a mesh's border nearer than the card's hit could be
-  passed in a closest-hit walk; check mode's `before the bound` counts it.
-- The cost: outside check mode a walk reads the 16 rows once, at its first
-  node test (the top level's root); traced or not (no row held the root,
-  or its ray could not be traced), its later node tests, the bottom
-  levels' too, read only the lane's slot and start.
-- Replacing whole walks (pointers rebuilt from DXR's indices) is a later
-  step, to be measured program by program.
+  passed by the bound; CHECK's `before the bound` counts it.
 
 ## Known gaps
 
+- The card's walks (`VICTORY_RT_HW`), what is left out:
+  - The trace is of every instance and every triangle as opaque (mask 0xFF,
+    FORCE_OPAQUE, no culling), not with the title's ray mask and cull
+    flags: it has to be a superset of what the title's walk can hit for a
+    miss to end the walk and the guide to be right. Where a masked-out or
+    alpha-tested triangle is nearest for most rays, every one of them
+    declines and pays the guide and the bounded walk, more than BOUND; the
+    decline counts of CHECK GUIDED and ON against BOUND per program are
+    what show it.
+  - The title's candidate block is not run by the card (no
+    CANDIDATE_NON_OPAQUE_TRIANGLE loop): the guided walk hands the title the
+    leaf and the title's own block decides. A triangle it lets go sends the
+    walk on bounded from the root, where that triangle is tested again, so a
+    block with side effects runs twice for it. Direct3D allows that unless
+    the geometry asks its any-hit code once (flag 2), and such a bottom
+    level gets no table and is not guided; CHECK GUIDED's `LEAF_TESTED`
+    past `LEAF_GIVEN` counts the second tests. `CS_Primary_GatherVBuffer`'s
+    stores nothing; collision's has not been read.
+  - Wave walks (the shadow traces, the shared visibility buffer, the
+    screen probes' binning, the distant shadows) are not guided: their top
+    level is walked by the whole wave. They get the miss end and the bound.
+  - Only a walk's first trace guides; the title's own order of the two
+    children it is handed at the root (the instance first, the root pushed)
+    is not verified in the game: taken the other way round the walk falls
+    back to the bounded walk, right but slow (`declined instance` near
+    `guided`).
+  - The walks are not lowered to one RayQuery with their exit registers
+    written: the IR is SSA with phis per block, and an edge from the walk's
+    reset to its exit would need every value of the nest used past it
+    repaired. The guided walk gets the title's own result instead, and is
+    said as `guided` (not whole) on every line for that reason.
+  - The `instances` veto of every world top level in the runs of
+    2026-11-28, and the frame time measured with the card's walks running,
+    are open ("The card's ray tracing cores", "Open").
 - Dynamic structures overlap each other (8 of 65 good in run light-10, 48 of
   275 in light-15). Part of the cause, run light-11's trace (`VICTORY_BVH_TRACE=1`): the title asks for a new
   structure's compacted size, reads it one or two frames later without looking
@@ -608,9 +975,12 @@ It is off while the builder runs.
   host side of root views and title memory; `draw.rs` also binds the hardware
   walks' slot table, views and check counts.
 - `crates/victory-gpu/src/rt.rs`: the hardware's structures, slots, memory
-  and check counts (`VICTORY_RT_HW`).
+  and check counts (`VICTORY_RT_HW`); `rt_leaves.rs`: the tables of the
+  title's leaves and their pass.
 - `crates/victory-hle/src/modules/bvh_builder.rs`: the title's seven
   builder calls, the stats line and the hooks that mirror them.
 - `crates/victory-shader/src/emit/walks.rs`: the walks found;
   `emit/intersect.rs` (its module documentation): the bound and check mode
-  in the lowered walks.
+  in the lowered walks; `emit/guide.rs`: the miss end, the guided lane walk
+  and check guided; `bvh.rs`: their pure pieces (`guide_box`,
+  `guide_counted`, `hw_start`, `hw_end`, `leaf_word`), tested.

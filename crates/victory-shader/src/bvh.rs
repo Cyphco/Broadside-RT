@@ -264,6 +264,278 @@ pub fn boxes_from(children: &[u32; 4], boxes: &[[f32; 6]; 4], ray: &Ray, sort: b
     ids
 }
 
+/// What a lane's walk was told by the card's ray tracing cores, kept with
+/// the walk (`emit/guide.rs`): nothing that changes the title's own walk.
+/// Every walk starts with it, a trace the card was not given or that hit
+/// something leaves it, and the box tests run as [`boxes_from`] does.
+pub const GUIDE_NONE: u32 = 0;
+/// What a lane's walk was told by the card's ray tracing cores: its trace
+/// of the whole top level, from the ray's origin to the extent, hit
+/// nothing. The walk then has no hit to find, and each of its box tests
+/// enters no child ([`boxes_guided`]): the title's own code sees a ray that
+/// misses every box, and its walk ends where it is.
+pub const GUIDE_MISS: u32 = 1;
+
+/// [`boxes_from`] for a walk that was told `guide` by the card: a walk told
+/// [`GUIDE_MISS`] enters no child (no node word read), any other is the box
+/// test as it was. What `emit/guide.rs` writes.
+pub fn boxes_guided(guide: u32, children: &[u32; 4], boxes: &[[f32; 6]; 4], ray: &Ray, sort: bool, from: f32) -> [u32; 4] {
+    if guide == GUIDE_MISS {
+        return [NONE; 4];
+    }
+    boxes_from(children, boxes, ray, sort, from)
+}
+
+/// Where a guided walk's bottom level is boxed in ([`GuideBox::Capped`]) and
+/// where the title's hit must be for the walk to end at its root
+/// ([`guide_box`]), once the card has said its nearest hit is at `t`:
+/// `t + t * HW_START_SLACK + HW_START_NEAR`, the same slack [`hw_start`]
+/// takes off, put on (a multiply by a power of two and two additions, in
+/// this order: `emit/guide.rs` writes the same). Every hit of the title's
+/// the card's lies at is at this or nearer.
+pub fn hw_end(t: f32) -> f32 {
+    let more = t + t * HW_START_SLACK;
+    more + HW_START_NEAR
+}
+
+/// The pointer a box node of the title's top level holds for its instance
+/// `index` (kind 6): the instances are 128-byte nodes from `elements` bytes
+/// past the top level's header (its dword 13), and a pointer names a node
+/// by its 64-byte step from the header, the kind in its low three bits.
+/// None where the node lies past what a 32-bit pointer names.
+pub fn instance_child(elements: u32, index: u32) -> Option<u32> {
+    let at = index.checked_mul(INSTANCE_BYTES)?.checked_add(elements)?;
+    Some(((at >> 6) << 3) | 6)
+}
+
+/// Bytes of one of the title's instance nodes ([`instance_child`]).
+pub const INSTANCE_BYTES: u32 = 128;
+/// The bits of an instance node's dword 14 that are its bottom level's root
+/// pointer ([`GUIDE_ROOT`]); all of them set is no root.
+pub const INSTANCE_ROOT_BITS: u32 = 0x3FFF_FFFF;
+/// A triangle node's dword 12: the node holds a pair, its triangle 1's
+/// primitive index in dword 14 (the module's doc).
+pub const TRIANGLE_PAIR: u32 = 0x80;
+
+/// What a lane's guided walk was told ([`GUIDE_NONE`], [`GUIDE_MISS`]): the
+/// card's trace hit a triangle in an instance of the title's it was checked
+/// against (`emit/guide.rs`), and the walk is at its top level's root, where
+/// its first box test hands the title that instance ([`GuideBox::Guided`]).
+pub const GUIDE_ROOT: u32 = 2;
+/// A guided walk handed its instance: the title enters it (its own mask
+/// and transform) and comes to the bottom level's root.
+pub const GUIDE_INSTANCE: u32 = 3;
+/// A guided walk inside the bottom level the card's hit is in: handed the
+/// title's leaf there, or walking it boxed in to the card's hit.
+pub const GUIDE_INSIDE: u32 = 4;
+/// A guided walk back at its top level's root with the title's own hit at
+/// the card's: nothing is left to find, and it enters no box again.
+pub const GUIDE_DONE: u32 = 5;
+
+/// What a box test of a guided walk does ([`guide_box`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GuideBox {
+    /// The title's box test from where the walk begins ([`boxes_from`]).
+    Test,
+    /// No child (the card's trace hit nothing: [`GUIDE_MISS`]).
+    Miss,
+    /// At the top level's root: the instance the card's hit is in, then
+    /// the root itself again (so the title comes back to it), no node read.
+    Guided,
+    /// At the bottom level's root: the title's leaf the card's hit is in,
+    /// no node read; the title runs its own triangle test on it.
+    Leaf,
+    /// The title's box test from where the walk begins, to the card's hit
+    /// at most ([`hw_end`]): a bottom level with no leaf to hand over.
+    Capped,
+    /// No child: the walk has its hit.
+    Done,
+}
+
+/// The box test a guided walk in `state` does, and the state it leaves the
+/// walk in: at the top level's root (`at_root`), the bottom level's root
+/// (`at_bottom`), or elsewhere; `has_leaf` whether the card's hit has a leaf
+/// of the title's to hand over, `extent` the ray's extent the title tests
+/// boxes to, `kept` the extent it had when the walk was guided (the trace's
+/// TMax), `end` [`hw_end`] of the card's hit; `counting` in a check mode,
+/// whose walks go on past their end to be counted.
+///
+/// ```text
+/// NONE                                   Test, NONE
+/// MISS                                   Miss, MISS
+/// ROOT at the root                       Guided, INSTANCE
+/// INSTANCE at the bottom level's root    Leaf (or Capped without one), INSIDE
+/// INSTANCE or INSIDE at the root         the title's hit at the card's (extent below kept, at end
+///                                        or nearer, [`arrived`]): Done (Test counting), DONE
+///                                        else (declined: mask, cull, alpha): Test, NONE
+/// INSIDE elsewhere                       Capped, INSIDE
+/// DONE                                   Done (Test counting), DONE
+/// anything else                          Test, NONE
+/// ```
+///
+/// A walk that falls back to `Test, NONE` is the bounded walk from there on,
+/// which is right because the card's trace is of a superset of what the
+/// title's walk may hit (every instance, every triangle opaque). Ordered
+/// compares: a NaN extent or end is never at the card's hit.
+///
+/// The title's hit is known by its extent alone: a commit always makes the
+/// extent shorter than it was, so a walk back at its root with the extent
+/// it was guided with committed nothing, however near the card's hit lies
+/// to the ray's end (a ray shorter than the slack, a hit within it of the
+/// end): it goes on bounded, to find what the title does take.
+#[allow(clippy::too_many_arguments)]
+pub fn guide_box(state: u32, at_root: bool, at_bottom: bool, has_leaf: bool, extent: f32, kept: f32, end: f32, counting: bool) -> (GuideBox, u32) {
+    // (back at the root: the title's own hit where the card's is, or none)
+    let back = |extent: f32| {
+        if arrived(extent, kept, end) {
+            (if counting { GuideBox::Test } else { GuideBox::Done }, GUIDE_DONE)
+        } else {
+            (GuideBox::Test, GUIDE_NONE)
+        }
+    };
+    match state {
+        GUIDE_MISS => (GuideBox::Miss, GUIDE_MISS),
+        GUIDE_ROOT if at_root => (GuideBox::Guided, GUIDE_INSTANCE),
+        GUIDE_INSTANCE if at_bottom => (if has_leaf { GuideBox::Leaf } else { GuideBox::Capped }, GUIDE_INSIDE),
+        GUIDE_INSTANCE | GUIDE_INSIDE if at_root => back(extent),
+        GUIDE_INSIDE => (GuideBox::Capped, GUIDE_INSIDE),
+        GUIDE_DONE => (if counting { GuideBox::Test } else { GuideBox::Done }, GUIDE_DONE),
+        _ => (GuideBox::Test, GUIDE_NONE),
+    }
+}
+
+/// Whether a guided walk back at its root has the title's own hit at the
+/// card's ([`guide_box`]): its `extent` below the one it was guided with
+/// (`kept`: the title committed something since) and at `end` ([`hw_end`]
+/// of the card's hit) or nearer. Ordered compares: a NaN is never there.
+pub fn arrived(extent: f32, kept: f32, end: f32) -> bool {
+    extent < kept && extent <= end
+}
+
+/// The extent a [`GuideBox::Capped`] box test tests to: `end` where it is
+/// nearer than `extent` (ordered: a NaN extent stays, as the title's own
+/// test would have it).
+pub fn capped_extent(extent: f32, end: f32) -> f32 {
+    if end < extent { end } else { extent }
+}
+
+/// The dword of a table of the title's leaves (`victory-gpu`'s
+/// `rt_leaves.rs`) that holds the entry of `geometry`, `primitive`: the
+/// table has `g` geometries, and its prefix says `first` triangles come
+/// before the geometry and `next` before the one after it. None where the
+/// table has no such entry, or the numbers read are not a table's (a table
+/// holds fewer than 2^24 of each).
+pub fn leaf_word(g: u32, first: u32, next: u32, geometry: u32, primitive: u32) -> Option<u32> {
+    const MOST: u32 = 1 << 24;
+    if g >= MOST || next >= MOST || geometry >= g || first > next || primitive >= next - first {
+        return None;
+    }
+    Some(2 + g + first + primitive)
+}
+
+/// What a box test of a guided walk counts in check guided (`emit/guide.rs`,
+/// `emit/shader.rs` `rt_count`), for the same state, places, leaf, extents
+/// and end as [`guide_box`]: each one a step [`guide_box`] takes, so over
+/// the title's walks they say how each guided walk went.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GuideCounted {
+    /// A walk handed its instance is at the bottom level's root
+    /// (`ENTERED`): the title entered the instance the card hit.
+    pub entered: bool,
+    /// And is handed the hit's leaf there (`LEAF_GIVEN`).
+    pub leaf_given: bool,
+    /// Back at the root with the title's own hit at the card's
+    /// (`REVISIT_DONE`): [`GUIDE_DONE`] from here.
+    pub done: bool,
+    /// The instance given up with no box test inside it
+    /// (`DECLINED_INSTANCE`): back at the root, or some node other than the
+    /// bottom level's root tested first.
+    pub declined_instance: bool,
+    /// Back at the root from inside the instance with no hit at the card's
+    /// (`DECLINED_TRIANGLE`): the title's code let the triangle go.
+    pub declined_triangle: bool,
+}
+
+/// [`GuideCounted`] of a guided walk's box test (the arguments are
+/// [`guide_box`]'s, its ordered compare too: a NaN is never at the card's
+/// hit). A guided walk that is none of done and the two declines either
+/// ended without coming back to its root (a program that takes the first
+/// hit it commits) or is still inside the instance.
+pub fn guide_counted(state: u32, at_root: bool, at_bottom: bool, has_leaf: bool, extent: f32, kept: f32, end: f32) -> GuideCounted {
+    let instance = state == GUIDE_INSTANCE;
+    let inside = state == GUIDE_INSIDE;
+    // (the bottom level's root first: the instance entered)
+    let entered = instance && at_bottom;
+    // (back at the root: from the instance untested, or from inside it)
+    let back = at_root && (instance && !at_bottom || inside);
+    let done = back && arrived(extent, kept, end);
+    GuideCounted {
+        entered,
+        leaf_given: entered && has_leaf,
+        done,
+        declined_instance: instance && !at_bottom && !done,
+        declined_triangle: inside && at_root && !done,
+    }
+}
+
+/// Whether a node test of a lane walk in `state` is one of its guided part
+/// (check guided's `VISITS`): from its root, guided ([`GUIDE_ROOT`]), until
+/// it is done or has gone back to the bounded walk.
+pub fn guide_visit(state: u32) -> bool {
+    matches!(state, GUIDE_ROOT | GUIDE_INSTANCE | GUIDE_INSIDE)
+}
+
+/// Node tests a guided walk's guided part ([`guide_visit`]) may take before
+/// check guided counts it long (`LONG`): handed its instance and leaf, it
+/// tests the root, the bottom level's root, the leaf's one or two triangles
+/// and the root again, and a bottom level boxed in to the card's hit only
+/// the nodes whose boxes reach that near. A walk past this many is going
+/// round (the root it was handed back to it, or the title's restart).
+pub const LONG_WALK: u32 = 64;
+
+/// How far the title's barycentrics of the triangle the card hit may be
+/// from the card's and still be the same ([`uv_off`]): far coarser than
+/// either side's rounding, far finer than a vertex order that differs,
+/// which is the question it answers (the vertices dword 15 has I and J
+/// weigh).
+pub const UV_SLACK: f32 = 1.0 / 1024.0;
+
+/// Whether the title's distance `t` to the triangle the card hit at `card`
+/// is off: further from it than the slack the guided walk gives the card's
+/// hit either way ([`hw_start`], [`hw_end`]), `card * HW_START_SLACK +
+/// HW_START_NEAR`. A NaN is off, and so is the title's miss (+infinity).
+/// (A multiply, an add, a subtraction and an absolute value, in this
+/// order: `emit/guide.rs` writes the same.)
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
+pub fn hit_t_off(t: f32, card: f32) -> bool {
+    let slack = card * HW_START_SLACK + HW_START_NEAR;
+    // (unordered: a NaN on either side is off)
+    !((t - card).abs() <= slack)
+}
+
+/// Whether the title's barycentrics `i`, `j` (its numerators over its
+/// denominator) are off from the card's `u`, `v`
+/// (`CommittedTriangleBarycentrics`, which weigh the input triangle's
+/// second and third vertices, as the title's I and J do by the module's
+/// doc): either one further than [`UV_SLACK`], a NaN included.
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
+pub fn uv_off(i: f32, j: f32, u: f32, v: f32) -> bool {
+    !((i - u).abs() <= UV_SLACK) || !((j - v).abs() <= UV_SLACK)
+}
+
+/// Whether the title's face of the triangle the card hit and the card's
+/// disagree: the title's denominator `den` is positive for a triangle
+/// clockwise from the ray's origin in a left-handed system (the module's
+/// doc), which is what DXR calls front facing (`front`,
+/// `CommittedTriangleFrontFace`) for an instance without
+/// `TRIANGLE_FRONT_COUNTERCLOCKWISE`. No RayQuery call reads an instance's
+/// flags, and the title's records seen never set that one (`victory-gpu`'s
+/// `InstanceRecord`: 0x08 and 0x09); an instance that did would count off
+/// on every hit of its.
+pub fn facing_off(den: f32, front: bool) -> bool {
+    (den > 0.0) != front
+}
+
 /// What a triangle the ray misses returns.
 pub const MISS: [f32; 4] = [f32::INFINITY, 1.0, 0.0, 0.0];
 
@@ -803,6 +1075,38 @@ pub(crate) mod tests {
         }
     }
 
+    /// A walk the card said misses enters no child at any box, sorted or
+    /// not, from any start; a walk told nothing is the box test from its
+    /// start exactly; and the two values are not the same number.
+    #[test]
+    fn a_walk_told_of_a_miss_enters_no_box_and_one_told_nothing_is_unchanged() {
+        assert_ne!(GUIDE_NONE, GUIDE_MISS);
+        assert_eq!(GUIDE_NONE, 0, "a walk starts told nothing (the variable's first value)");
+        let mut d = Draw(13);
+        let children = [8, 16, NONE, 32];
+        let mut entered = 0;
+        for n in 0..2000 {
+            let bounds: [[f32; 6]; 4] = std::array::from_fn(|_| {
+                let lo: [f32; 3] = std::array::from_fn(|_| d.float(-10.0, 10.0));
+                std::array::from_fn(|k| if k < 3 { lo[k] } else { lo[k - 3] + d.float(0.0, 5.0) })
+            });
+            // (aimed at one box's middle, so most rays enter one)
+            let origin: [f32; 3] = std::array::from_fn(|_| d.float(-12.0, 12.0));
+            let aim = bounds[n % 4];
+            let direction = std::array::from_fn(|a| (aim[a] + aim[3 + a]) / 2.0 - origin[a]);
+            let ray = Ray::new(origin, direction, d.float(1.0, 40.0));
+            let from = d.float(0.0, 0.5);
+            for sort in [false, true] {
+                let walked = boxes_from(&children, &bounds, &ray, sort, from);
+                assert_eq!(boxes_guided(GUIDE_NONE, &children, &bounds, &ray, sort, from), walked);
+                assert_eq!(boxes_guided(GUIDE_MISS, &children, &bounds, &ray, sort, from), [NONE; 4]);
+                entered += usize::from(walked != [NONE; 4]);
+            }
+        }
+        // (the rays must enter boxes, or a miss's answer proves nothing)
+        assert!(entered > 500, "{entered}");
+    }
+
     /// The bound's promise: a box holding a point the ray reaches at `t` is
     /// still entered from [`hw_start`] of the card's distance to that point
     /// (as much as 1.8e-7 of it farther), and the children kept come in the
@@ -853,5 +1157,241 @@ pub(crate) mod tests {
         }
         // (the bound leaves boxes out, or it would be worth nothing)
         assert!(left_out > 500, "left out {left_out}, kept {kept_by_bound}");
+    }
+
+    /// The guided walk's end lies past the card's distance as far as its
+    /// start lies before it: `hw_start(t) <= t <= hw_end(t)`, the end past
+    /// the console's hit the card is up to 1.8e-7 short of, and NaN only
+    /// for a NaN.
+    #[test]
+    fn the_guided_end_is_past_the_distance_as_the_start_is_before_it() {
+        assert_eq!(hw_end(0.0), HW_START_NEAR);
+        for t in [0.0f32, 1.0e-6, 0.01, 0.5, 1.0, 3.0, 100.0, 12_345.0, 1.0e7, 1.0e30] {
+            let (s, e) = (hw_start(t), hw_end(t));
+            assert!(s <= t && t < e, "{t}: {s} {e}");
+            // (at least the slack's fraction past, less a rounding of t)
+            assert!(e >= t + t * HW_START_SLACK - t * f32::EPSILON, "{t}: {e}");
+            // the card's distance as much as 1.8e-7 short of the console's
+            assert!(hw_end(t * (1.0 - 1.8e-7)) > t, "{t}");
+        }
+        assert!(hw_end(f32::NAN).is_nan());
+    }
+
+    /// An instance's pointer: its 128-byte node's 64-byte step from the
+    /// header, kind 6; none past 32 bits.
+    #[test]
+    fn an_instances_pointer_is_its_nodes_step_of_kind_six() {
+        assert_eq!(instance_child(0, 0), Some(6));
+        assert_eq!(instance_child(0x1000, 0), Some((0x1000 >> 6 << 3) | 6));
+        assert_eq!(instance_child(0x1000, 3), Some(((0x1000 + 3 * 128) >> 6 << 3) | 6));
+        // (each instance two steps of 64 bytes on: 16 in pointer units)
+        assert_eq!(instance_child(64, 5).map(|p| p - instance_child(64, 4).unwrap()), Some(16));
+        assert_eq!(kind(u64::from(instance_child(192, 7).unwrap())), 6);
+        // the last that fits, and the first that does not
+        assert!(instance_child(u32::MAX - 127, 0).is_some());
+        assert_eq!(instance_child(u32::MAX - 127, 1), None);
+        assert_eq!(instance_child(0, u32::MAX / 128 + 1), None);
+        assert_eq!(instance_child(u32::MAX, u32::MAX), None);
+    }
+
+    /// The extents the guided walk's tables are tried at, against the one the walk was guided
+    /// with: past the card's end, at it (None: filled in with [`hw_end`] of 10), at the hit,
+    /// NaN, and the extent the walk was guided with (nothing committed) inside the slack.
+    const EXTENTS: [Option<(f32, f32)>; 5] = [Some((1000.0, 1000.0)), None, Some((10.0, 1000.0)), Some((f32::NAN, 1000.0)), Some((10.0, 10.0))];
+
+    /// What a guided walk's box test counts is the step [`guide_box`] takes: entered where a
+    /// walk with its instance goes inside, given the leaf where one is handed, done where it
+    /// is done, and declined where a walk with its instance or inside it goes back to the
+    /// bounded walk; at most one of them a test, and a guided step that is none stays inside.
+    #[test]
+    fn a_guided_walks_counts_are_the_steps_of_its_table() {
+        let end = hw_end(10.0);
+        let states = [GUIDE_NONE, GUIDE_MISS, GUIDE_ROOT, GUIDE_INSTANCE, GUIDE_INSIDE, GUIDE_DONE, 6, u32::MAX];
+        for &state in &states {
+            for (at_root, at_bottom) in [(false, false), (true, false), (false, true), (true, true)] {
+                for has_leaf in [false, true] {
+                    for (extent, kept) in EXTENTS.map(|e| e.unwrap_or((end, 1000.0))) {
+                        let what = format!("state {state}, root {at_root}, bottom {at_bottom}, leaf {has_leaf}, extent {extent}, kept {kept}");
+                        let got = guide_counted(state, at_root, at_bottom, has_leaf, extent, kept, end);
+                        let (test, next) = guide_box(state, at_root, at_bottom, has_leaf, extent, kept, end, true);
+                        let on = guide_box(state, at_root, at_bottom, has_leaf, extent, kept, end, false).0;
+                        let guided = state == GUIDE_INSTANCE || state == GUIDE_INSIDE;
+                        assert_eq!(got.entered, state == GUIDE_INSTANCE && next == GUIDE_INSIDE, "{what}");
+                        assert_eq!(got.leaf_given, on == GuideBox::Leaf, "{what}");
+                        assert_eq!(got.done, guided && next == GUIDE_DONE, "{what}");
+                        assert_eq!(got.declined_instance, state == GUIDE_INSTANCE && next == GUIDE_NONE, "{what}");
+                        assert_eq!(got.declined_triangle, state == GUIDE_INSIDE && next == GUIDE_NONE, "{what}");
+                        // (at most one way a box test goes)
+                        let ways = [got.entered, got.done, got.declined_instance, got.declined_triangle];
+                        assert!(ways.iter().filter(|&&w| w).count() <= 1, "{what}: {got:?}");
+                        // (a guided walk's test that is none of them stays inside, boxed in)
+                        if guided && !ways.iter().any(|&w| w) {
+                            assert_eq!((test, next), (GuideBox::Capped, GUIDE_INSIDE), "{what}");
+                        }
+                    }
+                }
+            }
+        }
+        // The walk the card's hit is the title's: entered, given the leaf, done.
+        let given = GuideCounted { entered: true, leaf_given: true, ..GuideCounted::default() };
+        assert_eq!(guide_counted(GUIDE_INSTANCE, false, true, true, 1000.0, 1000.0, end), given);
+        assert_eq!(guide_counted(GUIDE_INSIDE, true, false, true, 10.0, 1000.0, end), GuideCounted { done: true, ..GuideCounted::default() });
+        // The title takes the root before the instance: given up untested.
+        assert!(guide_counted(GUIDE_INSTANCE, true, false, true, 1000.0, 1000.0, end).declined_instance);
+        // Its any-hit code lets the triangle go.
+        assert!(guide_counted(GUIDE_INSIDE, true, false, true, 1000.0, 1000.0, end).declined_triangle);
+        // A ray that ends within the card's slack, its triangle let go: the extent it was
+        // guided with is no commit, so a decline, not done.
+        assert!(guide_counted(GUIDE_INSIDE, true, false, true, 10.0, 10.0, end).declined_triangle);
+        // The guided part: from guided until done or declined.
+        for &state in &states {
+            assert_eq!(guide_visit(state), matches!(state, GUIDE_ROOT | GUIDE_INSTANCE | GUIDE_INSIDE), "state {state}");
+        }
+    }
+
+    /// The title's answer at the triangle the card hit against the card's: a distance within
+    /// the walk's slack, barycentrics within [`UV_SLACK`] and the same face are not off; a
+    /// miss, a NaN, I and J the other way round or the other face are.
+    #[test]
+    fn the_titles_hit_is_held_against_the_cards() {
+        for card in [0.0f32, 1.0, 37.5, 4000.0] {
+            let slack = card * HW_START_SLACK + HW_START_NEAR;
+            assert!(!hit_t_off(card, card), "{card}");
+            assert!(!hit_t_off(card + slack * 0.5, card), "{card}");
+            assert!(!hit_t_off(card - slack * 0.5, card), "{card}");
+            assert!(hit_t_off(card + slack * 2.0, card), "{card}");
+            assert!(hit_t_off(card - slack * 2.0, card), "{card}");
+            // (the title's miss, and NaNs either side)
+            assert!(hit_t_off(f32::INFINITY, card), "{card}");
+            assert!(hit_t_off(f32::NAN, card), "{card}");
+            assert!(hit_t_off(card, f32::NAN), "{card}");
+        }
+        assert!(!uv_off(0.25, 0.5, 0.25, 0.5));
+        assert!(!uv_off(0.25 + UV_SLACK / 2.0, 0.5 - UV_SLACK / 2.0, 0.25, 0.5));
+        assert!(uv_off(0.25 + UV_SLACK * 2.0, 0.5, 0.25, 0.5));
+        assert!(uv_off(0.25, 0.5 - UV_SLACK * 2.0, 0.25, 0.5));
+        // (I and J the other way round: what a vertex order that differs looks like)
+        assert!(uv_off(0.5, 0.25, 0.25, 0.5));
+        assert!(uv_off(f32::NAN, 0.5, 0.25, 0.5));
+        assert!(uv_off(0.25, 0.5, 0.25, f32::NAN));
+        assert!(!facing_off(2.0, true));
+        assert!(!facing_off(-2.0, false));
+        assert!(facing_off(2.0, false));
+        assert!(facing_off(-2.0, true));
+        // (edge-on, and a NaN, are not clockwise: the title's test misses those anyway)
+        assert!(facing_off(0.0, true));
+        assert!(facing_off(f32::NAN, true));
+        // The title's own test, the reference's: a ray along +x meets the triangle
+        // (y, z) = (-2, -2), (2, -2), (2, 2) at x = 5, at the card's distance, with a
+        // denominator of one sign one way round and of the other the other way.
+        let ray = Ray::new([0.0, 0.5, -0.5], [1.0, 0.0, 0.0], 100.0);
+        let (a, b, c) = ([5.0f32, -2.0, -2.0], [5.0, 2.0, -2.0], [5.0, 2.0, 2.0]);
+        let (one, other) = (triangle(&[a, b, c], &ray), triangle(&[a, c, b], &ray));
+        assert!(one[1] != 0.0 && one[1].signum() == -other[1].signum(), "{one:?} {other:?}");
+        assert!(!hit_t_off(one[0] / one[1], 5.0) && !hit_t_off(other[0] / other[1], 5.0), "{one:?} {other:?}");
+        // (I and J weigh the second and third vertex: with those two swapped, so are I and J)
+        let (i, j) = (one[2] / one[1], one[3] / one[1]);
+        let (i2, j2) = (other[2] / other[1], other[3] / other[1]);
+        assert!(!uv_off(i, j, j2, i2), "{one:?} {other:?}");
+    }
+
+    /// Every row of the guided walk's table ([`guide_box`]), counting or
+    /// not, at the root, the bottom level's root and elsewhere, with a leaf
+    /// and without, the title's hit at the card's, past it and NaN.
+    #[test]
+    fn a_guided_walks_box_tests_follow_its_table() {
+        use GuideBox::*;
+        let end = hw_end(10.0);
+        let states = [GUIDE_NONE, GUIDE_MISS, GUIDE_ROOT, GUIDE_INSTANCE, GUIDE_INSIDE, GUIDE_DONE, 6, u32::MAX];
+        // the states are told apart, and the first two are the miss end's
+        assert_eq!((GUIDE_NONE, GUIDE_MISS), (0, 1));
+        for (k, a) in states[..6].iter().enumerate() {
+            assert!(states[k + 1..6].iter().all(|b| a != b));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for &state in &states {
+            for (at_root, at_bottom) in [(false, false), (true, false), (false, true), (true, true)] {
+                for has_leaf in [false, true] {
+                    for (extent, kept) in EXTENTS.map(|e| e.unwrap_or((end, 1000.0))) {
+                        for counting in [false, true] {
+                            let got = guide_box(state, at_root, at_bottom, has_leaf, extent, kept, end, counting);
+                            let near = extent <= end && extent < kept;
+                            let finished = if counting { Test } else { Done };
+                            let want = match state {
+                                GUIDE_MISS => (Miss, GUIDE_MISS),
+                                GUIDE_ROOT if at_root => (Guided, GUIDE_INSTANCE),
+                                GUIDE_INSTANCE if at_bottom => (if has_leaf { Leaf } else { Capped }, GUIDE_INSIDE),
+                                GUIDE_INSTANCE | GUIDE_INSIDE if at_root && near => (finished, GUIDE_DONE),
+                                GUIDE_INSTANCE | GUIDE_INSIDE if at_root => (Test, GUIDE_NONE),
+                                GUIDE_INSIDE => (Capped, GUIDE_INSIDE),
+                                GUIDE_DONE => (finished, GUIDE_DONE),
+                                // NONE, ROOT away from the root, INSTANCE elsewhere, garbage
+                                _ => (Test, GUIDE_NONE),
+                            };
+                            assert_eq!(got, want, "state {state}, root {at_root}, bottom {at_bottom}, leaf {has_leaf}, extent {extent}, kept {kept}, counting {counting}");
+                            seen.insert(got.0);
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(seen.len(), 6, "every box test is reached: {seen:?}");
+        // The rows the walk takes when the card's hit is the title's: guided at the root,
+        // handed the leaf, done at the root once its hit is in.
+        assert_eq!(guide_box(GUIDE_ROOT, true, false, true, 1000.0, 1000.0, end, false), (Guided, GUIDE_INSTANCE));
+        assert_eq!(guide_box(GUIDE_INSTANCE, false, true, true, 1000.0, 1000.0, end, false), (Leaf, GUIDE_INSIDE));
+        assert_eq!(guide_box(GUIDE_INSIDE, true, false, true, 10.0, 1000.0, end, false), (Done, GUIDE_DONE));
+        assert_eq!(guide_box(GUIDE_DONE, false, false, true, 10.0, 1000.0, end, false), (Done, GUIDE_DONE));
+        // A decline (the title's hit not where the card's is) falls back to the bounded walk.
+        assert_eq!(guide_box(GUIDE_INSIDE, true, false, true, 1000.0, 1000.0, end, false), (Test, GUIDE_NONE));
+        // A ray whose own extent lies within the card's slack, back with that extent: nothing
+        // was committed, so not done (the bounded walk finds what the title takes).
+        assert_eq!(guide_box(GUIDE_INSIDE, true, false, true, 10.0, 10.0, end, false), (Test, GUIDE_NONE));
+        assert_eq!(guide_box(GUIDE_INSTANCE, true, false, true, 10.0, 10.0, end, false), (Test, GUIDE_NONE));
+        // NaN extents and ends are never at the card's hit.
+        assert_eq!(guide_box(GUIDE_INSIDE, true, false, true, f32::NAN, 1000.0, end, false), (Test, GUIDE_NONE));
+        assert_eq!(guide_box(GUIDE_INSTANCE, true, false, false, 5.0, 1000.0, f32::NAN, false), (Test, GUIDE_NONE));
+        assert!(arrived(5.0, 1000.0, end) && !arrived(5.0, 5.0, end));
+        assert!(!arrived(5.0, f32::NAN, end) && !arrived(5.0, 1000.0, f32::NAN) && !arrived(f32::NAN, 1000.0, end));
+    }
+
+    /// A capped box test tests to the card's end where it is nearer, and
+    /// keeps a NaN extent.
+    #[test]
+    fn a_capped_box_test_tests_to_the_cards_end() {
+        assert_eq!(capped_extent(1000.0, 10.0), 10.0);
+        assert_eq!(capped_extent(5.0, 10.0), 5.0);
+        assert_eq!(capped_extent(10.0, 10.0), 10.0);
+        assert!(capped_extent(f32::NAN, 10.0).is_nan());
+        assert_eq!(capped_extent(7.0, f32::NAN), 7.0);
+        // (what the walk then answers: the boxes past the end are left out)
+        let unit = [-1.0f32, -1.0, -1.0, 1.0, 1.0, 1.0];
+        let at = |x: f32| -> [f32; 6] { std::array::from_fn(|k| unit[k] + if k % 3 == 0 { x } else { 0.0 }) };
+        let bounds = [at(5.0), at(30.0), at(50.0), at(70.0)];
+        let ray = Ray::new([0.0; 3], [1.0, 0.0, 0.0], 1000.0);
+        let capped = Ray { extent: capped_extent(ray.extent, hw_end(4.0)), ..ray };
+        assert_eq!(boxes(&[8, 16, 24, 32], &bounds, &capped, true), [8, NONE, NONE, NONE]);
+        assert_eq!(boxes(&[8, 16, 24, 32], &bounds, &ray, true), [8, 16, 24, 32]);
+    }
+
+    /// A table's entry dword: after `g`, the prefix, and the geometries
+    /// before; none for a geometry or primitive the table has not, or for
+    /// numbers no table holds.
+    #[test]
+    fn a_leaf_tables_entry_is_found_by_geometry_and_primitive() {
+        // two geometries of 3 and 4 triangles: g, the prefix [0, 3, 7], then the entries
+        assert_eq!(leaf_word(2, 0, 3, 0, 0), Some(4));
+        assert_eq!(leaf_word(2, 0, 3, 0, 2), Some(6));
+        assert_eq!(leaf_word(2, 3, 7, 1, 0), Some(7));
+        assert_eq!(leaf_word(2, 3, 7, 1, 3), Some(10));
+        assert_eq!(leaf_word(2, 3, 7, 1, 4), None, "past the geometry's triangles");
+        assert_eq!(leaf_word(2, 7, 7, 2, 0), None, "past the geometries");
+        assert_eq!(leaf_word(2, 7, 3, 1, 0), None, "a prefix that runs back");
+        assert_eq!(leaf_word(0, 0, 0, 0, 0), None, "no geometries");
+        assert_eq!(leaf_word(1 << 24, 0, 1, 0, 0), None);
+        assert_eq!(leaf_word(1, 0, 1 << 24, 0, 0), None);
+        // the largest table's last entry: its byte still fits a dword
+        let last = leaf_word((1 << 24) - 1, 0, (1 << 24) - 1, 0, (1 << 24) - 2).expect("an entry");
+        assert!(u64::from(last) * 4 < u64::from(u32::MAX));
     }
 }

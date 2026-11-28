@@ -136,8 +136,27 @@ pub const SLOT_RT_COUNTS: u8 = 251;
 /// `RootType::Other` code of a user-data dword the host computes: the view
 /// heap slot of the RTAS view of top-level slot 0; slot `n`'s is this plus
 /// `n` ([`SLOT_RT_TABLE`]). The host holds the run of [`RT_SLOTS`] views
-/// for the heap's life and writes them once.
+/// and the tables' view ([`RT_LEAF_VIEW`]) for the heap's life and writes
+/// them once.
 pub const USER_RT_VIEWS: u32 = 0x107;
+/// The view of the tables of the title's leaves in a heap's run from
+/// [`USER_RT_VIEWS`], past the slots' structures: a raw buffer of
+/// [`LEAF_TABLE_BYTES`] (`victory-gpu`'s `rt_leaves.rs`, its `LEAVES_VIEW`),
+/// a null raw view when the host has none (it reads zeros). For each
+/// bottom level of the host's, a table at a [`RT_LEAF_STEP`]-byte step,
+/// named by the instance's contribution (`CommittedInstanceContribution`,
+/// its low 24 bits): dword 0 the geometries `g`, dwords 1 to `g + 1` the
+/// triangles before each geometry, then per geometry `G` and primitive `P`
+/// at dword `2 + g + prefix[G] + P` the title's kind-0 pointer of the
+/// triangle node that holds it, `0xffff_ffff` for none. A guided walk
+/// (`guide.rs`) reads the entry of the card's hit there and checks it
+/// against the node it names.
+pub const RT_LEAF_VIEW: u32 = RT_SLOTS;
+/// Bytes of the buffer of the [`RT_LEAF_VIEW`]; a table's step past it is
+/// none.
+pub const LEAF_TABLE_BYTES: u32 = 64 << 20;
+/// Bytes of the step a table of the [`RT_LEAF_VIEW`] is named by.
+pub const RT_LEAF_STEP: u32 = 256;
 /// `RootType::Other` code of a user-data dword the host computes: the byte
 /// in the [`SLOT_RT_COUNTS`] buffer at which the counts of the dispatch's
 /// program begin (check mode only).
@@ -148,15 +167,19 @@ pub const USER_RT_COUNTS: u32 = 0x108;
 /// two dwords (the high one gets the carry of the low one's add, from the
 /// one wave whose add went past it). The host never zeroes them: it reads
 /// what they are and takes the last read away.
-pub const RT_COUNTS: u32 = 8;
+pub const RT_COUNTS: u32 = 24;
 /// Bytes of one count (a low and a high dword).
 pub const RT_COUNT_BYTES: u32 = 8;
 /// Bytes of one program's counts: the step between two programs'
 /// [`USER_RT_COUNTS`] places.
 pub const RT_PROGRAM_BYTES: u32 = RT_COUNTS * RT_COUNT_BYTES;
 
-/// Which count of a program's [`RT_COUNTS`] is which (check mode,
-/// `RAY_QUERY_CHECK`), added up over the program's lanes.
+/// Which count of a program's [`RT_COUNTS`] is which (the check modes,
+/// `RAY_QUERY_CHECK` and `RAY_QUERY_CHECK_GUIDED`), added up over the
+/// program's lanes. From [`GUIDED`](rt_count::GUIDED) on they are the guided
+/// lane walks' (`guide.rs`), counted in check guided only: there a guided
+/// walk does not end at the card's hit but goes on as the title's whole
+/// walk, so what the end would have lost is counted.
 pub mod rt_count {
     /// Traces of a top-level slot made (a ray the card could be given).
     pub const TRACED: u32 = 0;
@@ -181,8 +204,69 @@ pub mod rt_count {
     /// it ran unassisted): one walk spanning two entries, which the resets
     /// rest on never happening.
     pub const SLOT_CHANGES: u32 = 7;
+    /// Lane walks' first traces whose triangle hit checked out against the
+    /// title's own top level, in an instance with a table of leaves: the
+    /// walks guided (`bvh::GUIDE_ROOT`).
+    pub const GUIDED: u32 = 8;
+    /// Lane walks' first traces that hit a triangle the title's top level
+    /// does not agree with: the instance node the hit's index names does not
+    /// say it is that one (its dword 28), the walk is not at the header's
+    /// root, the instance lies past a 32-bit pointer, or a page of the
+    /// header, the instance or its second half has no copy. Not 0 means the
+    /// host's instances are not the title's records in order.
+    pub const INSTANCE_BAD: u32 = 9;
+    /// Of the walks guided, those whose hit has no leaf to hand over: an
+    /// entry out of the table, none, one that is not among the bottom
+    /// level's elements, or one the node it names does not hold (a stale or
+    /// unread table).
+    pub const LEAF_REFUSED: u32 = 10;
+    /// Box tests of a guided walk handed its instance at the bottom level's
+    /// root: the title entered the instance the card hit.
+    pub const ENTERED: u32 = 11;
+    /// Of those, the ones handed the hit's leaf (`bvh::GuideBox::Leaf`).
+    pub const LEAF_GIVEN: u32 = 12;
+    /// Guided walks back at their root with the title's own hit at the
+    /// card's (`bvh::GUIDE_DONE`): on, they end there.
+    pub const REVISIT_DONE: u32 = 13;
+    /// Guided walks that gave up their instance without a box test in it:
+    /// back at the root, or a node other than the bottom level's root
+    /// tested first (the title's mask or culling skipped the instance, or
+    /// it took the root before the instance).
+    pub const DECLINED_INSTANCE: u32 = 14;
+    /// Guided walks back at their root from inside the instance with no
+    /// hit at the card's: the title's code let the triangle go (any-hit,
+    /// culling, a ray on an edge).
+    pub const DECLINED_TRIANGLE: u32 = 15;
+    /// Guided walks, done, whose extent at a later node test is below what
+    /// it was when they were done (once a walk): a nearer hit of the
+    /// title's that ending at the card's would have lost. Must be 0.
+    pub const LATE_COMMIT: u32 = 16;
+    /// The title's triangle hits short of the extent in guided walks once
+    /// done: work an ended walk skips (0 for a walk that commits its nearest
+    /// hit; a program that counts every hit on its way finds them here).
+    pub const LATE_CANDIDATE: u32 = 17;
+    /// The title's triangle tests of the triangle the card hit, in the leaf
+    /// it was handed, and again in the bounded walk after a decline: what
+    /// the three counts after it are of. Past `LEAF_GIVEN`, the title's
+    /// candidate block ran twice for one triangle.
+    pub const LEAF_TESTED: u32 = 18;
+    /// Of those, a distance further from the card's than the walks' slack
+    /// (`bvh::hit_t_off`), a miss among them.
+    pub const T_OFF: u32 = 19;
+    /// Of those, barycentrics (the title's I and J over its denominator)
+    /// further than `bvh::UV_SLACK` from the card's (`bvh::uv_off`).
+    pub const UV_OFF: u32 = 20;
+    /// Of those, a face the title's winding and the card's disagree on
+    /// (`bvh::facing_off`).
+    pub const FACING_OFF: u32 = 21;
+    /// Node tests of guided walks until they are done: with
+    /// [`GUIDED`] the tests a walk on makes.
+    pub const VISITS: u32 = 22;
+    /// Guided walks past `bvh::LONG_WALK` node tests before done (a loop
+    /// through the root handed back, or the title's restart).
+    pub const LONG: u32 = 23;
 }
-const _: () = assert!(rt_count::SLOT_CHANGES + 1 == RT_COUNTS);
+const _: () = assert!(rt_count::LONG + 1 == RT_COUNTS);
 
 /// Ray flags of DXR (`RAY_FLAG_*`), for [`Shader::ray_query`] and
 /// [`Shader::trace_ray_inline`].
@@ -238,6 +322,14 @@ pub(crate) enum Query {
     CommittedPrimitiveIndex = 210,
     CandidateInstanceContribution = 214,
     CommittedInstanceContribution = 215,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The states of ray queries this thread's shaders read
+    /// ([`Shader::query`]), in order: the tests take them to see what a
+    /// lowering reads.
+    pub(crate) static TEST_QUERIES: std::cell::RefCell<Vec<Query>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The type a [`Query`] returns.
@@ -817,6 +909,9 @@ impl Shader {
     /// [`Shader::proceed`] or a commit between them keeps them apart.
     pub fn query(&mut self, block: usize, query: V, what: Query) -> V {
         self.flags |= flags::RAY_QUERY;
+        // (the tests see which states a lowering reads)
+        #[cfg(test)]
+        TEST_QUERIES.with_borrow_mut(|read| read.push(what));
         let (name, ty) = match what.kind() {
             QueryKind::Bool => ("rayQuery_StateScalar.i1", self.t.i1),
             QueryKind::Int => ("rayQuery_StateScalar.i32", self.t.i32),

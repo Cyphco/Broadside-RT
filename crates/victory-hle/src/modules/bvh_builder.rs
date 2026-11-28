@@ -845,10 +845,30 @@ fn report() {
 }
 
 /// A walking program as the stats lines name it: the last 15 digits of its
-/// logged hash (the key's top bit is not the program's), `#other` for key 0,
-/// the programs past those kept apart.
+/// logged hash (the key's top bits are not the program's: they say how its
+/// walks ran), `#other` for key 0, the programs past those kept apart.
 fn program_name(key: u64) -> String {
     if key == 0 { "#other".to_string() } else { format!("#{:015x}", key & 0x0FFF_FFFF_FFFF_FFFF) }
+}
+
+/// How a walking program's walks ran, as its stamp key says: all of them
+/// guided by the card (`CALL_STAMP_WHOLE`, the trace ends the walk on its
+/// miss or hands it its leaf), some guided and the rest bound
+/// (`CALL_STAMP_MIXED`), all bound (`CALL_STAMP_ASSISTED` alone, the trace
+/// only says where their boxes begin), or emulated (none). The guided bits
+/// are only ever set with the assisted one; alone they are not believed.
+fn stamp_how(key: u64) -> &'static str {
+    let assisted = key & victory_gpu::CALL_STAMP_ASSISTED != 0;
+    let whole = key & victory_gpu::CALL_STAMP_WHOLE != 0;
+    let mixed = key & victory_gpu::CALL_STAMP_MIXED != 0;
+    match (assisted, whole, mixed) {
+        (true, true, _) => "hardware (guided)",
+        (true, false, true) => "hardware (guided and bound)",
+        (true, false, false) => "hardware (bound)",
+        // (no hardware slot was bound: whatever the program could do, its
+        // walks ran as the console's)
+        (false, _, _) => "emulated",
+    }
 }
 
 /// Check mode's line of one program: the hardware's traces of the slots and
@@ -857,12 +877,25 @@ fn program_name(key: u64) -> String {
 /// been given and those in a walk whose trace missed (each also as a part
 /// of the hits), and traces of another slot within one walk. Before the
 /// bound must be 0; on a miss is the card's border misses; slot changes
-/// must be 0 for the walks' resets to hold. Totals since the last line.
+/// must be 0 for the walks' resets to hold. Then the guided lane walks
+/// (check guided; all 0 in check mode): the walks guided, the first traces
+/// the title's top level did not agree with (must be 0) and those with no
+/// leaf; the steps the walks took, the declines also as a part of the walks
+/// guided; after done, the nearer commits (must be 0) and the title's hits
+/// an ended walk skips; the title's tests of the card's triangle with those
+/// whose distance, barycentrics or face are off the card's; and the node
+/// tests of the guided part, a walk, with the walks past the long mark.
+/// Totals since the last line.
 fn check_said(c: &victory_gpu::RtCheck) -> String {
     let part = |n: u64| n as f64 / c.candidates.max(1) as f64;
+    // (the guided walks' parts are of the walks guided, 1 for none)
+    let walks = c.guided.max(1) as f64;
     format!(
         "ray tracing hardware check {}: traced {} (missed {}, vetoed {}), walks with no slot {}; the title's hits {}, \
-         before the bound {} ({:.1e} of them), on a miss {} ({:.1e} of them); slot changes in a walk {}",
+         before the bound {} ({:.1e} of them), on a miss {} ({:.1e} of them); slot changes in a walk {}; \
+         guided {} (instance bad {}, no leaf {}), entered {} (leaf given {}), done {}, declined {} instance and {} triangle \
+         ({:.3} of the guided); after done nearer commits {}, hits {}; the card's triangle tested {} (t off {}, uv off {}, \
+         facing off {}); visits {} ({:.1} a walk), long {}",
         program_name(c.key),
         c.traced,
         c.missed,
@@ -874,6 +907,24 @@ fn check_said(c: &victory_gpu::RtCheck) -> String {
         c.on_miss,
         part(c.on_miss),
         c.slot_changes,
+        c.guided,
+        c.instance_bad,
+        c.leaf_refused,
+        c.entered,
+        c.leaf_given,
+        c.revisit_done,
+        c.declined_instance,
+        c.declined_triangle,
+        (c.declined_instance + c.declined_triangle) as f64 / walks,
+        c.late_commit,
+        c.late_candidate,
+        c.leaf_tested,
+        c.t_off,
+        c.uv_off,
+        c.facing_off,
+        c.visits,
+        c.visits as f64 / walks,
+        c.long,
     )
 }
 
@@ -918,15 +969,16 @@ fn stats_line(frames: f64, made: &Taken) {
         .map(|(k, name)| format!("{name} {:.2} ({:.1})", card.ms[k] / frames, card.read[k] as f64 / frames))
         .collect();
     // The programs the trace time is spent in, the most first: the key is
-    // the last 15 digits of the program's logged hash, and its top bit says
-    // whether the walk was helped by the hardware's structures.
+    // the last 15 digits of the program's logged hash, and its top three
+    // bits say whether the walk was helped by the hardware's structures, and
+    // whether all or some of its walks were guided by the card.
     let programs: Vec<String> = card
         .by_key
         .iter()
         .take(PROGRAMS_SAID)
         .map(|&(key, ms, read)| {
             let name = program_name(key);
-            let how = if key & victory_gpu::CALL_STAMP_ASSISTED != 0 { "hardware" } else { "emulated" };
+            let how = stamp_how(key);
             format!("{name} {:.2} ({:.1}) {how}", ms / frames, read as f64 / frames)
         })
         .collect();
@@ -1812,15 +1864,62 @@ mod tests {
             before_bound: 0,
             on_miss: 5,
             slot_changes: 0,
+            guided: 800,
+            instance_bad: 0,
+            leaf_refused: 12,
+            entered: 790,
+            leaf_given: 778,
+            revisit_done: 700,
+            declined_instance: 10,
+            declined_triangle: 90,
+            late_commit: 0,
+            late_candidate: 3,
+            leaf_tested: 788,
+            t_off: 1,
+            uv_off: 2,
+            facing_off: 0,
+            visits: 3300,
+            long: 0,
         };
         let said = check_said(&c);
         assert_eq!(
             said,
             "ray tracing hardware check #123456789abcdef: traced 1000 (missed 40, vetoed 2), walks with no slot 7; \
-             the title's hits 50000, before the bound 0 (0.0e0 of them), on a miss 5 (1.0e-4 of them); slot changes in a walk 0"
+             the title's hits 50000, before the bound 0 (0.0e0 of them), on a miss 5 (1.0e-4 of them); slot changes in a walk 0; \
+             guided 800 (instance bad 0, no leaf 12), entered 790 (leaf given 778), done 700, declined 10 instance and 90 triangle \
+             (0.125 of the guided); after done nearer commits 0, hits 3; the card's triangle tested 788 (t off 1, uv off 2, \
+             facing off 0); visits 3300 (4.1 a walk), long 0"
         );
+        // (no walk guided: the parts are of none, not a division by 0)
+        assert!(check_said(&victory_gpu::RtCheck::default()).ends_with(
+            "(0.000 of the guided); after done nearer commits 0, hits 0; \
+             the card's triangle tested 0 (t off 0, uv off 0, facing off 0); visits 0 (0.0 a walk), long 0"
+        ));
         assert!(check_said(&victory_gpu::RtCheck::default()).starts_with("ray tracing hardware check #other: traced 0"));
         assert_eq!(program_name(0), "#other");
+    }
+
+    /// The trace line says per program whether its walks were all guided
+    /// by the card, some guided and some bound, all bound, or emulated, and
+    /// names it the same whichever bits its key carries.
+    #[test]
+    fn a_programs_walks_are_said_guided_bound_or_emulated() {
+        let (assisted, whole, mixed) = (victory_gpu::CALL_STAMP_ASSISTED, victory_gpu::CALL_STAMP_WHOLE, victory_gpu::CALL_STAMP_MIXED);
+        assert_eq!(whole, 1 << 62, "the bit below the assisted one");
+        assert_eq!(mixed, 1 << 61, "the bit below that");
+        let key = 0x0123_4567_89ab_cdef;
+        assert_eq!(stamp_how(key), "emulated");
+        assert_eq!(stamp_how(key | assisted), "hardware (bound)");
+        assert_eq!(stamp_how(key | assisted | whole), "hardware (guided)");
+        assert_eq!(stamp_how(key | assisted | mixed), "hardware (guided and bound)");
+        // (guided bits without assisted are never stamped: not believed)
+        assert_eq!(stamp_how(key | whole), "emulated");
+        assert_eq!(stamp_how(key | mixed), "emulated");
+        assert_eq!(stamp_how(0), "emulated");
+        // The name is the program's alone, bits 61 and 62 set or not.
+        for bits in [0, assisted, whole, mixed, assisted | whole, assisted | mixed] {
+            assert_eq!(program_name(key | bits), "#123456789abcdef", "{bits:#x}");
+        }
     }
 
     /// The card's kinds are named in the GPU side's order: tracing where it

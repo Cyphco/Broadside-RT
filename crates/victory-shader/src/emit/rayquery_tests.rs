@@ -287,31 +287,102 @@ fn reads_of_the_query_are_kept_apart_by_a_proceed() {
 
 #[test]
 fn walks_say_where_they_run_and_come_back_from_the_cache() {
-    use super::{RAY_QUERY_CHECK, RAY_QUERY_OFF, RAY_QUERY_ON};
-    assert_eq!(RayTracing::of(0, 0, RAY_QUERY_ON), RayTracing::NoWalks);
-    assert_eq!(RayTracing::of(0, 3, RAY_QUERY_ON), RayTracing::NoWalks, "no node test, no walk");
-    assert_eq!(RayTracing::of(4, 0, RAY_QUERY_OFF), RayTracing::Emulated(RayTracing::OFF));
-    assert_eq!(RayTracing::of(4, 2, RAY_QUERY_OFF), RayTracing::Emulated(RayTracing::OFF), "off is off");
-    assert_eq!(RayTracing::of(4, 0, RAY_QUERY_ON), RayTracing::Emulated(RayTracing::NOT_RECOGNISED));
-    assert_eq!(RayTracing::of(4, 2, RAY_QUERY_CHECK), RayTracing::Hardware { walks: 2 });
-    let mut every = vec![RayTracing::NoWalks, RayTracing::Hardware { walks: 1 }, RayTracing::Hardware { walks: 40 }];
+    use super::{RAY_QUERY_BOUND, RAY_QUERY_CHECK, RAY_QUERY_CHECK_GUIDED, RAY_QUERY_OFF, RAY_QUERY_ON};
+    assert_eq!(RayTracing::of(0, 0, 0, RAY_QUERY_ON), RayTracing::NoWalks);
+    assert_eq!(RayTracing::of(0, 3, 0, RAY_QUERY_ON), RayTracing::NoWalks, "no node test, no walk");
+    assert_eq!(RayTracing::of(4, 0, 0, RAY_QUERY_OFF), RayTracing::Emulated(RayTracing::OFF));
+    assert_eq!(RayTracing::of(4, 2, 0, RAY_QUERY_OFF), RayTracing::Emulated(RayTracing::OFF), "off is off");
+    assert_eq!(RayTracing::of(4, 0, 0, RAY_QUERY_ON), RayTracing::Emulated(RayTracing::NOT_RECOGNISED));
+    assert_eq!(RayTracing::of(4, 2, 0, RAY_QUERY_CHECK), RayTracing::Hardware { walks: 2, whole: 0 });
+    // Every mode that asks says how many run whole; never more than all of them.
+    for mode in [RAY_QUERY_ON, RAY_QUERY_CHECK, RAY_QUERY_BOUND, RAY_QUERY_CHECK_GUIDED] {
+        assert_eq!(RayTracing::of(4, 2, 1, mode), RayTracing::Hardware { walks: 2, whole: 1 }, "mode {mode}");
+        assert_eq!(RayTracing::of(4, 2, 7, mode), RayTracing::Hardware { walks: 2, whole: 2 }, "mode {mode}");
+    }
+    let mut every = vec![
+        RayTracing::NoWalks,
+        RayTracing::Hardware { walks: 1, whole: 0 },
+        RayTracing::Hardware { walks: 40, whole: 0 },
+        // whole == walks
+        RayTracing::Hardware { walks: 1, whole: 1 },
+        RayTracing::Hardware { walks: 3, whole: 3 },
+        RayTracing::Hardware { walks: 0xFFFF, whole: 0xFFFF },
+        // some of each
+        RayTracing::Hardware { walks: 5, whole: 2 },
+        RayTracing::Hardware { walks: 0xFFFF, whole: 1 },
+    ];
     every.extend(RayTracing::WHY.map(RayTracing::Emulated));
     for r in every {
         assert_eq!(RayTracing::from_words(r.words()), Some(r), "{r:?}");
     }
-    // Dwords it never writes are refused, so the entry is translated again.
-    for words in [[0, 1], [1, 0], [2, RayTracing::WHY.len() as u32], [3, 0], [u32::MAX, u32::MAX]] {
+    // None whole is written as before walks could run whole; some whole, as 3.
+    assert_eq!(RayTracing::Hardware { walks: 4, whole: 0 }.words(), [1, 4]);
+    assert_eq!(RayTracing::Hardware { walks: 4, whole: 3 }.words(), [3, (3 << 16) | 4]);
+    // Dwords it never writes are refused, so the entry is translated again: among them more
+    // whole than walks, none whole written as 3, and no walks at all.
+    for words in [
+        [0, 1],
+        [1, 0],
+        [2, RayTracing::WHY.len() as u32],
+        [3, 0],
+        [3, 4],
+        [3, (4 << 16) | 3],
+        [3, 1 << 16],
+        [3, 0xFFFF_FFFE],
+        [4, 0],
+        [u32::MAX, u32::MAX],
+    ] {
         assert_eq!(RayTracing::from_words(words), None, "{words:?}");
     }
+    // Counts that do not fit a half are written as what is refused.
+    assert_eq!(RayTracing::Hardware { walks: 0x1_0000, whole: 1 }.words(), [3, 0]);
+    assert_eq!(RayTracing::Hardware { walks: 2, whole: 3 }.words(), [3, 0]);
     assert_eq!(RayTracing::Emulated("a reason not listed").words(), [2, RayTracing::WHY.len() as u32]);
-    assert!(RayTracing::Hardware { walks: 1 }.hardware() && !RayTracing::NoWalks.hardware());
+    assert!(RayTracing::Hardware { walks: 1, whole: 0 }.hardware() && !RayTracing::NoWalks.hardware());
+    // How many run whole, 0 where none ask.
+    assert_eq!(RayTracing::Hardware { walks: 5, whole: 2 }.whole(), 2);
+    assert_eq!(RayTracing::Hardware { walks: 5, whole: 0 }.whole(), 0);
+    assert_eq!(RayTracing::NoWalks.whole(), 0);
+    assert_eq!(RayTracing::Emulated(RayTracing::OFF).whole(), 0);
 }
 
 #[test]
-fn the_host_fact_is_one_of_three_and_keys_the_cache() {
-    use super::{RAY_QUERY_CHECK, RAY_QUERY_OFF, RAY_QUERY_ON};
-    for (asked, kept) in [(0, RAY_QUERY_OFF), (1, RAY_QUERY_ON), (2, RAY_QUERY_CHECK), (3, RAY_QUERY_OFF), (u32::MAX, RAY_QUERY_OFF)] {
+fn walks_say_whether_they_run_guided_or_bound() {
+    let said = |walks, whole| RayTracing::Hardware { walks, whole }.to_string();
+    assert_eq!(said(1, 0), "hardware (bound), 1 walk");
+    assert_eq!(said(3, 0), "hardware (bound), 3 walks");
+    assert_eq!(said(1, 1), "hardware (guided), 1 walk");
+    assert_eq!(said(4, 4), "hardware (guided), 4 walks");
+    assert_eq!(said(5, 2), "hardware (guided 2, bound 3), 5 walks");
+    assert_eq!(said(2, 1), "hardware (guided 1, bound 1), 2 walks");
+    assert_eq!(RayTracing::NoWalks.to_string(), "none");
+    assert_eq!(RayTracing::Emulated(RayTracing::OFF).to_string(), format!("emulated: {}", RayTracing::OFF));
+}
+
+#[test]
+fn the_host_fact_is_one_of_five_and_keys_the_cache() {
+    use super::{RAY_QUERY_BOUND, RAY_QUERY_CHECK, RAY_QUERY_CHECK_GUIDED, RAY_QUERY_OFF, RAY_QUERY_ON};
+    for (asked, kept) in [
+        (0, RAY_QUERY_OFF),
+        (1, RAY_QUERY_ON),
+        (2, RAY_QUERY_CHECK),
+        (3, RAY_QUERY_BOUND),
+        (4, RAY_QUERY_CHECK_GUIDED),
+        (5, RAY_QUERY_OFF),
+        (u32::MAX, RAY_QUERY_OFF),
+    ] {
         assert_eq!(lower::ray_query_mode(asked), kept, "{asked}");
+    }
+    // Only the two check modes count the bound.
+    for (mode, counts) in [
+        (RAY_QUERY_OFF, false),
+        (RAY_QUERY_ON, false),
+        (RAY_QUERY_CHECK, true),
+        (RAY_QUERY_BOUND, false),
+        (RAY_QUERY_CHECK_GUIDED, true),
+        (5, false),
+    ] {
+        assert_eq!(lower::counts_bound(mode), counts, "mode {mode}");
     }
     let before = super::translation_fingerprint();
     lower::TEST_RAY_QUERY.set(Some(RAY_QUERY_ON));

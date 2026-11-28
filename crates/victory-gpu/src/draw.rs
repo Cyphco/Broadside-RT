@@ -6187,12 +6187,24 @@ fn dispatch_groups(threads: [u32; 3], size: [u32; 3]) -> [u32; 3] {
 /// place of `list`: of the trace kind, keyed by its program (the compute
 /// stage's key, read once when its container came; 0, by kind alone, if the
 /// pipeline has no stage), with `CALL_STAMP_ASSISTED` when its walks were
-/// given the hardware's slots (`slotted`). None if the timestamps cannot be
-/// had.
+/// given the hardware's slots (`slotted`), and `CALL_STAMP_WHOLE` too when
+/// every one of them is guided by the card, `CALL_STAMP_MIXED` when only
+/// some are (the rest bound), so their card time is said apart. None if the
+/// timestamps cannot be had.
 fn walk_stamp(list: &HostList, p: &HostPipeline, slotted: bool) -> Option<crate::host::call_stamps::CallStamp> {
     let key = p.stages.first().map_or(0, |s| s.shader.key);
     // (A key of 0 stays 0: by kind alone, never a program's.)
     let key = if slotted && key != 0 { key | crate::host::call_stamps::CALL_STAMP_ASSISTED } else { key };
+    // How many of the program's walks the card guides, of how many: all of
+    // them, some, or none (bound).
+    let how = p.stages.first().and_then(|s| s.shader.translated()).map(|t| t.host.ray_tracing);
+    let bit = match how {
+        Some(victory_shader::emit::RayTracing::Hardware { walks, whole }) if slotted && key != 0 && whole > 0 => {
+            if whole >= walks { crate::host::call_stamps::CALL_STAMP_WHOLE } else { crate::host::call_stamps::CALL_STAMP_MIXED }
+        }
+        _ => 0,
+    };
+    let key = key | bit;
     crate::host::call_stamps::stamp_here_keyed(list, crate::host::call_stamps::CALL_STAMP_TRACE, key)
 }
 

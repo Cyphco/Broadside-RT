@@ -62,8 +62,10 @@ pub(crate) struct Shader {
     pub(crate) hash: String,
     /// The same 8 bytes as a number, read once here and not on every
     /// dispatch: the key its walking dispatches' card time is added up by
-    /// (`crate::host::call_stamps`). The top bit is cleared (it says a walk
-    /// was helped by the hardware's structures), and it is never 0 (no key).
+    /// (`crate::host::call_stamps`). The top three bits are cleared (they say
+    /// a walk was helped by the hardware's structures, and whether all or
+    /// some of its walks were guided by the card), and it is never 0 (no
+    /// key).
     #[cfg(windows)]
     pub(crate) key: u64,
     container: Vec<u8>,
@@ -180,13 +182,15 @@ fn shader_alone(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 }
 
 /// The key of a container whose BLAKE3 begins with `hash`: its first 8
-/// bytes in the order the logged hash writes them, the top bit cleared and
-/// never 0 (see [`Shader::key`]).
+/// bytes in the order the logged hash writes them, the top three bits
+/// cleared (the stamps' bits of how its walks ran) and never 0 (see
+/// [`Shader::key`]).
 #[cfg(windows)]
 fn program_key(hash: &[u8; 32]) -> u64 {
+    use crate::host::call_stamps::{CALL_STAMP_ASSISTED, CALL_STAMP_MIXED, CALL_STAMP_WHOLE};
     let mut first = [0u8; 8];
     first.copy_from_slice(&hash[..8]);
-    (u64::from_be_bytes(first) & !crate::host::call_stamps::CALL_STAMP_ASSISTED).max(1)
+    (u64::from_be_bytes(first) & !(CALL_STAMP_ASSISTED | CALL_STAMP_WHOLE | CALL_STAMP_MIXED)).max(1)
 }
 
 impl Shader {

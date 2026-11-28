@@ -26,6 +26,12 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock};
 
+// The tables of the title's leaves: for each bottom level of ours, the node
+// of the title's structure each of its triangles lies in, filled on the card
+// after each build and named by our instance records.
+#[path = "rt_leaves.rs"]
+mod leaves;
+
 /// Frames a thing of ours is kept after the title's last use of it: lists
 /// land up to three frames after the title records them (as
 /// `crate::host::call_stamps` assumes), so a structure, a slot or pool memory
@@ -46,6 +52,10 @@ pub(crate) const STATIC_RETRY_MOST: usize = 4096;
 /// Structures of ours kept at most ([`StructureMap`]); run F had some 3,000
 /// unpacked statics and a few hundred built ones.
 const STRUCTURES_MOST: usize = 1 << 16;
+/// Title addresses whose last build of ours was refused, kept at most for
+/// the veto's causes ([`StructureMap::refused`]): past this they are all
+/// forgotten at once (only the stats line reads them).
+const REFUSED_MOST: usize = 8192;
 /// The largest count of vertices, indices or triangles taken at its word (as
 /// the interposer's `plausible` takes): a larger one is a misread description.
 const COUNT_MOST: u32 = 1 << 26;
@@ -71,10 +81,19 @@ pub(crate) enum Mode {
     /// As `On`, and the walks count whether the hardware's answer was ever
     /// passed by the title's own (it must never be).
     Check,
+    /// The hardware's bound alone (`bound`): one trace a walk says where its
+    /// boxes begin and the title's walk runs from the root to its hit, as
+    /// `On` first shipped, so a run can be measured against that build.
+    Bound,
+    /// As `Check`'s counts of the bound, with the walks the card ends or
+    /// guides beside them (`check-guided`), to prove their answers are the
+    /// title's full walk's.
+    CheckGuided,
 }
 
 /// `VICTORY_RT_HW` (`hw`, unset: None) with `VICTORY_RT_NATIVE=1` (`native`):
-/// `1` or `on` is [`Mode::On`], `check` is [`Mode::Check`], anything else
+/// `1` or `on` is [`Mode::On`], `check` is [`Mode::Check`], `bound` is
+/// [`Mode::Bound`], `check-guided` is [`Mode::CheckGuided`], anything else
 /// [`Mode::Off`]. Without the title's ray tracing running there is nothing
 /// to mirror, so it is Off then whatever `hw` says.
 pub(crate) fn parse_mode(hw: Option<&str>, native: bool) -> Mode {
@@ -85,11 +104,14 @@ pub(crate) fn parse_mode(hw: Option<&str>, native: bool) -> Mode {
     match hw.map(str::trim) {
         Some(v) if v == "1" || v.eq_ignore_ascii_case("on") => Mode::On,
         Some(v) if v.eq_ignore_ascii_case("check") => Mode::Check,
+        Some(v) if v.eq_ignore_ascii_case("bound") => Mode::Bound,
+        Some(v) if v.eq_ignore_ascii_case("check-guided") => Mode::CheckGuided,
         _ => Mode::Off,
     }
 }
 
-/// The switch, read once: `VICTORY_RT_HW=1` (or `on`, or `check`) builds the
+/// The switch, read once: `VICTORY_RT_HW=1` (or `on`, `check`, `bound` or
+/// `check-guided`) builds the
 /// hardware's structures from the title's build calls and lets the walks use
 /// them; it needs `VICTORY_RT_NATIVE=1`, and says so once when that is
 /// missing. Unset: off, and nothing of this file runs.
@@ -110,10 +132,11 @@ pub(crate) fn mode() -> Mode {
 /// What the translator is told of the walks (`victory_shader::emit`
 /// `set_host_ray_query`) for the switch's `mode`, a device that takes
 /// inline ray tracing or not (`inline`), and whether the table of no slots
-/// was made for the walks that cannot have ours (`no_slots`): on or check
-/// only with all three, else off, and the walks are lowered as before.
+/// was made for the walks that cannot have ours (`no_slots`): the switch's
+/// own mode only with all three, else off, and the walks are lowered as
+/// before.
 fn walks_asked(mode: Mode, inline: bool, no_slots: bool) -> u32 {
-    use victory_shader::emit::{RAY_QUERY_CHECK, RAY_QUERY_OFF, RAY_QUERY_ON};
+    use victory_shader::emit::{RAY_QUERY_BOUND, RAY_QUERY_CHECK, RAY_QUERY_CHECK_GUIDED, RAY_QUERY_OFF, RAY_QUERY_ON};
     // (No tier, or nothing to bind where ours cannot be: no walk asks.)
     if !inline || !no_slots {
         return RAY_QUERY_OFF;
@@ -122,7 +145,17 @@ fn walks_asked(mode: Mode, inline: bool, no_slots: bool) -> u32 {
         Mode::Off => RAY_QUERY_OFF,
         Mode::On => RAY_QUERY_ON,
         Mode::Check => RAY_QUERY_CHECK,
+        Mode::Bound => RAY_QUERY_BOUND,
+        Mode::CheckGuided => RAY_QUERY_CHECK_GUIDED,
     }
+}
+
+/// Whether the walks of `mode` read the tables of the title's leaves: only
+/// those the card guides to the title's leaf (on and check guided, as the
+/// translator's `guides_to_leaves`). In the others no table is made, filled
+/// or named, so bound and check cost what they did before the tables.
+pub(crate) fn guides(mode: Mode) -> bool {
+    matches!(mode, Mode::On | Mode::CheckGuided)
 }
 
 // ---------------------------------------------------------------------------
@@ -293,14 +326,21 @@ pub enum Refused {
     Signature,
     /// Descriptions laid out as pointers, or more than are read.
     Layout,
-    /// A top level's instances: too many, or not in the list's upload
-    /// memory (where only the title's CPU, before the call, wrote them).
+    /// A top level's instances: none, or more than a top level of ours
+    /// holds.
     Instances,
+    /// A top level's records not in the list's upload memory (where only
+    /// the title's CPU, before the call, wrote them): written by the card,
+    /// or in memory the layer does not know as upload memory.
+    NotInUpload,
+    /// A top level's records not all patched: none read, or fewer than the
+    /// title's count (the instance ring had less room).
+    ShortRecords,
 }
 
 impl Refused {
     /// Every reason, in the order [`Refused::index`] numbers them.
-    pub(crate) const ALL: [Refused; 11] = [
+    pub(crate) const ALL: [Refused; 13] = [
         Refused::Unread,
         Refused::Boxes,
         Refused::IndexFormat,
@@ -312,6 +352,8 @@ impl Refused {
         Refused::Signature,
         Refused::Layout,
         Refused::Instances,
+        Refused::NotInUpload,
+        Refused::ShortRecords,
     ];
 
     /// Its place in [`Refused::ALL`], for counting by reason.
@@ -333,6 +375,8 @@ impl Refused {
             Refused::Signature => "signature",
             Refused::Layout => "layout",
             Refused::Instances => "instances",
+            Refused::NotInUpload => "not in upload",
+            Refused::ShortRecords => "short records",
         }
     }
 }
@@ -553,6 +597,17 @@ pub(crate) struct Entry {
     /// ([`TopSlots::stale`]). A bit may outlive its slot's tie; it then only
     /// keeps that slot untraced until its next recorded build.
     pub named_by: u16,
+    /// Its memory was last built into by a static from the retry queue
+    /// whose [`Entry::named_from`] has not come yet: that build is ordered
+    /// after no build of the title's, so no build of ours goes into this
+    /// memory before then ([`reusable`]). Also what the veto's causes say
+    /// of it ([`Missing::NotYet`]).
+    pub retried: bool,
+    /// Its table of the title's leaves ([`leaves`]): memory of the tables'
+    /// buffer, filled by the pass recorded after its build, kept by an
+    /// update, moved with its memory when that is reused, and let go with
+    /// it. None when it has none (not triangles, no room).
+    pub leaves: Option<Alloc>,
 }
 
 impl Entry {
@@ -562,7 +617,96 @@ impl Entry {
         // (Perform update says how it was built this time, not what it is.)
         let flags = flags & !PERFORM_UPDATE;
         let allows_update = flags & ALLOW_UPDATE != 0;
-        Entry { title_len, alloc, signature, flags, allows_update, built_frame: frame, named_frame: frame, static_, named_from: 0, named_by: 0 }
+        Entry {
+            title_len,
+            alloc,
+            signature,
+            flags,
+            allows_update,
+            built_frame: frame,
+            named_frame: frame,
+            static_,
+            named_from: 0,
+            named_by: 0,
+            retried: false,
+            leaves: None,
+        }
+    }
+}
+
+/// Whether a build of ours for the title's structure may go into the memory
+/// of ours `held` there (at least `need` bytes of it), in `frame`: that
+/// memory, or None (new memory is taken, and ours counts as moved). A build
+/// `retried` from the queue is the new one.
+///
+/// Memory whose own build may not have run yet (before its
+/// [`Entry::named_from`]) is reused all the same, unless that build was a
+/// retried static's. Ours for one of the title's builds is recorded right
+/// after it in the title's own list, and the title has to order its own
+/// successive builds of one structure (an update reads the last one; two
+/// builds of the same memory must not overlap): ours follow each other the
+/// same way, so ours of the last frame has run by the time this one does,
+/// and an update of it reads a built structure. Before, such memory was
+/// never reused, which moved ours to new memory, held it back from the top
+/// levels another [`HOLD`] frames, and so moved it again at the title's next
+/// build: a bottom level the title builds every frame was never named again
+/// once it had moved, and every top level naming it got the veto. A retried
+/// static is recorded into whatever list makes the next call, ordered after
+/// none of the title's builds: its memory still waits for its frame, and a
+/// retried build goes only into memory whose build has surely run, as before.
+pub(crate) fn reusable(held: Option<&Entry>, retried: bool, frame: u64, need: u64) -> Option<Alloc> {
+    let held = held?;
+    // (A retried static's build may still be on the way: not built over; and
+    // a retried build follows nothing that would order it after held's.)
+    if (held.retried || retried) && frame < held.named_from {
+        return None;
+    }
+    // (Only while it holds the build: an update's always does.)
+    Some(held.alloc).filter(|a| a.size >= need)
+}
+
+/// The first frame a top level may name ours just built in `frame`
+/// ([`Entry::named_from`]): [`HOLD`] frames on for a retried static and for
+/// one moved to new memory (no title build orders its build ahead of a top
+/// level recorded on another thread), else at once; and never before the
+/// frame of what stood in the memory it reuses (`kept`), whose own build is
+/// what a top level recorded meanwhile may still find there.
+pub(crate) fn named_from_after(retried: bool, moved: bool, kept: Option<u64>, frame: u64) -> u64 {
+    let own = if retried || moved { frame.saturating_add(HOLD) } else { 0 };
+    own.max(kept.unwrap_or(0))
+}
+
+/// Why a top level's instance names no bottom level of ours
+/// ([`StructureMap::lookup`]): the veto's causes on the stats line.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Missing {
+    /// Ours is there, but its [`Entry::named_from`] has not come yet: a
+    /// retried static's, or one moved to new memory (`retried` false).
+    NotYet { retried: bool },
+    /// Nothing of ours begins there, but ours for a structure below it
+    /// reaches over it: a copy or an offset into it we did not alias.
+    Inside,
+    /// Our last build for it was refused, for this reason.
+    Refused(Refused),
+    /// None of the above: never built for us, or let go since (a copy that
+    /// dropped it, a top level built over it, room made).
+    Never,
+}
+
+/// Places of [`Missing::index`]: not yet (moved, then retried), inside,
+/// never, then refused by [`Refused::index`].
+pub(crate) const MISSING_CAUSES: usize = 4 + Refused::ALL.len();
+
+impl Missing {
+    /// Its place in counts kept by cause ([`MISSING_CAUSES`] of them).
+    pub(crate) fn index(self) -> usize {
+        match self {
+            Missing::NotYet { retried: false } => 0,
+            Missing::NotYet { retried: true } => 1,
+            Missing::Inside => 2,
+            Missing::Never => 3,
+            Missing::Refused(why) => 4 + why.index(),
+        }
     }
 }
 
@@ -574,6 +718,10 @@ impl Entry {
 #[derive(Default, Debug)]
 pub(crate) struct StructureMap {
     map: BTreeMap<u64, Entry>,
+    /// Title addresses whose last build of ours was refused, with why
+    /// (only for [`Missing::Refused`]): gone again when ours is put in there,
+    /// all forgotten past [`REFUSED_MOST`].
+    refused_at: std::collections::HashMap<u64, Refused>,
 }
 
 impl StructureMap {
@@ -594,23 +742,68 @@ impl StructureMap {
 
     /// The card address of ours for the title's structure at `addr`, which a
     /// top level built in `frame` into `slot` names (so it is in use as of
-    /// `frame`, and `slot` is noted in [`Entry::named_by`]).
-    /// None before its [`Entry::named_from`]: its build may not have run
+    /// `frame`, and `slot` is noted in [`Entry::named_by`]), and its table of
+    /// leaves (found by the same walk of the map, so [`StructureMap::named`]
+    /// takes one lookup an instance).
+    /// Err before its [`Entry::named_from`]: its build may not have run
     /// when a list still to run builds the top level over it (it is noted as
-    /// in use all the same, so it is not let go for room meanwhile).
-    pub(crate) fn lookup(&mut self, addr: u64, frame: u64, slot: usize) -> Option<u64> {
-        let entry = self.map.get_mut(&addr)?;
+    /// in use all the same, so it is not let go for room meanwhile). Err with
+    /// the cause for one we have none for ([`Missing`]).
+    pub(crate) fn lookup(&mut self, addr: u64, frame: u64, slot: usize) -> Result<(u64, Option<Alloc>), Missing> {
+        let Some(entry) = self.map.get_mut(&addr) else {
+            return Err(self.missing(addr));
+        };
         // (Lists of several threads name it, not always in frame order.)
         entry.named_frame = entry.named_frame.max(frame);
         // (Not yet: its memory may still be another structure's, or zeros.)
         if frame < entry.named_from {
-            return None;
+            return Err(Missing::NotYet { retried: entry.retried });
         }
         // (A slot past the table's names nothing a walk can trace.)
         if slot < TOP_SLOTS {
             entry.named_by |= 1 << slot;
         }
-        Some(entry.alloc.va)
+        Ok((entry.alloc.va, entry.leaves))
+    }
+
+    /// [`StructureMap::lookup`], and the contribution our instance record of
+    /// it carries: its table of leaves' step ([`leaves::contribution`]),
+    /// [`leaves::NO_LEAVES`] when it has none.
+    pub(crate) fn named(&mut self, addr: u64, frame: u64, slot: usize) -> Result<(u64, u32), Missing> {
+        // (One lookup an instance: this runs for every instance of every
+        // top level, under the mirror's lock.)
+        let (va, table) = self.lookup(addr, frame, slot)?;
+        Ok((va, leaves::contribution(table.map(|t| t.offset))))
+    }
+
+    /// Ours for the title's structure that begins at `start`, to be changed.
+    pub(crate) fn get_mut(&mut self, start: u64) -> Option<&mut Entry> {
+        self.map.get_mut(&start)
+    }
+
+    /// Why nothing of ours begins at `addr`: our last build for it refused,
+    /// ours below it reaching over it, or neither.
+    fn missing(&self, addr: u64) -> Missing {
+        if let Some(&why) = self.refused_at.get(&addr) {
+            return Missing::Refused(why);
+        }
+        // (At most one below reaches it: extents do not overlap.)
+        let over = self.map.range(..addr).next_back().is_some_and(|(at, e)| at.saturating_add(e.title_len) > addr);
+        if over { Missing::Inside } else { Missing::Never }
+    }
+
+    /// Our build for the title's structure at `start` was refused for `why`
+    /// (nothing of ours is left there), noted for the veto's causes.
+    pub(crate) fn refused(&mut self, start: u64, why: Refused) {
+        if start == 0 {
+            return;
+        }
+        // (Bounded: a title that builds at ever new addresses forgets the
+        // oldest causes with the rest, never grows the note.)
+        if self.refused_at.len() >= REFUSED_MOST && !self.refused_at.contains_key(&start) {
+            self.refused_at.clear();
+        }
+        self.refused_at.insert(start, why);
     }
 
     /// Ours for `start` taken out (the title's structure there is gone, or
@@ -635,6 +828,8 @@ impl StructureMap {
             ONCE.call_once(|| tracing::warn!(STRUCTURES_MOST, "host ray tracing: more structures than are kept; the newest are not built"));
             return Err(entry);
         }
+        // (Ours is there now: an older refusal no longer says anything.)
+        self.refused_at.remove(&start);
         self.map.insert(start, entry);
         Ok(dropped)
     }
@@ -721,6 +916,9 @@ pub(crate) struct Patched {
     /// Instances with a mask that name a bottom level we have none for: the
     /// hardware's top level would miss what the title's finds.
     pub missing_active: u32,
+    /// Those by cause, at [`Missing::index`]: they add up to
+    /// `missing_active`.
+    pub missing: [u32; MISSING_CAUSES],
     /// Instances that can never be hit: a mask of 0, or no bottom level named.
     pub inactive: u32,
 }
@@ -731,13 +929,18 @@ pub(crate) const INSTANCE_BYTES: usize = size_of::<InstanceRecord>();
 /// Writes the title's instance records `src` (its bytes where the title put
 /// them, unaligned, whole records only) into `dst`, the memory our top level
 /// is built from, with each record's bottom level swapped for ours by
-/// `lookup` (title address to card address). Only that qword changes: the
-/// matrix, id, mask, contribution and flags go over as they are. A bottom
+/// `lookup` (title address to card address, and the contribution that names
+/// the table of leaves of ours, [`StructureMap::named`]). Only those change: the
+/// bottom level's qword, and the contribution, the low 24 bits of dword 13
+/// (no hit group reads it: our walks trace inline, and read it back to find
+/// the table). The matrix, id, mask and flags go over as they are, record i
+/// to place i (DXR's InstanceIndex is the title's record index). A bottom
 /// level `lookup` does not know becomes 0, which DXR takes as an instance
-/// that is never hit, and counts as missing when its mask is not 0.
+/// that is never hit, and counts as missing, by `lookup`'s cause, when its
+/// mask is not 0; its contribution stays the title's.
 ///
 /// `dst` is only written, never read: it is upload memory, write-combined.
-pub(crate) fn patch_instances(src: &[u8], dst: &mut [InstanceRecord], mut lookup: impl FnMut(u64) -> Option<u64>) -> Patched {
+pub(crate) fn patch_instances(src: &[u8], dst: &mut [InstanceRecord], mut lookup: impl FnMut(u64) -> Result<(u64, u32), Missing>) -> Patched {
     let records = (src.len() / INSTANCE_BYTES).min(dst.len());
     let mut patched = Patched { records, ..Patched::default() };
     for (i, out) in dst.iter_mut().take(records).enumerate() {
@@ -749,16 +952,18 @@ pub(crate) fn patch_instances(src: &[u8], dst: &mut [InstanceRecord], mut lookup
             patched.inactive += 1;
         } else {
             match lookup(record.structure) {
-                Some(va) => {
+                Ok((va, table)) => {
                     record.structure = va;
+                    record.contribution_flags = leaves::with_contribution(record.contribution_flags, table);
                     if !active {
                         patched.inactive += 1;
                     }
                 }
-                None => {
+                Err(why) => {
                     record.structure = 0;
                     if active {
                         patched.missing_active += 1;
+                        patched.missing[why.index()] += 1;
                     } else {
                         patched.inactive += 1;
                     }
@@ -1483,6 +1688,25 @@ pub(crate) fn top_asked(build: &TopBuild) -> Result<(u64, u32), Refused> {
     Ok((at, count))
 }
 
+/// Whether a top level's `bytes` of records from title address `at` lie
+/// whole in the upload memory allocation `block` (`crate::upload::block`'s
+/// answer for `at`: where the allocation begins and its bytes, None when
+/// `at` is in none). Else [`Refused::NotInUpload`]: only records the title's
+/// CPU wrote before the call are what its build reads.
+pub(crate) fn records_in_upload(at: u64, bytes: u64, block: Option<(usize, usize)>) -> Result<(), Refused> {
+    let Some((from, len)) = block else {
+        return Err(Refused::NotInUpload);
+    };
+    // (Widened: an allocation's end may lie past what a usize adds up to.)
+    let (from, len) = (from as u64, len as u64);
+    let end = at.checked_add(bytes).ok_or(Refused::NotInUpload)?;
+    if at >= from && from.checked_add(len).is_some_and(|block_end| end <= block_end) {
+        Ok(())
+    } else {
+        Err(Refused::NotInUpload)
+    }
+}
+
 /// What a top level of ours is built as.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum TopAs {
@@ -1490,9 +1714,10 @@ pub(crate) enum TopAs {
     Whole(u32),
     /// The veto alone, for this reason.
     Veto(Refused),
-    /// The veto alone: this many instances that can be hit name a bottom
-    /// level we have none for (ours would miss what the title's finds).
-    Missing(u32),
+    /// The veto alone: instances that can be hit name a bottom level we
+    /// have none for (ours would miss what the title's finds), this many by
+    /// cause ([`Missing::index`]).
+    Missing([u32; MISSING_CAUSES]),
 }
 
 /// What a top level of ours is built as: `asked` is its count of records
@@ -1507,14 +1732,14 @@ pub(crate) fn top_as(asked: Result<u32, Refused>, patched: Option<Patched>) -> T
         Err(why) => return TopAs::Veto(why),
     };
     let Some(patched) = patched else {
-        return TopAs::Veto(Refused::Instances);
+        return TopAs::Veto(Refused::ShortRecords);
     };
     // (A record short: the ring had less room than the title's records.)
     if patched.records != count as usize {
-        return TopAs::Veto(Refused::Instances);
+        return TopAs::Veto(Refused::ShortRecords);
     }
     if patched.missing_active > 0 {
-        return TopAs::Missing(patched.missing_active);
+        return TopAs::Missing(patched.missing);
     }
     TopAs::Whole(count)
 }
@@ -1532,6 +1757,8 @@ struct Topped {
     vetoed: [AtomicU64; Refused::ALL.len()],
     missing: AtomicU64,
     missing_instances: AtomicU64,
+    /// The instances missing, by cause ([`Missing::index`]).
+    missing_by: [AtomicU64; MISSING_CAUSES],
     /// Not built: no slot was free, or the list recorded nowhere.
     unslotted: AtomicU64,
     unrecorded: AtomicU64,
@@ -1549,6 +1776,7 @@ static TOPPED: Topped = Topped {
     vetoed: [const { AtomicU64::new(0) }; Refused::ALL.len()],
     missing: AtomicU64::new(0),
     missing_instances: AtomicU64::new(0),
+    missing_by: [const { AtomicU64::new(0) }; MISSING_CAUSES],
     unslotted: AtomicU64::new(0),
     unrecorded: AtomicU64::new(0),
     walks_slotted: AtomicU64::new(0),
@@ -1572,6 +1800,7 @@ struct TopTally {
     vetoed: [u64; Refused::ALL.len()],
     missing: u64,
     missing_instances: u64,
+    missing_by: [u64; MISSING_CAUSES],
     unslotted: u64,
 }
 
@@ -1584,9 +1813,13 @@ impl TopTally {
                 self.instances += u64::from(count);
             }
             TopAs::Veto(why) => self.vetoed[why.index()] += 1,
-            TopAs::Missing(instances) => {
+            TopAs::Missing(by) => {
                 self.missing += 1;
-                self.missing_instances += u64::from(instances);
+                // (Every instance missing has one cause: they add up.)
+                for (sum, &n) in self.missing_by.iter_mut().zip(&by) {
+                    *sum += u64::from(n);
+                    self.missing_instances += u64::from(n);
+                }
             }
         }
     }
@@ -1618,7 +1851,7 @@ impl TopTally {
                 sum.fetch_add(n, Relaxed);
             }
         }
-        for (sum, &n) in t.vetoed.iter().zip(&self.vetoed) {
+        for (sum, &n) in t.vetoed.iter().zip(&self.vetoed).chain(t.missing_by.iter().zip(&self.missing_by)) {
             if n != 0 {
                 sum.fetch_add(n, Relaxed);
             }
@@ -1628,7 +1861,9 @@ impl TopTally {
 
 /// The top levels' part of the hardware's clause, over the `frames` since
 /// the last one, and the counts back to zero: built a frame (whole, with
-/// their instances, and the veto alone by reason), the slots `tied` now,
+/// their instances, and the veto alone by reason, the bottom levels missing
+/// with their instances by cause, each an average over those top levels),
+/// the slots `tied` now,
 /// and those not built (no slot free, not recorded); then the dispatches
 /// of walks asking the hardware, bound to the slots or to none.
 fn topped_said(frames: f64, tied: usize) -> String {
@@ -1640,11 +1875,28 @@ fn topped_said(frames: f64, tied: usize) -> String {
     let instances = take(&t.instances);
     let missing = take(&t.missing);
     let missing_instances = take(&t.missing_instances);
-    // The veto's reasons, the bottom levels missing first.
+    let by: [u64; MISSING_CAUSES] = std::array::from_fn(|i| take(&t.missing_by[i]));
+    // The veto's reasons, the bottom levels missing first, with why ours
+    // were not there (an average a top level, as the instances are).
     let mut vetoed = Vec::new();
     let mut vetoes = missing;
     if missing != 0 {
-        vetoed.push(format!("bottom levels missing {:.1} ({:.0} instances each)", per(missing), missing_instances as f64 / missing as f64));
+        let each = |n: u64| n as f64 / missing as f64;
+        let refused = |why: Refused| by[Missing::Refused(why).index()];
+        let reasons: Vec<String> =
+            Refused::ALL.into_iter().filter(|&why| refused(why) != 0).map(|why| format!("{} {:.0}", why.name(), each(refused(why)))).collect();
+        let reasons = if reasons.is_empty() { String::new() } else { format!(" ({})", reasons.join(", ")) };
+        let not_yet = by[Missing::NotYet { retried: false }.index()] + by[Missing::NotYet { retried: true }.index()];
+        vetoed.push(format!(
+            "bottom levels missing {:.1} ({:.0} instances each: not yet named {:.0} (retried {:.0}), inside another {:.0}, refused {:.0}{reasons}, never built {:.0})",
+            per(missing),
+            each(missing_instances),
+            each(not_yet),
+            each(by[Missing::NotYet { retried: true }.index()]),
+            each(by[Missing::Inside.index()]),
+            each(Refused::ALL.into_iter().map(refused).sum()),
+            each(by[Missing::Never.index()]),
+        ));
     }
     for why in Refused::ALL {
         let n = take(&t.vetoed[why.index()]);
@@ -1704,6 +1956,35 @@ pub struct RtCheck {
     pub on_miss: u64,
     /// Traces of another slot within one walk (the resets missed a start).
     pub slot_changes: u64,
+    /// Check guided (`VICTORY_RT_HW=check-guided`), the guided lane walks
+    /// (`victory_shader::emit` `rt_count` from `GUIDED` on, each said there):
+    /// first traces that guided a walk, those whose hit the title's top
+    /// level did not agree with, and walks guided with no leaf to hand over.
+    pub guided: u64,
+    pub instance_bad: u64,
+    pub leaf_refused: u64,
+    /// The steps the guided walks took: the bottom level's root reached, the
+    /// leaf handed over there, done at the root, and the instance or the
+    /// triangle given up.
+    pub entered: u64,
+    pub leaf_given: u64,
+    pub revisit_done: u64,
+    pub declined_instance: u64,
+    pub declined_triangle: u64,
+    /// After done: a nearer commit (must be 0), and the title's hits short of
+    /// the extent (what an ended walk skips).
+    pub late_commit: u64,
+    pub late_candidate: u64,
+    /// The title's tests of the triangle the card hit, in the leaf handed
+    /// over, and of those the distance, barycentrics and face off the card's.
+    pub leaf_tested: u64,
+    pub t_off: u64,
+    pub uv_off: u64,
+    pub facing_off: u64,
+    /// Node tests of the guided walks' guided part, and walks past
+    /// `bvh::LONG_WALK` of them.
+    pub visits: u64,
+    pub long: u64,
 }
 
 impl RtCheck {
@@ -1721,6 +2002,22 @@ impl RtCheck {
             before_bound: at(BEFORE_BOUND),
             on_miss: at(ON_MISS),
             slot_changes: at(SLOT_CHANGES),
+            guided: at(GUIDED),
+            instance_bad: at(INSTANCE_BAD),
+            leaf_refused: at(LEAF_REFUSED),
+            entered: at(ENTERED),
+            leaf_given: at(LEAF_GIVEN),
+            revisit_done: at(REVISIT_DONE),
+            declined_instance: at(DECLINED_INSTANCE),
+            declined_triangle: at(DECLINED_TRIANGLE),
+            late_commit: at(LATE_COMMIT),
+            late_candidate: at(LATE_CANDIDATE),
+            leaf_tested: at(LEAF_TESTED),
+            t_off: at(T_OFF),
+            uv_off: at(UV_OFF),
+            facing_off: at(FACING_OFF),
+            visits: at(VISITS),
+            long: at(LONG),
         }
     }
 }
@@ -2319,6 +2616,19 @@ mod card {
         crate::host::mapped(&hw.device).map_err(|e| format!("the structures' memory is not mapped ({e})"))?;
         let veto = build_veto(hw, &tops)?;
         let _ = hw.veto.set(veto);
+        // The tables of the title's leaves and their pass: without them the
+        // structures still work, and no bottom level has a table. Only for
+        // the modes whose walks read them (`guides`): bound and check make
+        // none, and the walks' view of them is a view of nothing. Made
+        // before the slots are published: a heap's run of views is written
+        // once, at its first walk dispatch once the slots are there
+        // (`views_base`), so tables made after it would leave that heap's
+        // view of them a view of nothing for the run.
+        if super::guides(super::mode())
+            && let Err(why) = super::leaves::make(&hw.device)
+        {
+            tracing::warn!("host ray tracing: {why}; no bottom level has a table of the title's leaves");
+        }
         let _ = hw.tops.set(tops);
         Ok(())
     }
@@ -2356,7 +2666,7 @@ mod card {
     /// A buffer of ours: `bytes` in a heap of `kind`, in `state`, writable
     /// by the card if `writable`, made resident (the caller waits for it to
     /// be mapped, `crate::host::mapped`, before anything names it).
-    fn committed(device: &ID3D12Device, kind: D3D12_HEAP_TYPE, bytes: u64, state: D3D12_RESOURCE_STATES, writable: bool) -> windows::core::Result<ID3D12Resource> {
+    pub(super) fn committed(device: &ID3D12Device, kind: D3D12_HEAP_TYPE, bytes: u64, state: D3D12_RESOURCE_STATES, writable: bool) -> windows::core::Result<ID3D12Resource> {
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: bytes.max(1),
@@ -2515,7 +2825,7 @@ mod card {
     /// A barrier between any two writes and reads of unordered-access
     /// memory, ours and the title's alike: builds before and after it are
     /// ordered.
-    fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
+    pub(super) fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
         D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }
     }
 
@@ -2684,6 +2994,35 @@ mod card {
         Ok(InstanceSpace { va: r.va + offset, buffer, records })
     }
 
+    /// Bytes for a pass's job list in this frame's region of the instance
+    /// ring ([`job_space`]), written once and read by the card when the
+    /// list runs.
+    pub(crate) struct JobSpace {
+        pub va: u64,
+        pub buffer: ID3D12Resource,
+        /// The bytes as dwords, in write-combined memory: written in order,
+        /// never read.
+        pub data: *mut u32,
+    }
+
+    /// Room for `bytes` of a job list in this frame, beside the instance
+    /// records ([`instance_space`]); None for none or more than a region
+    /// holds, and when it is used up.
+    pub(crate) fn job_space(bytes: u64) -> Option<JobSpace> {
+        if bytes == 0 || bytes > INSTANCES_BYTES {
+            return None;
+        }
+        let hw = hw()?;
+        let frame = crate::frame::current();
+        let mut r = hw.instances[(frame % HOLD) as usize].lock().unwrap_or_else(|e| e.into_inner());
+        let buffer = r.buffer.clone().filter(|_| r.data != 0)?;
+        let offset = r.bump.take(frame, bytes, INSTANCE_ALIGN)?;
+        // (Inside the region's mapping, which lives for the run; 16-aligned,
+        // handed out once in this frame and again HOLD frames later at the
+        // soonest, when the lists that read it have run.)
+        Some(JobSpace { va: r.va + offset, buffer, data: (r.data + offset as usize) as *mut u32 })
+    }
+
     // -- the top levels' slots, on the title's threads ---------------------
 
     /// Slot `slot`'s card address and the slots' buffer (for the list to
@@ -2707,7 +3046,7 @@ mod card {
     pub(crate) fn veto_job(dest: u64, slots: ID3D12Resource) -> Option<Job> {
         let veto = hw()?.veto.get()?;
         let pool = pool_buffer(veto.top.pool)?;
-        Some(Job { dest, flags: 0, scratch: 0, of: Of::Clone { source: veto.top.va }, keep: vec![slots, pool] })
+        Some(Job { dest, flags: 0, scratch: 0, of: Of::Clone { source: veto.top.va }, keep: vec![slots, pool], leaves: None })
     }
 
     /// Held while the slot table's mapped rows are written ([`write_table`])
@@ -2765,13 +3104,17 @@ mod card {
     const VIEW_HEAPS_MOST: usize = 4096;
 
     /// By the host heap's identity, the first of its run of [`TOP_SLOTS`]
-    /// views of the slots ([`views_base`]).
+    /// views of the slots and the view of the tables of leaves
+    /// ([`views_base`]).
     static VIEWS: std::sync::LazyLock<std::sync::RwLock<std::collections::HashMap<u64, u32>>> = std::sync::LazyLock::new(Default::default);
 
     /// The first of `heap`'s [`TOP_SLOTS`] views of the slots, a view of
-    /// slot n at its index plus n: a run of its dynamic slots held for the
-    /// heap's life (not given back with a list's), written once, since a
-    /// slot never moves; the walks bound to `heap` name ours through it.
+    /// slot n at its index plus n, then the view of the tables of the title's
+    /// leaves (at [`super::leaves::LEAVES_VIEW`]: a raw view of the tables'
+    /// whole buffer, whose reads past it return zeros): a run of its dynamic
+    /// slots held for the heap's life (not given back with a list's),
+    /// written once, since a slot and the tables never move; the walks
+    /// bound to `heap` name ours through it.
     /// None until the slots are made, or when the heap has no such run free.
     /// (Asked for by the walks' binding at their dispatches, [`walk_binding`].)
     fn views_base(heap: &crate::descriptor::host::HostHeap) -> Option<u32> {
@@ -2788,10 +3131,11 @@ mod card {
         if views.len() >= VIEW_HEAPS_MOST {
             return None;
         }
-        let base = heap.dynamic(TOP_SLOTS as u32)?;
+        let base = heap.dynamic(TOP_SLOTS as u32 + 1)?;
         for slot in 0..TOP_SLOTS as u32 {
             heap.structure_at(base + slot, tops.va + u64::from(slot) * tops.stride);
         }
+        super::leaves::view(heap, base + super::leaves::LEAVES_VIEW);
         views.insert(id, base);
         Some(base)
     }
@@ -2803,7 +3147,9 @@ mod card {
         /// The card address of the slot table its root view (`t251`) names.
         pub table: u64,
         /// The view-heap slot of slot 0's structure, its `USER_RT_VIEWS`
-        /// word (0 with the table of no slots, which never reads it).
+        /// word (0 with the table of no slots, which never reads it); the
+        /// tables of the title's leaves are the view
+        /// [`super::leaves::LEAVES_VIEW`] slots past it.
         pub views: u32,
         /// Bound to ours while some traced row holds a whole build
         /// ([`super::TopSlots::assisting`]): its walks can be bounded by the
@@ -3007,6 +3353,9 @@ mod card {
         pub scratch: u64,
         pub of: Of,
         pub keep: Vec<ID3D12Resource>,
+        /// A bottom level's table of leaves, filled by the pass recorded
+        /// after the builds ([`super::leaves::record`]).
+        pub leaves: Option<super::leaves::Fill>,
     }
 
     impl Job {
@@ -3031,9 +3380,11 @@ mod card {
     /// level may name a bottom level built here), each kind between card
     /// stamps of its own when they are on; a barrier before orders the
     /// builds after the title's own work, one after orders the walks after
-    /// them. False, and nothing recorded, when builds are not working or
-    /// the list records nowhere. A build changes no pipeline or root state,
-    /// so nothing of the title's is set again.
+    /// them. Then the pass that fills the bottom levels' tables of leaves
+    /// from the title's structures ([`super::leaves::record`]). False, and
+    /// nothing recorded, when builds are not working or the list records
+    /// nowhere. A build changes no pipeline or root state; the pass does,
+    /// and then what the title set is set again.
     pub(crate) fn structures_hw(list: *const c_void, jobs: Vec<Job>) -> bool {
         if list.is_null() || jobs.is_empty() || !working() {
             return false;
@@ -3042,7 +3393,8 @@ mod card {
             list.cast(),
             Box::new(move |host| {
                 record(host, &jobs);
-                false
+                let fills: Vec<&super::leaves::Fill> = jobs.iter().filter_map(|j| j.leaves.as_ref()).collect();
+                super::leaves::record(host, &fills)
             }),
         )
     }
@@ -3168,9 +3520,10 @@ mod mirror {
     };
     use super::{
         BottomBuild, Entry, GeometryDesc, INSTANCE_BYTES, MIRRORED, Mirror, Over, PERFORM_UPDATE, Patched, RETRIES_A_CALL, Refused, Signature,
-        StaticBuild, TOP_FLAGS, Tally, TopAs, TopBuild, TopTally, bottom_how, mirror, mirrored_said, on, patch_instances, planned, top_as, top_asked,
-        topped_said,
+        StaticBuild, TOP_FLAGS, Tally, TopAs, TopBuild, TopTally, bottom_how, guides, mirror, mirrored_said, mode, named_from_after, on, patch_instances,
+        planned, records_in_upload, reusable, top_as, top_asked, topped_said,
     };
+    use super::leaves::{self, Fill, NOT_TRIANGLES, ONCE, leaves_hw, table_free, table_memory};
 
     // Direct3D's copy modes the title's copies name.
     const COPY_CLONE: i32 = 0;
@@ -3189,10 +3542,52 @@ mod mirror {
         retried: bool,
     }
 
-    /// Lets go of every structure of ours in `gone`.
+    /// Lets go of every structure of ours in `gone`, and of its table of
+    /// leaves with it.
     fn let_go(gone: impl IntoIterator<Item = Entry>) {
         for entry in gone {
-            structure_free(entry.alloc);
+            leaves::freed(
+                entry,
+                |alloc| {
+                    structure_free(alloc);
+                },
+                table_free,
+            );
+        }
+    }
+
+    /// The table of leaves of ours at the title's `dest` filled again from
+    /// the title's structure there, by a pass recorded into `list` after the
+    /// title's copy that put it there (a compaction moved ours, a clone made
+    /// it): one is made for ours that has none, or a larger one for ours
+    /// whose table is too small. Nothing for ours that is not triangles.
+    fn refill(list: *const c_void, dest: u64) {
+        let fill = {
+            let mut m = mirror();
+            let Some(entry) = m.map.get_mut(dest) else { return };
+            // (No walk of this mode reads a table: none is made.)
+            if !guides(mode()) {
+                return;
+            }
+            // (a geometry that asks its any-hit code once: no table, the
+            // walks only bound it, `leaves::once`)
+            if leaves::once_signed(&entry.signature) {
+                leaves::count(ONCE, 1);
+                return;
+            }
+            let Some(layout) = leaves::layout_signed(&entry.signature) else {
+                leaves::count(NOT_TRIANGLES, 1);
+                return;
+            };
+            let kept = leaves::reuse(entry.leaves, false, Some(layout.bytes()));
+            if let Some(gone) = kept.free {
+                table_free(gone);
+            }
+            entry.leaves = kept.keep.or_else(|| table_memory(layout.bytes()));
+            entry.leaves.map(|table| Fill { table, dest, title_len: entry.title_len, layout })
+        };
+        if let Some(fill) = fill {
+            leaves_hw(list, vec![fill]);
         }
     }
 
@@ -3217,7 +3612,8 @@ mod mirror {
 
     /// The job that builds ours for `want`, and how it is built over what
     /// stood there; ours is in the map from now on. Or why not, and nothing
-    /// of ours is left at `dest`.
+    /// of ours is left at `dest` (the reason noted there for the veto's
+    /// causes, `StructureMap::refused`).
     fn bottom_job(want: &Want<'_>) -> Result<(Job, Over), Refused> {
         if want.dest == 0 {
             return Err(Refused::Unread);
@@ -3243,12 +3639,22 @@ mod mirror {
             }
             held
         };
-        let (job, entry, over) = made(want, held, frame)?;
+        let (job, entry, over) = match made(want, held, frame) {
+            Ok(got) => got,
+            Err(why) => {
+                mirror().map.refused(want.dest, why);
+                return Err(why);
+            }
+        };
         // Noted only now that it is to be built (what it overlapped is gone,
         // and the slots that named that are not traced until built again).
         let kept = {
             let mut m = mirror();
             let kept = m.map.insert(want.dest, entry);
+            // (Not kept: refused for room, as the caller counts it.)
+            if kept.is_err() {
+                m.map.refused(want.dest, Refused::NoRoom);
+            }
             let named_by = kept.as_ref().map_or(0, |dropped| dropped.iter().fold(0u16, |bits, e| bits | e.named_by));
             if m.slots.stale(named_by) != 0 {
                 publish(&mut m, frame);
@@ -3300,21 +3706,38 @@ mod mirror {
         };
         // The memory: ours that stood there while it holds the build, else
         // new. (An update's always does, its shape being the same; one that
-        // would not is built anew in new memory, never past ours.) Never
-        // ours whose own build may not have run yet (before its
-        // `Entry::named_from`: a retried static, or one moved): an update
-        // would read memory that is not a built structure, and a build there
-        // could be written over by that one when it runs. It is built anew in
-        // new memory, and held back from the top levels as one moved.
-        let reused = held.as_ref().filter(|e| frame >= e.named_from).map(|e| e.alloc).filter(|a| a.size >= sizes.result);
+        // would not is built anew in new memory, never past ours.) Never a
+        // retried static's whose own build may not have run yet (before its
+        // `Entry::named_from`): no build of the title's orders that build,
+        // so an update would read memory that is not a built structure, and
+        // a build there could be written over by that one when it runs. It
+        // is built anew in new memory, and held back from the top levels as
+        // one moved. Ours not yet named otherwise is reused: its build was
+        // recorded right after the title's last build of this structure,
+        // which the title orders ahead of its build now (`reusable`), where
+        // before such memory was never reused, and a bottom level the title
+        // builds every frame moved, and was held back, at every build.
+        let reused = reusable(held.as_ref(), want.retried, frame, sizes.result);
         if over == Over::Update && reused.is_none() {
             over = Over::Rebuild;
             flags &= !PERFORM_UPDATE;
         }
         // Named only once its build has surely run, for one retried or moved
-        // to new memory from ours that stood there (`Entry::named_from`).
+        // to new memory from ours that stood there, and not before the
+        // memory it reuses was to be named (`Entry::named_from`): a top level
+        // recorded meanwhile on another thread may find only that one's
+        // build there, so naming still waits the whole hold after the move.
         let moved = held.is_some() && reused.is_none();
-        let named_from = if want.retried || moved { frame.saturating_add(super::HOLD) } else { 0 };
+        let kept = reused.and(held.as_ref().map(|e| e.named_from));
+        let named_from = named_from_after(want.retried, moved, kept, frame);
+        // (A retried static's memory reused before its frame: never, by
+        // `reusable`; carried all the same so its build is never built over
+        // early whatever that rule becomes.)
+        let retried = want.retried || (reused.is_some() && held.as_ref().is_some_and(|e| e.retried && frame < e.named_from));
+        // The table of leaves of ours that stood there goes with its memory
+        // when that is reused (kept, filled again, or let go below); with
+        // ours let go otherwise.
+        let held_table = reused.and(held.as_ref().and_then(|e| e.leaves));
         let (alloc, pool) = match reused {
             Some(alloc) => match pool_buffer(alloc.pool) {
                 Some(pool) => (alloc, pool),
@@ -3340,12 +3763,46 @@ mod mirror {
             Ok(got) => got,
             Err(why) => {
                 structure_free(alloc);
+                if let Some(table) = held_table {
+                    table_free(table);
+                }
                 return Err(why);
             }
         };
-        let job = Job { dest: alloc.va, flags, scratch: scratch_va, of: Of::Bottom(placement), keep: vec![pool, scratch_buffer] };
+        // Its table of the title's leaves: an update's kept as it is (a refit
+        // moves no leaf), any other build's filled by the pass after it, in
+        // the table that stood with the memory while it holds the layout,
+        // else in a new one. None for a bottom level that can have none, or
+        // with no room for it.
+        // (None in a mode whose walks read no table, `guides`: ours keeps
+        // no table, and its instances carry NO_LEAVES.)
+        // (None too for a geometry that asks its any-hit code once,
+        // `leaves::once`: the walks only bound it.)
+        let guided = guides(mode());
+        let once = guided && leaves::once(geometries);
+        let layout = leaves::layout(geometries).filter(|_| guided && !once);
+        if once {
+            leaves::count(ONCE, 1);
+        } else if guided && layout.is_none() {
+            leaves::count(NOT_TRIANGLES, 1);
+        }
+        let kept = leaves::reuse(held_table, over == Over::Update, layout.as_ref().map(leaves::Layout::bytes));
+        if let Some(gone) = kept.free {
+            table_free(gone);
+        }
+        let table = match (kept.fill, &layout) {
+            (true, Some(layout)) => kept.keep.or_else(|| table_memory(layout.bytes())),
+            _ => kept.keep,
+        };
+        let fill = match (kept.fill, table, layout) {
+            (true, Some(table), Some(layout)) => Some(Fill { table, dest: want.dest, title_len: want.title_len, layout }),
+            _ => None,
+        };
+        let job = Job { dest: alloc.va, flags, scratch: scratch_va, of: Of::Bottom(placement), keep: vec![pool, scratch_buffer], leaves: fill };
         let mut entry = Entry::new(want.title_len, alloc, signature, flags, frame, want.static_);
         entry.named_from = named_from;
+        entry.retried = retried;
+        entry.leaves = table;
         Ok((job, entry, over))
     }
 
@@ -3418,6 +3875,8 @@ mod mirror {
             let mut statics = Vec::new();
             for (dest, build) in noted {
                 drop_at(dest);
+                // (Counted refused for room: so said by the veto's causes.)
+                mirror().map.refused(dest, Refused::NoRoom);
                 statics.extend(build);
             }
             tally.unrecorded(bottoms);
@@ -3519,17 +3978,24 @@ mod mirror {
     /// memory holds them whole: the title's CPU wrote them there before it
     /// recorded the build, as `crate::memory`'s scan of the same memory
     /// assumes, so they are what the title's build reads. Records anywhere
-    /// else are refused ([`Refused::Instances`]): shaders of a list not yet
+    /// else are refused ([`Refused::NotInUpload`]): shaders of a list not yet
     /// submitted, or the title's CPU after the call, may still write them,
     /// and records older than the title's would bound a walk past a hit it
     /// has now.
     fn whole(at: u64, count: u32, frame: u64, slot: usize, dest: u64, slots: &ID3D12Resource) -> Result<(Job, Patched), Refused> {
         let bytes = count as usize * INSTANCE_BYTES;
         // (`top_asked` checked that the records end inside the address space.)
-        let in_upload = crate::upload::block(at as usize)
-            .is_some_and(|(from, len)| at as usize >= from && (at as usize).checked_add(bytes).is_some_and(|e| e <= from + len));
-        if !in_upload {
-            return Err(Refused::Instances);
+        let block = crate::upload::block(at as usize);
+        if let Err(why) = records_in_upload(at, bytes as u64, block) {
+            // Said once, with what the upload memory answered, so a run
+            // shows why the world's top levels are not built whole.
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    "host ray tracing: a top level's {count} records at {at:#x} ({bytes} bytes) are not in the list's upload memory (its allocation there: {block:x?}); it is built as the veto"
+                )
+            });
+            return Err(why);
         }
         // DXR's sizes (a slot holds the most a top level may take), scratch,
         // and the records' room.
@@ -3546,7 +4012,7 @@ mod mirror {
             // the `bytes` from `at` (its arena stays mapped for the process's
             // life), written by the title before the build call.
             let src: &[u8] = unsafe { std::slice::from_raw_parts(at as *const u8, bytes) };
-            patch_instances(src, space.records, |structure| m.map.lookup(structure, frame, slot))
+            patch_instances(src, space.records, |structure| m.map.named(structure, frame, slot))
         };
         let job = Job {
             dest,
@@ -3554,6 +4020,7 @@ mod mirror {
             scratch: scratch_va,
             of: Of::Top { instances: space.va, count },
             keep: vec![slots.clone(), space.buffer, scratch_buffer],
+            leaves: None,
         };
         Ok((job, patched))
     }
@@ -3721,6 +4188,9 @@ mod mirror {
                     Some(dropped) => {
                         let_go(dropped);
                         MIRRORED.aliased.fetch_add(1, Relaxed);
+                        // (The title's compacted copy may lay its nodes out
+                        // apart from where they were: read again.)
+                        refill(list, dest);
                     }
                     // (Nothing of ours to move: what stood at `dest` is stale.)
                     None => dropped([dest]),
@@ -3781,6 +4251,8 @@ mod mirror {
         }
         if clone_hw(list, alloc.va, from.alloc.va, vec![pool, from_pool]) {
             MIRRORED.cloned.fetch_add(1, Relaxed);
+            // Its own table, read from the title's clone.
+            refill(list, dest);
         } else {
             drop_at(dest);
             MIRRORED.refused[Refused::NoRoom.index()].fetch_add(1, Relaxed);
@@ -3795,7 +4267,7 @@ mod mirror {
             let m = mirror();
             (m.map.len(), m.map.bytes(), m.retry.len())
         };
-        mirrored_said(frames, held, bytes, waiting)
+        format!("{}; {}", mirrored_said(frames, held, bytes, waiting), leaves::said(frames))
     }
 
     /// The top levels' part of the builder's stats line over `frames`
@@ -3839,31 +4311,42 @@ mod tests {
     }
 
     /// The switch is off without the title's ray tracing, whatever it says,
-    /// and reads 1, on and check otherwise.
+    /// and reads 1, on, check, bound and check-guided otherwise.
     #[test]
     fn the_switch_needs_native_ray_tracing() {
         assert_eq!(parse_mode(Some("1"), true), Mode::On);
         assert_eq!(parse_mode(Some("on"), true), Mode::On);
         assert_eq!(parse_mode(Some("ON"), true), Mode::On);
         assert_eq!(parse_mode(Some("check"), true), Mode::Check);
+        assert_eq!(parse_mode(Some("bound"), true), Mode::Bound);
+        assert_eq!(parse_mode(Some(" BOUND "), true), Mode::Bound);
+        assert_eq!(parse_mode(Some("check-guided"), true), Mode::CheckGuided);
+        assert_eq!(parse_mode(Some("Check-Guided"), true), Mode::CheckGuided);
+        // (only with the dash: the menu writes it so)
+        assert_eq!(parse_mode(Some("check guided"), true), Mode::Off);
+        assert_eq!(parse_mode(Some("check_guided"), true), Mode::Off);
         assert_eq!(parse_mode(Some("0"), true), Mode::Off);
         assert_eq!(parse_mode(Some("yes"), true), Mode::Off);
         assert_eq!(parse_mode(None, true), Mode::Off);
         assert_eq!(parse_mode(Some("1"), false), Mode::Off);
         assert_eq!(parse_mode(Some("check"), false), Mode::Off);
+        assert_eq!(parse_mode(Some("bound"), false), Mode::Off);
+        assert_eq!(parse_mode(Some("check-guided"), false), Mode::Off);
         // (The test process sets neither variable.)
         assert_eq!(mode(), Mode::Off);
     }
 
-    /// The translator is told on or check only with the switch, the tier
-    /// and the table of no slots made; anything less lowers as before.
+    /// The translator is told the switch's mode only with the switch, the
+    /// tier and the table of no slots made; anything less lowers as before.
     #[test]
     fn the_walks_ask_the_hardware_only_with_the_tier_and_a_table_of_no_slots() {
-        use victory_shader::emit::{RAY_QUERY_CHECK, RAY_QUERY_OFF, RAY_QUERY_ON};
+        use victory_shader::emit::{RAY_QUERY_BOUND, RAY_QUERY_CHECK, RAY_QUERY_CHECK_GUIDED, RAY_QUERY_OFF, RAY_QUERY_ON};
         assert_eq!(walks_asked(Mode::On, true, true), RAY_QUERY_ON);
         assert_eq!(walks_asked(Mode::Check, true, true), RAY_QUERY_CHECK);
+        assert_eq!(walks_asked(Mode::Bound, true, true), RAY_QUERY_BOUND);
+        assert_eq!(walks_asked(Mode::CheckGuided, true, true), RAY_QUERY_CHECK_GUIDED);
         assert_eq!(walks_asked(Mode::Off, true, true), RAY_QUERY_OFF);
-        for mode in [Mode::Off, Mode::On, Mode::Check] {
+        for mode in [Mode::Off, Mode::On, Mode::Check, Mode::Bound, Mode::CheckGuided] {
             assert_eq!(walks_asked(mode, false, true), RAY_QUERY_OFF);
             assert_eq!(walks_asked(mode, true, false), RAY_QUERY_OFF);
             assert_eq!(walks_asked(mode, false, false), RAY_QUERY_OFF);
@@ -4069,12 +4552,12 @@ mod tests {
         map.insert(0x3000, entry(0x100, 0, false)).unwrap();
         map.insert(0x4000, entry(0x100, 0, false)).unwrap();
         // Named lately: the first static, and the second built one.
-        assert!(map.lookup(0x1000, 95, 0).is_some());
-        assert!(map.lookup(0x4000, 96, 0).is_some());
+        assert!(map.lookup(0x1000, 95, 0).is_ok());
+        assert!(map.lookup(0x4000, 96, 0).is_ok());
         // (An older frame from another thread does not move it back.)
-        assert!(map.lookup(0x1000, 50, 0).is_some());
+        assert!(map.lookup(0x1000, 50, 0).is_ok());
         assert_eq!(map.get(0x1000).unwrap().named_frame, 95);
-        assert_eq!(map.lookup(0x5000, 96, 0), None);
+        assert_eq!(map.lookup(0x5000, 96, 0), Err(Missing::Never));
         // One structure's room: the idle built one goes, not the idle static.
         let gone = map.evict(100, 1);
         assert_eq!(gone.len(), 1);
@@ -4101,14 +4584,14 @@ mod tests {
         retried.named_from = 100 + HOLD;
         assert!(map.insert(0x1000, retried).is_ok());
         // Before its frame: none, though noted as named.
-        assert_eq!(map.lookup(0x1000, 100 + HOLD - 1, 0), None);
+        assert_eq!(map.lookup(0x1000, 100 + HOLD - 1, 0), Err(Missing::NotYet { retried: false }));
         assert_eq!(map.get(0x1000).map(|e| e.named_frame), Some(100 + HOLD - 1));
         assert!(map.evict(100 + HOLD, u64::MAX).is_empty());
         // From it on: its card address.
-        assert_eq!(map.lookup(0x1000, 100 + HOLD, 0), Some(0x1_0000_1000));
+        assert_eq!(map.lookup(0x1000, 100 + HOLD, 0).map(|(va, _)| va), Ok(0x1_0000_1000));
         // One built where the title builds is named in its own frame.
         assert!(map.insert(0x4000, entry(0x1000, 100, false)).is_ok());
-        assert_eq!(map.lookup(0x4000, 100, 0), Some(0x1_0000_1000));
+        assert_eq!(map.lookup(0x4000, 100, 0).map(|(va, _)| va), Ok(0x1_0000_1000));
     }
 
     /// A top level that names ours notes its slot on it: only once ours may
@@ -4120,17 +4603,18 @@ mod tests {
         retried.named_from = 100 + HOLD;
         map.insert(0x1000, retried).unwrap();
         // Not to be named yet: no slot noted.
-        assert_eq!(map.lookup(0x1000, 100, 3), None);
+        assert!(map.lookup(0x1000, 100, 3).is_err());
         assert_eq!(map.get(0x1000).unwrap().named_by, 0);
         // Named by slots 3 and 0; one past the table's notes nothing.
-        assert!(map.lookup(0x1000, 100 + HOLD, 3).is_some());
-        assert!(map.lookup(0x1000, 100 + HOLD, 0).is_some());
-        assert!(map.lookup(0x1000, 100 + HOLD, TOP_SLOTS).is_some());
+        assert!(map.lookup(0x1000, 100 + HOLD, 3).is_ok());
+        assert!(map.lookup(0x1000, 100 + HOLD, 0).is_ok());
+        assert!(map.lookup(0x1000, 100 + HOLD, TOP_SLOTS).is_ok());
         assert_eq!(map.get(0x1000).unwrap().named_by, 0b1001);
     }
 
-    /// Run F's records: only the bottom level's qword changes; an unknown one
-    /// becomes 0 and counts as missing only with a mask.
+    /// Run F's records: only the bottom level's qword and, for one of ours,
+    /// the contribution change (the id, mask and flags stay the title's);
+    /// an unknown one becomes 0 and counts as missing only with a mask.
     #[test]
     fn instances_get_our_bottom_levels_and_nothing_else_changes() {
         let identity = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
@@ -4148,15 +4632,19 @@ mod tests {
             // SAFETY: record i lies inside `bytes` after its first byte.
             unsafe { bytes.as_mut_ptr().add(1 + i * INSTANCE_BYTES).cast::<InstanceRecord>().write_unaligned(*r) };
         }
-        let ours = |title: u64| (title == 0xd_5d19_b300).then_some(0x7_0000_0400u64);
+        let ours = |title: u64| if title == 0xd_5d19_b300 { Ok((0x7_0000_0400u64, 0x12)) } else { Err(Missing::Never) };
         let mut dst = [InstanceRecord { transform: [9.0; 12], id_mask: 9, contribution_flags: 9, structure: 9 }; 8];
         let patched = patch_instances(&bytes[1..], &mut dst, ours);
-        assert_eq!(patched, Patched { records: 6, missing_active: 1, inactive: 3 });
+        let mut never = [0; MISSING_CAUSES];
+        never[Missing::Never.index()] = 1;
+        assert_eq!(patched, Patched { records: 6, missing_active: 1, missing: never, inactive: 3 });
         for (got, title) in dst.iter().zip(&records) {
             assert_eq!(got.transform, title.transform);
-            assert_eq!((got.id_mask, got.contribution_flags), (title.id_mask, title.contribution_flags));
+            assert_eq!((got.id_mask, got.contribution_flags >> 24), (title.id_mask, title.contribution_flags >> 24));
         }
         assert_eq!(dst.iter().take(6).map(|r| r.structure).collect::<Vec<_>>(), vec![0x7_0000_0400, 0x7_0000_0400, 0, 0, 0, 0x7_0000_0400]);
+        // (Ours name their table; the rest keep the title's contribution.)
+        assert_eq!(dst.iter().take(6).map(|r| r.contribution_flags & 0xFF_FFFF).collect::<Vec<_>>(), vec![0x12, 0x12, 0, 2, 0, 0x12]);
         // (Past the records: untouched.)
         assert_eq!(dst[6].structure, 9);
         // Fewer places than records, and a part record: whole ones only.
@@ -4377,14 +4865,16 @@ mod tests {
         }
         let mut ring = [InstanceRecord { transform: [0.0; 12], id_mask: 0, contribution_flags: 0, structure: 0 }; 3];
         // Every one ours: the whole of it, three instances.
-        let all = |title: u64| Some(title + 0x7_0000_0000);
+        let all = |title: u64| Ok((title + 0x7_0000_0000, leaves::NO_LEAVES));
         let patched = patch_instances(&bytes, &mut ring, all);
         assert_eq!(top_as(top_asked(&top).map(|(_, count)| count), Some(patched)), TopAs::Whole(3));
         assert_eq!(ring[2].structure, 0xd_0000_0300 + 0x7_0000_0000);
         // One that can be hit is not ours: the veto, for what is missing.
-        let two = |title: u64| (title != 0xd_0000_0200).then_some(title + 0x7_0000_0000);
+        let two = |title: u64| if title != 0xd_0000_0200 { Ok((title + 0x7_0000_0000, leaves::NO_LEAVES)) } else { Err(Missing::Inside) };
         let patched = patch_instances(&bytes, &mut ring, two);
-        assert_eq!(top_as(Ok(3), Some(patched)), TopAs::Missing(1));
+        let mut inside = [0; MISSING_CAUSES];
+        inside[Missing::Inside.index()] = 1;
+        assert_eq!(top_as(Ok(3), Some(patched)), TopAs::Missing(inside));
         // One that cannot be hit missing is no matter.
         let masked = InstanceRecord { id_mask: 0x0000_001d, ..records[1] };
         // SAFETY: record 1 lies inside `bytes`.
@@ -4393,11 +4883,32 @@ mod tests {
         assert_eq!(top_as(Ok(3), Some(patched)), TopAs::Whole(3));
         // A record short, none read, or a refusal on the way: the veto.
         let short = patch_instances(&bytes[..2 * INSTANCE_BYTES], &mut ring, all);
-        assert_eq!(top_as(Ok(3), Some(short)), TopAs::Veto(Refused::Instances));
-        assert_eq!(top_as(Ok(3), None), TopAs::Veto(Refused::Instances));
+        assert_eq!(top_as(Ok(3), Some(short)), TopAs::Veto(Refused::ShortRecords));
+        assert_eq!(top_as(Ok(3), None), TopAs::Veto(Refused::ShortRecords));
         for why in Refused::ALL {
             assert_eq!(top_as(Err(why), Some(patched)), TopAs::Veto(why));
         }
+    }
+
+    /// A top level's records are read only when one upload allocation holds
+    /// them whole; anywhere else they are refused as not in upload memory,
+    /// apart from the count's own refusal.
+    #[test]
+    fn records_are_read_only_from_upload_memory() {
+        let bytes = 3 * INSTANCE_BYTES as u64;
+        let block = Some((0x2_4000_0000usize, 0x1_0000usize));
+        // Whole inside, to the allocation's last byte.
+        assert_eq!(records_in_upload(0x2_4000_0040, bytes, block), Ok(()));
+        assert_eq!(records_in_upload(0x2_4001_0000 - bytes, bytes, block), Ok(()));
+        // In no allocation, running past its end, or before it begins.
+        assert_eq!(records_in_upload(0x2_4000_0040, bytes, None), Err(Refused::NotInUpload));
+        assert_eq!(records_in_upload(0x2_4001_0000 - bytes + 8, bytes, block), Err(Refused::NotInUpload));
+        assert_eq!(records_in_upload(0x2_3fff_fff0, bytes, block), Err(Refused::NotInUpload));
+        assert_eq!(records_in_upload(u64::MAX - 8, bytes, block), Err(Refused::NotInUpload));
+        // Each refusal has its own name on the stats line.
+        let names: std::collections::HashSet<&str> = Refused::ALL.iter().map(|r| r.name()).collect();
+        assert_eq!(names.len(), Refused::ALL.len());
+        assert_eq!(Refused::ALL.iter().enumerate().find(|(i, r)| r.index() != *i), None);
     }
 
     /// A call's top levels are counted as built (whole, or the veto by
@@ -4408,7 +4919,16 @@ mod tests {
         tally.made(TopAs::Whole(1000));
         tally.made(TopAs::Whole(3000));
         tally.made(TopAs::Veto(Refused::NoRoom));
-        tally.made(TopAs::Missing(4));
+        // One whose bottom levels are missing, 340 instances, by cause.
+        let mut by = [0; MISSING_CAUSES];
+        by[Missing::NotYet { retried: false }.index()] = 300;
+        by[Missing::NotYet { retried: true }.index()] = 20;
+        by[Missing::Inside.index()] = 10;
+        by[Missing::Never.index()] = 2;
+        by[Missing::Refused(Refused::NoCopy).index()] = 6;
+        by[Missing::Refused(Refused::NoRoom).index()] = 2;
+        tally.made(TopAs::Missing(by));
+        assert_eq!((tally.missing, tally.missing_instances), (1, 340));
         tally.unslotted = 1;
         assert_eq!(tally.jobs(), 4);
         tally.add(true);
@@ -4420,7 +4940,10 @@ mod tests {
         }
         let said = topped_said(2.0, 3);
         assert!(
-            said.contains("top built 2.0 a frame, whole 1.0 (2000 instances each), vetoed 1.0 (bottom levels missing 0.5 (4 instances each), no room 0.5)"),
+            said.contains(
+                "top built 2.0 a frame, whole 1.0 (2000 instances each), vetoed 1.0 (bottom levels missing 0.5 (340 instances each: not yet named 320 \
+                 (retried 20), inside another 10, refused 8 (no copy 6, no room 2), never built 2), no room 0.5)"
+            ),
             "{said}"
         );
         assert!(said.contains("slots tied 3 of 16, none free 0.5 a frame, not recorded 1"), "{said}");
@@ -4429,6 +4952,192 @@ mod tests {
         assert!(again.contains("top built 0.0 a frame, whole 0.0 (0 instances each), vetoed 0.0 (none)"), "{again}");
         assert!(again.contains("none free 0.0 a frame, not recorded 0"), "{again}");
         assert!(again.contains("walk dispatches bound to the slots 0.0, to none 0.0 a frame"), "{again}");
+    }
+
+    /// Every instance that names no bottom level of ours has one cause: ours
+    /// there but not to be named yet (moved, or a retried static's), inside
+    /// ours for a structure below, our last build there refused (by reason,
+    /// until ours is put in), or never; the refusals noted are bounded.
+    #[test]
+    fn each_missing_bottom_level_has_its_cause() {
+        let mut map = StructureMap::default();
+        // Ours moved to new memory, and a retried static's: not yet.
+        let mut moved = entry(0x100, 100, false);
+        moved.named_from = 100 + HOLD;
+        map.insert(0x1000, moved).unwrap();
+        let mut retried = entry(0x100, 100, true);
+        retried.named_from = 100 + HOLD;
+        retried.retried = true;
+        map.insert(0x2000, retried).unwrap();
+        assert_eq!(map.lookup(0x1000, 101, 0), Err(Missing::NotYet { retried: false }));
+        assert_eq!(map.lookup(0x2000, 101, 0), Err(Missing::NotYet { retried: true }));
+        // Into ours for the structure at 0x1000; just past its end, never.
+        assert_eq!(map.lookup(0x1080, 101, 0), Err(Missing::Inside));
+        assert_eq!(map.lookup(0x1100, 101, 0), Err(Missing::Never));
+        assert_eq!(map.lookup(0x800, 101, 0), Err(Missing::Never));
+        // Refused: the last reason, until ours is put in there.
+        map.refused(0x3000, Refused::NoCopy);
+        assert_eq!(map.lookup(0x3000, 101, 0), Err(Missing::Refused(Refused::NoCopy)));
+        map.refused(0x3000, Refused::NoRoom);
+        assert_eq!(map.lookup(0x3000, 101, 0), Err(Missing::Refused(Refused::NoRoom)));
+        map.insert(0x3000, entry(0x100, 101, false)).unwrap();
+        assert_eq!(map.lookup(0x3000, 101, 0).map(|(va, _)| va), Ok(0x1_0000_0100));
+        // (Let go since, not refused: never.)
+        assert!(map.remove(0x3000).is_some());
+        assert_eq!(map.lookup(0x3000, 101, 0), Err(Missing::Never));
+        // (No address: nothing noted.)
+        map.refused(0, Refused::Unread);
+        assert_eq!(map.lookup(0, 101, 0), Err(Missing::Never));
+        // Bounded: the most kept, one noted again is no new one, and one
+        // more forgets all before it.
+        for i in 0..REFUSED_MOST as u64 {
+            map.refused(0x10_0000 + i * 0x100, Refused::Align);
+        }
+        map.refused(0x10_0000, Refused::Stride);
+        assert_eq!(map.lookup(0x10_0000, 101, 0), Err(Missing::Refused(Refused::Stride)));
+        assert_eq!(map.lookup(0x10_0100, 101, 0), Err(Missing::Refused(Refused::Align)));
+        map.refused(0x9_0000_0000, Refused::Layout);
+        assert_eq!(map.lookup(0x10_0100, 101, 0), Err(Missing::Never));
+        assert_eq!(map.lookup(0x9_0000_0000, 101, 0), Err(Missing::Refused(Refused::Layout)));
+        // Every cause has its own place among the counts.
+        let mut places: Vec<usize> = [Missing::NotYet { retried: false }, Missing::NotYet { retried: true }, Missing::Inside, Missing::Never]
+            .into_iter()
+            .chain(Refused::ALL.map(Missing::Refused))
+            .map(Missing::index)
+            .collect();
+        places.sort_unstable();
+        assert_eq!(places, (0..MISSING_CAUSES).collect::<Vec<_>>());
+    }
+
+    /// Record i goes to place i whatever becomes of it: ours swapped in,
+    /// missing (counted by cause, only with a mask) and inactive records
+    /// stay where they were, everything but the bottom level as it was.
+    #[test]
+    fn instances_keep_their_order_with_the_missing_in_place() {
+        let identity = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        // (Each record's id is its index, to see where it lands.)
+        let record = |i: u32, mask: u32, structure: u64| InstanceRecord { transform: identity, id_mask: mask << 24 | i, contribution_flags: i, structure };
+        let records = [
+            record(0, 0xff, 0xd_0000_0100),
+            record(1, 0x01, 0xd_0000_0200),
+            record(2, 0x00, 0xd_0000_0300),
+            record(3, 0x10, 0),
+            record(4, 0x08, 0xd_0000_0400),
+            record(5, 0x02, 0xd_0000_0500),
+            record(6, 0x04, 0xd_0000_0100),
+        ];
+        let mut bytes = vec![0u8; records.len() * INSTANCE_BYTES];
+        for (i, r) in records.iter().enumerate() {
+            // SAFETY: record i lies inside `bytes`.
+            unsafe { bytes.as_mut_ptr().add(i * INSTANCE_BYTES).cast::<InstanceRecord>().write_unaligned(*r) };
+        }
+        let lookup = |title: u64| match title {
+            0xd_0000_0100 => Ok((0x7_0000_0100, 0x77)),
+            0xd_0000_0200 => Err(Missing::NotYet { retried: false }),
+            0xd_0000_0300 => Err(Missing::Never),
+            0xd_0000_0400 => Err(Missing::Refused(Refused::NoCopy)),
+            _ => Err(Missing::Inside),
+        };
+        let mut dst = [record(9, 9, 9); 7];
+        let patched = patch_instances(&bytes, &mut dst, lookup);
+        let mut by = [0; MISSING_CAUSES];
+        by[Missing::NotYet { retried: false }.index()] = 1;
+        by[Missing::Refused(Refused::NoCopy).index()] = 1;
+        by[Missing::Inside.index()] = 1;
+        assert_eq!(patched, Patched { records: 7, missing_active: 3, missing: by, inactive: 2 });
+        assert_eq!(patched.missing.iter().sum::<u32>(), patched.missing_active);
+        for (got, title) in dst.iter().zip(&records) {
+            assert_eq!((got.transform, got.id_mask, got.contribution_flags >> 24), (title.transform, title.id_mask, title.contribution_flags >> 24));
+        }
+        assert_eq!(dst.map(|r| r.structure), [0x7_0000_0100, 0, 0, 0, 0, 0, 0x7_0000_0100]);
+        // (Ours carry the table's contribution; the missing keep the title's.)
+        assert_eq!(dst.map(|r| r.contribution_flags & 0xFF_FFFF), [0x77, 1, 2, 3, 4, 5, 0x77]);
+    }
+
+    /// The map names ours with the contribution of its table of leaves, its
+    /// 256-byte step, or NO_LEAVES for ours without one; and the records a
+    /// top level is built from carry it, in order, the title's id, mask and
+    /// flags kept.
+    #[test]
+    fn ours_is_named_with_its_table_of_leaves() {
+        let mut map = StructureMap::default();
+        let mut with = entry(0x100, 100, false);
+        with.leaves = Some(Alloc { pool: 0, offset: 0x2_0300, size: 0x400, va: 0x9_0002_0300 });
+        map.insert(0x1000, with).unwrap();
+        map.insert(0x2000, entry(0x100, 100, false)).unwrap();
+        assert_eq!(map.named(0x1000, 100, 0), Ok((0x1_0000_0100, 0x203)));
+        assert_eq!(map.named(0x2000, 100, 0), Ok((0x1_0000_0100, leaves::NO_LEAVES)));
+        assert_eq!(map.named(0x3000, 100, 0), Err(Missing::Never));
+        // A table moved into ours of the same address goes on naming it.
+        map.get_mut(0x2000).unwrap().leaves = Some(Alloc { pool: 0, offset: 0, size: 0x100, va: 0x9_0000_0000 });
+        assert_eq!(map.named(0x2000, 101, 0).map(|(_, c)| c), Ok(0));
+        // Through the records: id 5 mask 0x40 flags 0x09, its contribution ours.
+        let identity = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let records = [
+            InstanceRecord { transform: identity, id_mask: 0x4000_0005, contribution_flags: 0x0900_0002, structure: 0x1000 },
+            InstanceRecord { transform: identity, id_mask: 0x0800_0006, contribution_flags: 0x0800_0000, structure: 0x2000 },
+        ];
+        let mut bytes = vec![0u8; records.len() * INSTANCE_BYTES];
+        for (i, r) in records.iter().enumerate() {
+            // SAFETY: record i lies inside `bytes`.
+            unsafe { bytes.as_mut_ptr().add(i * INSTANCE_BYTES).cast::<InstanceRecord>().write_unaligned(*r) };
+        }
+        let mut dst = [records[0]; 2];
+        let patched = patch_instances(&bytes, &mut dst, |at| map.named(at, 102, 0));
+        assert_eq!((patched.records, patched.missing_active), (2, 0));
+        assert_eq!(dst.map(|r| (r.id_mask, r.contribution_flags)), [(0x4000_0005, 0x0900_0203), (0x0800_0006, 0x0800_0000)]);
+    }
+
+    /// The cycle that kept a moved bottom level from ever being named: ours
+    /// moved to new memory, built again by the title every frame, reuses its
+    /// memory (an update stays one), is named the whole hold after the move
+    /// and not later; a retried static's memory, and a retried build, wait
+    /// for the frame of what stands there.
+    #[test]
+    fn a_moved_structure_is_reused_and_named_a_hold_after_its_move() {
+        // Frame 100: ours outgrew its memory (0x1000 bytes), so it moved.
+        let grown = entry(0x100, 99, false);
+        assert_eq!(reusable(Some(&grown), false, 100, 0x2000), None);
+        let named = named_from_after(false, true, None, 100);
+        assert_eq!(named, 100 + HOLD);
+        let mut map = StructureMap::default();
+        let mut moved = entry(0x100, 100, false);
+        moved.named_from = named;
+        map.insert(0x1000, moved).unwrap();
+        // Every frame on, the title updates it: ours reuses its memory, the
+        // update is kept, and it is named from the hold after the move on.
+        let shape = Signature::of(&[triangles()]);
+        for frame in 101..100 + 3 * HOLD {
+            let held = map.remove(0x1000).unwrap();
+            let reused = reusable(Some(&held), false, frame, 0x800);
+            assert_eq!(reused, Some(held.alloc), "frame {frame}");
+            assert_eq!(bottom_how(Some(&held), &shape, ALLOW_UPDATE | PERFORM_UPDATE, 0x1000, 0x1000).0, Over::Update);
+            let named_from = named_from_after(false, reused.is_none(), reused.and(Some(held.named_from)), frame);
+            assert_eq!(named_from, 100 + HOLD, "frame {frame}");
+            let mut again = Entry::new(0x100, held.alloc, shape.clone(), ALLOW_UPDATE, frame, false);
+            again.named_from = named_from;
+            map.insert(0x1000, again).unwrap();
+            let named = map.lookup(0x1000, frame, 0);
+            assert_eq!(named.is_ok(), frame >= 100 + HOLD, "frame {frame}");
+        }
+        // Built where the title builds and never moved: named at once.
+        assert_eq!(named_from_after(false, false, None, 101), 0);
+        assert_eq!(named_from_after(false, false, Some(0), 101), 0);
+        // A retried static's memory: not before its frame, by any build.
+        let mut retried = entry(0x100, 100, true);
+        retried.retried = true;
+        retried.named_from = 100 + HOLD;
+        assert_eq!(reusable(Some(&retried), false, 100 + HOLD - 1, 0x800), None);
+        assert_eq!(reusable(Some(&retried), false, 100 + HOLD, 0x800), Some(retried.alloc));
+        // A retried build: only into memory whose build has surely run.
+        let mut waiting = entry(0x100, 100, false);
+        waiting.named_from = 100 + HOLD;
+        assert_eq!(reusable(Some(&waiting), true, 101, 0x800), None);
+        assert_eq!(reusable(Some(&waiting), true, 100 + HOLD, 0x800), Some(waiting.alloc));
+        assert_eq!(named_from_after(true, false, Some(0), 100), 100 + HOLD);
+        // Too small, or nothing there: new memory.
+        assert_eq!(reusable(Some(&waiting), false, 101, 0x1001), None);
+        assert_eq!(reusable(None, false, 101, 1), None);
     }
 
     /// A structure of ours under a top level the title builds is taken out
@@ -4730,13 +5439,38 @@ mod tests {
         assert_eq!(risen(3, &mut last), 0);
         assert_eq!(last, 25);
         assert_eq!(risen((1 << 32) + 3, &mut last), (1 << 32) + 3 - 25);
-        // The card's order of counts.
+        // The card's order of counts, every one of them mapped once.
+        assert_eq!(COUNTS, 24);
+        assert_eq!(CHECK_BYTES, (CHECK_PROGRAMS * 24 * 8) as u64);
         let counts: [u64; COUNTS] = std::array::from_fn(|n| n as u64 + 1);
         let c = RtCheck::of(7, &counts);
-        assert_eq!(
-            [c.traced, c.missed, c.vetoed, c.candidates, c.before_bound, c.on_miss, c.unassisted, c.slot_changes],
-            [1, 2, 3, 4, 5, 6, 7, 8]
-        );
+        let got = [
+            c.traced,
+            c.missed,
+            c.vetoed,
+            c.candidates,
+            c.before_bound,
+            c.on_miss,
+            c.unassisted,
+            c.slot_changes,
+            c.guided,
+            c.instance_bad,
+            c.leaf_refused,
+            c.entered,
+            c.leaf_given,
+            c.revisit_done,
+            c.declined_instance,
+            c.declined_triangle,
+            c.late_commit,
+            c.late_candidate,
+            c.leaf_tested,
+            c.t_off,
+            c.uv_off,
+            c.facing_off,
+            c.visits,
+            c.long,
+        ];
+        assert_eq!(got, std::array::from_fn::<u64, COUNTS, _>(|n| n as u64 + 1));
         assert_eq!(c.key, 7);
     }
 

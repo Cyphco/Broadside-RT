@@ -29,8 +29,8 @@ pub(super) mod intersect;
 // code that makes them (`intersect.rs`); the emitter names them from here.
 use intersect::HardwareWalks;
 #[cfg(test)]
-pub(super) use intersect::{TEST_RAY_QUERY, ray_query_mode};
-pub use intersect::{RAY_QUERY_CHECK, RAY_QUERY_OFF, RAY_QUERY_ON, set_host_ray_query};
+pub(super) use intersect::{TEST_RAY_QUERY, counts_bound, ray_query_mode};
+pub use intersect::{RAY_QUERY_BOUND, RAY_QUERY_CHECK, RAY_QUERY_CHECK_GUIDED, RAY_QUERY_OFF, RAY_QUERY_ON, set_host_ray_query};
 pub(super) use intersect::host_ray_query;
 
 type Why = &'static str;
@@ -140,7 +140,15 @@ pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, Sha
         Some(Ok(walks)) if !walks.nests.is_empty() => {
             match lower_walks(parts, counted, Some(walks)) {
                 Ok(mut l) => {
-                    l.ray_tracing = RayTracing::of(sites, walks.nests.len() as u32, mode);
+                    // (the lane walks the card guides, `guide.rs`: counted in
+                    // `whole`, said as guided, since the title's own loop still
+                    // runs the node tests it is handed)
+                    let whole = if intersect::guides_to_leaves(mode) {
+                        walks.nests.iter().filter(|n| matches!(n.shape, super::walks::Shape::Lane { .. })).count() as u32
+                    } else {
+                        0
+                    };
+                    l.ray_tracing = RayTracing::of(sites, walks.nests.len() as u32, whole, mode);
                     return Ok(l);
                 }
                 // A program that does not lower with them lowers as it did
@@ -155,7 +163,7 @@ pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, Sha
     let mut l = lower_walks(parts, counted, None)?;
     l.ray_tracing = match emulated {
         Some(why) => RayTracing::Emulated(why),
-        None => RayTracing::of(sites, 0, mode),
+        None => RayTracing::of(sites, 0, 0, mode),
     };
     Ok(l)
 }
@@ -2214,12 +2222,7 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             abort: None,
-            hw: walks.map(|walks| HardwareWalks {
-                walks,
-                resets: walks.nests.iter().flat_map(|n| n.resets.iter().copied()).collect(),
-                check: host_ray_query() == RAY_QUERY_CHECK,
-                made: None,
-            }),
+            hw: walks.map(|walks| HardwareWalks::new(walks, host_ray_query())),
         }
     }
 

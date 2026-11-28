@@ -128,7 +128,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{RAY_QUERY_CHECK, RAY_QUERY_OFF, RAY_QUERY_ON, host_settings, set_host_max_wave, set_host_ray_query, set_host_rdna};
+pub use lower::{RAY_QUERY_BOUND, RAY_QUERY_CHECK, RAY_QUERY_CHECK_GUIDED, RAY_QUERY_OFF, RAY_QUERY_ON, host_settings, set_host_max_wave, set_host_ray_query, set_host_rdna};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
@@ -137,8 +137,8 @@ pub use shader::{
 };
 // The card's ray tracing cores for the title's walks (`VICTORY_RT_HW`).
 pub use shader::{
-    RT_COUNT_BYTES, RT_COUNTS, RT_PROGRAM_BYTES, RT_ROW_BYTES, RT_SLOTS, SLOT_RT_COUNTS, SLOT_RT_TABLE, USER_RT_COUNTS, USER_RT_VIEWS,
-    candidate, committed, ray_flags, rt_count,
+    LEAF_TABLE_BYTES, RT_COUNT_BYTES, RT_COUNTS, RT_LEAF_STEP, RT_LEAF_VIEW, RT_PROGRAM_BYTES, RT_ROW_BYTES, RT_SLOTS, SLOT_RT_COUNTS,
+    SLOT_RT_TABLE, USER_RT_COUNTS, USER_RT_VIEWS, candidate, committed, ray_flags, rt_count,
 };
 
 /// The loop limit without an override: 2^20.
@@ -474,8 +474,14 @@ pub enum RayTracing {
     /// `walks` of its walks ask the card's ray tracing cores first (inline
     /// RayQuery on the host's DXR mirror, [`SLOT_RT_TABLE`]); the title's
     /// own node tests settle what the hardware leaves open, so the hits are
-    /// the title's own.
-    Hardware { walks: u32 },
+    /// the title's own. `whole` of them (0 up to `walks`) are guided by the
+    /// card: the trace ends the walk on its miss or hands it its instance and
+    /// leaf (`guide.rs`), and the title's own loop still runs the node tests
+    /// it is handed (the instance, the leaf's triangle, the root again). Not
+    /// yet one RayQuery for the whole nest: the log says `guided`, not
+    /// whole. The rest are bound: the trace only says where their boxes
+    /// begin, and the title's walk runs from the root.
+    Hardware { walks: u32, whole: u32 },
     /// Its walks are the console's node tests in shader arithmetic alone,
     /// on the trees the title's builder makes, for this reason (one of
     /// [`RayTracing::WHY`]).
@@ -511,13 +517,14 @@ impl RayTracing {
     ];
 
     /// What a program's walks are: `sites` its node tests, `hardware` the
-    /// walks the lowering gave the hardware, `mode` the host's
+    /// walks the lowering gave the hardware, `whole` those of them that run
+    /// whole on the card (never more than `hardware`), `mode` the host's
     /// [`set_host_ray_query`].
-    pub fn of(sites: usize, hardware: u32, mode: u32) -> Self {
+    pub fn of(sites: usize, hardware: u32, whole: u32, mode: u32) -> Self {
         if sites == 0 {
             RayTracing::NoWalks
         } else if hardware > 0 && mode != RAY_QUERY_OFF {
-            RayTracing::Hardware { walks: hardware }
+            RayTracing::Hardware { walks: hardware, whole: whole.min(hardware) }
         } else if mode == RAY_QUERY_OFF {
             RayTracing::Emulated(Self::OFF)
         } else {
@@ -526,13 +533,21 @@ impl RayTracing {
     }
 
     /// Two dwords for the shader cache: 0, 0 no walks; 1 and the count of
-    /// hardware walks; 2 and the reason's place in [`RayTracing::WHY`] (its
-    /// length for a reason not there, which [`RayTracing::from_words`]
-    /// refuses, so such an entry is translated again).
+    /// hardware walks when none of them runs whole (as before walks could);
+    /// 3 and the whole walks in the high half, all the hardware walks in
+    /// the low half, when some do; 2 and the reason's place in
+    /// [`RayTracing::WHY`] (its length for a reason not there, which
+    /// [`RayTracing::from_words`] refuses, so such an entry is translated
+    /// again).
     pub fn words(self) -> [u32; 2] {
         match self {
             RayTracing::NoWalks => [0, 0],
-            RayTracing::Hardware { walks } => [1, walks],
+            RayTracing::Hardware { walks, whole: 0 } => [1, walks],
+            // (Counts that do not fit a half are written as 3, 0, which is
+            // refused, so the entry is translated again: a program has a
+            // handful of walks, never thousands.)
+            RayTracing::Hardware { walks, whole } if whole <= walks && walks <= 0xFFFF => [3, (whole << 16) | walks],
+            RayTracing::Hardware { .. } => [3, 0],
             RayTracing::Emulated(why) => {
                 let at = Self::WHY.iter().position(|w| *w == why).unwrap_or(Self::WHY.len());
                 [2, at as u32]
@@ -544,7 +559,12 @@ impl RayTracing {
     pub fn from_words(words: [u32; 2]) -> Option<Self> {
         match words {
             [0, 0] => Some(RayTracing::NoWalks),
-            [1, walks] if walks > 0 => Some(RayTracing::Hardware { walks }),
+            [1, walks] if walks > 0 => Some(RayTracing::Hardware { walks, whole: 0 }),
+            // (Some whole, never more than all of them: none whole is 1.)
+            [3, packed] => {
+                let (whole, walks) = (packed >> 16, packed & 0xFFFF);
+                (whole > 0 && whole <= walks).then_some(RayTracing::Hardware { walks, whole })
+            }
             [2, at] => Self::WHY.get(at as usize).copied().map(RayTracing::Emulated),
             _ => None,
         }
@@ -554,15 +574,37 @@ impl RayTracing {
     pub fn hardware(self) -> bool {
         matches!(self, RayTracing::Hardware { .. })
     }
+
+    /// How many of the program's walks run whole on the card (the rest of
+    /// its hardware walks are bound); 0 for a program with none asking.
+    pub fn whole(self) -> u32 {
+        match self {
+            RayTracing::Hardware { whole, .. } => whole,
+            _ => 0,
+        }
+    }
 }
 
-/// As the log says it: "none", "hardware, N walks" or "emulated: why".
+/// As the log says it: "none", "hardware (bound), N walks" (every walk
+/// bound), "hardware (guided), N walks" (every walk guided by the card),
+/// "hardware (guided G, bound B), N walks" (some of each) or "emulated:
+/// why".
 impl std::fmt::Display for RayTracing {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match *self {
             RayTracing::NoWalks => f.write_str("none"),
-            RayTracing::Hardware { walks: 1 } => f.write_str("hardware, 1 walk"),
-            RayTracing::Hardware { walks } => write!(f, "hardware, {walks} walks"),
+            RayTracing::Hardware { walks, whole } => {
+                // How the walks run: all bound, all guided, or how many of each.
+                if whole == 0 {
+                    f.write_str("hardware (bound), ")?;
+                } else if whole >= walks {
+                    f.write_str("hardware (guided), ")?;
+                } else {
+                    write!(f, "hardware (guided {whole}, bound {}), ", walks - whole)?;
+                }
+                // (one walk, or more)
+                if walks == 1 { f.write_str("1 walk") } else { write!(f, "{walks} walks") }
+            }
             RayTracing::Emulated(why) => write!(f, "emulated: {why}"),
         }
     }
