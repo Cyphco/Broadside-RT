@@ -359,6 +359,8 @@ pub fn run(
     // with `VICTORY_RT_NATIVE=1` (bound as before otherwise).
     let interposed = victory_hle::modules::bvh_builder::Interpose { inner: &interposed };
     show(&exe_name, image.bind_imports(&interposed, policy)?);
+    // (With that switch: one line that says whether all seven were there to bind.)
+    victory_hle::modules::bvh_builder::bound();
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.

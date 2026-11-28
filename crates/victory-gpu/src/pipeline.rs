@@ -609,6 +609,24 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// Whether the title's own ray tracing is asked for, by either switch
+/// (`VICTORY_BVH_BUILDER=1` or `VICTORY_RT_NATIVE=1`): the one test of it,
+/// for what the rest of the crate sets up for the builder.
+#[cfg(windows)]
+pub(crate) fn builder_asked() -> bool {
+    make::builder_asked()
+}
+
+/// At a dropped dispatch of a builder pipeline: counts it as left out on
+/// purpose when the builder was never asked for (it then shows in the frame
+/// line's left-out figure, not as a drop).
+#[cfg(windows)]
+pub(crate) fn builder_off_counted() {
+    if !make::builder_asked() {
+        make::count_left_out();
+    }
+}
+
 /// Draws and dispatches asked of pipelines left out on purpose since the last
 /// call (ray-tracing passes without the structure builder).
 #[cfg(windows)]

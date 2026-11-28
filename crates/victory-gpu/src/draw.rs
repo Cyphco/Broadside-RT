@@ -3768,6 +3768,17 @@ impl State {
         });
     }
 
+    /// Whether a dispatch of `p` is one the card's time is taken for
+    /// (`VICTORY_BVH_STATS`, `crate::host::call_stamps`): a program that reads
+    /// title memory by address and is not the structure builder's, which is
+    /// one that walks the structures. False without the switch, before
+    /// anything of the pipeline is looked at.
+    fn walk_stamped(&self, p: &HostPipeline) -> bool {
+        crate::host::call_stamps::on()
+            && !crate::pipeline::is_builder(self.pipeline as This)
+            && p.stages.iter().any(|s| s.translated().host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY))
+    }
+
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
         // It may write the arguments a window holds clamped.
@@ -3784,6 +3795,7 @@ impl State {
         let timed = crate::pipeline::is_builder(self.pipeline as This).then(std::time::Instant::now);
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
+            crate::pipeline::builder_off_counted();
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             {
@@ -3845,8 +3857,19 @@ impl State {
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
             }
         }
+        // With `VICTORY_BVH_STATS`: the card's time for a dispatch that walks
+        // the structures, two timestamps around it in this list (16 bytes a
+        // pair come back; nothing else moves). An indirect dispatch of such
+        // a program is stamped where it is recorded (`execute_indirect`).
+        let stamp = self
+            .walk_stamped(p)
+            .then(|| crate::host::call_stamps::stamp_here(list, crate::host::call_stamps::CALL_STAMP_TRACE))
+            .flatten();
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        if let Some(stamp) = stamp {
+            crate::host::call_stamps::stamp_done(list, stamp);
+        }
         self.buffers_written();
         if let Some(began) = timed {
             crate::memory::builder_time(2, began);
@@ -5485,6 +5508,7 @@ impl State {
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
+            crate::pipeline::builder_off_counted();
             return false;
         }
         const DRAW: u32 = 0;
@@ -5725,6 +5749,14 @@ impl State {
                 if kind == MESH {
                     self.mesh_scissor(list, true);
                 }
+                // The card's time for an indirect dispatch that walks the
+                // structures, as in `dispatch` (`VICTORY_BVH_STATS`). Only
+                // here: with `VICTORY_INDIRECT_MERGE=1` an execution held
+                // back is recorded later and a joined one has no call of
+                // its own, so those are in no stamp.
+                let stamp = (kind == DISPATCH && self.walk_stamped(p))
+                    .then(|| crate::host::call_stamps::stamp_here(list, crate::host::call_stamps::CALL_STAMP_TRACE))
+                    .flatten();
                 // SAFETY: an open list with everything set; the scratch buffer and
                 // host copies are kept alive by the list, and the signature is cached.
                 unsafe {
@@ -5737,6 +5769,9 @@ impl State {
                         counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
                     )
                 };
+                if let Some(stamp) = stamp {
+                    crate::host::call_stamps::stamp_done(list, stamp);
+                }
                 if kind == MESH {
                     self.mesh_scissor(list, false);
                 }

@@ -2921,6 +2921,13 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
     crate::shadow::write_combined_freed(at, len);
+    // Pages of it held in arenas for shaders that read by address are given
+    // back (`crate::memory::title_memory_freed`). No length is the whole
+    // allocation, asked of Windows only while some page is held.
+    if crate::memory::pages_held() {
+        let end = if len != 0 { at.saturating_add(len) } else { allocation_end(at, at) };
+        crate::memory::title_memory_freed(at as u64, end as u64);
+    }
     let mut g = guards();
     let first = at / BLOCK;
     let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];

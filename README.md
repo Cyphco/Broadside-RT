@@ -40,7 +40,7 @@ Enter starts with the recommended settings, or with your last ones. **C** walks 
 7. **HDR10** on or off (turn Windows HDR on first).
 8. **Frame cap:** none, 30, 60, 120, 144 or any.
 9. **Interface on ultrawide screens:** kept 16:9 in the middle, or stretched.
-10. **Speed:** fast (recommended), plain (the official release's settings), or fast with the title's own ray tracing (experimental, 5-8 fps).
+10. **Speed:** fast (recommended), plain (the official release's settings), or fast with the title's own ray tracing (experimental, 14-17 fps at 2560x1440 on an RTX 5090 with its card stamps on; the switch alone is still to be measured).
 
 The choices are remembered; `PLAY.cmd last` starts with no questions. The launcher's resolution, DLSS, frame
 generation and HDR choices win over the ones the F1 menu saved; every other F1 choice is kept.
@@ -59,8 +59,14 @@ generation and HDR choices win over the ones the F1 menu saved; every other F1 c
 - **32:9 and HDR10.** The display mode is patched wider, so the camera, culling and motion vectors are made for
   the wide picture; the interface stays 16:9 in the middle. The upload memory that crashed 32:9 runs is fixed.
 - **NVIDIA Reflex.** Low latency mode is on by itself whenever frame generation is on, which takes back much of the delay generated frames add. The launcher turns it on with boost by default.
-- **Ray tracing.** The title's own builder calls are interposed (`VICTORY_RT_NATIVE=1`). It works, at 5-8 fps.
-  Next: a builder of our own and the title's two traversal loop shapes on RayQuery, then DLSS Ray Reconstruction.
+- **Ray tracing (experimental).** The title's own builder calls are interposed (`VICTORY_RT_NATIVE=1`) and its
+  structures are built and traced in place on the card. It reaches the world and keeps going at 14-17 fps at
+  2560x1440 on an RTX 5090 (59.4-70.9 ms a frame against 39.0 without it, measured with the card stamps of
+  `VICTORY_BVH_STATS=1` on, against an off run that drew fewer draws; the switch alone is still to be measured);
+  fifteen-minute, 21:9 and 32:9 runs are still to come. Of its ray-tracing work the card spends 18 ms a frame on the title's traces, 2.5 on the builds.
+  Next: compacted sizes known on the CPU at the call (the race behind the lost accesses), from a builder of our own;
+  then DLSS Ray Reconstruction. Shadow rays on RayQuery would save at most about 1.6 ms a frame.
+  Details: `docs/fork-ray-tracing.md`.
 
 ## How the frame pipeline was rebuilt
 

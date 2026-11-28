@@ -191,7 +191,7 @@ cls
 echo 10/10  Speed settings
 echo   1. Fast: pipelines from pieces, parallel submitting thread   (recommended)
 echo   2. Plain: the official release's settings only
-echo   3. Fast + the game's own ray tracing   (EXPERIMENTAL: works, but 5-8 fps)
+echo   3. Fast + the game's own ray tracing   (EXPERIMENTAL: 14-17 fps at 1440p on an RTX 5090, card stamps on)
 set "A="
 set /p A=Choice [1]:
 set "C_FAST=1" & set "C_RT=0"

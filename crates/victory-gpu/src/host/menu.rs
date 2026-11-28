@@ -117,7 +117,11 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_AMBIENT_SPECULAR", label: "REFLECTION ESTIMATE", values: ON_UNSET, live: false },
     Item { var: "VICTORY_AMBIENT_AIR", label: "FOG CAP", values: &[("1.5", "1.5"), ("1", "1"), ("2", "2"), ("", "NONE")], live: false },
     Item { var: "VICTORY_BVH_BUILDER", label: "RAY TRACING (SLOW, BROKEN)", values: UNSET_ON, live: false },
-    // The same builder, with the title's calls of it through `victory_hle::modules::bvh_builder`.
+    // The same builder, with the title's seven calls of it through `victory_hle::modules::bvh_builder`: before each is
+    // recorded, every structure's and scratch memory's length (the library's own prebuild size), the slot a build stores
+    // its compacted size at and a copy's length by its mode are handed to this side. The structures are still built and
+    // walked by the title's translated programs, in place in the layer's copies on the card. Still untested: no run of
+    // fifteen minutes or at 21:9 or 32:9 yet (docs/fork-ray-tracing.md, "The native path").
     Item { var: "VICTORY_RT_NATIVE", label: "RAY TRACING NATIVE (UNTESTED)", values: UNSET_ON, live: false },
     // Reflex by itself (`streamline::reflex`): its sleep and the frame's own markers. Needs DLSS or frame
     // generation on, which load Streamline.

@@ -3920,6 +3920,16 @@ impl Shadow {
         }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
+        // sizes written early on the cpu stay: a late submission's copy-back would put an older
+        // structure's size over a newer one's (VICTORY_BVH_SIZE_EARLY, `crate::memory::structure_size_early`).
+        if crate::memory::structure_sizes_early()
+            && let Some(parts) = crate::memory::size_slots_cut(address, len)
+        {
+            for (at, n) in parts {
+                list.defer_gpu_write(self, at as usize, n as usize);
+            }
+            return;
+        }
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 

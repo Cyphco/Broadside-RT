@@ -62,7 +62,12 @@
 //! A packed structure is gone when title memory has no header of it any more
 //! (looked at over [`SWEEP`] frames); the pages it alone has are given back.
 //!
-//! shortcut: a page held for anything else is kept for the rest of the run.
+//! A page held for anything else is given back when the title frees or
+//! decommits the memory under it ([`title_memory_freed`]), at the next
+//! frame's first look.
+//!
+//! shortcut: a page held for anything else is kept until then, for as long
+//! as the title keeps its memory.
 //! shortcut: pages a list does not name are looked at again in turn, over
 //! [`SWEEP`] frames.
 
@@ -363,6 +368,13 @@ fn written_key(at: u64) -> usize {
 /// Every copy brought up, for `n` of them.
 fn copies_key(n: usize) -> usize {
     usize::MAX - (6 << 33) - n
+}
+/// A list's upload allocation that begins at `from`, scanned for the
+/// structures it names. The quiet test needs no such key: it is only asked
+/// inside the first use of the page key of kind 2 of a root view in that
+/// allocation, which the quiet test asks already.
+fn upload_key(from: u64) -> usize {
+    usize::MAX - (8 << 33) - (from / PAGE) as usize
 }
 
 /// The title addresses `constants` name, in order: in two constants (low
@@ -733,6 +745,8 @@ struct Stats {
     packed: u64,
     packed_bytes: u64,
     gone: u64,
+    /// Pages given back because the title freed the memory under them.
+    freed: u64,
     /// Pages that came for an address in constants, a written view, another
     /// view, a structure named in upload memory.
     came: [u64; 4],
@@ -1084,6 +1098,8 @@ impl Memory {
 
     /// `page` is held at `at` in the arena that is `copy`.
     fn hold(&mut self, page: u64, at: usize, copy: usize) {
+        // (From now on the title's frees are looked at: [`title_memory_freed`].)
+        PAGES_HELD.store(true, std::sync::atomic::Ordering::Relaxed);
         self.pages.insert(page, Held { at, copy, taken: 0, looked: u64::MAX, born: self.frame, owners: 0, theirs: false });
         self.order.push(page);
         fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
@@ -1097,22 +1113,72 @@ impl Memory {
             let Some(held) = self.pages.get_mut(&page) else { continue };
             held.owners = held.owners.saturating_sub(1);
             if held.owners == 0 && held.theirs {
-                self.free.push((held.copy, held.at));
-                self.pages.remove(&page);
-                // SAFETY: an entry of the directory, under the mutex.
-                unsafe { self.entry(page).write_volatile(0) };
-                // At a submission the place may be given again by `place`
-                // in the same `land`: the card's directory learns of the
-                // zero with this submission ([`land_sent`]). (Gone between
-                // submissions, the note costs the next one a page's look.)
-                if land_sent() {
-                    let entry = self.entry(page) as usize;
-                    crate::watch::wrote(entry, 8);
-                    note_landed(&self.directory.1, entry, entry + 8);
-                }
+                self.give_back(page);
             }
         }
         self.stats.gone += 1;
+    }
+
+    /// Held page `page` is let go: its place in the arena is free again and
+    /// the directory says the page has no copy.
+    fn give_back(&mut self, page: u64) {
+        let Some(held) = self.pages.remove(&page) else { return };
+        self.free.push((held.copy, held.at));
+        // SAFETY: an entry of the directory, under the mutex.
+        unsafe { self.entry(page).write_volatile(0) };
+        // At a submission the place may be given again by `place`
+        // in the same `land`: the card's directory learns of the
+        // zero with this submission ([`land_sent`]). (Gone between
+        // submissions, the note costs the next one a page's look.)
+        if land_sent() {
+            let entry = self.entry(page) as usize;
+            crate::watch::wrote(entry, 8);
+            note_landed(&self.directory.1, entry, entry + 8);
+        }
+    }
+
+    /// What the title freed or decommitted since the last look
+    /// ([`title_memory_freed`]): the packed structures that begin there are
+    /// gone, and every other page held wholly inside it that no packed
+    /// structure still has bytes in is given back. Without this, pages of
+    /// memory the title let go stayed held until [`MOST`] was reached, and
+    /// from then on every page new to the arenas read zeros (run F: 70 s
+    /// into the world).
+    fn let_go_freed(&mut self) {
+        if !FREED_ANY.swap(false, std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let runs = std::mem::take(&mut *FREED.lock().unwrap_or_else(|e| e.into_inner()));
+        for (from, to) in runs {
+            // (A run that names nothing, or garbled bounds: nothing to let go.)
+            if from >= to {
+                continue;
+            }
+            // Packed structures first: `gone` takes their owners off the
+            // pages, and gives back the pages held for them alone.
+            let packed: Vec<u64> = self.packed.keys().copied().filter(|&at| at >= from && at < to).collect();
+            for address in packed {
+                self.gone(address);
+            }
+            // Whole pages only: one the run shares with memory the title
+            // keeps is still that memory's.
+            let (first, end) = (from.div_ceil(PAGE), to / PAGE);
+            if first >= end {
+                continue;
+            }
+            // Looked up page by page for a short run, over the held pages
+            // for a run longer than they are many.
+            let free = |held: &Held| held.owners == 0;
+            let pages: Vec<u64> = if end - first > self.pages.len() as u64 {
+                self.pages.iter().filter(|(page, held)| (first..end).contains(*page) && free(held)).map(|(&page, _)| page).collect()
+            } else {
+                (first..end).filter(|page| self.pages.get(page).is_some_and(free)).collect()
+            };
+            self.stats.freed += pages.len() as u64;
+            for page in pages {
+                self.give_back(page);
+            }
+        }
     }
 
     /// Whether the packed structure at `address` is still in title memory.
@@ -1488,15 +1554,23 @@ impl Memory {
         }
     }
 
-    /// The structures named in a list's upload memory around `address`
+    /// The structures named in one allocation of a list's upload memory,
+    /// `len` bytes from `from` as [`crate::upload::block`] answers it
     /// (instances of a top-level build: a structure's address is their last
     /// 8 bytes): the first page of each.
-    fn named_in_upload(&mut self, address: u64) {
-        let Some((from, len)) = crate::upload::block(address as usize) else {
+    ///
+    /// The bytes are the title's upload memory, written by its CPU before it
+    /// recorded the dispatch, and read where they lie: nothing is copied.
+    /// Only the bytes the allocation asked for are read, not the stale tail
+    /// of its last block nor the allocations behind it. Called under the
+    /// mutex, once per list and allocation ([`upload_key`]).
+    fn named_in_upload(&mut self, from: usize, len: usize) {
+        if from == 0 || !from.is_multiple_of(8) || len < 8 {
             return;
-        };
-        // SAFETY: the block is handed out and stays mapped; the title wrote
-        // it before it recorded the dispatch.
+        }
+        // SAFETY: the allocation is handed out (its arena stays mapped for
+        // the process's life) and holds `len` bytes from `from`; the title
+        // wrote them before it recorded the dispatch.
         let words = unsafe { std::slice::from_raw_parts(from as *const u64, len / 8) };
         let mut seen = std::collections::HashSet::new();
         for &word in words {
@@ -1634,7 +1708,7 @@ impl Memory {
              and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}; of the pages that had no copy, \
              per frame: {:.1} below 4 GiB (an offset on a base that read 0), {:.1} in structures the builder's calls named (given a place, all of each), \
              {:.1} others given a place from the budgets, {:.1} left without one with the run's budget spent (VICTORY_MEMORY_FAULT_PAGES), \
-             {:.1} with the frame's spent, {:.1} that are not the title's memory",
+             {:.1} with the frame's spent, {:.1} that are not the title's memory; {} pages given back since the last line, their memory freed by the title",
             self.pages.len(),
             (self.pages.len() as u64 * PAGE) >> 20,
             self.arenas.len(),
@@ -1663,6 +1737,7 @@ impl Memory {
             s.fault_kinds[3] as f64 / frames,
             s.fault_kinds[4] as f64 / frames,
             s.fault_kinds[5] as f64 / frames,
+            s.freed,
         ));
         // Where the threads' time went (all threads' together, a frame).
         let ms = |micros: u64| micros as f64 / 1000.0 / frames;
@@ -1994,6 +2069,53 @@ pub(crate) fn builder_time(part: usize, began: std::time::Instant) -> std::time:
     now
 }
 
+/// Whether a page was ever held in an arena: until then the title's frees
+/// need no look ([`title_memory_freed`]).
+static PAGES_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Title memory freed or decommitted since the frame's first look, as
+/// `[from, to)`; taken there ([`Memory::let_go_freed`]). Apart from the
+/// mutex: the title's own thread notes a free without waiting for that.
+static FREED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+static FREED_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Runs noted between two looks, at most; past it the oldest is dropped
+/// (its pages stay held, as all did before), never widened: a page of
+/// memory the title keeps must not be let go.
+const FREED_MOST: usize = 4096;
+
+/// Whether the title's frees are worth telling this module about
+/// ([`title_memory_freed`]): some page was held in an arena.
+pub(crate) fn pages_held() -> bool {
+    PAGES_HELD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The title is about to free or decommit `[from, to)` of its own memory
+/// (`crate::watch::title_memory_freed`, before the call): the pages held in
+/// arenas for it are given back at the next frame's first look, and the
+/// extents the builder's calls named there are forgotten at once (the next
+/// memory at the address is another structure's, or none).
+pub(crate) fn title_memory_freed(from: u64, to: u64) {
+    // (Garbled or empty, or nothing held yet: nothing to do.)
+    if from >= to || !pages_held() {
+        return;
+    }
+    // The extents that begin inside: forgotten now, so that a structure
+    // made at the address before the next look is sized by its own call.
+    {
+        let mut extents = EXTENTS.write().unwrap_or_else(|e| e.into_inner());
+        let inside: Vec<u64> = extents.range(from..to).map(|(&at, _)| at).collect();
+        for at in inside {
+            extents.remove(&at);
+        }
+    }
+    let mut freed = FREED.lock().unwrap_or_else(|e| e.into_inner());
+    // (Bounded between two looks: the oldest run goes first.)
+    if freed.len() >= FREED_MOST {
+        freed.remove(0);
+    }
+    freed.push((from, to));
+    FREED_ANY.store(true, std::sync::atomic::Ordering::Release);
+}
+
 /// What the title's calls of its structure builder say lies where
 /// (`victory_hle::modules::bvh_builder`, with `VICTORY_RT_NATIVE=1`): the
 /// start of a structure being built or copied to, or of scratch memory, and
@@ -2094,6 +2216,200 @@ pub fn structure_copied(dest: u64, source: u64, size_at: u64) -> Option<u64> {
     }
     structure_extent(dest, size);
     Some(size)
+}
+
+/// Reads title memory at `src` into `dst` through the kernel, so that an
+/// address that is not mapped fails instead of faulting; false then (what
+/// `dst` holds is not to be used). For the title's pointers that cannot be
+/// known to be mapped.
+pub fn read_title_memory(src: u64, dst: &mut [u8]) -> bool {
+    src != 0 && crate::host::read_into(src as *const u8, dst)
+}
+
+/// The 8-byte size slots written early, slot -> (start, length) of the small
+/// title buffer each lay in when it was written ([`structure_size_early`]).
+/// Only these slots are cut from the copy-back, not their whole buffer: other
+/// facts a size program stores into the same buffer, and the slots of builds
+/// whose early write was refused, come back from the card as before.
+static EARLY_SLOTS: std::sync::RwLock<std::collections::BTreeMap<u64, (u64, u64)>> =
+    std::sync::RwLock::new(std::collections::BTreeMap::new());
+/// More slots than that is a misread call; past it (after the dead ones are
+/// let go) no slot more is held, and no size written.
+const EARLY_SLOTS_MOST: usize = 1 << 12;
+/// Since the last look: declarations of shader writes cut around held slots,
+/// and lists in which a builder dispatch other than the size program's
+/// compacted size writes a buffer that holds some.
+static EARLY_HELD: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether the prebuild size is stored into the size slot on the CPU, at the
+/// build call (`VICTORY_BVH_SIZE_EARLY=1`; off; read once; it needs
+/// `VICTORY_RT_NATIVE=1`, which is what gives the layer the build call).
+///
+/// The title reads a structure's compacted size from its slot a frame or two
+/// after the build, and our submission may not have landed in the slot by
+/// then (see [`sizes_wait`]). The prebuild size the title allocated the
+/// structure by is never smaller than the compacted size (Direct3D 12's
+/// contract), so a title that reads that value allocates room to spare
+/// instead of reaching over its neighbour. The cost is memory: compacted
+/// copies are as large as the builds.
+///
+/// Tried, and it does not close the race: in the baseline run with it
+/// (victory-nvidia-play-20261128-021116-39408, against -020646-26992 without
+/// it, same start and save) only 60 % of the copies found the early size
+/// still in the slot, the accesses lost below 4 GiB went from 12.0 a frame to
+/// 35.3, the card's tracing time from 11.3 to 20.6 ms and its busy time from
+/// 49.8 to 62.4 ms. So it stays off and is not a fix to turn on; what takes
+/// the value out of the slot before the copy is not known yet
+/// (docs/bug-journal.md, the compacted-size race).
+///
+/// Limits. With `VICTORY_INPLACE` the card writes title memory itself, so the
+/// early value is not protected. Writes through views a shader picks from the
+/// heap (`crate::picked`) are not cut; the builder names its memory by root
+/// views and addresses, so none are expected.
+pub fn structure_sizes_early() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_SIZE_EARLY").is_some_and(|v| v == "1"))
+}
+
+/// Whether `size` stored at `slot` could be what a build's size slot holds:
+/// title memory, a whole qword, and a size the way the packed sizes are (a
+/// multiple of 64 bytes, within what [`structure_extent`] believes).
+fn early_size_fits(slot: u64, size: u64) -> bool {
+    slot >= 1 << 32 && slot % 8 == 0 && size != 0 && size % 64 == 0 && size <= EXTENT_MOST
+}
+
+/// Stores `size`, a build's prebuild size, into `slot`, the title address its
+/// build was told to store the compacted size at, now and on the CPU. False
+/// if the switch is off or the call does not read as one (nothing stored).
+///
+/// Called on the title's recording thread, no lock held. The bytes: title
+/// memory only, 8 of them; the title's CPU reads them, we do not. The store
+/// is the title's own kind of write, so the write watch sees it and the
+/// refresh `small` already asks for carries it to the copy. What shaders
+/// write into the same small buffer is not brought back
+/// ([`size_slots_cut`]), or a late copy-back would put an older structure's
+/// size over this one.
+pub fn structure_size_early(slot: u64, size: u64) -> bool {
+    if !structure_sizes_early() {
+        return false;
+    }
+    // Only a live small title buffer: the kind `small` brings back.
+    let buffer = if early_size_fits(slot, size) { crate::shadow::in_buffer(slot, 8).filter(|b| b.1 <= BACK) } else { None };
+    let Some(buffer) = buffer else {
+        // A slot held from an earlier build and refused now gets the card's value back.
+        EARLY_SLOTS.write().unwrap_or_else(|e| e.into_inner()).remove(&slot);
+        return false;
+    };
+    let known = EARLY_SLOTS.read().unwrap_or_else(|e| e.into_inner()).get(&slot) == Some(&buffer);
+    if !known {
+        // The lock is taken for the insert alone.
+        let mut held = EARLY_SLOTS.write().unwrap_or_else(|e| e.into_inner());
+        if held.len() >= EARLY_SLOTS_MOST {
+            // (Slots of buffers the title has freed are let go before refusing.)
+            held.retain(|&s, b| crate::shadow::in_buffer(s, 8) == Some(*b));
+            if held.len() >= EARLY_SLOTS_MOST {
+                return false;
+            }
+        }
+        let first_in_buffer = !held.values().any(|b| b.0 == buffer.0);
+        held.insert(slot, buffer);
+        if first_in_buffer {
+            tracing::info!(
+                start = format_args!("{:#x}", buffer.0),
+                len = buffer.1,
+                "ray tracing: a small title buffer holds sizes written early; what shaders write in those slots is not brought back (VICTORY_BVH_SIZE_EARLY)"
+            );
+        }
+    }
+    // SAFETY: the title gave this address for its builder to store the size, and it is a live title buffer of at most `BACK` bytes that the title's CPU reads; a guarded block faults into the watch's handler as the title's own store does.
+    unsafe { (slot as *mut u64).write_unaligned(size) };
+    true
+}
+
+/// The held slots that overlap `[address, address + len)`. A slot whose
+/// buffer the title has freed (or replaced by one of another extent) is not
+/// held any more: it is dropped here, so a later small buffer at the same
+/// address is not cut around.
+fn held_slots(address: u64, len: u64) -> Vec<u64> {
+    let end = address.saturating_add(len);
+    let near: Vec<(u64, (u64, u64))> = {
+        let map = EARLY_SLOTS.read().unwrap_or_else(|e| e.into_inner());
+        map.range(address.saturating_sub(7)..end).filter(|(s, _)| **s + 8 > address).map(|(&s, &b)| (s, b)).collect()
+    };
+    if near.is_empty() {
+        return Vec::new();
+    }
+    let (live, dead): (Vec<_>, Vec<_>) = near.into_iter().partition(|&(s, b)| crate::shadow::in_buffer(s, 8) == Some(b));
+    if !dead.is_empty() {
+        let mut map = EARLY_SLOTS.write().unwrap_or_else(|e| e.into_inner());
+        for (s, b) in dead {
+            // (Only if it was not written again for a buffer that is there.)
+            if map.get(&s) == Some(&b) {
+                map.remove(&s);
+            }
+        }
+    }
+    live.into_iter().map(|(s, _)| s).collect()
+}
+
+/// Whether `at` lies in a small title buffer in which a slot is held.
+fn size_slots_in(at: u64) -> bool {
+    let Some((start, len)) = crate::shadow::in_buffer(at, 1) else {
+        return false;
+    };
+    !held_slots(start, len).is_empty()
+}
+
+/// `[address, address + len)` less the ranges `held` (start, length), as
+/// pieces (start, length), in order. Empty if `held` covers it.
+fn cut_out(address: u64, len: u64, held: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let end = address.saturating_add(len);
+    let mut held = held.to_vec();
+    held.sort_unstable();
+    let mut pieces = Vec::new();
+    let mut at = address;
+    for (start, n) in held {
+        let to = start.saturating_add(n);
+        if to <= at {
+            continue;
+        }
+        if start >= end {
+            break;
+        }
+        if start > at {
+            pieces.push((at, start - at));
+        }
+        at = at.max(to);
+        if at >= end {
+            break;
+        }
+    }
+    if at < end {
+        pieces.push((at, end - at));
+    }
+    pieces
+}
+
+/// A shader write of `[address, address + len)` is declared (`Shadow::gpu_writes`,
+/// whoever declares it: `small`, a root view, a table's view): the pieces of it
+/// outside the slots that were written early, to be brought back. None if it
+/// touches none of them (declared whole); the pieces can be none. Decided here,
+/// when the write is declared, which is why it can be by slot: a declaration is
+/// not taken back, but it does not have to be whole.
+pub(crate) fn size_slots_cut(address: u64, len: u64) -> Option<Vec<(u64, u64)>> {
+    let held: Vec<(u64, u64)> = held_slots(address, len).into_iter().map(|s| (s, 8)).collect();
+    if held.is_empty() {
+        return None;
+    }
+    EARLY_HELD[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Some(cut_out(address, len, &held))
+}
+
+/// Since the last call: declarations of shader writes cut around held slots,
+/// and lists in which a builder dispatch other than the size program's
+/// compacted size writes a buffer that holds some.
+pub fn structure_sizes_held() -> [u64; 2] {
+    EARLY_HELD.each_ref().map(|a| a.swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
 /// A list with this key ([`HostList::used`]) asks the builder for sizes.
@@ -2202,6 +2518,21 @@ impl Drop for Said {
     }
 }
 
+/// Since the last look: calls of [`ready`] for a program that only reads
+/// title memory by address (one that walks the structures), by compute
+/// programs and by the others. Counted whether the call is quiet or not,
+/// and only while a builder switch is on (`pipeline::builder_asked`).
+static WALKED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// How often the structures were walked since the last call: dispatches of
+/// programs that read title memory by address and store nothing through it,
+/// then draws of such programs. For the builder's periodic line
+/// (`victory_hle::modules::bvh_builder`), which is the only caller: the
+/// counts are taken, so a second caller would halve them.
+pub fn structures_walked() -> [u64; 2] {
+    [0, 1].map(|i| WALKED[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
 /// Before a draw whose shader reads title memory by address: what its
 /// root arguments name is made ready (`addresses`: its root views, of them
 /// `written` those it writes; `constants`: its root constants, see the
@@ -2218,6 +2549,14 @@ pub(crate) fn ready(
     threads: Option<[u32; 3]>,
 ) -> Option<Ready> {
     let builds = use_ != Use::Reads;
+    // (Before the quiet return: the memory line's "dispatches that read"
+    // leaves quiet calls out, and this count is of every call that walks.
+    // A compute program says its threads; one that does not is a draw's.
+    // Only counted when a builder switch is on: the builder's periodic line
+    // is the one reader, and with both off nobody takes the count.)
+    if !builds && crate::pipeline::builder_asked() {
+        WALKED[usize::from(threads.is_none())].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     // A call that names nothing new needs nothing under the lock
     // ([`quiet`]). The size key is given first: it is the list's alone.
     // (Not while the diagnostics trace or dump look at every call.)
@@ -2284,6 +2623,7 @@ pub(crate) fn ready(
     if m.frame != frame {
         m.frame = frame;
         m.refused.clear();
+        m.let_go_freed();
         m.take_faults();
         m.look_again();
         said.0 = m.report();
@@ -2387,6 +2727,11 @@ pub(crate) fn ready(
             m.stats.brought_up += 1;
         }
         if builds && written.contains(&at) && first_use(written_key(at)) {
+            // a builder dispatch other than the size program's compacted size writes a buffer that holds early sizes:
+            // counted; only the slots held are not brought back, so this tells whether one is among its writes.
+            if structure_sizes_early() && size_slots_in(at) && !(asks_size(written, constants, threads) && matches!(*constants, [_, _, 1, ..])) {
+                EARLY_HELD[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             if let Some((start, len)) = crate::shadow::in_buffer(at, 1)
                 && len <= BACK
                 && use_ == (Use::Builds { back: true })
@@ -2418,7 +2763,17 @@ pub(crate) fn ready(
                 m.ready(at, 1);
                 let started = ask_runs().then(std::time::Instant::now);
                 let asked_in = m.stats.asks[0];
-                m.named_in_upload(at);
+                // The allocation that holds the view, scanned once per list:
+                // the other views of the list in it name the same structures.
+                // (With VICTORY_THIN a list's dispatches are translated after
+                // the whole list was recorded, so its uploads are written by
+                // then; without it the title writes an upload before the
+                // dispatch that names it.)
+                if let Some((from, len)) = crate::upload::block(at as usize)
+                    && first_use(upload_key(from as u64))
+                {
+                    m.named_in_upload(from, len);
+                }
                 if let Some(started) = started {
                     // (Less its own askings, which the views' share counts.)
                     let own = m.stats.asks[0] - asked_in;
@@ -2894,5 +3249,37 @@ mod tests {
         assert_eq!(packed_len(header(0x8102_0007, 5)), None);
         assert_eq!(packed_len(header(0x8102_0006, 0)), None);
         assert_eq!(packed_len(header(0x8102_0006, 1 << 21)), None);
+    }
+
+    #[test]
+    fn size_slots_are_cut_out_of_shader_writes() {
+        // no buffer in the range: all of it
+        assert_eq!(cut_out(1000, 500, &[(5000, 100)]), vec![(1000, 500)]);
+        assert_eq!(cut_out(1000, 500, &[]), vec![(1000, 500)]);
+        // a buffer inside: two pieces
+        assert_eq!(cut_out(1000, 500, &[(1100, 50)]), vec![(1000, 100), (1150, 350)]);
+        // the range inside a buffer: nothing
+        assert!(cut_out(1100, 20, &[(1000, 500)]).is_empty());
+        // two buffers: three pieces, whatever the order they are given in
+        assert_eq!(cut_out(1000, 500, &[(1300, 50), (1100, 50)]), vec![(1000, 100), (1150, 150), (1350, 150)]);
+        // one that reaches in from below and one that reaches out above
+        assert_eq!(cut_out(1000, 500, &[(900, 200), (1400, 400)]), vec![(1100, 300)]);
+    }
+
+    #[test]
+    fn an_early_size_is_a_size_worth_writing() {
+        let slot = (1u64 << 32) + 0x1000;
+        assert!(early_size_fits(slot, 4096));
+        // below 4 GiB, misaligned, zero, not a multiple of 64, too big
+        assert!(!early_size_fits(0x1000, 4096));
+        assert!(!early_size_fits(slot + 4, 4096));
+        assert!(!early_size_fits(slot, 0));
+        assert!(!early_size_fits(slot, 4100));
+        assert!(!early_size_fits(slot, EXTENT_MOST + 64));
+        // (The test process has no VICTORY_BVH_SIZE_EARLY: nothing is written.)
+        assert!(!structure_sizes_early());
+        let mut word = 7u64;
+        assert!(!structure_size_early(&raw mut word as u64, 4096));
+        assert_eq!(word, 7);
     }
 }

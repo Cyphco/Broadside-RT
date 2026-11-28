@@ -53,6 +53,9 @@ pub(crate) struct Pending {
     /// [`skip_wait`].
     asked_ms: AtomicU64,
     queued_ms: AtomicU64,
+    /// Set by [`ready`] for a first use while [`first_use_first`] is on:
+    /// [`Queue::push_as`] then puts it at the front of the requested line.
+    first_use: AtomicBool,
 }
 
 /// Whether a compute shader of the pipeline carries `name`, a pipeline from
@@ -113,6 +116,25 @@ pub(super) fn builder_asked() -> bool {
             .iter()
             .any(|name| std::env::var_os(name).is_some_and(|v| v == "1"))
     })
+}
+
+/// Draws and dispatches of the ray-tracing structure builder's stages dropped
+/// because the builder is off, counted as left out on purpose (for the frame
+/// line), so that real drops show there on their own.
+pub(crate) fn count_left_out() {
+    LEFT_OUT.fetch_add(1, Ordering::Relaxed);
+}
+
+/// `VICTORY_PIPELINE_FIRST_USE=1` (off by default): a pipeline's first use is
+/// not given up for the backlog ([`backlog`], [`Skip::Behind`]) and goes to the
+/// front of [`Queue::requested`]. A pass the title runs once (the face rig's
+/// set-up compute, a hair simulation's start) is never asked for a second
+/// time; dropped while its pipeline is still being made, it is lost for the
+/// session (run play-20261127-103939: heads missing after a cold start). The
+/// frame's budget still bounds the wait, so this narrows the window in which
+/// such a dispatch is lost; it does not close it.
+fn first_use_first() -> bool {
+    crate::asked_for!("VICTORY_PIPELINE_FIRST_USE")
 }
 
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
@@ -203,6 +225,7 @@ impl Pending {
             used: AtomicBool::new(false),
             asked_ms: AtomicU64::new(0),
             queued_ms: AtomicU64::new(0),
+            first_use: AtomicBool::new(false),
         }
     }
 
@@ -323,6 +346,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         // thread could find `used` set and the time not yet.)
         let first = p.asked_ms.load(Ordering::Relaxed) == 0
             && p.asked_ms.compare_exchange(0, stamp(), Ordering::Relaxed, Ordering::Relaxed).is_ok();
+        if first && first_use_first() {
+            p.first_use.store(true, Ordering::Relaxed);
+        }
         start(p, REQUESTED);
         wait(p, crate::frame::current(), first);
     }
@@ -502,7 +528,9 @@ fn wait(p: &Pending, frame: u64, first: bool) {
     // minutes while 470 were queued (about 290 ms a frame, two frames in
     // the line), run 10 sat at 3 fps with 600 queued. passes over the
     // screen keep their own budget and workers.
-    if !screen && backlog().is_some_and(|most| WAITING.load(Ordering::Relaxed) > most) {
+    // (A first use keeps its wait under `VICTORY_PIPELINE_FIRST_USE=1`.)
+    let keep = first && first_use_first();
+    if !screen && !keep && backlog().is_some_and(|most| WAITING.load(Ordering::Relaxed) > most) {
         return;
     }
     // `VICTORY_PIPELINE_WAIT_ONCE=1` (off by default): a wait that cannot end
@@ -521,7 +549,7 @@ fn wait(p: &Pending, frame: u64, first: bool) {
     // screen keep their own budget. Compiled and tested, not yet seen in a
     // run; the line of [`waits_said`] is what a run shows it by.
     let counted = !screen && waits_counted();
-    if !screen && p.made.get().is_none() && crate::asked_for!("VICTORY_PIPELINE_WAIT_ONCE") {
+    if !screen && !keep && p.made.get().is_none() && crate::asked_for!("VICTORY_PIPELINE_WAIT_ONCE") {
         let now = stamp();
         let skip = skip_wait(
             p.queue_state.load(Ordering::Relaxed) == MAKING,
@@ -668,7 +696,11 @@ impl Queue {
             self.screen.push_back(p.clone());
         } else if priority == REQUESTED {
             p.queued_ms.store(stamp(), Ordering::Relaxed);
-            self.requested.push_back(p.clone());
+            if p.first_use.load(Ordering::Relaxed) {
+                self.requested.push_front(p.clone());
+            } else {
+                self.requested.push_back(p.clone());
+            }
         } else if slow {
             self.slow.push_back(p.clone());
         } else {
@@ -1139,6 +1171,28 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &second));
         assert_eq!(queue.front_ms(), 0);
         assert_eq!(early.queued_ms.load(Ordering::Relaxed), 0);
+    }
+
+    /// A first use (`VICTORY_PIPELINE_FIRST_USE=1`) goes to the front of the
+    /// requested line, ahead of those queued before it; the front's time is its own.
+    #[test]
+    fn a_first_use_goes_to_the_front_of_the_line() {
+        let new = || Arc::new(Pending::new(Vec::new(), None));
+        let (older, first) = (new(), new());
+        first.first_use.store(true, Ordering::Relaxed);
+        let mut queue = Queue::new();
+        assert_eq!(queue.push_as(&older, REQUESTED, false), Some(true));
+        assert_eq!(queue.push_as(&first, REQUESTED, false), Some(true));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &first));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &older));
+    }
+
+    /// The structure builder's drops are counted as left out.
+    #[test]
+    fn the_builder_left_out_is_counted() {
+        let before = LEFT_OUT.load(Ordering::Relaxed);
+        count_left_out();
+        assert!(LEFT_OUT.load(Ordering::Relaxed) > before);
     }
 
     /// Passes over the screen go before all others, and workers of their own

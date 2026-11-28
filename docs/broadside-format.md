@@ -22,9 +22,11 @@ game's files: layouts are of interfaces and of what our own code reads.
   `of_builder`), 53 host pipelines in the runs here.
 - With `VICTORY_RT_NATIVE=1` those seven calls pass through
   `crates/victory-hle/src/modules/bvh_builder.rs` (bound by
-  `apps/victory/src/run.rs`, after the FidelityFX interposer). Today they are
-  counted, timed and forwarded; this is the seam the native builder replaces
-  call by call.
+  `apps/victory/src/run.rs`, after the FidelityFX interposer). They are
+  counted and timed, hand the GPU side each structure's and scratch
+  memory's length, the size slot of each build and a copy's length by its
+  mode, and are forwarded (`docs/fork-ray-tracing.md`, "The native path");
+  this is the seam a builder of our own would replace call by call.
 
 ## Nodes
 
@@ -89,6 +91,20 @@ What the calls looked like:
   flags 0x14, scratch 0. The second array's value is the destination's low
   32 bits under a different high part; what it names is not known yet.
 - Prebuild sizes are computed on the CPU by the library (no command list).
+- Copies: compactions (mode 1) only. Run B's standing lines counted 0.34
+  compactions a frame and F's 0.32, with no clone and no other mode; the 12
+  traced copies of B were all mode 1.
+- The first top-level builds, as run B traced them
+  (victory-nvidia-play-20261128-020646-26992, 02:08:03 UTC, the four
+  "one of the first top-level builds or updates" lines of kind top): fresh
+  builds (source 0) of 2994, 1340, 1 and 1 instances, flags 0x4 (fast trace)
+  for the first and 0 for the others, layout 0 (an array). The instances are
+  Direct3D's 64-byte records: a 3x4 matrix in dwords 0-11, id (24 bits) and
+  mask in dword 12, hit group offset and flags (0x09, 0x08 seen) in dword 13,
+  the bottom level's title address in dwords 14-15.
+- The first updates in the same run were of bottom levels, in place
+  (destination and source the same address), flags 0x2b (update allowed,
+  compaction allowed, fast build, perform update), 2 to 39 geometries.
 
 The post-build pointer is the address the title later reads a compacted
 size from. Knowing it per build, at the call, is what a fix of the size
@@ -123,11 +139,91 @@ call can be tied to its slot without guessing from a dispatch's root views.
   About 300 ms a frame while the world's host pipelines were being made,
   66 to 79 ms after.
 
+## Measuring the builder (step 0)
+
+Two switches, both off, both on top of `VICTORY_RT_NATIVE=1` (which is what
+puts the layer in front of the builder's calls). Through the launcher:
+`-More @{ VICTORY_RT_NATIVE = '1'; VICTORY_BVH_STATS = '1' }`, and
+`VICTORY_BVH_SIZE_EARLY = '1'` the same way. Run on 2026-11-27: runs B, C
+and F of `docs/fork-ray-tracing.md` ("The native path"), with their logs.
+
+`VICTORY_BVH_STATS=1` reads the geometry descriptions of each bottom level
+(the library has just read them itself), records two card timestamps around
+each call of the builder in the title's list, and writes one line every ten
+seconds, per frame over the frames since the last line:
+
+- `card ms`: the card's time for each kind of call, with the calls a frame in
+  brackets. Kinds: `bottom`, `top`, `update` (every build of the batch is an
+  update), `mixed`, `compact` (copy mode 1), `copy` (any other mode),
+  `rehydrate`. The numbers are of calls recorded at least eight frames before,
+  and each is an upper bound: card work still running when the first stamp is
+  written counts in that call. `stamps not read` are pairs the card had not
+  written.
+- `builds`: bottom levels, top levels and updates; `geometries`, `triangles`,
+  `boxes` (procedural) and `instances`, as the descriptions say.
+- `prebuild ... B a triangle`: the library's result size over the triangles,
+  for bottom levels whose every geometry read as triangles.
+- `copies`: by mode (0 clone, 1 compact, 2 decode, 3 serialise, 4 deserialise,
+  other).
+- `descriptions`: geometries by kind, `v<vertex format>/i<index format>`,
+  `boxes`, or `unread` (did not read as Direct3D's). The first of each kind is
+  also logged whole, once, with `plausible`.
+
+The geometry description is read as Direct3D's 56 bytes. It was a guess until
+a run showed `unread` at zero; in runs B, C and F no description failed to
+read (`unread` does not appear in their lines), with 16-bit typeless indices
+(53) taken since 3ded815. Descriptions a frame, by kind: B `v6/i53` 341.7,
+`v6/i57` 42.1, `v16/i53` 0.3; C 278.5, 45.8, 0.3; F 312, 47, 0.2. No
+procedural boxes in any. The layout:
+
+| offset | field |
+|---|---|
+| 0x00 | type (0 triangles, 1 procedural boxes) |
+| 0x04 | flags (1 opaque, 2 any-hit once) |
+| 0x08 | transform address (boxes: the count) |
+| 0x10 | index format, vertex format (boxes: the address) |
+| 0x18 | index count, vertex count (boxes: the stride) |
+| 0x20 | indices address |
+| 0x28 | vertices address |
+| 0x30 | vertex stride |
+
+The formats are DXGI's numbers: 0 none, 6 `R32G32B32_FLOAT`, 10
+`R16G16B16A16_FLOAT`, 13 `R16G16B16A16_SNORM`, 16 `R32G32_FLOAT`, 42
+`R32_UINT`, 53 `R16_TYPELESS`, 57 `R16_UINT` (`plausible` also accepts a few
+others for vertices). The title's are vertex formats 6 and 16 and index
+formats 53 and 57.
+
+`VICTORY_BVH_SIZE_EARLY=1` stores the prebuild size into the size slot on the
+CPU, at the build call. The prebuild size is never smaller than the compacted
+size (Direct3D 12's contract), so a title that reads the slot before our
+submission has landed in it allocates room to spare instead of reaching over
+its neighbour. What shaders write over such a slot is not brought back to
+title memory, or a late copy-back would put an older structure's size over a
+newer one's. The cut is in `Shadow::gpu_writes`, because size slots are
+declared as shader-written in two places: `small` in `memory.rs`, and the root
+and table views of `draw.rs`; every declaration goes through it. Only the
+8-byte slots written early are cut out of a declared shader write
+(`size_slots_cut` in `memory.rs`): the rest of the buffer comes back as
+before, and a slot whose buffer the title has freed is let go. The line says
+how many sizes were written or refused, how many copies found them in the
+slot, how many declared writes were cut around a slot, and how many lists had
+a builder dispatch other than the size program's write such a buffer.
+
+Limits: with `VICTORY_INPLACE` the card writes title memory itself and the
+early value is not protected; writes through views a shader picks from the
+heap are not cut (the builder names its memory by root views and addresses);
+and the cost is memory, since compacted copies become as large as the builds.
+
+Run C (victory-nvidia-play-20261128-021116-39408) against B: 1,065 of 1,763
+copies (60.4 %) found the early size in the slot, the library's call changed
+it 0 times, and the accesses lost below 4 GiB rose from 12.0 a frame to
+35.25. It stays off.
+
 ## Not known yet
 
-- The geometry descriptions `Inputs.descs` points at on the console (the PC
-  layout is assumed, not checked).
-- The stream description of the prebuild call, and the copy modes used.
+- The stream description of the prebuild call (null in every traced call).
+- What takes a size written early out of its slot before the copy is
+  recorded (run C).
 - The packed form of the static structures: until it is decoded their
   unpacking stays with the library's own programs.
 - How the console rounds in the node test and orders equal entries

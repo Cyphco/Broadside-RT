@@ -24,6 +24,11 @@ struct Arena {
     at: usize,
     /// Per block whether it is handed out.
     taken: Vec<bool>,
+    /// Per block the bytes asked for by the allocation that begins there
+    /// (at least 1), 0 where none begins: where one allocation ends, so a
+    /// scan of it ([`block`]) reads neither the stale tail of its last
+    /// block nor the allocations behind it.
+    sized: Vec<usize>,
 }
 
 static ARENAS: Mutex<Vec<Arena>> = Mutex::new(Vec::new());
@@ -147,7 +152,7 @@ fn allocate_between(len: usize, kind: u32, lowest: usize, end: usize) -> Result<
 
 /// Pieces of address space in [4 GiB, 2^37), [`EARLY_PIECE`] each, reserved
 /// at the start (`VICTORY_LOW_EARLY_MB`, 3,200 with the structure
-/// builder, else 0). [`reserve`] commits a whole one for a request of that
+/// builder, by `VICTORY_BVH_BUILDER=1` or `VICTORY_RT_NATIVE=1`, else 0). [`reserve`] commits a whole one for a request of that
 /// size (an arena of memory by address) before it looks for room.
 ///
 /// By the time the builder runs, the title's mappings and ours fill that
@@ -166,7 +171,9 @@ pub(crate) fn reserve_early() {
     use windows_sys::Win32::System::Memory::MEM_RESERVE;
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
+        // The builder runs with either switch (`VICTORY_RT_NATIVE=1` asks for
+        // it too, and is what the launcher's ray-tracing choice sets).
+        let builder = crate::pipeline::builder_asked();
         let mb = std::env::var("VICTORY_LOW_EARLY_MB")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
@@ -323,12 +330,14 @@ impl Upload {
                 };
                 crate::shadow::register(at, at as u64, (blocks * BLOCK) as u64);
                 tracing::info!(at = format_args!("{at:#x}"), bytes = blocks * BLOCK, "memory for lists' uploads, where shaders reach it by address");
-                arenas.push(Arena { at, taken: vec![false; blocks] });
+                arenas.push(Arena { at, taken: vec![false; blocks], sized: vec![0; blocks] });
                 (arenas.len() - 1, 0)
             }
         };
         let arena = &mut arenas[a];
         arena.taken[first..first + n].fill(true);
+        // Where this allocation begins and how many of its bytes are its own.
+        arena.sized[first] = len.max(1);
         let at = arena.at + first * BLOCK;
         // SAFETY: the blocks are the arena's and nobody else's now.
         unsafe { std::ptr::write_bytes(at as *mut u8, 0, len) };
@@ -350,18 +359,30 @@ impl Drop for Upload {
         if let Some(arena) = arenas.iter_mut().find(|a| (a.at..a.at + a.taken.len() * BLOCK).contains(&at)) {
             let first = (at - arena.at) / BLOCK;
             arena.taken[first..first + len.max(1).div_ceil(BLOCK)].fill(false);
+            // No allocation begins here any more.
+            arena.sized[first] = 0;
         }
     }
 }
 
-/// The block handed out that holds `address`: its start and bytes (whole
-/// [`BLOCK`]s).
+/// The allocation handed out that holds `address`: its start and the bytes
+/// that were asked for. None where no allocation holds it (a free block, an
+/// address outside the arenas, or one past the blocks of its allocation).
 pub(crate) fn block(address: usize) -> Option<(usize, usize)> {
     let arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
     let arena = arenas.iter().find(|a| (a.at..a.at + a.taken.len() * BLOCK).contains(&address))?;
-    let first = (address - arena.at) / BLOCK;
-    let n = arena.taken[first..].iter().take_while(|t| **t).count();
-    (n > 0).then_some((arena.at + first * BLOCK, n * BLOCK))
+    let here = (address - arena.at) / BLOCK;
+    if !arena.taken.get(here).copied().unwrap_or(false) {
+        return None;
+    }
+    // The blocks of one allocation are taken side by side and only its
+    // first has a size: the nearest such block at or below is where the
+    // allocation that holds `address` begins.
+    let first = (0..=here).rev().find(|&b| arena.sized.get(b).is_some_and(|&n| n != 0))?;
+    let len = arena.sized[first];
+    let start = arena.at + first * BLOCK;
+    // (An address past the blocks that allocation took is not its own.)
+    (address < start + len.div_ceil(BLOCK) * BLOCK).then_some((start, len))
 }
 
 #[cfg(test)]
@@ -387,6 +408,30 @@ mod tests {
         let mut d = Upload::new(ARENA + 1).unwrap();
         // SAFETY: the bytes were handed out.
         unsafe { d.start().add(ARENA).write(1) };
+        drop(b);
+    }
+
+    #[test]
+    fn an_address_is_answered_with_its_own_allocation_and_bytes() {
+        // Two allocations, side by side if nothing else took the place
+        // between them (the other tests share the arenas: only these two
+        // are looked at).
+        let mut a = Upload::new(3 * BLOCK).unwrap();
+        let mut b = Upload::new(BLOCK + 1).unwrap();
+        let (pa, pb) = (a.start() as usize, b.start() as usize);
+        // The middle of the first: its start and the bytes it asked for,
+        // not the run of taken blocks behind it.
+        assert_eq!(block(pa + 3 * BLOCK / 2), Some((pa, 3 * BLOCK)));
+        assert_eq!(block(pa), Some((pa, 3 * BLOCK)));
+        // In the second block of the second: walked back to its start.
+        assert_eq!(block(pb + BLOCK + 8), Some((pb, BLOCK + 1)));
+        assert_eq!(block(pb), Some((pb, BLOCK + 1)));
+        drop(a);
+        // Given back: not the first's any more (another test may have taken
+        // the place meanwhile, with an allocation of its own size).
+        assert!(block(pa + 3 * BLOCK / 2).is_none_or(|got| got != (pa, 3 * BLOCK)));
+        // The second is unchanged.
+        assert_eq!(block(pb + BLOCK + 8), Some((pb, BLOCK + 1)));
         drop(b);
     }
 
