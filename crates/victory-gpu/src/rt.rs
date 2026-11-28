@@ -43,6 +43,12 @@ mod leaves;
 #[path = "rt_records.rs"]
 mod records;
 
+// The trace of what the veto's causes count (`VICTORY_RT_MISSING_TRACE=1`):
+// the history of the title's builder calls and memory, and the lines said
+// of the addresses top levels name that we have none for.
+#[path = "rt_missing.rs"]
+pub(crate) mod missing_trace;
+
 /// Frames a thing of ours is kept after the title's last use of it: lists
 /// land up to three frames after the title records them (as
 /// `crate::host::call_stamps` assumes), so a structure, a slot or pool memory
@@ -912,9 +918,16 @@ impl StructureMap {
         }
         // Those that begin inside it.
         let inside: Vec<u64> = self.map.range(start..end).map(|(&at, _)| at).collect();
-        let mut dropped: Vec<Entry> = inside.into_iter().filter_map(|at| self.map.remove(&at)).collect();
         // The one below it that reaches into it (at most one: they do not overlap).
         let below = self.map.range(..start).next_back().filter(|(at, e)| at.saturating_add(e.title_len) > start).map(|(&at, _)| at);
+        // (With the trace on, each one let go is noted by its address.)
+        if missing_trace::on() {
+            for &at in inside.iter().chain(below.iter()) {
+                let len = self.map.get(&at).map_or(0, |e| e.title_len);
+                missing_trace::note(missing_trace::Kind::Gone, missing_trace::Gone::Overlapped as u32, at, len, start, end - start);
+            }
+        }
+        let mut dropped: Vec<Entry> = inside.into_iter().filter_map(|at| self.map.remove(&at)).collect();
         if let Some(at) = below.and_then(|at| self.map.remove(&at)) {
             dropped.push(at);
         }
@@ -973,6 +986,8 @@ impl StructureMap {
             }
             if let Some(entry) = self.map.remove(&at) {
                 freed = freed.saturating_add(entry.alloc.size);
+                // (With the trace on: noted as let go for room.)
+                missing_trace::note(missing_trace::Kind::Gone, missing_trace::Gone::Evicted as u32, at, entry.title_len, 0, 0);
                 gone.push(entry);
             }
         }
@@ -1642,6 +1657,12 @@ impl StaticRetry {
         b.dest = dest;
         b.title_len = len;
         true
+    }
+
+    /// The build waiting whose title extent holds `addr`, as its start and
+    /// length (for the trace of what the veto's causes count).
+    pub(crate) fn waiting_over(&self, addr: u64) -> Option<(u64, u64)> {
+        self.queue.iter().find(|b| b.dest <= addr && addr < b.dest.saturating_add(b.title_len.max(1))).map(|b| (b.dest, b.title_len))
     }
 
     /// Forgets those waiting whose title extent overlaps `start..start +
@@ -4277,6 +4298,7 @@ mod mirror {
         planned, records_in_upload, reusable, top_as, top_asked, topped_said,
     };
     use super::leaves::{self, Fill, NOT_TRIANGLES, ONCE, leaves_hw, table_free, table_memory};
+    use super::missing_trace::{self, Kind};
 
     // Direct3D's copy modes the title's copies name.
     const COPY_CLONE: i32 = 0;
@@ -4350,6 +4372,10 @@ mod mirror {
     fn drop_at(start: u64) -> bool {
         let gone = mirror().map.remove(start);
         let was = gone.is_some();
+        // (With the trace on: noted as dropped, by its address.)
+        if let Some(entry) = gone.as_ref() {
+            missing_trace::note(Kind::Gone, missing_trace::Gone::Dropped as u32, start, entry.title_len, 0, 0);
+        }
         let_go(gone);
         was
     }
@@ -4486,7 +4512,14 @@ mod mirror {
         };
         let placement = match planned(geometries, crate::shadow::find_any).and_then(place) {
             Ok(p) => p,
-            Err(why) => return refuse(held, why),
+            Err(why) => {
+                // (With the trace on, the first refused for their stride
+                // are said with their geometry.)
+                if why == Refused::Stride {
+                    missing_trace::stride_refused(want.dest, want.title_len, geometries, super::WIDE_STRIDE);
+                }
+                return refuse(held, why);
+            }
         };
         // Bottom levels with a stride past the old limit: counted, and the
         // first said with where its vertices lie among the title's buffers.
@@ -4495,6 +4528,7 @@ mod mirror {
             // in ON a wrong one is built and judged whole with no signal, so
             // there it stays refused, which the veto makes safe.)
             if super::mode() == super::Mode::On {
+                missing_trace::stride_refused(want.dest, want.title_len, geometries, super::WIDE_STRIDE);
                 return refuse(held, Refused::Stride);
             }
             MIRRORED.wide_strides.fetch_add(1, Relaxed);
@@ -4647,6 +4681,7 @@ mod mirror {
                 retried: true,
             };
             let made = bottom_job(&want);
+            missing_trace::note(Kind::Retry, missing_trace::ours_detail(made.as_ref().err().copied()), build.dest, build.title_len, 0, 0);
             match made {
                 Ok((job, _)) => {
                     tally.retried += 1;
@@ -4843,14 +4878,22 @@ mod mirror {
         let (scratch_va, scratch_buffer) = scratch(sizes.scratch)?;
         let space = instance_space(count)?;
         // The one move, with the map locked for the lookups.
-        let patched = {
+        let (patched, found) = {
             let mut m = mirror();
             // SAFETY: an allocation of the list's upload memory that holds
             // the `bytes` from `at` (its arena stays mapped for the process's
             // life), written by the title before the build call.
             let src: &[u8] = unsafe { std::slice::from_raw_parts(at as *const u8, bytes) };
-            patch_instances(src, space.records, |structure| m.map.named(structure, frame, slot))
+            let patched = patch_instances(src, space.records, |structure| m.map.named(structure, frame, slot));
+            // (With the trace on: the records' targets we have none for,
+            // as the map stood for the lookups.)
+            let found = if patched.missing_active != 0 && missing_trace::wanted() { missing_trace::targets(&m, src, at, frame) } else { Vec::new() };
+            (patched, found)
         };
+        // (Said with the mirror let go: memory's locks are asked.)
+        if !found.is_empty() {
+            missing_trace::said(found, "in upload memory, as patched");
+        }
         let job = Job {
             dest,
             flags: TOP_FLAGS,
@@ -4983,6 +5026,17 @@ mod mirror {
                 (space.va, rows, refused, space.buffer, verdict, verdict_data)
             }
         };
+        // (With the trace on: the records as the title's CPU sees them, their
+        // targets we have none for looked up as the table says them. The
+        // card's pass reads the card's copy, which a shader of the title may
+        // have written: the CPU's bytes may be older, or zeros.)
+        if missing_trace::wanted() {
+            let mut records = vec![0u8; count as usize * INSTANCE_BYTES];
+            if crate::memory::read_title_memory(at, &mut records) {
+                let found = missing_trace::targets(&mirror(), &records, at, frame);
+                missing_trace::said(found, &format!("read on the CPU for the card's pass, top level {start:#x}"));
+            }
+        }
         let patch = CardPatch { at, table: table_va, rows, refused, verdict, verdict_data, veto_bottom, veto_top };
         Ok(Job {
             dest,
@@ -5053,6 +5107,13 @@ mod mirror {
                 retried: false,
             };
             let made = bottom_job(&want);
+            // (With the trace on: the title's build or update, and what
+            // became of ours.)
+            if missing_trace::on() {
+                let kind = if build.flags & PERFORM_UPDATE != 0 { Kind::Update } else { Kind::Build };
+                let source = if build.source != build.dest { build.source } else { 0 };
+                missing_trace::note(kind, missing_trace::ours_detail(made.as_ref().err().copied()), build.dest, build.title_len, source, 0);
+            }
             match made {
                 Ok((job, over)) => {
                     tally.made(over, false);
@@ -5082,7 +5143,15 @@ mod mirror {
         if working() {
             let frame = crate::frame::current();
             for top in &tops {
-                match top_job(top, frame) {
+                let made = top_job(top, frame);
+                // (With the trace on: the title's top level, its records,
+                // and what ours was built as.)
+                if missing_trace::on() {
+                    let (at, count) = top.instances.unwrap_or((0, 0));
+                    let as_ = made.as_ref().ok().map(|&(_, _, as_)| as_);
+                    missing_trace::note(Kind::Top, missing_trace::top_detail(as_), top.dest, top.title_len, at, u64::from(count) * INSTANCE_BYTES as u64);
+                }
+                match made {
                     Ok((slot, job, as_)) => {
                         topped.made(as_);
                         jobs.push(job);
@@ -5136,6 +5205,7 @@ mod mirror {
                 retried: false,
             };
             let made = bottom_job(&want);
+            missing_trace::note(Kind::Unpack, missing_trace::ours_detail(made.as_ref().err().copied()), build.dest, build.title_len, 0, 0);
             match made {
                 Ok((job, over)) => {
                     tally.made(over, true);
@@ -5184,11 +5254,16 @@ mod mirror {
             m.slots.stale(named_by);
             publish(&mut m, frame);
         }
+        // (With the trace on: the copy, and what became of ours.)
+        let noted = |outcome: u32| {
+            missing_trace::note(Kind::Copy, missing_trace::copy_detail(mode, outcome), dest, dest_len.unwrap_or(0), source, 0);
+        };
         match (mode, dest_len) {
             (COPY_COMPACT, Some(len)) => {
                 let moved = mirror().map.alias(dest, len, source);
                 match moved {
                     Some(dropped) => {
+                        noted(missing_trace::COPY_ALIASED);
                         let_go(dropped);
                         MIRRORED.aliased.fetch_add(1, Relaxed);
                         // (The title's compacted copy may lay its nodes out
@@ -5200,31 +5275,39 @@ mod mirror {
                     // compaction, and a refusal noted there is carried over:
                     // so the veto says why `dest` has none.)
                     None => {
-                        let from = {
+                        let (from, outcome) = {
                             let mut m = mirror();
                             if m.retry.moved(source, dest, len) {
                                 m.map.refused(dest, Refused::NoRoom);
-                                &MIRRORED.from_waiting
+                                (&MIRRORED.from_waiting, missing_trace::COPY_FROM_WAITING)
                             } else if let Some(why) = m.map.refused_cause(source) {
                                 m.map.refused(dest, why);
-                                &MIRRORED.from_refused
+                                (&MIRRORED.from_refused, missing_trace::COPY_FROM_REFUSED)
                             } else {
-                                &MIRRORED.from_none
+                                (&MIRRORED.from_none, missing_trace::COPY_FROM_NONE)
                             }
                         };
+                        noted(outcome);
                         from.fetch_add(1, Relaxed);
                         dropped([dest]);
                     }
                 }
             }
-            (COPY_CLONE, _) => clone(list, dest, dest_len, source),
+            (COPY_CLONE, _) => {
+                noted(missing_trace::COPY_CLONED);
+                clone(list, dest, dest_len, source);
+            }
             // A compaction of an unknown length, or a mode that writes
             // another layout: ours at both ends are let go.
             (COPY_COMPACT, None) => {
+                noted(missing_trace::COPY_UNSIZED);
                 MIRRORED.unsized_.fetch_add(1, Relaxed);
                 dropped([dest, source]);
             }
-            _ => dropped([dest]),
+            _ => {
+                noted(missing_trace::COPY_OTHER);
+                dropped([dest]);
+            }
         }
     }
 

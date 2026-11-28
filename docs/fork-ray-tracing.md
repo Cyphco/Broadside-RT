@@ -583,6 +583,49 @@ records had no place on the card when its pass was recorded (a veto was built
 instead, counted as `no copy`). A card-built slot assists a walk (the
 `hardware (bound)` label) only once its verdict said whole.
 
+### Which addresses are missing (`VICTORY_RT_MISSING_TRACE=1`, off)
+
+The counts above say how many instances lack a bottom level, not which
+addresses those are. `VICTORY_RT_MISSING_TRACE=1` (read once; off it costs
+one relaxed load at each place that notes; `rt_missing.rs`) keeps a history
+of what the title did and says the addresses one by one, each line beginning
+`rt missing trace:` and each address said once.
+
+The history: a ring of the last 65,536 builder events (bottom levels built,
+updated, unpacked, retried, top levels with their records, copies with what
+became of ours, the title's unpacking calls as the interposer saw them, ours
+let go and why, and the extents the builder's calls named when they are new
+or changed) and one of the last 16,384 of the title's frees and allocations,
+each with its frame; and an index of every title address a builder event
+began at (up to 262,144), with its first and last frame, its kinds and its
+longest length, so an address touched long before the ring's reach is still
+known.
+
+What is said:
+
+- `never built #N A: named by record i of n at R in fF (records ...);
+  record id .. mask .. flags .. contribution .. translation (x, y, z)
+  scale row lengths (..); ours below ..; ours above ..; waiting static over
+  it ..`, then `never built A memory: builder extent ..; packed static header
+  ..; upload block ..; title buffers ..; card page ..; first bytes [..]` and
+  `never built A history: ever began over it: ..; within 1 MiB: events ..,
+  addresses ever ..; events over it (k, the last m listed): [kind fF
+  start+len from other+len outcome] ...`. For the first 64 addresses, from
+  the records the CPU patches (`in upload memory, as patched`) and from a
+  read on the CPU of the records the card's pass patches (`read on the CPU
+  for the card's pass, top level T`: title memory as the title's CPU sees it; what a
+  shader of the title wrote there may not be in it).
+- `inside another #N A: in ours for S (..) at offset O; ...`, with the
+  memory line and the history of both A and S. For the first 32.
+- `wide stride #N D (L bytes): geometry g of n: kind .. stride .. ; refused
+  as ..; words [14 dwords]`, `wide stride D inferred: ...` (formats, the
+  indices' range and first values against the vertex count), `wide stride D
+  vertex 0 at V: [16 floats]` and one line a candidate stride (its own, its
+  low 12, 15 and 16 bits, its bits from 16 up, and 8, 12, 16, 24, 32, 48
+  bytes) with the vertices' range under it and among the title's buffers and
+  the 64 bytes of vertices 1 and 2 as floats. For the first 16 bottom levels
+  refused for their stride.
+
 ### The instance order
 
 DXR's `InstanceIndex` of a hit is the title's own record index: the records

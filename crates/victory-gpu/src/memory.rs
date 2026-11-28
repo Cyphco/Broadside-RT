@@ -2167,6 +2167,10 @@ pub fn structure_extent(start: u64, len: u64) {
         ONCE.call_once(|| tracing::warn!(EXTENTS_MOST, "title memory by address: more extents named by the builder's calls than are kept; all were let go"));
     }
     extents.insert(start, len);
+    // (With the ray tracing trace on: noted once the lock is let go, as a
+    // new or changed extent.)
+    drop(extents);
+    crate::rt::missing_trace::note(crate::rt::missing_trace::Kind::Extent, 0, start, len, 0, 0);
 }
 
 /// The bytes from `at` to the end of the extent that holds it
@@ -2175,6 +2179,14 @@ pub fn structure_extent_from(at: u64) -> Option<u64> {
     let extents = EXTENTS.read().unwrap_or_else(|e| e.into_inner());
     let (&start, &len) = extents.range(..=at).next_back()?;
     (at < start + len).then(|| start + len - at)
+}
+
+/// The extent that holds `at` ([`structure_extent`]), as its start and
+/// length, if one does.
+pub(crate) fn structure_extent_holding(at: u64) -> Option<(u64, u64)> {
+    let extents = EXTENTS.read().unwrap_or_else(|e| e.into_inner());
+    let (&start, &len) = extents.range(..=at).next_back()?;
+    (at < start.saturating_add(len)).then_some((start, len))
 }
 
 /// The length of the extent that begins exactly at `start`

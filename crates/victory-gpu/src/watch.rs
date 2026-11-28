@@ -1569,6 +1569,8 @@ fn placeholder(block: usize) -> bool {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
+    // (With the ray tracing trace on: noted.)
+    crate::rt::missing_trace::note(crate::rt::missing_trace::Kind::Alloc, 0, at as u64, len as u64, 0, 0);
     if len == 0 || !known_holes() {
         return;
     }
@@ -3069,6 +3071,12 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    // (With the ray tracing trace on: noted, a free of the whole allocation
+    // by the end Windows gives it.)
+    if crate::rt::missing_trace::on() {
+        let end = if len != 0 { at.saturating_add(len) } else { allocation_end(at, at) };
+        crate::rt::missing_trace::note(crate::rt::missing_trace::Kind::Free, 0, at as u64, end.saturating_sub(at) as u64, 0, 0);
+    }
     crate::shadow::write_combined_freed(at, len);
     // Pages of it held in arenas for shaders that read by address are given
     // back (`crate::memory::title_memory_freed`). No length is the whole

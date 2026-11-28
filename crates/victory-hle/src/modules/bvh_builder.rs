@@ -1635,6 +1635,19 @@ extern "system" fn rehydrate_batched(
         victory_gpu::call_stamp_end(list.cast_const(), stamp);
     }
     note(REHYDRATE, u64::from(count), took);
+    // With the trace of what the veto's causes count
+    // (`VICTORY_RT_MISSING_TRACE=1`): every description of the call as the
+    // title gave it (where the structure goes, where its packed bytes are,
+    // the length its header says), and whether the call succeeded.
+    if victory_gpu::rt_missing_trace_on() && !descs.is_null() {
+        for n in 0..count.min(BATCH_MOST) as usize {
+            // SAFETY: `count` descriptions at `descs`, as the title says.
+            let desc = unsafe { descs.add(n).read_unaligned() };
+            let len = victory_gpu::packed_structure_len(desc.dest).unwrap_or(0);
+            let detail = victory_gpu::rt_missing_rehydrate_detail(desc.inputs.kind, result >= 0);
+            victory_gpu::rt_missing_rehydrated(desc.dest, desc.source, len, detail);
+        }
+    }
     if result < 0 {
         tracing::warn!(result = format_args!("{result:#x}"), count, "ray tracing: the title's builder refused to unpack structures");
     } else {

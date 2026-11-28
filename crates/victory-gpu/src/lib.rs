@@ -165,6 +165,10 @@ pub use rt::rt_check_taken;
 /// (`VICTORY_RT_HW` with `VICTORY_RT_NATIVE=1`, on a card of tier 1.1): false
 /// until the host's device is made, so asked each time.
 pub use rt::on as rt_on;
+/// The trace of what the veto's causes count (`VICTORY_RT_MISSING_TRACE=1`):
+/// whether it is on, and the title's unpacking calls as the interposer sees
+/// them.
+pub use rt::missing_trace::{on as rt_missing_trace_on, rehydrate_detail as rt_missing_rehydrate_detail, rehydrated as rt_missing_rehydrated};
 #[cfg(windows)]
 pub use shadow::{TitleRange, title_memory_write_combined, title_range_in_buffers};
 #[cfg(windows)]
