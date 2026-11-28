@@ -94,6 +94,20 @@ pub fn preset(name: &str) -> Option<u32> {
     })
 }
 
+/// `VICTORY_RR_PRESET`: the DLSS Ray Reconstruction model for every mode
+/// (`sl::DLSSDPreset`). Ray reconstruction has its own list: D, E and F are
+/// its transformer models (F the newest and its default), and every other
+/// letter reverts to the default there, so none of them is taken.
+pub fn rr_preset(name: &str) -> Option<u32> {
+    Some(match name.trim().to_ascii_lowercase().as_str() {
+        "" | "default" => 0,
+        "d" => 4,
+        "e" => 5,
+        "f" => 6,
+        _ => return None,
+    })
+}
+
 /// The name of a `sl::DLSSMode`.
 pub fn sl_mode_name(mode: u32) -> &'static str {
     match mode {
@@ -117,6 +131,18 @@ pub const MODES: [u32; 6] = [
     abi::DLSS_MAX_PERFORMANCE,
     abi::DLSS_ULTRA_PERFORMANCE,
 ];
+
+/// Whether DLSS Ray Reconstruction takes `mode`: the integration guide (3.2)
+/// lists five modes for it, DLAA, quality, balanced, performance and ultra
+/// performance; ultra quality is not one. The optimal-size closure given to
+/// [`pick_mode`] for ray reconstruction answers `None` for the rest, so the
+/// one mode table serves both features.
+pub fn rr_takes(mode: u32) -> bool {
+    matches!(
+        mode,
+        abi::DLSS_DLAA | abi::DLSS_MAX_QUALITY | abi::DLSS_BALANCED | abi::DLSS_MAX_PERFORMANCE | abi::DLSS_ULTRA_PERFORMANCE
+    )
+}
 
 /// The DLSS mode for a title that renders `render` for an output of
 /// `output`: of the modes whose optimal render size (`optimal`, from the
@@ -395,6 +421,38 @@ mod tests {
         assert_eq!(preset("default"), Some(0));
         assert_eq!(preset("a"), None);
         assert_eq!(sl_mode_name(abi::DLSS_DLAA), "DLAA");
+    }
+
+    /// Ray reconstruction's own model names: D, E, F and the default; the
+    /// super resolution letters are not its.
+    #[test]
+    fn ray_reconstruction_presets() {
+        assert_eq!(rr_preset(""), Some(0));
+        assert_eq!(rr_preset(" Default "), Some(0));
+        assert_eq!(rr_preset("d"), Some(4));
+        assert_eq!(rr_preset("E"), Some(5));
+        assert_eq!(rr_preset("f"), Some(6));
+        assert_eq!(rr_preset("k"), None);
+        assert_eq!(rr_preset("a"), None);
+    }
+
+    /// Ray reconstruction takes five modes; ultra quality and off are not
+    /// among them, and a mode picked over its sizes never is either.
+    #[test]
+    fn ray_reconstruction_takes_five_modes() {
+        let taken: Vec<u32> = MODES.iter().copied().filter(|&m| rr_takes(m)).collect();
+        assert_eq!(
+            taken,
+            [abi::DLSS_DLAA, abi::DLSS_MAX_QUALITY, abi::DLSS_BALANCED, abi::DLSS_MAX_PERFORMANCE, abi::DLSS_ULTRA_PERFORMANCE]
+        );
+        assert!(!rr_takes(abi::DLSS_ULTRA_QUALITY));
+        assert!(!rr_takes(abi::DLSS_OFF));
+        // an ultra quality size that would hold the render is passed over
+        let with_ultra = |m: u32| if m == abi::DLSS_ULTRA_QUALITY { Some([1800, 1013]) } else { optimal_1440p(m) };
+        assert_eq!(pick_mode([1750, 1000], [2560, 1440], with_ultra), Some(abi::DLSS_ULTRA_QUALITY));
+        let rr = |m: u32| if rr_takes(m) { with_ultra(m) } else { None };
+        assert_eq!(pick_mode([1750, 1000], [2560, 1440], rr), Some(abi::DLSS_DLAA));
+        assert_eq!(pick_mode([1706, 960], [2560, 1440], rr), Some(abi::DLSS_MAX_QUALITY));
     }
 
     #[test]

@@ -140,6 +140,17 @@ if ($Dlss -ne 'off') {
     $sl = if ($env:VICTORY_STREAMLINE_DIR) { $env:VICTORY_STREAMLINE_DIR } else { Join-Path $repo 'nvidia-sdk\Streamline\bin\x64' }
     if (Test-Path (Join-Path $sl 'sl.interposer.dll')) {
         $settings.VICTORY_DLSS = '1'; $settings.VICTORY_DLSS_MODE = $Dlss; $settings.VICTORY_STREAMLINE_DIR = $sl
+        # DLSS Ray Reconstruction (VICTORY_DLSS_RR=1: F1's RAY RECONSTRUCTION row, or -More, which wins) loads two
+        # more of NVIDIA's files. Missing from the repository's folder, they are fetched here once, as `victory play`
+        # fetches them into its own; a folder named by VICTORY_STREAMLINE_DIR is yours and is not written to.
+        # Without them the layer says which one is missing and Super Resolution does the upscaling.
+        $rrAsked = if ($More.ContainsKey('VICTORY_DLSS_RR')) { [string]$More['VICTORY_DLSS_RR'] } else { [string]$menu['VICTORY_DLSS_RR'] }
+        $rrMissing = @('sl.dlss_d.dll', 'nvngx_dlssd.dll' | Where-Object { -not (Test-Path (Join-Path $sl $_)) })
+        if ($rrAsked.Trim() -eq '1' -and $rrMissing.Count -gt 0 -and -not $env:VICTORY_STREAMLINE_DIR) {
+            Write-Host "Getting DLSS Ray Reconstruction's NVIDIA files (about 46 MB, once) ..."
+            try { & (Join-Path $PSScriptRoot 'get-nvidia-sdks.ps1') -RayReconstruction }
+            catch { Write-Host "Could not get them ($($_.Exception.Message)): Super Resolution does the upscaling." }
+        }
         if ($FrameGen) { $settings.VICTORY_FRAMEGEN = '1'; $settings.VICTORY_FRAMEGEN_X = [string]$timesWanted }
         elseif (-not $NoFrameGenReady) { $settings.VICTORY_FRAMEGEN = '1'; $settings.VICTORY_FRAMEGEN_X = '0' }   # ready, off
         # Frame generation takes 1.5 to 2 GB of the card's memory, which the layer otherwise fills with textures up

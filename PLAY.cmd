@@ -30,6 +30,7 @@ set "C_CONSOLE=x"
 set "C_RES=1440"
 set "C_WIDE="
 set "C_DLSS=quality"
+set "C_RR=0"
 set "C_FG=ready"
 set "C_HDR=0"
 set "C_HDRW=203"
@@ -116,6 +117,19 @@ if "%A%"=="2" set "C_DLSS=balanced"
 if "%A%"=="3" set "C_DLSS=performance"
 if "%A%"=="4" set "C_DLSS=dlaa"
 if "%A%"=="5" set "C_DLSS=off"
+rem Ray Reconstruction takes Super Resolution's place, so it is asked only with DLSS on.
+rem victory.exe fetches NVIDIA's two files for it at the start, into its own folder.
+set "C_RR=0"
+if "%C_DLSS%"=="off" goto :rr_asked
+echo.
+echo   DLSS Ray Reconstruction in place of Super Resolution   (EXPERIMENTAL, untested so far;
+echo   NVIDIA's two files for it, 46 MB, are downloaded at the first start)
+echo   1. Off   (recommended)
+echo   2. On
+set "A="
+set /p A=Choice [1]:
+if "%A%"=="2" set "C_RR=1"
+:rr_asked
 
 rem ---- 4. frame generation ----
 cls
@@ -207,6 +221,7 @@ if not exist "%HOME_V%" mkdir "%HOME_V%" >nul 2>nul
   echo set "C_RES=%C_RES%"
   echo set "C_WIDE=%C_WIDE%"
   echo set "C_DLSS=%C_DLSS%"
+  echo set "C_RR=%C_RR%"
   echo set "C_FG=%C_FG%"
   echo set "C_HDR=%C_HDR%"
   echo set "C_HDRW=%C_HDRW%"
@@ -222,6 +237,7 @@ if not exist "%HOME_V%" mkdir "%HOME_V%" >nul 2>nul
 rem ---- build the command ----
 set "ARGS=--res %C_RES% --dlss %C_DLSS% --fps %C_FPS%"
 if "%C_CONSOLE%"=="s" set "ARGS=!ARGS! --series-s"
+if "%C_RR%"=="1" set "ARGS=!ARGS! --ray-reconstruction"
 if "%C_FG%"=="none" set "ARGS=!ARGS! --no-framegen-ready"
 if not "%C_FG%"=="ready" if not "%C_FG%"=="none" set "ARGS=!ARGS! --framegen %C_FG%"
 if not "%C_WIDE%"=="" set "ARGS=!ARGS! --set VICTORY_DISPLAY_WIDE=%C_WIDE%"
@@ -238,12 +254,12 @@ rem the official release's loading fix, always
 set "ARGS=!ARGS! --set VICTORY_PIPELINE_SAMPLER_TABLE=1"
 if "%C_FAST%"=="1" call :fast
 
-rem The F1 menu saves its own resolution, DLSS, frame generation, frame
-rem rate and HDR (with its white) choices, and those would win over this
+rem The F1 menu saves its own resolution, DLSS, Ray Reconstruction, frame
+rem generation, frame rate and HDR (with its white) choices, and those would win over this
 rem launcher's: drop them, keep every other F1 choice.
 set "SETS=%HOME_V%\victory-settings.txt"
 if exist "%SETS%" (
-  findstr /v /b /i /c:"VICTORY_MENU_RES=" /c:"VICTORY_MENU_DLSS=" /c:"VICTORY_MENU_FRAMEGEN=" /c:"VICTORY_MENU_FPS=" /c:"VICTORY_MENU_CONSOLE=" /c:"VICTORY_HDR=" /c:"VICTORY_HDR_WHITE=" /c:"VICTORY_DISPLAY_WIDE=" /c:"VICTORY_RT_NATIVE=" /c:"VICTORY_UI_LETTERBOX=" /c:"VICTORY_FULLSCREEN=" /c:"VICTORY_REFLEX=" "%SETS%" > "%SETS%.tmp" 2>nul
+  findstr /v /b /i /c:"VICTORY_MENU_RES=" /c:"VICTORY_MENU_DLSS=" /c:"VICTORY_DLSS_RR=" /c:"VICTORY_MENU_FRAMEGEN=" /c:"VICTORY_MENU_FPS=" /c:"VICTORY_MENU_CONSOLE=" /c:"VICTORY_HDR=" /c:"VICTORY_HDR_WHITE=" /c:"VICTORY_DISPLAY_WIDE=" /c:"VICTORY_RT_NATIVE=" /c:"VICTORY_UI_LETTERBOX=" /c:"VICTORY_FULLSCREEN=" /c:"VICTORY_REFLEX=" "%SETS%" > "%SETS%.tmp" 2>nul
   if exist "%SETS%.tmp" move /y "%SETS%.tmp" "%SETS%" >nul
 )
 
@@ -319,6 +335,8 @@ if "%C_REFLEX%"=="on" set "S_REFLEX=on"
 if "%C_REFLEX%"=="off" set "S_REFLEX=off (on with frame generation)"
 set "S_HDR=off"
 if "%C_HDR%"=="1" set "S_HDR=on, paper white %C_HDRW% nits"
+set "S_RR=off"
+if "%C_RR%"=="1" set "S_RR=on, experimental"
 set "S_SPEED=plain"
 if "%C_FAST%"=="1" set "S_SPEED=fast"
 if "%C_RT%"=="1" set "S_SPEED=fast + ray tracing (experimental)"
@@ -330,6 +348,7 @@ echo   Resolution      !S_RES!
 echo   Window          !S_WIN!
 if /i "%C_CONSOLE%"=="s" (echo   Console         Series S) else (echo   Console         Series X)
 echo   DLSS            %C_DLSS%
+echo   Ray reconstr.   !S_RR!
 echo   Frame gen       !S_FG!
 echo   Reflex          !S_REFLEX!
 echo   HDR10           !S_HDR!

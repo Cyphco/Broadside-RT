@@ -19,7 +19,10 @@
 //!
 //! The cost is a lock and a hash a draw or dispatch, so this is a
 //! diagnostics switch and not a play setting; unset, every entry point
-//! returns after one load. Nothing is read back, nothing is saved.
+//! returns after one load. Nothing is read back, nothing is saved. (The
+//! G-buffer this list found is now read on the card by `super::guides`,
+//! and `super::survey` reads 1 KB of counters back a sample; this module
+//! still reads nothing back.)
 //!
 //! The limits: lists are recorded ahead of the card and on several threads,
 //! so entries are in recording order, not card order. UAV writes are only
@@ -166,8 +169,8 @@ fn fnv1a(writes: &[(usize, How)]) -> u64 {
 }
 
 /// Size and DXGI format of a title texture's host copy, if it has one (a
-/// buffer, or a texture not made yet, has none).
-fn describe(resource: usize) -> Option<([u32; 2], i32)> {
+/// buffer, or a texture not made yet, has none). guides.rs uses it too.
+pub(super) fn describe(resource: usize) -> Option<([u32; 2], i32)> {
     let made = crate::resource::made_copy(resource as This)?;
     // SAFETY: the host copy is held by the `Arc` for the call.
     let desc = unsafe { made.texture.GetDesc() };

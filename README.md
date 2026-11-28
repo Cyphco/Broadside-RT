@@ -34,7 +34,7 @@ Enter starts with the recommended settings, or with your last ones. **C** walks 
 1. **Resolution:** 2560x1440, 1920x1080 upscaled to 1440, 3840x2160, **5120x1440 (32:9)**, **3440x1440 (21:9)**, or any width from 2560 to 7680 at 1440 high. (The game's output can only be patched at 1440 high so far: 16:10 and 2560x1080 are not possible yet.)
 2. **Window:** fullscreen with no border (default) or in a window.
 3. **Console profile:** Series X, the default and the one to use. Series S (1280x720 inside, much softer) is only for weaker cards.
-4. **DLSS:** Quality, Balanced, Performance, DLAA or off.
+4. **DLSS:** Quality, Balanced, Performance, DLAA or off. With DLSS on, also **DLSS Ray Reconstruction** on or off (off by default: experimental and untested so far; NVIDIA's two files for it, 46 MB, are downloaded at the first start).
 5. **Frame generation:** ready to switch on in F1, **2x to 6x** from the start (3x and up need an RTX 50), or not loaded.
 6. **NVIDIA Reflex:** on + boost (default), on, or off (frame generation turns it on anyway).
 7. **HDR10** on or off (turn Windows HDR on first), and when on its **paper white**: how bright the menus, text and
@@ -44,8 +44,8 @@ Enter starts with the recommended settings, or with your last ones. **C** walks 
 9. **Interface on ultrawide screens:** kept 16:9 in the middle, or stretched.
 10. **Speed:** fast (recommended), plain (the official release's settings), or fast with the title's own ray tracing (experimental, 14-17 fps at 2560x1440 on an RTX 5090 with its card stamps on; the switch alone is still to be measured).
 
-The choices are remembered; `PLAY.cmd last` starts with no questions. The launcher's resolution, DLSS, frame
-generation and HDR choices (paper white included) win over the ones the F1 menu saved; every other F1 choice is kept,
+The choices are remembered; `PLAY.cmd last` starts with no questions. The launcher's resolution, DLSS, Ray
+Reconstruction, frame generation and HDR choices (paper white included) win over the ones the F1 menu saved; every other F1 choice is kept,
 and SAVE AND RESTART in F1 keeps the launcher's choices. F1 has three HDR rows, each applied at the next start:
 **HDR10 OUTPUT** (on or off), **HDR PAPER WHITE (NITS)**, and **HDR PICTURE** (the game renders HDR itself, or its
 SDR picture is placed at paper white). While one is picked, the lines under the list say what the output is now and
@@ -351,7 +351,11 @@ speed, in the picture and in simply being able to play it:
 - **`Get-NVIDIA-DLSS.cmd`**: the eight NVIDIA files that are loaded, about
   70 MB, taken out of NVIDIA's 263 MB release without downloading the rest.
   NVIDIA's licence does not let a repository carry them, so they come from
-  NVIDIA.
+  NVIDIA. DLSS Ray Reconstruction's two more (`sl.dlss_d.dll` and
+  `nvngx_dlssd.dll`, 46 MB) come the same way and only where it is turned on:
+  `Get-NVIDIA-DLSS.cmd -RayReconstruction` here, `victory get-dlss
+  --ray-reconstruction` for the launcher, or by themselves at the next start
+  with `--ray-reconstruction` or RAY RECONSTRUCTION on in F1.
 
 **Tested, not assumed**
 

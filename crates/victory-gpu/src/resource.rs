@@ -3672,6 +3672,15 @@ extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -
 extern "system" fn resource_release(this: This) -> u32 {
     object::release_boxed::<Resource>(this)
 }
+/// Lets go of a reference the layer took on a title resource with
+/// `object::add_ref` (to keep it alive while it is named somewhere of ours):
+/// the title's own Release, so the last reference frees it as that would.
+pub(crate) fn release(this: This) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    resource_release(this)
+}
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.
 extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {

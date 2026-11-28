@@ -310,7 +310,12 @@ enum Command {
     /// Fetch NVIDIA's DLSS and frame generation files from NVIDIA's GitHub
     /// (about 70 MB) to where `play` looks for them.
     #[cfg(windows)]
-    GetDlss,
+    GetDlss {
+        /// DLSS Ray Reconstruction's two files as well (46 MB more): what
+        /// `play --ray-reconstruction` and RAY RECONSTRUCTION in F1 load.
+        #[arg(long)]
+        ray_reconstruction: bool,
+    },
     /// Fetch AMD's FSR 3 frame generation files from AMD's GitHub (about
     /// 30 MB) to where `play` looks for them: frame generation on cards
     /// without DLSS frame generation.
@@ -363,8 +368,11 @@ enum Command {
     /// without the title (`VICTORY_STREAMLINE_DIR`, `VICTORY_DLSS_MODE`,
     /// `VICTORY_DLSS_PRESET`): what loads and what this GPU supports; with
     /// --device, the host device handed over and DLSS run three times on
-    /// stand-in textures; with --present too, three seconds of presents with
-    /// frame generation in a window of ours.
+    /// stand-in textures, and with `VICTORY_DLSS_RR=1` DLSS Ray
+    /// Reconstruction three times more on stand-in guide buffers
+    /// (`VICTORY_RR_PRESET`, `VICTORY_RR_SPECULAR_MOTION`), then Super
+    /// Resolution once after it; with --present too, three seconds of
+    /// presents with frame generation in a window of ours.
     #[cfg(windows)]
     UpscalerCheck {
         /// The output size, `<width>x<height>`.
@@ -484,7 +492,7 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Command::Play(_) => unreachable!("handled above"),
         #[cfg(windows)]
-        Command::GetDlss => play::get_dlss(),
+        Command::GetDlss { ray_reconstruction } => play::get_dlss(ray_reconstruction),
         #[cfg(windows)]
         Command::GetFsr => play::get_fsr(),
         #[cfg(windows)]

@@ -29,10 +29,15 @@
 //! - `VICTORY_DLSS_RR=1` (needs `VICTORY_DLSS=1`): loads DLSS Ray
 //!   Reconstruction's plugin beside DLSS, checks support, logs the buffer
 //!   tags the plugin says it needs, its version and its optimal render size
-//!   for the title's output next to Super Resolution's. It does not draw:
-//!   Super Resolution still takes every upscale, because the guide buffers
-//!   (diffuse albedo, specular albedo, normals, roughness) of the title are
-//!   not identified.
+//!   for the title's output next to Super Resolution's. It draws in place of
+//!   Super Resolution wherever the title's G-buffer is found and converted
+//!   that frame ([`guides`]), once the run's survey has confirmed how the
+//!   G-buffer is read ([`survey`], `VICTORY_RR_SURVEY`); Super Resolution
+//!   takes every other upscale. How the title's G-buffer is read is set by
+//!   three switches described in [`guides`]; the model by
+//!   `VICTORY_RR_PRESET`, the specular motion vectors by
+//!   `VICTORY_RR_SPECULAR_MOTION` (docs/dlss.md has the contract and what
+//!   was seen running).
 //! - `VICTORY_RR_TARGETS=1` (or a list of upscaling numbers): diagnostics
 //!   that log the textures the title's passes write around the upscale
 //!   ([`targets`]).
@@ -51,8 +56,10 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 pub(crate) mod abi;
+pub(crate) mod guides;
 pub mod plan;
 mod reflex;
+mod survey;
 pub(crate) mod targets;
 
 pub use plan::Mode;
@@ -72,6 +79,9 @@ use crate::object::Object;
 /// Where `sl.interposer.dll` is looked for without `VICTORY_STREAMLINE_DIR`.
 pub const DEFAULT_DIR: &str = r"C:\dev\sdk\streamline-sdk-v2.14.16\bin\x64";
 const INTERPOSER: &str = "sl.interposer.dll";
+/// The two files DLSS Ray Reconstruction loads from the same folder:
+/// Streamline's plugin and the model.
+const RR_FILES: [&str; 2] = ["sl.dlss_d.dll", "nvngx_dlssd.dll"];
 /// The project id NGX is given (engine "custom", no NVIDIA application id).
 const PROJECT_ID: &CStr = c"6f0d7b2e-3a41-4c1e-9b57-2d8e4f1a9c30";
 const ENGINE_VERSION: &CStr = c"VIctory 0.1";
@@ -106,8 +116,21 @@ pub struct Asked {
     /// frame's simulation, the markers at their times); `None`: as without
     /// the switch.
     pub reflex: Option<Reflex>,
-    /// `VICTORY_DLSS_RR=1`: DLSS Ray Reconstruction's plugin is loaded beside DLSS (it needs `VICTORY_DLSS=1`); it loads and reports, it does not draw yet.
+    /// `VICTORY_DLSS_RR=1`: DLSS Ray Reconstruction's plugin is loaded beside DLSS (it needs `VICTORY_DLSS=1`); it draws in place of Super Resolution wherever the title's G-buffer is found and converted that frame, once the survey has confirmed the reading ([`survey`]), and Super Resolution takes every other upscale.
     pub rr: bool,
+    /// `VICTORY_RR_PRESET=default|d|e|f`: the Ray Reconstruction model for
+    /// every mode ([`plan::rr_preset`]; unset is the default, 0). `None`: the
+    /// name is not one of them, and Ray Reconstruction stays off for the run
+    /// ([`init`] says so) while the rest of DLSS goes on, as a reading switch
+    /// it does not understand leaves it off.
+    pub rr_preset: Option<u32>,
+    /// `VICTORY_RR_SPECULAR_MOTION` (on unless `0`): the title's surface
+    /// motion vectors are tagged once more as Ray Reconstruction's specular
+    /// motion vectors, the integration guide's documented alternative to the
+    /// specular hit distance and the camera matrices, neither of which the
+    /// title gives. True for rough surfaces, whose reflections move with
+    /// them; wrong for mirror reflections. `0` gives it none.
+    pub rr_specular_motion: bool,
     /// `VICTORY_FSR_FRAMEGEN=1`: AMD FSR 3 frame generation where DLSS Frame
     /// Generation does not run ([`fsr`]), from `fidelityfx_dir`
     /// (`VICTORY_FIDELITYFX_DIR`).
@@ -156,6 +179,10 @@ impl Asked {
             present_hook: on("VICTORY_STREAMLINE_PRESENT"),
             reflex,
             rr: on("VICTORY_DLSS_RR"),
+            // (an unknown model name is no error here: it would take all of
+            // DLSS down, where it only concerns Ray Reconstruction)
+            rr_preset: var("VICTORY_RR_PRESET").map_or(Some(0), |name| plan::rr_preset(&name)),
+            rr_specular_motion: var("VICTORY_RR_SPECULAR_MOTION").is_none_or(|v| v.trim() != "0"),
             fsr_framegen,
             fidelityfx_dir: fsr::dir_from_env(),
             series_s: var("VICTORY_MENU_CONSOLE").is_some_and(|c| c.trim() == "series-s"),
@@ -281,6 +308,10 @@ struct Functions {
     dlss_optimal: Option<abi::SlDlssGetOptimalSettings>,
     dlss_set_options: Option<abi::SlDlssSetOptions>,
     dlssd_optimal: Option<abi::SlDlssdGetOptimalSettings>,
+    dlssd_set_options: Option<abi::SlDlssdSetOptions>,
+    /// Ray Reconstruction's state (its estimated memory), only logged: not
+    /// one of the functions [`RR_READY`] needs.
+    dlssd_get_state: Option<abi::SlDlssdGetState>,
     dlssg_set_options: Option<abi::SlDlssgSetOptions>,
     dlssg_get_state: Option<abi::SlDlssgGetState>,
     reflex_set_options: Option<abi::SlReflexSetOptions>,
@@ -292,7 +323,7 @@ struct Functions {
 
 static FUNCTIONS: OnceLock<Functions> = OnceLock::new();
 static DLSS_READY: AtomicBool = AtomicBool::new(false);
-/// The RR plugin answers (its functions were found at the device). It never means RR draws.
+/// The RR plugin answers (its optimal-size and options functions were found at the device). Whether RR draws a given upscaling is decided per frame in [`evaluate`].
 static RR_READY: AtomicBool = AtomicBool::new(false);
 static FG_READY: AtomicBool = AtomicBool::new(false);
 /// Reflex by itself runs (`VICTORY_REFLEX`, its functions found, its options
@@ -360,6 +391,10 @@ static PRESENT_HOOKED: AtomicBool = AtomicBool::new(false);
 struct Calls {
     /// Optimal render sizes by output size and mode.
     optimal: Vec<([u32; 2], u32, Option<[u32; 2]>)>,
+    /// Ray Reconstruction's optimal render sizes by output size and mode
+    /// (`slDLSSDGetOptimalSettings`, which the header marks not thread safe:
+    /// asked only with this lock held, see [`rr_mode`]).
+    rr_optimal: Vec<([u32; 2], u32, Option<[u32; 2]>)>,
     /// The mode, sizes and preset the last options named.
     last: Option<(u32, [u32; 2], [u32; 2])>,
     /// Frame generation: on, the frames for each rendered one last asked of it (0 off), and
@@ -367,11 +402,16 @@ struct Calls {
     framegen_on: bool,
     framegen_times: u32,
     simulating: Option<u32>,
+    /// The feature the last upscaling was evaluated with: the other one's
+    /// history is stale when it changes.
+    last_feature: Option<u32>,
 }
 
 static CALLS: Mutex<Calls> = Mutex::new(Calls {
     optimal: Vec::new(),
+    rr_optimal: Vec::new(),
     last: None,
+    last_feature: None,
     framegen_on: false,
     framegen_times: 0,
     simulating: None,
@@ -391,6 +431,38 @@ static FG_ON: AtomicU64 = AtomicU64::new(0);
 static FG_OFF: AtomicU64 = AtomicU64::new(0);
 static FG_SHOWN: AtomicU64 = AtomicU64::new(0);
 static EVALUATED_ALL: AtomicU64 = AtomicU64::new(0);
+/// Ray Reconstruction: upscalings it drew since the last line, upscalings it
+/// would have drawn that Super Resolution took, and whether a library failure
+/// switched it off for the run.
+static RR_EVALUATED: AtomicU64 = AtomicU64::new(0);
+static RR_FALLBACK: AtomicU64 = AtomicU64::new(0);
+static RR_OFF: AtomicBool = AtomicBool::new(false);
+/// The reasons Super Resolution took an upscaling already logged.
+static RR_REASONS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+/// The address of the last reason given (0: none yet), so the same reason
+/// frame after frame costs two atomics and takes no lock.
+static RR_LAST_REASON: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Ray Reconstruction's evaluations in all, for the log.
+static RR_EVALUATED_ALL: AtomicU64 = AtomicU64::new(0);
+
+/// Super Resolution takes this upscaling instead of Ray Reconstruction:
+/// counted, and logged once per distinct reason.
+fn rr_fallback(why: &'static str) {
+    RR_FALLBACK.fetch_add(1, Relaxed);
+    // the reason the last upscaling gave again: already logged
+    let at = why.as_ptr() as usize;
+    if RR_LAST_REASON.load(Relaxed) == at {
+        return;
+    }
+    RR_LAST_REASON.store(at, Relaxed);
+    // the lock is held for a scan of a few strings and a push, no more
+    let mut seen = RR_REASONS.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.contains(&why) {
+        seen.push(why);
+        drop(seen);
+        tracing::info!("DLSS Ray Reconstruction: Super Resolution takes this upscaling: {why}");
+    }
+}
 static FG_STATUS: AtomicU32 = AtomicU32::new(0);
 /// The status bit frame generation sets when it does not take the back
 /// buffer's HDR format or colour space ("4 HDR format" in the status line).
@@ -413,6 +485,13 @@ static CHECKING: AtomicBool = AtomicBool::new(false);
 pub fn init(asked: &Asked) -> Available {
     if asked.rr && !asked.dlss {
         tracing::warn!("VICTORY_DLSS_RR=1: Ray Reconstruction takes the place of DLSS Super Resolution at the title's upscale, so it needs VICTORY_DLSS=1; it stays off");
+    } else if asked.rr && asked.rr_preset.is_none() {
+        // not loaded at all ([`load_and_init`]), so Super Resolution takes
+        // every upscaling and the rest of DLSS runs as asked
+        tracing::warn!(
+            "VICTORY_RR_PRESET={}: not one of default, d, e, f; Ray Reconstruction stays off for this run and Super Resolution takes every upscaling",
+            std::env::var("VICTORY_RR_PRESET").unwrap_or_default()
+        );
     }
     let mut files_missing = false;
     let available = if !asked.any() {
@@ -591,10 +670,13 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
             "DLSS Frame Generation needs the line of submissions (VICTORY_THIN=1 or VICTORY_ASYNC_SUBMIT=1): frame generation stays off"
         );
     }
+    // Ray Reconstruction is loaded with DLSS and a model name it knows
+    // (an unknown one is warned of where the switches are read)
+    let rr_asked = asked.rr && asked.dlss && asked.rr_preset.is_some();
     let mut features = Vec::new();
     if asked.dlss {
         features.push(abi::FEATURE_DLSS);
-        if asked.rr {
+        if rr_asked {
             features.push(abi::FEATURE_DLSS_RR);
         }
     }
@@ -649,9 +731,24 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
         if code == 0 { Ok(()) } else { Err(format!("{} ({code})", abi::result_name(code))) }
     };
     let dlss = asked.dlss && report("DLSS Super Resolution", abi::FEATURE_DLSS, supported(abi::FEATURE_DLSS), sl);
-    let rr = asked.rr && asked.dlss && report("DLSS Ray Reconstruction", abi::FEATURE_DLSS_RR, supported(abi::FEATURE_DLSS_RR), sl);
+    let rr = rr_asked && report("DLSS Ray Reconstruction", abi::FEATURE_DLSS_RR, supported(abi::FEATURE_DLSS_RR), sl);
     if rr {
         log_required_tags(sl, abi::FEATURE_DLSS_RR, "DLSS Ray Reconstruction");
+    } else if rr_asked {
+        // Asked for and not supported: where its files are not in the folder, that is
+        // the reason (Streamline only says the feature is missing), and how they come.
+        let missing: Vec<&str> = RR_FILES.iter().copied().filter(|f| !asked.dir.join(f).is_file()).collect();
+        if !missing.is_empty() {
+            tracing::warn!(
+                folder = %asked.dir.display(),
+                "DLSS Ray Reconstruction: {} not in NVIDIA's folder, so Super Resolution takes every upscaling. \
+                 `victory get-dlss --ray-reconstruction` fetches its two files ({}, 46 MB) from NVIDIA into the \
+                 launcher's folder, as the launcher's next start does by itself with RAY RECONSTRUCTION on in F1; \
+                 a folder named by VICTORY_STREAMLINE_DIR is filled by scripts\\get-nvidia-sdks.ps1 -RayReconstruction",
+                missing.join(" and "),
+                RR_FILES.join(", ")
+            );
+        }
     }
     let generation = framegen_asked && report("DLSS Frame Generation", abi::FEATURE_DLSS_G, supported(abi::FEATURE_DLSS_G), sl);
     // Reflex is asked about once: for frame generation, which needs it, or
@@ -686,7 +783,7 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
         "Streamline loaded (manual hooking, no downloads)"
     );
     if asked.rr {
-        tracing::info!(rr, "Streamline: DLSS Ray Reconstruction is asked for (VICTORY_DLSS_RR); it loads and reports, it does not draw yet");
+        tracing::info!(rr, "Streamline: DLSS Ray Reconstruction is asked for (VICTORY_DLSS_RR); it draws in place of Super Resolution wherever the title's G-buffer is found and converted that frame, once the G-buffer survey confirms the reading, and Super Resolution takes every other upscale");
     }
     let _ = PLAN.set(Plan { asked: asked.clone(), dlss, framegen, reflex, rr });
     Ok(Available { dlss, framegen, fsr_framegen: false })
@@ -1020,6 +1117,8 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     }
     if plan.rr {
         functions.dlssd_optimal = f!(abi::FEATURE_DLSS_RR, c"slDLSSDGetOptimalSettings", abi::SlDlssdGetOptimalSettings);
+        functions.dlssd_set_options = f!(abi::FEATURE_DLSS_RR, c"slDLSSDSetOptions", abi::SlDlssdSetOptions);
+        functions.dlssd_get_state = f!(abi::FEATURE_DLSS_RR, c"slDLSSDGetState", abi::SlDlssdGetState);
         log_version(sl, abi::FEATURE_DLSS_RR, "DLSS Ray Reconstruction");
     }
     let mut queue = None;
@@ -1103,7 +1202,10 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         }
     }
     let _ = FUNCTIONS.set(functions);
-    RR_READY.store(plan.rr && FUNCTIONS.get().is_some_and(|f| f.dlssd_optimal.is_some()), Release);
+    RR_READY.store(plan.rr && FUNCTIONS.get().is_some_and(|f| f.dlssd_optimal.is_some() && f.dlssd_set_options.is_some()), Release);
+    if RR_READY.load(Acquire) {
+        guides::prepare();
+    }
     // (After the functions: a title thread that sees this finds them.)
     if reflex_ready {
         REFLEX_READY.store(true, Release);
@@ -1678,6 +1780,9 @@ pub fn upscale(up: &Upscale) -> Taken {
     if dlss && let Err(why) = validate(up) {
         return Taken::No(why);
     }
+    // ray reconstruction: remember the motion target of this upscaling and
+    // what the draws since the last one wrote (a no-op while it is off)
+    guides::upscaling(up);
     let id = NEXT_ID.fetch_add(1, Relaxed) + 1;
     let up = *up;
     let asked = crate::list::external(
@@ -1859,35 +1964,127 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         }
         textures[i] = Some((texture, legal));
     }
-    let recorded = match record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id) {
+    // ray reconstruction takes this upscaling when one of its modes holds the
+    // render size and its guide buffers are made (the conversion pass is
+    // recorded into `host` here, ahead of the evaluation); every reason it
+    // cannot leaves it to super resolution. `bound`: whether the guide pass
+    // or a survey sample put our heap, root signature and pipeline into the
+    // list, with guides or without
+    let (guides, bound) = if RR_READY.load(Acquire) && !RR_OFF.load(Relaxed) {
+        // the mode is picked once, here, over ray reconstruction's own
+        // optimal sizes, and the evaluation runs in it; the lock is let go at
+        // the end of the statement, before the guide pass records
+        let mode = rr_mode(&mut calls(), camera.render, camera.output);
+        match (mode, textures[DEPTH].as_ref()) {
+            (None, _) => {
+                // no guide pass is recorded, so nothing of ours is bound
+                rr_fallback("no Ray Reconstruction mode takes this render size");
+                (None, false)
+            }
+            (Some(_), None) => {
+                rr_fallback("no depth");
+                (None, false)
+            }
+            (Some(mode), Some(d)) => {
+                let (made, bound) = guides::make(host, up, d);
+                (made.map_err(rr_fallback).ok().map(|g| (g, mode)), bound)
+            }
+        }
+    } else {
+        // once ray reconstruction is off for the run, super resolution takes
+        // every upscaling in its place, and that is still counted
+        if RR_READY.load(Acquire) {
+            RR_FALLBACK.fetch_add(1, Relaxed);
+        }
+        (None, false)
+    };
+    // with anything of ours bound in the title's list (the guide pass, or a
+    // survey sample without guides), whatever happens after, the work reports
+    // true so the list's state is replayed (a false would leave our heap,
+    // root signature and pipeline bound under the title's cached ones)
+    let failed = |why: &str| {
+        fail(why);
+        bound
+    };
+    let rr = guides.as_ref().map(|(g, mode)| (g, *mode));
+    let recorded = match record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id, rr) {
         Ok(recorded) => recorded,
-        Err(why) => return fail(&why),
+        Err(Failure { why, rr: true }) if guides.is_some() => {
+            // a ray reconstruction call failed: it stays off for the run and
+            // super resolution records this upscaling instead
+            RR_OFF.store(true, Relaxed);
+            tracing::warn!(id, "DLSS Ray Reconstruction failed and is off for this run: {why}; Super Resolution takes every upscaling");
+            match record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id, None) {
+                Ok(recorded) => recorded,
+                Err(failure) => return failed(&failure.why),
+            }
+        }
+        Err(failure) => return failed(&failure.why),
     };
     crate::external::output_written(up.resources[OUTPUT].0);
     EVALUATED.fetch_add(1, Relaxed);
     let all = EVALUATED_ALL.fetch_add(1, Relaxed) + 1;
+    let drawn_by_rr = recorded.feature == abi::FEATURE_DLSS_RR;
+    if drawn_by_rr {
+        RR_EVALUATED.fetch_add(1, Relaxed);
+    }
+    let rr_all = if drawn_by_rr { RR_EVALUATED_ALL.fetch_add(1, Relaxed) + 1 } else { RR_EVALUATED_ALL.load(Relaxed) };
     if all == 1 || recorded.changed {
-        tracing::info!(
-            render = ?camera.render,
-            output = ?camera.output,
-            mode = plan::sl_mode_name(recorded.mode),
-            asked = plan.asked.mode.name(),
-            preset = plan.asked.preset,
-            optimal = ?recorded.optimal,
-            hdr = camera.flags & plan::FFX_HIGH_DYNAMIC_RANGE != 0,
-            depth_inverted = camera.depth_inverted(),
-            auto_exposure = textures[EXPOSURE].is_none(),
-            reactive = textures[REACTIVE].is_some(),
-            display_motion_vectors = camera.display_motion_vectors(),
-            jitter = ?recorded.jitter,
-            mvec_scale = ?recorded.mvec_scale,
-            near = camera.near,
-            far = camera.far,
-            fov = camera.fov_y,
-            formats = ?formats(&textures),
-            evaluations = all,
-            "DLSS: upscaling recorded in place of the title's FidelityFX"
-        );
+        if let (true, Some((g, _))) = (drawn_by_rr, guides.as_ref()) {
+            let guide_formats = [&g.normal_roughness, &g.albedo, &g.specular_albedo].map(|(t, _)| {
+                // SAFETY: a live texture of ours.
+                unsafe { t.GetDesc() }.Format.0
+            });
+            tracing::info!(
+                mode = plan::sl_mode_name(recorded.mode),
+                render = ?camera.render,
+                output = ?camera.output,
+                tags = ?recorded.tags,
+                normal_roughness = "packed",
+                // ray reconstruction ignores the auto exposure switch; with
+                // no exposure texture it has only the pre-exposure
+                auto_exposure = textures[EXPOSURE].is_none(),
+                // the model (0 default, 4 to 6 D, E, F), and whether the
+                // title's motion vectors went in as the specular ones too
+                // (the camera matrices stay unset: no hit distance is given)
+                preset = plan.asked.rr_preset.unwrap_or(0),
+                specular_motion = recorded.tags.contains(&abi::BUFFER_SPECULAR_MOTION_VECTORS),
+                ?guide_formats,
+                evaluations = rr_all,
+                "DLSS Ray Reconstruction: upscaling recorded in place of the title's FidelityFX"
+            );
+            // what the plugin keeps for the viewport, after its first
+            // evaluation and after every change of mode or size
+            match rr_state() {
+                Ok(bytes) => tracing::info!(
+                    vram_mb = bytes / (1024 * 1024),
+                    "DLSS Ray Reconstruction: estimated video memory for the upscaling (slDLSSDGetState)"
+                ),
+                Err(why) => tracing::warn!("DLSS Ray Reconstruction: {why}"),
+            }
+        } else {
+            tracing::info!(
+                render = ?camera.render,
+                output = ?camera.output,
+                mode = plan::sl_mode_name(recorded.mode),
+                asked = plan.asked.mode.name(),
+                preset = plan.asked.preset,
+                optimal = ?recorded.optimal,
+                hdr = camera.flags & plan::FFX_HIGH_DYNAMIC_RANGE != 0,
+                depth_inverted = camera.depth_inverted(),
+                auto_exposure = textures[EXPOSURE].is_none(),
+                reactive = textures[REACTIVE].is_some(),
+                display_motion_vectors = camera.display_motion_vectors(),
+                jitter = ?recorded.jitter,
+                mvec_scale = ?recorded.mvec_scale,
+                near = camera.near,
+                far = camera.far,
+                fov = camera.fov_y,
+                formats = ?formats(&textures),
+                evaluations = all,
+                "DLSS: upscaling recorded in place of the title's FidelityFX"
+            );
+        }
         if RR_READY.load(Acquire) {
             rr_report(camera.output, recorded.mode, recorded.optimal);
         }
@@ -1910,6 +2107,32 @@ fn formats(textures: &Textures) -> Vec<i32> {
         .collect()
 }
 
+/// Why [`record`] recorded nothing, and whether a Ray Reconstruction call
+/// (its options, or its evaluation) is what failed: only those switch it off,
+/// a failure of anything Super Resolution shares says nothing about it.
+struct Failure {
+    why: String,
+    rr: bool,
+}
+
+impl From<String> for Failure {
+    fn from(why: String) -> Self {
+        Failure { why, rr: false }
+    }
+}
+
+impl From<&str> for Failure {
+    fn from(why: &str) -> Self {
+        Failure { why: why.into(), rr: false }
+    }
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
 /// What [`record`] recorded.
 struct Recorded {
     mode: u32,
@@ -1918,13 +2141,29 @@ struct Recorded {
     changed: bool,
     jitter: [f32; 2],
     mvec_scale: [f32; 2],
+    /// The feature evaluated: `FEATURE_DLSS`, or `FEATURE_DLSS_RR` with guides.
+    feature: u32,
+    /// The buffer kinds tagged for it, filled for Ray Reconstruction only
+    /// (its log lines are the only readers; Super Resolution allocates none).
+    tags: Vec<u32>,
 }
 
 /// The DLSS evaluation of `textures` recorded into the open command list
 /// `list`: the mode whose render size holds the title's, the options, the
 /// frame's constants (frame `id` of the upscaling's viewport), the textures
-/// as local tags. The textures are left in the states given.
-fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exposure: f32, id: u64) -> Result<Recorded, String> {
+/// as local tags. The textures are left in the states given. With `rr`
+/// (the title's G-buffer converted to ray reconstruction's formats, on the
+/// card, and the mode [`rr_mode`] picked for it) the evaluation is ray
+/// reconstruction's, in that mode, on the same viewport and at the same
+/// place; without it it is super resolution's, in the mode picked here.
+fn record(
+    list: *mut c_void,
+    textures: &Textures,
+    camera: &plan::Camera,
+    pre_exposure: f32,
+    id: u64,
+    rr: Option<(&guides::Guides, u32)>,
+) -> Result<Recorded, Failure> {
     let (Some(plan), Some(sl), Some(functions)) = (PLAN.get(), SL.get(), FUNCTIONS.get()) else {
         return Err("Streamline is not ready".into());
     };
@@ -1954,8 +2193,13 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     };
     let sizes: Vec<(u32, Option<[u32; 2]>)> = plan::MODES.iter().map(|&m| (m, optimal(&mut calls, m))).collect();
     let optimal_of_mode = |m: u32| sizes.iter().find(|s| s.0 == m).and_then(|s| s.1);
-    let mode = plan::pick_mode(camera.render, output, optimal_of_mode)
-        .ok_or_else(|| format!("no DLSS mode takes a {:?} render for a {output:?} output", camera.render))?;
+    // the guide: ray reconstruction runs in the mode set for DLSS, so with it
+    // both options name the mode picked over its own sizes, not again here
+    let mode = match rr {
+        Some((_, mode)) => mode,
+        None => plan::pick_mode(camera.render, output, optimal_of_mode)
+            .ok_or_else(|| format!("no DLSS mode takes a {:?} render for a {output:?} output", camera.render))?,
+    };
     let mut options = abi::DlssOptions::new(mode, output, plan.asked.preset);
     options.pre_exposure = if pre_exposure > 0.0 { pre_exposure } else { 1.0 };
     options.color_buffers_hdr = abi::boolean(camera.flags & plan::FFX_HIGH_DYNAMIC_RANGE != 0);
@@ -1964,12 +2208,51 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     // SAFETY: filled options for our viewport.
     let code = unsafe { set_options(&viewport, &options) };
     if code != 0 {
-        return Err(format!("slDLSSSetOptions: {} ({code})", abi::result_name(code)));
+        return Err(format!("slDLSSSetOptions: {} ({code})", abi::result_name(code)).into());
     }
-    let changed = calls.last != Some((mode, camera.render, output));
+    let feature = if rr.is_some() { abi::FEATURE_DLSS_RR } else { abi::FEATURE_DLSS };
+    // ray reconstruction's model (only ever evaluated with a known name)
+    let rr_preset = plan.asked.rr_preset.unwrap_or(0);
+    if rr.is_some() {
+        // the guide: ray reconstruction's options come in addition to
+        // super resolution's. The camera matrices stay unset (the header's
+        // default): the guide ties them to the specular hit distance, which
+        // is not given, and the title's motion vectors stand in as the
+        // specular motion vectors below.
+        let Some(set_rr_options) = functions.dlssd_set_options else {
+            return Err("no DLSS Ray Reconstruction functions".into());
+        };
+        let mut o = abi::DlssdOptions::new(mode, output, rr_preset);
+        o.pre_exposure = options.pre_exposure;
+        o.normal_roughness_mode = abi::DLSSD_PACKED;
+        // SAFETY: filled options for our viewport.
+        let code = unsafe { set_rr_options(&viewport, &o) };
+        if code != 0 {
+            return Err(Failure { why: format!("slDLSSDSetOptions: {} ({code})", abi::result_name(code)), rr: true });
+        }
+    } else if calls.last_feature == Some(abi::FEATURE_DLSS_RR) {
+        // super resolution after ray reconstruction: the library keeps its
+        // mode until told off, and it overrides super resolution while on. a
+        // failed call is only said; the evaluation shows whether it mattered
+        if let Some(set_rr_options) = functions.dlssd_set_options {
+            let o = abi::DlssdOptions::new(abi::DLSS_OFF, output, rr_preset);
+            // SAFETY: filled options for our viewport.
+            let code = unsafe { set_rr_options(&viewport, &o) };
+            if code != 0 {
+                tracing::warn!("DLSS: slDLSSDSetOptions off: {} ({code})", abi::result_name(code));
+            }
+        }
+    }
+    // the other feature's history is stale after a switch between the two
+    let switched = calls.last_feature.is_some_and(|f| f != feature);
+    calls.last_feature = Some(feature);
+    let changed = switched || calls.last != Some((mode, camera.render, output));
     calls.last = Some((mode, camera.render, output));
     // (Its fields first: the token is made when all is ready for it.)
-    let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
+    let mut constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
+    if switched {
+        constants.reset = abi::TRUE;
+    }
     // With Reflex by itself the token stays in our keeping from here until
     // the evaluation below has returned ([`Token`]): the constants and the
     // evaluation must name the same frame, and other threads would make
@@ -1980,7 +2263,7 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     // SAFETY: constants for this frame and viewport.
     let code = unsafe { (sl.set_constants)(&constants, token.token, &viewport) };
     if code != 0 {
-        return Err(format!("slSetConstants: {} ({code})", abi::result_name(code)));
+        return Err(format!("slSetConstants: {} ({code})", abi::result_name(code)).into());
     }
     let kinds = [
         (COLOUR, abi::BUFFER_SCALING_INPUT_COLOR, camera.render),
@@ -1996,6 +2279,28 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
             textures[i].as_ref().map(|(t, state)| (abi::Resource::texture(t.as_raw(), *state), kind, size))
         })
         .collect();
+    if let Some((g, _)) = rr {
+        // made on the card this frame at the render size, left readable
+        for ((t, state), kind) in [
+            (&g.normal_roughness, abi::BUFFER_NORMAL_ROUGHNESS),
+            (&g.albedo, abi::BUFFER_ALBEDO),
+            (&g.specular_albedo, abi::BUFFER_SPECULAR_ALBEDO),
+        ] {
+            resources.push((abi::Resource::texture(t.as_raw(), *state), kind, camera.render));
+        }
+        // the title's surface motion vectors once more, as the specular
+        // ones (`VICTORY_RR_SPECULAR_MOTION`); the guide wants them at the
+        // render size, so display-size motion vectors are not given twice
+        if plan.asked.rr_specular_motion
+            && !camera.display_motion_vectors()
+            && let Some((t, state)) = textures[MOTION].as_ref()
+        {
+            resources.push((abi::Resource::texture(t.as_raw(), *state), abi::BUFFER_SPECULAR_MOTION_VECTORS, camera.render));
+        }
+    }
+    // the kinds only for Ray Reconstruction's log lines: an empty Vec is no
+    // allocation, so Super Resolution's upscalings pay nothing for them
+    let kinds_tagged: Vec<u32> = if rr.is_some() { resources.iter().map(|r| r.1).collect() } else { Vec::new() };
     let mut tags: Vec<abi::ResourceTag> = resources
         .iter_mut()
         .map(|(r, kind, size)| abi::ResourceTag::new(r, *kind, abi::VALID_UNTIL_EVALUATE, abi::Extent::sized(*size)))
@@ -2003,33 +2308,42 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     let mut inputs: Vec<*const abi::BaseStructure> = vec![std::ptr::from_ref(&viewport.base)];
     inputs.extend(tags.iter_mut().map(|t| std::ptr::from_ref(&t.base)));
     // SAFETY: an open command list; inputs that live through the call.
-    let code = unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS, token.token, inputs.as_ptr(), inputs.len() as u32, list) };
+    let code = unsafe { (sl.evaluate_feature)(feature, token.token, inputs.as_ptr(), inputs.len() as u32, list) };
     // The last call that reads the token has returned.
     drop(token);
     if code != 0 {
-        return Err(format!("slEvaluateFeature: {} ({code})", abi::result_name(code)));
+        return Err(Failure { why: format!("slEvaluateFeature: {} ({code})", abi::result_name(code)), rr: feature == abi::FEATURE_DLSS_RR });
     }
     if let Some(began) = began {
         spent(T_UPSCALE, began);
     }
-    Ok(Recorded { mode, optimal: optimal_of_mode(mode), changed, jitter: constants.jitter_offset, mvec_scale: constants.mvec_scale })
+    Ok(Recorded {
+        mode,
+        optimal: optimal_of_mode(mode),
+        changed,
+        jitter: constants.jitter_offset,
+        mvec_scale: constants.mvec_scale,
+        feature,
+        tags: kinds_tagged,
+    })
 }
 
 /// What DLSS Ray Reconstruction would render at for this output, logged
-/// beside Super Resolution's. Nothing is evaluated: its guide buffers are
-/// not identified, so this only asks the plugin a question.
+/// beside Super Resolution's. Nothing is evaluated here, this only asks the
+/// plugin a question.
 fn rr_report(output: [u32; 2], mode: u32, sr_optimal: Option<[u32; 2]>) {
     let Some(optimal_of) = FUNCTIONS.get().and_then(|f| f.dlssd_optimal) else { return };
     // The header marks the function not thread safe; `record` let go of the
     // lock by now.
     let _one_caller = calls();
-    let options = abi::DlssdOptions::new(mode, output);
+    let preset = PLAN.get().and_then(|p| p.asked.rr_preset).unwrap_or(0);
+    let options = abi::DlssdOptions::new(mode, output, preset);
     let mut settings = abi::DlssdOptimalSettings::default();
     // SAFETY: filled options and a structure to fill; one caller at a time.
     let code = unsafe { optimal_of(&options, &mut settings) };
     if code == 0 {
         // only an answered query shows the plugin answering
-        once!(info, "DLSS Ray Reconstruction: loaded and answering, not drawing: it needs the diffuse albedo, specular albedo, normals and roughness of the title's own passes, and none of those targets is identified yet, so DLSS Super Resolution still does every upscale (VICTORY_RR_TARGETS=1 logs the candidates)");
+        once!(info, "DLSS Ray Reconstruction: loaded and answering; it draws in place of Super Resolution once the G-buffer survey confirms the reading (the survey lines say when)");
         tracing::info!(
             mode = plan::sl_mode_name(mode),
             ?output,
@@ -2050,6 +2364,77 @@ fn rr_report(output: [u32; 2], mode: u32, sr_optimal: Option<[u32; 2]>) {
     }
 }
 
+/// The mode DLSS Ray Reconstruction evaluates a `render` for an `output` in:
+/// [`plan::pick_mode`] over ray reconstruction's own optimal render sizes,
+/// with the modes it does not take ([`plan::rr_takes`]) answering none. The
+/// sizes are asked of the plugin once per output and mode and kept in
+/// `calls`, whose lock the caller holds (the header marks the function not
+/// thread safe). `None`: no mode of it holds the render, or the plugin is
+/// not there.
+fn rr_mode(calls: &mut Calls, render: [u32; 2], output: [u32; 2]) -> Option<u32> {
+    let optimal_of = FUNCTIONS.get().and_then(|f| f.dlssd_optimal)?;
+    let preset = PLAN.get().and_then(|p| p.asked.rr_preset).unwrap_or(0);
+    let mut sizes: Vec<(u32, Option<[u32; 2]>)> = Vec::with_capacity(plan::MODES.len());
+    for mode in plan::MODES.into_iter().filter(|&m| plan::rr_takes(m)) {
+        // asked once, then answered from the cache (unanswered ones too)
+        let size = match calls.rr_optimal.iter().find(|(o, m, _)| *o == output && *m == mode) {
+            Some(&(_, _, size)) => size,
+            None => {
+                let options = abi::DlssdOptions::new(mode, output, preset);
+                let mut settings = abi::DlssdOptimalSettings::default();
+                // SAFETY: filled options and a structure to fill; one caller at a time (the lock).
+                let code = unsafe { optimal_of(&options, &mut settings) };
+                let size = (code == 0 && settings.optimal_render_width > 0 && settings.optimal_render_height > 0)
+                    .then_some([settings.optimal_render_width, settings.optimal_render_height]);
+                calls.rr_optimal.push((output, mode, size));
+                size
+            }
+        };
+        sizes.push((mode, size));
+    }
+    plan::pick_mode(render, output, |m| {
+        // the modes ray reconstruction does not take have no size for it
+        if !plan::rr_takes(m) {
+            return None;
+        }
+        sizes.iter().find(|s| s.0 == m).and_then(|s| s.1)
+    })
+}
+
+/// Ray Reconstruction's own optimal sizes for `output` known so far, for a
+/// line ("quality Some([1707, 960]), ...").
+fn rr_sizes(output: [u32; 2]) -> String {
+    let calls = calls();
+    let sizes: Vec<String> = calls
+        .rr_optimal
+        .iter()
+        .filter(|(o, _, _)| *o == output)
+        .map(|&(_, m, s)| format!("{} {:?}", plan::sl_mode_name(m), s))
+        .collect();
+    if sizes.is_empty() { "?".into() } else { sizes.join(", ") }
+}
+
+/// What DLSS Ray Reconstruction says it keeps for our viewport
+/// (`slDLSSDGetState`): its estimated video memory in bytes. Asked under the
+/// [`CALLS`] lock (not thread safe, as the header says); the `Err` says why
+/// there is no answer.
+fn rr_state() -> Result<u64, String> {
+    let get_state =
+        FUNCTIONS.get().and_then(|f| f.dlssd_get_state).ok_or("the plugin has no slDLSSDGetState; its memory is not known")?;
+    let viewport = abi::ViewportHandle::new(VIEWPORT_DLSS);
+    let mut state = abi::DlssdState::default();
+    let code = {
+        let _one_caller = calls();
+        // SAFETY: our viewport and a structure to fill; one caller at a time.
+        unsafe { get_state(&viewport, &mut state) }
+    };
+    if code == 0 {
+        Ok(state.estimated_vram_usage_in_bytes)
+    } else {
+        Err(format!("slDLSSDGetState failed: {} ({code})", abi::result_name(code)))
+    }
+}
+
 /// The title's FidelityFX upscaler `context` is destroyed: what DLSS made
 /// for it goes once submitted work has run.
 pub fn upscaler_destroyed(context: usize) {
@@ -2061,7 +2446,16 @@ pub fn upscaler_destroyed(context: usize) {
     // SAFETY: our viewport; nothing that names it is in flight.
     let code = unsafe { (sl.free_resources)(abi::FEATURE_DLSS, &viewport) };
     calls.last = None;
+    // the feature last evaluated is kept: freeing the resources does not
+    // switch Ray Reconstruction's mode off, so the next Super Resolution
+    // upscaling after it must still send the off call (and reset the history)
     tracing::info!(code, result = abi::result_name(code), "DLSS: the title's upscaler was destroyed; DLSS let go of its resources");
+    if RR_READY.load(Acquire) {
+        // ray reconstruction keeps its own resources for the viewport
+        // SAFETY: our viewport; nothing that names it is in flight.
+        let code = unsafe { (sl.free_resources)(abi::FEATURE_DLSS_RR, &viewport) };
+        tracing::info!(code, result = abi::result_name(code), "DLSS Ray Reconstruction: let go of its resources");
+    }
 }
 
 /// The title's interface composite where the interface is no plane of the
@@ -2831,8 +3225,12 @@ pub(crate) fn resizing() {
 /// `slInit`) and says what this GPU supports. With `device`: the host device
 /// is made and handed over (versions, the queue through the device proxy
 /// for frame generation), DLSS's render sizes for `output` are listed, and
-/// DLSS runs three times on stand-in textures of the sizes `mode` gives.
-/// With `present` too: three seconds of presents in a window of ours, with
+/// DLSS runs three times on stand-in textures of the sizes `mode` gives;
+/// with `VICTORY_DLSS_RR=1` and Ray Reconstruction loaded, it then runs
+/// three times on the same textures and three stand-in guide buffers (in
+/// the guide pass's formats and state), in the mode picked over its own
+/// optimal sizes with `VICTORY_RR_PRESET`'s model, and Super Resolution
+/// once more after it (the switch back). With `present` too: three seconds of presents in a window of ours, with
 /// stand-in depth and motion vectors tagged, frame generation on. The lines
 /// say what happened.
 pub fn check(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
@@ -2981,7 +3379,7 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
                     return lines;
                 }
             };
-            let recorded = record(list.list.as_raw(), &textures, &camera, 1.0, id);
+            let recorded = record(list.list.as_raw(), &textures, &camera, 1.0, id, None);
             list.close();
             host.execute_sync_internal(&list);
             // SAFETY: a plain query.
@@ -3012,6 +3410,25 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
         } else {
             "DLSS ran three times on stand-in textures; the device is fine".into()
         });
+        if RR_READY.load(Acquire) {
+            // (A failure there ends the check, as the rounds above do.)
+            let (rr_lines, go_on) = check_rr(host, &textures, &camera);
+            lines.extend(rr_lines);
+            if !go_on {
+                return lines;
+            }
+        } else if asked.rr {
+            // asked for and not loaded: say why where it is known here
+            let missing: Vec<&str> = RR_FILES.iter().copied().filter(|f| !asked.dir.join(f).is_file()).collect();
+            let why = if asked.rr_preset.is_none() {
+                "VICTORY_RR_PRESET is not one of default, d, e, f".to_string()
+            } else if !missing.is_empty() {
+                format!("{} not in that folder", missing.join(" and "))
+            } else {
+                "the plugin or this GPU did not answer (the log says which)".to_string()
+            };
+            lines.push(format!("DLSS Ray Reconstruction (VICTORY_DLSS_RR=1) did not load: {why}; Super Resolution is what ran"));
+        }
     }
     if present && framegen {
         CHECKING.store(true, Relaxed);
@@ -3083,8 +3500,108 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
 }
 
 const SHADER_READ: u32 = 0xc0;
+/// The state the guide pass leaves its three textures in (compute readable).
+const NON_PIXEL_READ: u32 = 0x40;
 const UNORDERED: u32 = 0x8;
 const COPY_DEST: u32 = 0x400;
+
+/// [`check`]'s Ray Reconstruction rounds, on the stand-in `textures` DLSS just
+/// ran on: three stand-in guide buffers in the guide pass's formats and the
+/// state it leaves them in, the mode [`rr_mode`] picks for the camera's
+/// sizes, three evaluations of it and then one of Super Resolution, each run
+/// and checked as the DLSS rounds are. The lines, and whether the check goes
+/// on (false once the device is gone or nothing could be recorded).
+fn check_rr(host: &crate::host::Host, textures: &Textures, camera: &plan::Camera) -> (Vec<String>, bool) {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    let mut lines = Vec::new();
+    let device = &host.device;
+    let (render, output) = (camera.render, camera.output);
+    // the three guides as the guide pass makes them, at the render size
+    let made = (|| -> windows::core::Result<_> {
+        let make = |format| texture(device, render, format, D3D12_RESOURCE_FLAG_NONE, NON_PIXEL_READ);
+        Ok(guides::Guides {
+            normal_roughness: (make(DXGI_FORMAT_R16G16B16A16_FLOAT)?, NON_PIXEL_READ),
+            albedo: (make(DXGI_FORMAT_R11G11B10_FLOAT)?, NON_PIXEL_READ),
+            specular_albedo: (make(DXGI_FORMAT_R11G11B10_FLOAT)?, NON_PIXEL_READ),
+        })
+    })();
+    let g = match made {
+        Ok(g) => g,
+        Err(e) => {
+            lines.push(format!("DLSS Ray Reconstruction did not run: stand-in guides not made: {e}"));
+            return (lines, true);
+        }
+    };
+    // the mode is picked once, as `evaluate` picks it (the lock is let go
+    // at the end of the statement: `record` takes it again)
+    let Some(mode) = rr_mode(&mut calls(), render, output) else {
+        lines.push(format!(
+            "DLSS Ray Reconstruction did not run: no Ray Reconstruction mode takes a {render:?} render for a {output:?} output (RR optimal {})",
+            rr_sizes(output)
+        ));
+        return (lines, true);
+    };
+    let preset = PLAN.get().and_then(|p| p.asked.rr_preset).unwrap_or(0);
+    // three Ray Reconstruction rounds, then one of Super Resolution
+    for round in 0..4 {
+        let rr = round < 3;
+        let id = NEXT_ID.fetch_add(1, Relaxed) + 1;
+        let list = match host.new_list() {
+            Ok(list) => list,
+            Err(e) => {
+                lines.push(format!("no command list: {e}"));
+                return (lines, false);
+            }
+        };
+        let recorded = record(list.list.as_raw(), textures, camera, 1.0, id, rr.then_some((&g, mode)));
+        list.close();
+        host.execute_sync_internal(&list);
+        // SAFETY: a plain query.
+        let removed = unsafe { device.GetDeviceRemovedReason() };
+        match (recorded, removed) {
+            (Ok(r), Ok(())) if round == 0 => {
+                let tags: Vec<&str> = r.tags.iter().map(|&k| abi::buffer_name(k)).collect();
+                lines.push(format!(
+                    "DLSS Ray Reconstruction ran on the GPU: {render:?} -> {output:?} as {} (RR optimal {}), preset {preset}, tags {}",
+                    plan::sl_mode_name(r.mode),
+                    rr_sizes(output),
+                    tags.join(", ")
+                ));
+                // what the plugin says it keeps for the viewport now
+                lines.push(match rr_state() {
+                    Ok(bytes) => format!("DLSS Ray Reconstruction: estimated video memory {} MB", bytes / (1024 * 1024)),
+                    Err(why) => format!("DLSS Ray Reconstruction: {why}"),
+                });
+            }
+            (Ok(_), Ok(())) if round == 2 => {
+                lines.push("DLSS Ray Reconstruction ran three times on stand-in guides; the device is fine".into())
+            }
+            (Ok(r), Ok(())) if !rr => lines.push(format!(
+                "Super Resolution ran again after Ray Reconstruction: as {}, feature {}, history reset {}",
+                plan::sl_mode_name(r.mode),
+                if r.feature == abi::FEATURE_DLSS { "Super Resolution" } else { "NOT Super Resolution" },
+                r.changed
+            )),
+            (Ok(_), Ok(())) => {}
+            (Err(why), _) => {
+                lines.push(if rr {
+                    format!("DLSS Ray Reconstruction did not run: {why}")
+                } else {
+                    format!("Super Resolution did not run after Ray Reconstruction: {why}")
+                });
+                return (lines, false);
+            }
+            (_, Err(e)) => {
+                lines.push(format!(
+                    "the device was removed after {} ran: {e}",
+                    if rr { "DLSS Ray Reconstruction" } else { "Super Resolution (after Ray Reconstruction)" }
+                ));
+                return (lines, false);
+            }
+        }
+    }
+    (lines, true)
+}
 
 /// A stand-in texture for [`check`] (its contents are whatever the memory held).
 fn texture(
@@ -3123,11 +3640,21 @@ pub(crate) fn line(frames: f64) {
         );
     }
     let Some(plan) = PLAN.get() else { return };
-    let [done, failed, forwarded, on, off, shown] =
-        [&EVALUATED, &FAILED, &FORWARDED, &FG_ON, &FG_OFF, &FG_SHOWN].map(|c| c.swap(0, Relaxed));
+    let [done, failed, forwarded, on, off, shown, rr_done, rr_fallbacks] =
+        [&EVALUATED, &FAILED, &FORWARDED, &FG_ON, &FG_OFF, &FG_SHOWN, &RR_EVALUATED, &RR_FALLBACK].map(|c| c.swap(0, Relaxed));
     if plan.dlss || forwarded > 0 {
+        // the ray reconstruction counts ride on this line, built only when it is on
+        let rr = if plan.rr {
+            format!(
+                "; {:.2} by Ray Reconstruction, {:.2} by Super Resolution in its place",
+                rr_done as f64 / frames,
+                rr_fallbacks as f64 / frames
+            )
+        } else {
+            String::new()
+        };
         tracing::info!(
-            "DLSS per frame: {:.2} upscalings by DLSS, {:.2} failed, {:.2} left to the title's FidelityFX ({} by DLSS so far)",
+            "DLSS per frame: {:.2} upscalings by DLSS, {:.2} failed, {:.2} left to the title's FidelityFX ({} by DLSS so far){rr}",
             done as f64 / frames,
             failed as f64 / frames,
             forwarded as f64 / frames,

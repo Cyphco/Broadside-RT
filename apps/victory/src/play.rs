@@ -13,6 +13,12 @@
 //! fetch them from NVIDIA's own GitHub (`victory get-dlss` does it later);
 //! without them the title runs with its own upscaling.
 //!
+//! DLSS Ray Reconstruction's two files (`sl.dlss_d.dll`, `nvngx_dlssd.dll`,
+//! 46 MB) are NVIDIA's as well and come the same way, only where it is turned
+//! on (`--ray-reconstruction`, or RAY RECONSTRUCTION in F1): the next start
+//! fetches them with no question, into the folder `get-dlss` fills and no
+//! other. Without them DLSS Super Resolution runs in its place.
+//!
 //! AMD's FSR 3 frame generation files are AMD's, likewise: on a card without
 //! DLSS Frame Generation (or with FSR 3 chosen in F1) the first start asks
 //! once whether to fetch them from AMD's own GitHub (`victory get-fsr`).
@@ -49,6 +55,10 @@ const FETCH_D3D12: &str = include_str!("../../../scripts/get-d3d12.ps1");
 
 /// The two AMD files FSR 3 frame generation loads.
 const FSR_FILES: [&str; 2] = ["amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll"];
+
+/// The two NVIDIA files DLSS Ray Reconstruction loads beside DLSS's own:
+/// Streamline's plugin and the model.
+const RR_FILES: [&str; 2] = ["sl.dlss_d.dll", "nvngx_dlssd.dll"];
 
 /// The settings the title is started with (`scripts\play-foxhound.ps1` has
 /// the same, with what each is for).
@@ -153,6 +163,11 @@ pub(crate) struct Play {
     /// DLSS in place of the title's upscaling (needs NVIDIA's files).
     #[arg(long, default_value = DEFAULT_DLSS, value_parser = DLSS_MODES)]
     dlss: String,
+    /// DLSS Ray Reconstruction in place of DLSS Super Resolution (needs DLSS
+    /// on). NVIDIA's two files for it are downloaded at the first start
+    /// (46 MB); where it cannot run, Super Resolution does.
+    #[arg(long)]
+    ray_reconstruction: bool,
     /// DLSS frame generation on from the start: frames shown for each one
     /// rendered, 2 to 6. Without it, it is ready and the F1 menu switches it.
     #[arg(long, value_parser = clap::value_parser!(u32).range(2..=6))]
@@ -235,6 +250,20 @@ fn nvidia_home() -> Result<PathBuf> {
 
 fn has_streamline(dir: &Path) -> bool {
     dir.join("sl.interposer.dll").is_file()
+}
+
+/// Whether both of Ray Reconstruction's files are in `dir` (one alone loads nothing).
+fn has_rr(dir: &Path) -> bool {
+    RR_FILES.iter().all(|f| dir.join(f).is_file())
+}
+
+/// Whether two paths name one folder, however each is spelled (a folder
+/// that is not there is compared by its spelling).
+fn same_folder(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
 }
 
 /// The folder with NVIDIA's files: the one `VICTORY_STREAMLINE_DIR` names,
@@ -326,6 +355,12 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         set("VICTORY_DLSS", "1");
         set("VICTORY_DLSS_MODE", dlss);
         set("VICTORY_STREAMLINE_DIR", &dir.to_string_lossy());
+        // Ray Reconstruction takes Super Resolution's place at the upscale, so it is
+        // asked for only with DLSS on. Set here, before the menu's lines are laid over:
+        // F1's row saved off (an empty value) takes the option back, and `--set` wins.
+        if o.ray_reconstruction {
+            set("VICTORY_DLSS_RR", "1");
+        }
         if framegen {
             framegen_x = Some(times);
         } else if !o.no_framegen_ready {
@@ -427,31 +462,77 @@ fn log_file(logs: &Path) -> Result<PathBuf> {
 /// are `victory-nvidia-<date>-<time>.log`, kept apart from these).
 const LOG_PREFIX: &str = "victory-nvidia-play-";
 
-/// Runs the fetcher: NVIDIA's files from NVIDIA's GitHub into `to`.
-fn fetch(to: &Path) -> Result<()> {
+/// Runs the fetcher: NVIDIA's files from NVIDIA's GitHub into `to`. `rr`:
+/// Ray Reconstruction's two as well. The script gets only what is not there
+/// yet, so a second run for those two downloads nothing else.
+fn fetch(to: &Path, rr: bool) -> Result<()> {
     std::fs::create_dir_all(to).with_context(|| format!("creating {}", to.display()))?;
     let script = to.join("get-nvidia-sdks.ps1");
     std::fs::write(&script, FETCH).with_context(|| format!("writing {}", script.display()))?;
-    let status = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-        .arg(&script)
-        .arg("-To")
-        .arg(to)
-        .status()
-        .context("starting Windows PowerShell")?;
+    let mut fetcher = std::process::Command::new("powershell.exe");
+    fetcher.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(&script).arg("-To").arg(to);
+    if rr {
+        fetcher.arg("-RayReconstruction");
+    }
+    let status = fetcher.status().context("starting Windows PowerShell")?;
     let _ = std::fs::remove_file(&script);
+    let bin = to.join("Streamline").join("bin").join("x64");
+    // The script fails as a whole when any file it was asked for is missing. Where DLSS's
+    // own are there and only Ray Reconstruction's two are not, that is what is said: the
+    // title still runs with DLSS, and Super Resolution takes the upscaling.
     anyhow::ensure!(
-        status.success() && has_streamline(&to.join("Streamline").join("bin").join("x64")),
+        !(rr && has_streamline(&bin) && !has_rr(&bin)),
+        "Ray Reconstruction's two files ({}) did not arrive (see above); Super Resolution runs",
+        RR_FILES.join(", ")
+    );
+    anyhow::ensure!(
+        status.success() && has_streamline(&bin),
         "NVIDIA's files did not arrive (see above); the title runs without DLSS and frame generation"
     );
     Ok(())
 }
 
-/// `victory get-dlss`.
-pub(crate) fn get_dlss() -> Result<()> {
+/// `victory get-dlss`; `rr` (`--ray-reconstruction`): Ray Reconstruction's
+/// two files as well.
+pub(crate) fn get_dlss(rr: bool) -> Result<()> {
     let to = nvidia_home()?;
     let _ = std::fs::remove_file(to.join("declined"));
-    fetch(&to)
+    fetch(&to, rr)
+}
+
+/// The folder Ray Reconstruction's two files are missing from, at a start
+/// whose settings `s` ask for it with DLSS on: the one the layer will load
+/// NVIDIA's files from (`VICTORY_STREAMLINE_DIR`). `None`: not asked for, or
+/// both are there.
+fn rr_missing_from(s: &BTreeMap<String, String>) -> Option<PathBuf> {
+    let on = |k: &str| s.get(k).is_some_and(|v| v.trim() == "1");
+    if !on("VICTORY_DLSS") || !on("VICTORY_DLSS_RR") {
+        return None;
+    }
+    let folder = PathBuf::from(s.get("VICTORY_STREAMLINE_DIR").filter(|d| !d.trim().is_empty())?);
+    (!has_rr(&folder)).then_some(folder)
+}
+
+/// With Ray Reconstruction on and its two files missing from `folder` (the
+/// start's NVIDIA folder): fetched first, with no question (turning it on
+/// was the choice, as with MFG Unlocker), but only into the folder `get-dlss`
+/// fills. A folder `VICTORY_STREAMLINE_DIR` names, or one beside the program,
+/// is someone's own: nothing is put there, and the reason is said.
+fn bring_rr(folder: &Path) {
+    let ours = nvidia_home().ok().filter(|to| same_folder(folder, &to.join("Streamline").join("bin").join("x64")));
+    let Some(to) = ours else {
+        println!(
+            "RAY RECONSTRUCTION is on, but the NVIDIA folder in use ({}) has no {}, and it is not",
+            folder.display(),
+            RR_FILES.join(" / ")
+        );
+        println!("the one this program fills: DLSS Super Resolution runs in its place.");
+        return;
+    };
+    println!("RAY RECONSTRUCTION is on and its two NVIDIA files are not on this PC yet: downloading them (46 MB, once).");
+    if let Err(e) = fetch(&to, true) {
+        println!("{e:#}");
+    }
 }
 
 /// Asks once, at a start without NVIDIA's files, whether to fetch them.
@@ -472,7 +553,8 @@ fn offer_dlss() {
         let _ = std::fs::create_dir_all(&to);
         let _ = std::fs::write(&declined, "asked once; `victory get-dlss` fetches them\r\n");
         println!("Not downloaded. `victory get-dlss` does it later; the title runs with its own upscaling.");
-    } else if let Err(e) = fetch(&to) {
+    } else if let Err(e) = fetch(&to, false) {
+        // (Ray Reconstruction's two are fetched by `prepare`, once the settings say it is on.)
         println!("{e:#}");
     }
 }
@@ -836,6 +918,10 @@ fn restart_args(o: &Play, exe: &Path) -> String {
     if let Some(white) = o.hdr_white {
         args.push_str(&format!(" --hdr-white {white}"));
     }
+    // F1's row saved off still takes it back: the menu's file is laid over the options.
+    if o.ray_reconstruction {
+        args.push_str(" --ray-reconstruction");
+    }
     args
 }
 
@@ -883,6 +969,11 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     }
     let streamline = streamline_dir(&here);
     let (mut s, series_s) = settings(o, &menu, streamline.as_deref());
+    // Ray Reconstruction on (`--ray-reconstruction`, or F1's row in the menu's file) with
+    // DLSS: its two NVIDIA files, where the folder this start loads from lacks them.
+    if let Some(folder) = rr_missing_from(&s) {
+        bring_rr(&folder);
+    }
     // FSR 3 made ready: AMD's files, asked for only where they would be used (FSR 3 chosen,
     // or a card without DLSS Frame Generation).
     if s.contains_key("VICTORY_FSR_FRAMEGEN") {
@@ -980,6 +1071,7 @@ mod tests {
             series_s: false,
             res: "1440".to_owned(),
             dlss: "quality".to_owned(),
+            ray_reconstruction: false,
             framegen: None,
             no_framegen_ready: false,
             fg_type: "auto".to_owned(),
@@ -1072,6 +1164,61 @@ mod tests {
         assert_eq!((get("VICTORY_DLSS"), get("VICTORY_FRAMEGEN")), (None, None));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("33333"));
         assert_eq!((get("VICTORY_AMBIENT"), get("VICTORY_NEW")), (Some("0"), Some("2")));
+    }
+
+    /// Ray Reconstruction is asked for only with DLSS on and NVIDIA's folder there; what F1
+    /// saved goes over the option either way, and `--set` over both.
+    #[test]
+    fn ray_reconstruction_rides_on_dlss() {
+        let dir = Path::new("x");
+        let rr = |o: &Play, menu: &str, dir: Option<&Path>| settings(o, &parse_menu(menu), dir).0.get("VICTORY_DLSS_RR").cloned();
+        let mut o = options();
+        // not asked for: no switch
+        assert_eq!(rr(&o, "", Some(dir)), None);
+        o.ray_reconstruction = true;
+        assert_eq!(rr(&o, "", Some(dir)).as_deref(), Some("1"));
+        // no folder with NVIDIA's files, or DLSS off (the option, or F1's choice): none either
+        assert_eq!(rr(&o, "", None), None);
+        assert_eq!(rr(&o, "VICTORY_MENU_DLSS=off\r\n", Some(dir)), None);
+        let mut off = o.clone();
+        off.dlss = "off".to_owned();
+        assert_eq!(rr(&off, "", Some(dir)), None);
+        // F1's row saved off takes the option back; saved on, it needs no option
+        assert_eq!(rr(&o, "VICTORY_DLSS_RR=\r\n", Some(dir)), None);
+        assert_eq!(rr(&options(), "VICTORY_DLSS_RR=1\r\n", Some(dir)).as_deref(), Some("1"));
+        // `--set` over what the menu saved
+        o.more = vec!["VICTORY_DLSS_RR=1".to_owned()];
+        assert_eq!(rr(&o, "VICTORY_DLSS_RR=\r\n", Some(dir)).as_deref(), Some("1"));
+    }
+
+    /// The two files are looked for in the folder the start loads NVIDIA's files from, and
+    /// only at a start that asks for Ray Reconstruction with DLSS on.
+    #[test]
+    fn ray_reconstructions_files_are_missed_only_where_it_is_on() {
+        let dir = std::env::temp_dir().join(format!("victory-rr-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let other = dir.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let mut o = options();
+        // off: nothing is missed, whatever the folder holds
+        assert_eq!(rr_missing_from(&settings(&o, &[], Some(&dir)).0), None);
+        o.ray_reconstruction = true;
+        let (s, _) = settings(&o, &[], Some(&dir));
+        assert_eq!(rr_missing_from(&s), Some(dir.clone()));
+        // one of the two is not enough
+        std::fs::write(dir.join(RR_FILES[0]), b"").unwrap();
+        assert!(!has_rr(&dir));
+        assert_eq!(rr_missing_from(&s), Some(dir.clone()));
+        std::fs::write(dir.join(RR_FILES[1]), b"").unwrap();
+        assert!(has_rr(&dir));
+        assert_eq!(rr_missing_from(&s), None);
+        // F1's row saved on while DLSS is off: the layer leaves it off, and nothing is fetched
+        let menu = parse_menu("VICTORY_DLSS_RR=1\r\nVICTORY_MENU_DLSS=off\r\n");
+        assert_eq!(rr_missing_from(&settings(&options(), &menu, Some(&other)).0), None);
+        // one folder under two spellings is one folder; another is not
+        assert!(same_folder(&dir, &other.join("..")));
+        assert!(!same_folder(&dir, &other));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// AMD's files are offered only to cards without DLSS Frame Generation (or FSR 3 chosen).

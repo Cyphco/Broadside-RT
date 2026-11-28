@@ -498,12 +498,15 @@ pub struct DlssdOptions {
 }
 
 impl DlssdOptions {
-    /// The header's defaults, with `mode` for an output of `output`. Both
-    /// matrices stay `INVALID_FLOAT` (the header's own default, "not
-    /// provided"): the title names no camera matrices, so none is made up.
-    /// The presets stay 0 (default): ray reconstruction has its own presets
-    /// (D, E, F) and the super resolution names would revert to default there.
-    pub fn new(mode: u32, output: [u32; 2]) -> Self {
+    /// The header's defaults, with `mode` for an output of `output` and
+    /// `preset` (`sl::DLSSDPreset`: 0 default, 4 to 6 the models D, E and F)
+    /// for every mode, as [`DlssOptions::new`] does for super resolution.
+    /// Both matrices stay `INVALID_FLOAT`, the header's own default ("not
+    /// provided"): the integration guide ties them to the specular hit
+    /// distance, which is not given here (the title's motion vectors stand
+    /// in as the specular motion vectors, the guide's other way), and the
+    /// title names no camera matrices, so none is made up.
+    pub fn new(mode: u32, output: [u32; 2], preset: u32) -> Self {
         DlssdOptions {
             base: BaseStructure::new(DLSSD_OPTIONS, 3),
             mode,
@@ -520,12 +523,12 @@ impl DlssdOptions {
             world_to_camera_view: [[INVALID_FLOAT; 4]; 4],
             camera_view_to_world: [[INVALID_FLOAT; 4]; 4],
             alpha_upscaling_enabled: FALSE,
-            dlaa_preset: 0,
-            quality_preset: 0,
-            balanced_preset: 0,
-            performance_preset: 0,
-            ultra_performance_preset: 0,
-            ultra_quality_preset: 0,
+            dlaa_preset: preset,
+            quality_preset: preset,
+            balanced_preset: preset,
+            performance_preset: preset,
+            ultra_performance_preset: preset,
+            ultra_quality_preset: preset,
         }
     }
 }
@@ -962,7 +965,7 @@ mod tests {
     /// The defaults ray reconstruction starts from, and the buffer names.
     #[test]
     fn ray_reconstruction_defaults_and_buffer_names() {
-        let o = DlssdOptions::new(3, [2560, 1440]);
+        let o = DlssdOptions::new(3, [2560, 1440], 0);
         assert_eq!(o.base.version, 3);
         assert_eq!(o.mode, 3);
         assert_eq!((o.output_width, o.output_height), (2560, 1440));
@@ -974,6 +977,12 @@ mod tests {
         assert_eq!(
             [o.dlaa_preset, o.quality_preset, o.balanced_preset, o.performance_preset, o.ultra_performance_preset, o.ultra_quality_preset],
             [0; 6]
+        );
+        // a model asked for is named for every mode
+        let f = DlssdOptions::new(3, [2560, 1440], 6);
+        assert_eq!(
+            [f.dlaa_preset, f.quality_preset, f.balanced_preset, f.performance_preset, f.ultra_performance_preset, f.ultra_quality_preset],
+            [6; 6]
         );
         assert_eq!(buffer_name(BUFFER_ALBEDO), "diffuse albedo");
         assert_eq!(buffer_name(BUFFER_NORMAL_ROUGHNESS), "normals and roughness");

@@ -8,9 +8,10 @@ Three switches, all off by default:
   list.
 - `VICTORY_FRAMEGEN=1`: DLSS Frame Generation (2x) on our present, from the depth
   and motion vectors of the last upscaling submitted before the present.
-- `VICTORY_DLSS_RR=1` (with `VICTORY_DLSS=1`): DLSS Ray Reconstruction's plugin
-  is loaded, checked and reported; it does not draw yet (see "Ray
-  Reconstruction").
+- `VICTORY_DLSS_RR=1` (with `VICTORY_DLSS=1`): DLSS Ray Reconstruction draws in
+  place of Super Resolution wherever the title's G-buffer is found and
+  converted, once a survey in the run has confirmed how it is read (see "Ray
+  Reconstruction"). Seen evaluating without the title; not run yet in it.
 
 Nothing NVIDIA ships is in this repository. The library is loaded at run time
 from a folder you name; if anything is missing (the folder, a signature, a
@@ -29,9 +30,21 @@ own upscaling and our plain present run as before.
      `sl.pcl.dll` (Streamline's plugins; it checks their NVIDIA signatures),
    - `nvngx_dlss.dll` (DLSS Super Resolution, 310.x), `nvngx_dlssg.dll` (DLSS
      Frame Generation),
-   - `sl.dlss_d.dll` and `nvngx_dlssd.dll` (Ray Reconstruction, only with
-     `VICTORY_DLSS_RR=1`; `scripts\get-nvidia-sdks.ps1 -RayReconstruction`
-     fetches them, 46 MB).
+   - `sl.dlss_d.dll` and `nvngx_dlssd.dll` (Ray Reconstruction, 46 MB, only
+     loaded with `VICTORY_DLSS_RR=1`). The launcher fetches both into its own
+     NVIDIA folder (`%LOCALAPPDATA%\victory\nvidia-sdk\Streamline\bin\x64`)
+     at the next start whenever Ray Reconstruction is on: `victory play
+     --ray-reconstruction`, RAY RECONSTRUCTION in F1, the Ray Reconstruction
+     choice of `PLAY.cmd`; `victory get-dlss --ray-reconstruction` fetches
+     them at once. `PLAY_FRAMEGEN.cmd` (`scripts\play-foxhound.ps1`) does the
+     same into the repository's `nvidia-sdk` folder when F1's saved settings
+     (or `-More`) have `VICTORY_DLSS_RR=1`. It writes into no other folder: for a
+     `VICTORY_STREAMLINE_DIR` of your own, `scripts\get-nvidia-sdks.ps1
+     -RayReconstruction` (with `-To` for another folder than the repository's
+     `nvidia-sdk`) fetches them. Without them the log names the missing file,
+     the folder and these ways to get it, and Super Resolution runs. Tested:
+     the script's fetch (both files, and only the two again after they were
+     deleted); not run yet: the launcher's fetch on a first start.
    A newer `nvngx_dlss.dll` (the DLSS SDK, <https://github.com/NVIDIA/DLSS>,
    `lib\Windows_x86_64\rel`) can replace the one in that folder.
 2. `VICTORY_STREAMLINE_DIR=<that bin\x64 folder>`; the default is
@@ -52,6 +65,14 @@ own upscaling and our plain present run as before.
    - `VICTORY_STREAMLINE_PRESENT=1` with `--present`: DLSS alone, 120
      upscalings with a present after each through Streamline's proxy of our
      swap chain (no "presentCommon() was not observed" may follow).
+   - `VICTORY_DLSS_RR=1` with `--device`: after the DLSS rounds, Ray
+     Reconstruction runs three times on stand-in guides in the mode it picks
+     over its own optimal sizes, with `VICTORY_RR_PRESET`'s model, its
+     estimated video memory is printed, and Super Resolution runs once more
+     after it (history reset). If it did not load, one line says why (an
+     unknown `VICTORY_RR_PRESET`, its two files missing, or no answer from the
+     plugin or the GPU). See "The first Ray Reconstruction runs without the
+     title".
 
 Windows 10 2004 or later, a GeForce RTX GPU (frame generation: RTX 40 or
 later), hardware-accelerated GPU scheduling on (frame generation needs it).
@@ -62,7 +83,13 @@ later), hardware-accelerated GPU scheduling on (frame generation needs it).
 |---|---|---|---|
 | `VICTORY_DLSS` | `1` | off | DLSS in place of the title's FidelityFX upscaling |
 | `VICTORY_FRAMEGEN` | `1` | off | DLSS Frame Generation on our present; needs `VICTORY_THIN=1` or `VICTORY_ASYNC_SUBMIT=1` (the line of submissions) |
-| `VICTORY_DLSS_RR` | `1` | off | DLSS Ray Reconstruction's plugin is loaded, checked and reported, and does not draw; needs `VICTORY_DLSS=1` (without it a warning and no change); F1 item "RAY RECONSTRUCTION (LOADS ONLY)", applied at the next start |
+| `VICTORY_DLSS_RR` | `1` | off | DLSS Ray Reconstruction in place of Super Resolution: its plugin is loaded beside DLSS and checked, and it draws wherever the title's G-buffer is found and converted that frame, once the survey (`VICTORY_RR_SURVEY`) has confirmed the reading; Super Resolution takes every other upscaling (see "Ray Reconstruction"); needs `VICTORY_DLSS=1` (without it a warning and no change); the launcher fetches its two files ("Setup"); F1 item "RAY RECONSTRUCTION (UNTESTED)", launcher `--ray-reconstruction`, applied at the next start |
+| `VICTORY_RR_PRESET` | `default`, `d`, `e`, `f` | `default` (NGX picks F) | the Ray Reconstruction model for every mode: D, E and F are its transformer models, F the newest; any other value leaves Ray Reconstruction off for the run with a warning while the rest of DLSS runs; F1 item "RAY RECONSTRUCTION MODEL", applied at the next start |
+| `VICTORY_RR_SPECULAR_MOTION` | `0` | on | `0`: the title's motion vectors are not tagged a second time as Ray Reconstruction's specular motion vectors (by default they are, when they are render-size; see "What Ray Reconstruction is given"); no F1 item |
+| `VICTORY_RR_SURVEY` | `0`, or an upscaling number | `60` | the survey of the G-buffer reading: its first sample is taken at the n-th upscaling with a G-buffer; `0`: no survey, the reading is trusted and Ray Reconstruction draws at once; another value warns and means 60; diagnostics, no F1 item |
+| `VICTORY_RR_NORMALS` | `oct24`, `octahedral`, `xyz` (`view-xyz` and `world-xyz` mean `xyz`) | `oct24` | the layout of the normals target: `oct24` the title's (g, b, a one 24-bit word holding a 12-bit octahedral pair), `octahedral` an 8-bit pair * 0.5 + 0.5 in rg, `xyz` rgb as xyz * 0.5 + 0.5; the normal is passed on in the space it is stored in; read once; needs `VICTORY_DLSS_RR`; no F1 item |
+| `VICTORY_RR_GBUFFER` | `<albedo>,<normals>,<roughness>,<fourth>` | `0,1,gloss:1.r,f0:2` | which of the four G-buffer targets (0 to 3, the title's slot numbers) holds what: the roughness `<i>.<c>` (`c` one of `r g b a`) or `gloss:<i>.<c>` (roughness is one minus it); the fourth `f0:<i>` (that target's rgb is the title's reflectance code, and the albedo is the diffuse part already), a metalness channel `<i>.<c>` (F0 between 0.04 and the albedo, the diffuse part the albedo times one minus it) or `none` (F0 0.04); the first reading, before the title's shaders were read, is `VICTORY_RR_NORMALS=view-xyz VICTORY_RR_GBUFFER=0,1,2.r,2.g VICTORY_RR_ALBEDO=srgb`; read once; no F1 item |
+| `VICTORY_RR_ALBEDO` | `view`, `srgb`, `linear` | `view` | how the albedo's bytes are made linear: `view` as the title's own view of the target reads them (sRGB where its view or the texture is sRGB), `srgb` always decoded, `linear` as stored (an sRGB texture is still read through its sRGB view); read once; no F1 item |
 | `VICTORY_RR_TARGETS` | `1`, or a comma list of upscaling numbers | off | diagnostics: logs the textures the title's passes write around the upscaling, lines start `RR targets:`; `1` samples the 1st, 300th and 3000th upscaling (so `1` cannot mean only the first; `1,2` can), a list such as `1200,5000` those; needs `VICTORY_DLSS=1`, not the Ray Reconstruction plugin; no F1 item (it costs a lock and a hash per draw and dispatch while on) |
 | `VICTORY_DLSS_MODE` | `dlaa`, `quality`, `balanced`, `performance`, `ultraperformance` | `quality` (`dlaa` with frame generation alone) | the scene's size: 1, 2/3, 0.58, 1/2, 1/3 of the output; the DLSS mode follows the sizes the title then passes |
 | `VICTORY_DLSS_PRESET` | `default`, `j`, `k`, `l`, `m` (`e`, `f` deprecated) | `default` | the DLSS model, for every mode |
@@ -294,71 +321,392 @@ fails at its first upscaling. Use both switches there.
 ## Ray Reconstruction
 
 `VICTORY_DLSS_RR=1` (with `VICTORY_DLSS=1`; without it a warning and the
-switch stays off) loads and reports DLSS Ray Reconstruction. It does not draw:
-DLSS Super Resolution takes every upscaling exactly as without the switch.
+switch stays off) lets DLSS Ray Reconstruction draw in place of Super
+Resolution at the title's upscale, wherever the title's G-buffer is found and
+converted that frame, once a survey in the run has confirmed how the G-buffer
+is read. Super Resolution takes every other upscaling. With the switch unset
+every path is as without it.
 
-**What runs.** Streamline loads the Ray Reconstruction plugin (feature 1001,
-`sl.dlss_d.dll` and `nvngx_dlssd.dll`, from `VICTORY_STREAMLINE_DIR` beside
-DLSS) and is asked whether this GPU supports it. The plugin's own list of
-required buffer tags is read (`slGetFeatureRequirements`) and logged, so the
-required set is what the plugin says and not what we guess. Its version is
-logged. At the first upscaling, and again whenever the DLSS mode or the sizes
-change, Ray Reconstruction's optimal render size and its smallest and largest
-for the title's output are logged beside Super Resolution's. Once, one line says
-that it is loaded and answering and not drawing.
+What has been seen, and where:
 
-**Why it does not draw.** Per its programming guide in the SDK
-(`ProgrammingGuideDLSS_RR.md`), Ray Reconstruction takes, besides the colour,
-depth, motion vectors and output Super Resolution has:
+- In the title, the nine runs of "The first runs with VICTORY_RR_TARGETS" (a
+  build from before the guide pass): the plugin loads, is supported on this
+  GPU and answers at 2560x1440 and at 5120x1440, with frame generation on in
+  all nine and HDR output in two. Super Resolution did every upscaling.
+- Without the title, "The first Ray Reconstruction runs without the title":
+  Ray Reconstruction evaluates on stand-in guides at 16:9, 21:9 and 32:9
+  outputs in the mode and model asked for, with every tag of the table below,
+  and Super Resolution runs cleanly after it.
+- Not run yet: Ray Reconstruction drawing in the title at all; the guide pass
+  on the title's own targets; the survey; Ray Reconstruction in the title with
+  frame generation, with HDR output, at 21:9 or 32:9; the launcher's fetch of
+  its two files on a first start.
 
-- the diffuse albedo (linear, three channels),
-- the specular albedo (three channels; the guide gives `EnvBRDFApprox2` to make
-  it from the material),
-- the normals (F16 or F32, view or world space) with the roughness, in the
-  normals' alpha channel (`normalRoughnessMode` packed) or in a texture of its
-  own,
-- optionally the specular hit distance together with the world-to-view and
-  view-to-world matrices, or specular motion vectors,
-- and the colour must be HDR.
+**What runs.** Streamline loads the plugin (feature 1001, `sl.dlss_d.dll` and
+`nvngx_dlssd.dll`, from the folder DLSS is loaded from) and asks whether this
+GPU supports it; the plugin's own list of required tags and its version are
+logged, and once that it is loaded and answering. At each upscaling the mode
+is picked once, over Ray Reconstruction's own optimal sizes for the output
+(each asked once and kept): of its five modes (DLAA, quality, balanced,
+performance and ultra performance; it has no ultra quality: `DLSS-RR
+Integration Guide.pdf` 3.2, in the release's `docs`) the one with the smallest
+optimal size that holds the title's render size, as for Super Resolution. If
+none holds it, Super Resolution takes the upscaling. Ray Reconstruction has no dynamic resolution
+(guide 3.3): a change of render size makes its feature again. The model is
+`VICTORY_RR_PRESET`'s in every mode: D, E and F are Ray Reconstruction's
+transformer models, F the newest and NVIDIA's default (`sl_dlss_d.h`); unset,
+NGX picks, and NGX 310.9.16 picks F: in Streamline's logs of the runs without
+the title, NGX's Ray Reconstruction lines say "Using Default Overriden Preset
+Preset_F" for the default and for `f` alike, and Preset_E for `e`, so the
+choice reaches NGX (an earlier block of the same lines says Preset_D whatever
+is asked; which call it belongs to was not traced).
 
-The FidelityFX dispatch carries the colour, depth, motion vectors and output
-only (exposure, reactive and transparency masks are null in every run). The
-rest would have to come from the title's own passes.
+The calls, in order: `slDLSSSetOptions` (Super Resolution's options, in the
+same mode), `slDLSSDSetOptions` (the mode, the model, the normals and roughness
+packed, the camera matrices left unset), `slSetConstants` (the reset forced on
+a switch between the two features, whose histories are each other's stale
+ones), then `slEvaluateFeature(FEATURE_DLSS_RR)` with the tags below. The first
+Super Resolution upscaling after a Ray Reconstruction one first switches Ray
+Reconstruction's mode off (`slDLSSDSetOptions`), since it overrides Super
+Resolution while it is on. `slFreeResources` runs for both features when the
+title's upscaler is destroyed. Ray Reconstruction's estimated video memory
+(`slDLSSDGetState`) is logged after its first evaluation and after each change
+of mode or size.
 
-**What the tree knows and does not.** The title seems to have a deferred
-G-buffer: the character shaders are named `PS_Deferred...` (`draw.rs`) and its
-lighting reads the depth-stencil's stencil plane (`capture.rs`). Which target is
-which, in which encoding (how normals and roughness are packed, whether the
-albedo is sRGB or linear, view or world space) and where the specular colour
-lives is not known. The title passes no camera matrices (see "How it works"),
-so the world-to-view matrix in Ray Reconstruction's options would be left
-invalid, not made up. A guide that is guessed would make a picture that looks
-plausible and is wrong, so none is given.
+**What Ray Reconstruction is given.** Every input NVIDIA's guides name
+(`ProgrammingGuideDLSS_RR.md`, section 4.1, and `DLSS-RR Integration
+Guide.pdf`, 3.4, both in the Streamline release's `docs`), against what this
+layer gives:
 
-**Whether it can be the denoiser is open.** Ray Reconstruction replaces a
-denoiser that works on a noisy ray-traced image. The title's rays feed screen
-probes (`CS_ScreenProbes_TemporalResolve`), an irradiance cache, shadows and
-half-size reflections (`CS_ResolveScreenSpace`, `CS_RayMiss`), and all of it is
-resolved inside the title before the colour reaches FidelityFX
-(`docs/fork-ray-tracing.md`). If no pass writes a render-sized noisy image,
-Ray Reconstruction could only be a guided upscaler fed an already resolved
-colour, and whether the title's resolve passes could be left out is not known.
-`VICTORY_RR_TARGETS` exists to answer it from a run.
+| Input | What the layer gives | Seen in a run |
+|---|---|---|
+| colour | the colour the title gives its FidelityFX upscale: HDR (the title's flag is set in all nine runs), lit and resolved by the title's own passes, its ray results included ("Whether it can be the denoiser" below). So Ray Reconstruction works here as a guided upscaler, not as the title's denoiser. A colour without the HDR flag leaves the upscaling to Super Resolution | the flag: the nine runs' `DLSS: upscaling recorded` lines (`hdr=true`) |
+| depth | the title's, as Super Resolution gets it | stand-ins, without the title |
+| motion vectors | the title's, as Super Resolution gets them (render size in all nine runs: `display_motion_vectors=false`) | stand-ins, without the title |
+| diffuse albedo | target 0's rgb made linear (through an sRGB view where the title's view is sRGB, by the shader where our copy cannot take one), as it stands: the title's material shaders have already taken the metalness out. R11G11B10_FLOAT | the layout: shader code ("The title's G-buffer") |
+| specular albedo | `EnvBRDFApprox2` of the guide (4.2.1), from F0 decoded from target 2 (F0 = e * e * (2 - e * e)), the roughness squared and N.V. The title keeps no specular albedo, and the layer has no view rotation for its world-space normal, so N.V comes from the surface the depth describes (the pixel and its nearer neighbour on each axis put back into view space; a neighbour off the picture or in the sky is not used, and with none on an axis N.V is 1). R11G11B10_FLOAT | shader code; the N.V source is an approximation |
+| normals and roughness | packed in one R16G16B16A16_FLOAT texture (`normalRoughnessMode` packed): the 12-bit octahedral normal of target 1 decoded and passed as the title stores it, in world space with z up; the roughness 1 - target 1's red, linear, with no square root. NVIDIA takes normals in either space when specular motion vectors are given (integration guide 3.4.3) | shader code; the survey checks it in a run (not run yet) |
+| specular motion vectors | the title's surface motion vectors tagged a second time (`VICTORY_RR_SPECULAR_MOTION`, on by default; only when they are render-size, as the guide wants). The guide's documented alternative to a hit distance with matrices: true for rough surfaces, whose reflections move with them, wrong for mirrors | stand-ins, without the title |
+| specular hit distance, camera matrices | not given: the title computes no hit distance the layer can see, and passes no camera matrices (see "How it works"); the guide ties the matrices to the hit distance, so both stay unset (the header's defaults) | the plugin evaluates without them (no "Missing DLSSDContext inputs" in Streamline's logs of the runs without the title) |
+| transparency overlay, colour before transparency, depth of field, subsurface scattering, responsivity | none: the title's passes for these are its own and nothing marks them for the layer | - |
+| sky | told from the depth's far value (no G-buffer channel marks it): diffuse albedo 0.5, specular albedo, normal and roughness 0 (guide 3.4.1 to 3.4.4) | shader code |
+| exposure, auto exposure, sharpness | given as to Super Resolution, but Ray Reconstruction ignores them (integration guide 3.7) | - |
+| mode, render size | Ray Reconstruction's own five modes and optimal sizes, no dynamic resolution (above) | runs without the title |
 
-**What a later change needs once a run has named the targets.**
+**How the G-buffer is found.** By what it writes, with no hash and no name.
+The title's deferred material draws bind six colour targets, the motion vectors
+DLSS is given at slot 4. On a draw whose slot 4 is the motion target, slots 0
+to 3, by the title's own slot numbers (from our records of its views, so a
+null view moves no target up), are the G-buffer when all four are other
+resources of the render size, slot 0 an 8-bit typeless, unorm or sRGB texture
+and slots 1 to 3 8-bit unorm. The title's view formats are noted beside them
+and logged. The imposter draws (motion at slot 2) and the draws that write the
+motion vectors alone are not counted; the title's fixup pass rewrites the
+imposters' pixels into the common layout before lighting. Only after eight
+upscalings in a row in which no draw wrote the G-buffer (a menu, a load) is
+there none: with `VICTORY_THIN=1` a single such upscaling is ordinary (the
+upscaling's list can be translated before that frame's draws are counted), and
+leaving it to Super Resolution would flip the two features and reset both
+histories.
 
-- A registry the draw path fills for the guides.
-- Compute passes of ours (the `ambient.rs` pattern, on the card) that decode the
-  title's G-buffer into Ray Reconstruction's formats.
-- `slDLSSDSetOptions` and `slEvaluateFeature` for `FEATURE_DLSS_RR` in place of
-  Super Resolution's, for the same viewport and frame token (Super Resolution's
-  options are still set, per the guide).
-- `slFreeResources(FEATURE_DLSS_RR, viewport)` when the title's upscaler is
-  destroyed.
-- Ray Reconstruction has no dynamic resolution: a change of render size
-  initialises it again.
+**How it is read.** As the title's shaders write and read it ("The title's
+G-buffer, from its shaders"), which is the default of the three reading
+switches: albedo in target 0 as its view reads it, the 12-bit octahedral
+normal in target 1's g, b, a, the roughness 1 - target 1's red, F0 in target
+2's rgb. `prepare` logs the reading in use. The first reading, made from
+formats and bind order before the shaders were read, was wrong for the
+normals, the roughness and the specular albedo; it stays reachable through the
+switches (`VICTORY_RR_NORMALS=view-xyz VICTORY_RR_GBUFFER=0,1,2.r,2.g
+VICTORY_RR_ALBEDO=srgb`) and no longer is the default.
 
-None of this is written. Each item needs a fact a run has to show first.
+**The survey: Ray Reconstruction draws only on a confirmed reading.** A wrong
+reading would fail nowhere: Ray Reconstruction would draw from garbage normals
+and nothing in a log would show it. So until a sample confirms the reading,
+Super Resolution takes the upscalings. At the 60th upscaling with a G-buffer
+(`VICTORY_RR_SURVEY`), a compute pass of ours is recorded into the title's
+list where the guide pass goes. One thread an 8x8 tile, it compares the
+normals the reading decodes (and the two other layouts the reading knows) with
+the surface normals the depth describes, in view space, as least-squares sums,
+and counts the sky, the
+reflectance codes, the roughness in eighths, the albedo and target 0's alpha
+bits. The fit R = M * inverse(C) is the rotation that best takes the decoded
+normals to the depth's; a right reading gives a rotation (the camera's, for
+normals stored in world space).
+
+- A decode *fits* when all three columns of R are 0.6 to 1.15 long and the
+  |cos| of every pair of them is at most 0.25; it *does not fit*
+  when a column is under 0.3 long or a pair's |cos| is over 0.6; anything
+  between is undecided.
+- A sample decides nothing (undecided) with under 15% of the render surface,
+  under 4096 fitted pixels, or decoded normals that do not span three
+  directions (the smallest eigenvalue of C over the pixel count under 0.02).
+- The reading's own decode fits: confirmed, Ray Reconstruction draws from the
+  next upscaling. It does not fit: refuted, Ray Reconstruction is off for the
+  run, and the warning names the decode that does fit and its
+  `VICTORY_RR_NORMALS` value. Undecided: the next sample 300 upscalings later.
+  No sample of eight decided: the reading stays unconfirmed for the run.
+- 1200 upscalings after the confirmation one more sample is taken: an R more
+  than 0.15 (Frobenius) from the first means the camera turned the fit, so the
+  normals are stored in world space. It does not close the gate either way.
+
+The counters are the one read-back of the feature, and the one exception to
+"data the card made stays on the card" (`AGENTS.md`): 1 KB a sample (256
+counters), copied into a read-back buffer behind the pass in the title's list,
+read by a worker of ours (`victory-rr-survey`), never on a recording thread,
+at most eight times a run. No pixel leaves the card. A sample costs about 60
+atomics a tile into 256 words (about 1.5 million at 1706x960); not measured.
+
+**Why Super Resolution takes an upscaling.** Each reason is logged once: no
+Ray Reconstruction mode takes the render size, no depth, the G-buffer reading
+is not confirmed yet, no draw wrote the G-buffer in eight upscalings in a row,
+none is known yet, its size is not the render size, the colour is not HDR, the
+depth or a target is not readable by a compute shader, the camera has no
+usable field of view or its projection cannot be inverted, the pass or the
+textures are not built yet (both are made on worker threads), or a reading
+switch value is not understood. If a Ray Reconstruction call itself fails, it
+is off for the rest of the run and Super Resolution records that upscaling and
+every one after.
+
+**Bytes.** Only the targets the reading names are loaded (three with the
+default, 12 bytes a pixel) plus the depth (five loads a pixel, nearly all from
+the cache), and three textures of ours are written (16 bytes a pixel), all in
+default heaps on the card: about 26 MB read and 26 MB written a frame at
+1706x960, about 26 MB of video memory, beside the plugin's own (303 MB at
+2560x1440 quality, 598 MB at 5120x1440 quality, from `slDLSSDGetState` in the
+runs without the title). Nothing crosses the bus but the survey's counters.
+The cost of the pass is not measured.
+
+**Whether it can be the denoiser.** Ray Reconstruction replaces a denoiser
+that works on a noisy ray-traced image. The title's rays feed screen probes, an
+irradiance cache, shadows and half-size reflections, all resolved inside the
+title before the colour reaches FidelityFX (`docs/fork-ray-tracing.md`); the
+nine target logs show the ray results resolved at half size and filtered at
+render size into textures other than the colour DLSS is given. So here Ray
+Reconstruction is a guided upscaler fed an already resolved colour; whether
+the title's resolve passes could be left out for it is not known.
+
+## The title's G-buffer, from its shaders
+
+What the four targets hold was read from the title's own shaders, offline, on
+both sides: the passes that write the targets and the lighting passes that read
+them. Nothing in this section has been measured in a run yet, and no shader
+text is kept here (`docs/asset-policy.md`): only the layout, in our words. The
+guide pass reads the targets this way (the switches' defaults), and the survey
+("Ray Reconstruction") checks the normals against the depth in a run; not run
+yet.
+
+**The layout in the target logs.** In all nine runs of "The first runs with
+VICTORY_RR_TARGETS", at 1706x960 and at 3413x960 alike, the draws that write
+the motion vectors DLSS is given come in three shapes:
+
+- the deferred material draws (`PS_DeferredTextured` and its relatives, 80
+  pixel shaders seen): six colour targets and the depth. Slot 0 is an 8-bit
+  typeless texture (format 27), slots 1, 2, 3 and 5 are R8G8B8A8_UNORM (28) and
+  slot 4 is the motion vectors (R16G16_FLOAT, 34). "Target 0" to "target 3"
+  below are slots 0 to 3; slot 5 is a fifth 8-bit texture of extras;
+- the imposter draws (`PS_Octa`, `PS_OctaVsplit`, `PS_OctaSLODReZ` and their
+  relatives, six pixel shaders seen): slots 0 and 1 only, the same two
+  textures, the motion vectors at slot 2, and a layout of their own (below);
+- a few draws that write the motion vectors with no colour target beside them
+  (`PS_VelocityFill`, `PS_AlphaVelocityDepthResolve`).
+
+So the finder's rule (four other render-size targets on a draw that writes the
+motion vectors) picks the material draws only, and the motion vectors are at
+slot 4 there and at slot 2 on the imposters.
+
+**The passes that write the same four textures afterwards, before lighting.**
+All of them write through unordered-access views, so none is a draw the finder
+counts, and the guide pass reads what they leave:
+
+| Pass | What it does to targets 0 to 3 |
+|---|---|
+| `CS_2GBufFixupAndClearTemp` (one dispatch) | only where the stencil says imposter ((stencil & 23) = 3): rewrites the imposters' two-target layout into the four-target one |
+| `CS_ProjDecalResolve_Scalarized`, `_Vectorized` | blends projected decals in: the albedo decoded, blended and encoded again, the roughness and the reflectance blended, the decals' normals gathered in an 8-bit texture of its own (it writes a second such texture as well) |
+| `CS_ResolveToGBufferTiled_0` to `_7` (eight dispatches) | writes another layer's surface in (albedo, normal and roughness blended, reflectance and the 16-bit number of target 3 written), folds the decals' gathered normals into target 1 and resets the two decal textures; it also rewrites the motion vectors and slot 5 |
+| `PS_TiledWeathering_*` (64 pixel shaders seen, about 40 draws a frame) | wetness, dust and the like: albedo, normal, roughness and reflectance decoded, changed and encoded again |
+
+Every one of them decodes and encodes with the encodings of the table below;
+none packs a channel differently or clears a target. The lists give the order
+the passes were recorded in, per thread, not the order they ran in, and each
+list stops at 200 passes: no other program was listed writing the four
+textures in any of the nine logs, which is not proof that none does. Then the
+tiled lighting draws (`VS_TiledLighting`, 128 pixel shaders seen) and
+`PS_SSSResolve` read the four targets, the depth and the stencil, and write the
+colour DLSS is given.
+
+**What each channel holds.** "draw" is a deferred material draw's pixel
+shader, "later" one of the four passes above, "reader" the tiled lighting or
+the subsurface resolve.
+
+| Target | Channel | Holds | Encoding | Known from |
+|---|---|---|---|---|
+| 0 | rgb | diffuse colour: the base colour already times one minus the metalness | sRGB-encoded bytes | draw: writes the base colour times one minus the metalness with no curve of its own, so its view of the typeless texture must be the sRGB one (inferred: the logs print the texture's format, not the view's). later: the decal resolve, the tiled resolve and the weathering draws decode the sRGB curve by hand, blend, and encode it again. reader: multiplies its diffuse light by rgb as loaded, with no curve and no metalness |
+| 0 | a | the shading model's number in the low five bits, flags in bits 5 and 7 | integer / 255 | draw: small integers / 255. later: the fixup writes 5 or 0, the tiled resolve a number under 32. reader: the subsurface resolve branches on (a * 255) & 31, where 0 is "nothing to do"; the tiled lighting tests bit 7 in one branch |
+| 1 | r | one minus the linear roughness | plain | draw: 1 - saturate(roughness). later: the tiled resolve blends toward saturate(1 - roughness), the weathering draws blend it toward 1, the fixup carries the imposters' value over unchanged. reader: takes 1 - r, squares it into the GGX alpha (floor 0.001), and looks its environment table up by (N.V, the unsquared value) |
+| 1 | g, b, a | the unit normal in world space (z up), octahedral, 12 bits a component | the three bytes make one 24-bit number g + 256 b + 65536 a: x is its low 12 bits, y its high 12, each trunc(2047.5 v + 2047.5) | draw: the interpolated normal, normalised, straight into this packing with no matrix. later: the fixup encodes it, the tiled resolve and the weathering draws decode and encode it. reader: decodes it and takes its dot products with the view ray and the light vectors directly; the space is the world's, see the second answer below |
+| 2 | rgb | specular reflectance at normal incidence (F0), a channel each | e = sqrt(1 - sqrt(1 - F0)), so F0 = e * e * (2 - e * e) | draw: 0.04 scaled by a material factor, rising with the metalness. later: the fixup, the tiled resolve and the weathering draws write the same square roots. reader: both the tiled lighting and the subsurface resolve compute e * e * (2 - e * e) a channel |
+| 2 | a | an amount for the shading model (0.5 where unused) | plain | draw; later (the fixup puts the imposters' third value here). reader: the subsurface resolve only; the three tiled lighting shaders read do not load it |
+| 3 | r, g | two more amounts for the shading model | plain, dithered | draw; later. reader: the subsurface resolve only |
+| 3 | b, a | a 16-bit number, low byte in b | integer / 255 a byte | draw; later (the tiled resolve). reader: the tiled lighting uses it as an index into a table of records |
+| slot 4 | rg | the motion vectors DLSS is given | float | draw; later: the tiled resolve rewrites them. No reader was looked at |
+| slot 5 | rgba | extras of some materials, zero from most | 8-bit | draw; later. Not loaded by the lighting shaders read: no reader-side evidence |
+
+The octahedral pair, both ways. Encoding: divide the normal by the sum of its
+components' absolute values; where z is below zero add saturate(-z) to x and to
+y, each with that component's own sign; store trunc(2047.5 v + 2047.5).
+Decoding: v = n * 2 / 4095 - 1 for each of the two; z = 1 - |x| - |y|; with
+t = saturate(-z), take t from x where x is zero or above and add it where x is
+below, the same for y; normalise.
+
+**The imposters' two targets, before the fixup.** Target 0 holds the albedo
+(rgb, as above) and in its alpha the value that belongs in target 1's red.
+Target 1 holds the octahedral pair as two plain bytes (v * 0.5 + 0.5 in red and
+green, same fold, same space), a third value in blue and zero in alpha. The
+fixup decodes that pair and writes target 1 as (target 0's old alpha, the
+12-bit packing), target 2 as one reflectance from the pass's constants (same
+encoding, the same in all three channels) with the third value in its alpha,
+target 3 afresh, and target 0's alpha as shading model 5 where the third value
+is above zero and 0 elsewhere. The lighting decodes one layout for every pixel,
+so the fixup has run on every imposter pixel by then.
+
+**Five questions the guide pass depends on, and their answers.**
+
+1. *After the last writer, do targets 0 to 2 hold what the draws wrote?* Yes,
+   the same encodings: every later writer read decodes and encodes them as the
+   draws do, and the one pass that changes a layout (the fixup) changes the
+   imposters' into the common one. For the guide pass: read the targets at the
+   upscaling, as it does; nothing has to be recorded earlier and kept.
+2. *How is the normal decoded, and in which space is it?* As in the table: 12
+   bits a component, octahedral. World space, with z up. The lighting makes its
+   view ray from nine frame constants times (x, y, 1) of the pixel, scales it by
+   the linear depth for the position, and takes the decoded normal's dot
+   products with that ray and with the light vectors, with no matrix on the
+   normal between. That ray's space is the world's: the same position, less a
+   frame constant, is the coordinate of a world-space texture projected along
+   one of the three axes, the axis being drawn by weights made from the
+   normal's own components, and the fixup samples a top-down map with the
+   position's x and y. Writer side: the pixel shader applies no matrix, and in
+   the one mesh stage followed the normal is turned by the instance's matrix
+   alone, the camera's being applied to the position afterwards. For the guide
+   pass: decode the 12-bit pair and pass the normal as it is. World space is
+   what NVIDIA's guide asks for when Ray Reconstruction works the specular
+   motion out itself, and accepts in either case. The first reading's `view-xyz`
+   was wrong, and the layer has no view rotation to bring this normal to view
+   space, so the N.V of the specular albedo needs another source (a view-space
+   normal rebuilt from the depth is the one at hand).
+3. *What does the lighting do with one minus target 1's red?* It is the linear
+   roughness: saturated (after a frame constant is added, and a blend toward
+   another, neither of which the layer can read), then squared into alpha
+   before the specular term, and squared again inside it. For the guide pass:
+   write 1 - r as it is, since NVIDIA asks for linear roughness; no square root.
+4. *How is target 2 decoded, and what do the two alphas select?* Reflectance
+   F0 = e * e * (2 - e * e) a channel, which is 1 - (1 - e * e)^2. Target 0's
+   alpha is the shading model's number and target 2's alpha an amount for that
+   model. Neither says "no surface here": no channel of the four targets marks
+   the sky, and whether the targets are cleared each frame was not traced. For
+   the guide pass: the specular albedo is `EnvBRDFApprox2` of this F0 (not of
+   0.04 and the albedo by a metalness: no target holds a metalness), and the
+   sky is told from the depth's far value and given NVIDIA's defaults (albedo
+   0.5, the rest zero).
+5. *Is target 0's rgb the diffuse colour as it stands?* Yes. The lighting
+   multiplies its diffuse light by it directly; the material shaders have
+   already multiplied the base colour by one minus the metalness, and no curve
+   is applied in the shader. The bytes are sRGB encoded. For the guide pass:
+   decode the sRGB curve (or read through an sRGB view) and write the result as
+   the diffuse albedo, without the "times one minus the metalness" the first
+   reading applied.
+
+In switch terms this reading is the default: `VICTORY_RR_NORMALS=oct24`,
+`VICTORY_RR_GBUFFER=0,1,gloss:1.r,f0:2`, `VICTORY_RR_ALBEDO=view`.
+
+**What was read, and what was not.** Read: the fixup; one of the eight tiled
+resolves; one of the two decal resolves; two of the 64 weathering pixel
+shaders; three of the 128 tiled lighting pixel shaders (all three decode the
+normal, the roughness and the reflectance alike) and the subsurface resolve;
+six of the 80 material pixel shaders, one mesh stage and three imposter pixel
+shaders. Not read: every other variant. Not traced: the order the later passes
+run in, whether anything writes the four textures between the lighting and the
+upscaling, whether they are cleared, the views' formats, the two frame
+constants added to the roughness, and what the stencil's classes mean beyond
+the imposters'. All of it is from shader code; the survey ("Ray
+Reconstruction") reads numbers back from the targets to confirm the normals in
+a run, and prints the view formats, the reflectance codes, the roughness and
+the albedo beside them: not run yet.
+
+## DLSS 5 (3D-guided neural rendering)
+
+Not in this layer, and nothing here is labelled DLSS 5. What NVIDIA has
+shipped, what an application like this one can get, and what the layer runs
+instead:
+
+**What NVIDIA announced.** DLSS 5 was announced on 16 March 2026 (GTC) as a
+real-time neural rendering model: per NVIDIA's release, it "takes a game's
+color and motion vectors for each frame as input" and uses an AI model to add
+photoreal lighting and materials anchored to the scene's 3D content, with
+controls for intensity, colour grading and masking, integrated through
+Streamline like the other DLSS features, arriving in the autumn of 2026
+(<https://nvidianews.nvidia.com/news/nvidia-dlss-5-delivers-ai-powered-breakthrough-in-visual-fidelity-for-games>).
+NVIDIA's GeForce news of September 2026 has it available in a first title
+made with a partner, on GeForce RTX 50 Series GPUs
+(<https://www.nvidia.com/en-us/geforce/news/dlss-5-3d-guided-neural-rendering/>).
+
+**What the public SDK holds (checked on this PC, Streamline 2.14.16).**
+`sl_core_types.h` declares the feature (`kFeatureDLSS_NR = 1004`) and three
+buffer types for it (`kBufferTypeUpliftInputColor` 70,
+`kBufferTypeUpliftOutputColor` 71, `kBufferTypeUpliftControlMask` 72), and the
+changelog of 2.14.0 names a new plugin, `sl.dlss_nr`. The 2.14.16 release
+ships no such plugin, no NGX model (`nvngx_dlssnr.dll`), no header of the
+feature's options and no programming guide for it (its file list, below). NGX 310.9.16 looks for the model at
+load and finds none: its log, in the runs without the title, has
+"nvngx_dlssnr.dll doesn't exist in any of the search paths" and "Feature
+dlssnr failed to load ... from cache". With no options structure and no
+guide there is nothing to call it with, so the feature cannot be integrated
+from the public SDK.
+
+**NVIDIA on access.** In NVIDIA's developer forum, a reply by the forum's
+NVIDIA staff to developers asking for the SDK (post 11, 9 November 2026,
+<https://forums.developer.nvidia.com/t/official-dlss-5-neural-rendering-plugin-access-for-unreal-engine-5-8-2/382731/11>):
+"The DLSS 5 SDK is not available for public access yet. There is no
+evaluation license or otherwise preview related release available. Current
+DLSS 5 solutions are in close cooperation with developer partners only." The
+same reply says a general release will be announced on NVIDIA's pages.
+
+**When a public SDK ships it.** By NVIDIA's description it takes two inputs,
+the final colour and the motion vectors, and this layer already holds both at
+the title's upscale (the output of Super Resolution or Ray Reconstruction and
+the title's motion vectors). It can be adopted then, as one more feature after
+the upscaling, behind a switch of its own.
+
+**Not used: runtimes found inside other shipped games.** Copies of the model
+taken out of games that ship it, and third-party wrappers built on them, are
+deliberately not used: they are not licensed to this project, and the layer
+loads only what NVIDIA publishes for applications.
+
+**The newest neural models the SDK here does run.** DLSS Super Resolution's
+newest presets L and M (`VICTORY_DLSS_PRESET`, F1 "DLSS
+MODEL"; `sl_dlss.h`: L the default for ultra performance, M for performance)
+and Ray Reconstruction's transformer preset F (`VICTORY_RR_PRESET`, F1 "RAY
+RECONSTRUCTION MODEL"; its default since 2.14.0). Frame generation's model is
+NGX's (`nvngx_dlssg.dll`).
+
+**Other neural pieces of NVIDIA's, and why they are not part of this.**
+
+- Neural shaders (RTX Kit, cooperative vectors): small networks trained per
+  material and run inside the renderer's own shaders. The title's shaders are
+  the title's; a translation layer has no trained networks to put in them.
+- Neural texture compression (RTX Kit): textures compressed offline into
+  network weights and decoded by the renderer's own sampling code. The title's
+  textures are its block-compressed assets, and its shaders sample them.
+- Neural radiance cache (RTX Kit, RTX Global Illumination): trained from the
+  renderer's own path-traced rays while it runs. The title's rays are its own
+  and feed its own caches ("Whether it can be the denoiser").
+- RTX Dynamic Vibrance (`kFeatureDeepDVC`; the release does ship its plugin,
+  `sl.deepdvc.dll`, and model): a colour and saturation filter on the finished
+  picture, not neural rendering of light or materials. It would change the
+  title's look rather than render it, so it is left out.
+
+The release's file list (its zip's directory, 511 entries) was read for
+anything of the feature: the only match is the changelog.
 
 ## Log lines
 
@@ -377,15 +725,53 @@ Generation: … presents with it on, … off, … frames shown by it (status …
 `FidelityFX: the title's own upscaling runs: <why>` names each reason once.
 
 Ray Reconstruction (`VICTORY_DLSS_RR`): at start `Streamline: DLSS Ray
-Reconstruction is supported on this GPU`, or `Streamline: DLSS Ray
-Reconstruction says it needs these buffer tags` (the plugin's own required
-list); at the device `Streamline: DLSS Ray Reconstruction loaded streamline=…
-ngx=…`; at the first upscaling and at each change of mode or sizes `DLSS Ray
-Reconstruction: optimal render size for this output` (beside Super Resolution's
-line); once, the line that it is loaded and answering and not drawing.
-`VICTORY_RR_TARGETS`: lines that start `RR targets:` at the chosen upscalings, a
-header with the four known textures, one line per pass, and a summary of the
-render-size textures.
+Reconstruction is supported on this GPU`, `Streamline: DLSS Ray Reconstruction
+says it needs these buffer tags` (the plugin's own required list) and
+`Streamline: DLSS Ray Reconstruction is asked for (VICTORY_DLSS_RR)`, or a
+warning that names its missing file, the folder and how to get it, or that
+`VICTORY_RR_PRESET` is not understood; at the device `Streamline: DLSS Ray
+Reconstruction loaded streamline=… ngx=…`, `the G-buffer is read as: …` (the
+reading switches' values) and `the guide pass is built`; at the first
+upscaling `DLSS Ray Reconstruction: loaded and answering; it draws in place of
+Super Resolution once the G-buffer survey confirms the reading`. Then:
+
+- `G-buffer survey: the pass is built; the first sample is taken at upscaling
+  60 …` (or `G-buffer survey off (VICTORY_RR_SURVEY=0)`);
+- `the G-buffer is render target slots 0 to 3 of the draws whose slot 4 is the
+  motion target …` (each slot's texture format and the title's view format;
+  again when the set changes) and `the guide textures are made (WxH)`;
+- each sample: `G-buffer survey sample i/8: WxH, surface %, sky %, N pixels
+  fitted;` one part per decode (`<name> (the reading's) fits`, `does not fit`
+  or `undecided`, with the column lengths, cosines, determinant sign and
+  spread), the share of grey and of dark reflectance codes, the roughness in
+  eighths, the albedo's mean (with whether it came through an sRGB view or
+  the shader's decode), target 0's alpha bits ever set and ever clear, and R;
+- the verdict: `the normals layout (VICTORY_RR_NORMALS) is confirmed; Ray
+  Reconstruction draws from here` (only the normals are judged; the roughness,
+  albedo and reflectance parts of the line are logged, not judged),
+  or a warning `the reading's normals (…) do not fit the depth's surfaces, …
+  does (VICTORY_RR_NORMALS=…); Ray Reconstruction is off for this run`, or
+  `undecided; … the next sample is taken 300 upscalings later`, or `no sample
+  of 8 decided`, or `its counters did not arrive in 30 s` (the list did not
+  run, or ran twice); later `the fit turned by … since the confirmation: the
+  normals are stored in world space` or `the fit moved by …`;
+- while it draws, at the first evaluation and at each change of mode or size:
+  `DLSS Ray Reconstruction: upscaling recorded in place of the title's
+  FidelityFX` (mode, render and output sizes, tags, `preset`,
+  `specular_motion`, guide formats, evaluations), `estimated video memory for
+  the upscaling (slDLSSDGetState)` (`vram_mb`), and `optimal render size for
+  this output (beside Super Resolution's)`;
+- `Super Resolution takes this upscaling: <why>` (once per reason, "Why Super
+  Resolution takes an upscaling"), and on the `DLSS per frame` line `x by Ray
+  Reconstruction, y by Super Resolution in its place`; a failed Ray
+  Reconstruction call: `DLSS Ray Reconstruction failed and is off for this
+  run: …`.
+
+Streamline's own log (`VICTORY_STREAMLINE_LOG`) should show the feature made at
+the render size for the output, the preset NGX uses (`Using … Preset_F`) and no
+"Missing DLSSDContext inputs". `VICTORY_RR_TARGETS`: lines that start `RR
+targets:` at the chosen upscalings, a header with the four known textures, one
+line per pass, and a summary of the render-size textures.
 
 Frame generation: `DLSS Frame Generation switched frame=… on=… code=…` at each
 change; `DLSS Frame Generation: first frame with depth and motion vectors
@@ -580,10 +966,48 @@ Before it, once: `victory upscaler-check --present` (below, line 1).
    0x887a0005. With `VICTORY_STREAMLINE_LOG=<folder>` Streamline's own log has
    the plugin's last words.
 
-## The first run with VICTORY_RR_TARGETS
+## The first runs with VICTORY_RR_TARGETS
 
-Not run yet. Through the launcher, in the world: `-More @{ VICTORY_DLSS = '1';
-VICTORY_DLSS_RR = '1'; VICTORY_RR_TARGETS = '1' }` (with the usual DLSS
+Nine runs in the night of 27 November 2026, release build, Series X, with
+`VICTORY_DLSS=1`, `VICTORY_DLSS_MODE=quality`, `VICTORY_FRAMEGEN=1`,
+`VICTORY_THIN=1`, `VICTORY_DLSS_RR=1`, `VICTORY_RR_TARGETS=1` and
+`VICTORY_STREAMLINE_DIR` at the repository's SDK folder, keys scripted past the
+menus (`VICTORY_KEYS_FILE`): seven at a 2560x1440 output, two at 5120x1440 with
+`VICTORY_HDR=1`, seven of the nine with `VICTORY_RT_NATIVE=1`. The build was
+the one before the guide pass: it loaded Ray Reconstruction and asked it its
+questions, and Super Resolution did every upscaling. Ray Reconstruction has
+still not been seen drawing.
+
+What the logs showed, the same in all nine:
+
+- The plugin loads and is supported on this GPU: "OS 10.0.26200 (needs
+  10.0.0), driver 621.1.0 (needs 535.15.0)", Streamline 2.14.16, NGX 310.9.16.
+- The plugin's own list of required tags is depth, motion vectors, input
+  colour and output colour (kinds 0, 1, 3, 4). The guides are not in that
+  list, though the plugin's published source refuses an evaluation without the
+  albedo, the specular albedo and the normals with the roughness.
+- Its optimal render size in quality mode is 1707x960 for 2560x1440 (smallest
+  1280x720, largest 2560x1440) and 3413x960 for 5120x1440 (2560x720 to
+  5120x1440), the same as Super Resolution's: it takes the 32:9 shape. The
+  title renders 1706x960 at 2560x1440, one column narrower than that optimum,
+  and 3413x960 at 5120x1440.
+- No warning and no error from the layer's Streamline code.
+- The target lists: the draws that write the motion vectors and the passes
+  that rewrite their targets are in "The title's G-buffer, from its shaders".
+  The colour DLSS is given is written by the tiled lighting draws and by
+  forward draws (57 writers in one frame), so it is a lit, resolved image.
+- With native ray tracing on, the ray results are resolved at half size
+  (`CS_RaytracingResolve` into 853x480 at a 1706x960 render size) and
+  render-size filter passes follow (`CS_SpatialFilter`, `CS_FinalGather`,
+  `CS_TemporalResolve2_Opaque`, `CS_BilateralBlur`, `CS_UpdateHistory`,
+  `CS_ScreenProbes_TemporalResolve`), none of them into the colour DLSS is
+  given. Whether Ray Reconstruction could stand in for any of them stays open.
+
+Each list stops at 200 passes, so a frame of 320 to 1300 passes is not listed
+whole. No pictures were saved in these runs (no diagnostics build was run).
+
+To run it again, through the launcher, in the world: `-More @{ VICTORY_DLSS =
+'1'; VICTORY_DLSS_RR = '1'; VICTORY_RR_TARGETS = '1' }` (with the usual DLSS
 switches), and once more with `VICTORY_RT_NATIVE = '1'` added. Read the
 `RR targets:` lines:
 
@@ -609,11 +1033,179 @@ Then in a diagnostics build (`--profile diag --features diagnostics`),
 saves the same textures as pictures named by the same addresses, to read the
 encodings. The pictures stay outside the repository (`docs/asset-policy.md`).
 
+## The first Ray Reconstruction runs without the title
+
+Six runs of `victory upscaler-check --device` on 27 November 2026, a debug
+build, RTX 5090, driver 621.40, with `VICTORY_DLSS_RR=1` and
+`VICTORY_STREAMLINE_DIR` at the repository's SDK folder (not the launcher's).
+The guides are stand-in textures in the state a compute pass leaves them in,
+so these runs say nothing of the title's G-buffer; they show that the plugin
+takes the calls, the tags and the models as this layer makes them. Every run
+exited 0 with "the device is fine" and "Streamline shut down: ok (0)".
+
+| Output | Switches | Ray Reconstruction ran as | Model | Video memory |
+|---|---|---|---|---|
+| 2560x1440 (16:9) | none more | quality, 1706x960 (its optimum 1707x960) | 0 (NGX: F) | 303 MB |
+| 3440x1440 (21:9) | `VICTORY_RR_PRESET=f` | quality, 2293x960 | 6 (F) | 404 MB |
+| 5120x1440 (32:9) | `VICTORY_DLSS_MODE=performance` | performance, 2560x720 | 0 | 417 MB |
+| 5120x1440 (32:9) | `VICTORY_RR_SPECULAR_MOTION=0` | quality, 3413x960 | 0 | 598 MB |
+| 2560x1440 | `VICTORY_RR_PRESET=e` | quality, 1706x960 | 5 (NGX: Preset_E) | 328 MB |
+| 2560x1440 | `VICTORY_RR_PRESET=k` | did not load: "VICTORY_RR_PRESET is not one of default, d, e, f; Super Resolution is what ran" | - | - |
+
+- The tags in every run that drew: input colour, depth, motion vectors,
+  output colour, normals and roughness, diffuse albedo, specular albedo,
+  specular motion vectors; without the last with
+  `VICTORY_RR_SPECULAR_MOTION=0`.
+- Ray Reconstruction's own optimal sizes match Super Resolution's in every
+  mode, at 21:9 and 32:9 too (32:9: DLAA 5120x1440, quality 3413x960,
+  balanced 2970x835, performance 2560x720, ultra performance 1707x480).
+- After the three Ray Reconstruction rounds, Super Resolution ran in the same
+  mode with its history reset ("Super Resolution ran again after Ray
+  Reconstruction: as quality, feature Super Resolution, history reset true").
+- Streamline's own logs of these runs have no "Missing DLSSDContext inputs"
+  and nothing about the matrices.
+- Not covered: frame generation and HDR output (`--device` makes no swap
+  chain and presents nothing; the check's camera always sets the colour's
+  HDR flag), and the launcher's NVIDIA folder.
+
+## The first runs with Ray Reconstruction drawing
+
+None yet. No run of the title has been made with a build that has the guide
+pass and the survey (27 November 2026): the newest logs of the title have
+`VICTORY_DLSS_RR` unset, and the nine with it set ("The first runs with
+VICTORY_RR_TARGETS") are of a build from before the guide pass. The
+launcher's NVIDIA folder of those runs still has no `sl.dlss_d.dll` and no
+`nvngx_dlssd.dll`: its fetch on a first start has not run either. So no
+survey number, no Ray Reconstruction evaluation in the title, and no mode,
+model or memory line from the title can be given here; this section is the
+list of runs that would fill it, and what each log must show.
+
+The runs. Each is `victory play --ray-reconstruction` (the RAY
+RECONSTRUCTION row in F1 does the same at the next start) with DLSS at
+quality, played past the menus into gameplay for a minute or more, with
+`--set VICTORY_STREAMLINE_LOG=<folder>` for Streamline's own log. The
+picture size is F1's SERIES X PICTURE row: a saved row in the menu's file
+wins over `--res`.
+
+| Run | Picture | Frame generation | HDR10 | Shows |
+|---|---|---|---|---|
+| 1 | 2560x1440 (16:9) | off | off | the fetch, the G-buffer lines, the survey's verdict, RR drawing |
+| 2 | 2560x1440 | 2X | off | RR under frame generation |
+| 3 | 3440x1440 (21:9) | off | off | 21:9 |
+| 4 | 3440x1440 | 2X | off | 21:9 with frame generation |
+| 5 | 5120x1440 (32:9) | off | on | 32:9, the HDR swap chain |
+| 6 | 5120x1440 | 2X | on | the owner's own setting |
+| 7 | 2560x1440 | off | off | `--set VICTORY_RR_PRESET=e`: the model reaches NGX (`Preset_E` in Streamline's log) |
+| 8 | 2560x1440 | off | off | `--set VICTORY_RR_NORMALS=octahedral`: a wrong reading is refuted, `oct24` named as the fit |
+
+What each log must show, in order:
+
+1. At start: `Streamline: DLSS Ray Reconstruction is supported on this GPU`
+   and `... is asked for (VICTORY_DLSS_RR)`; no warning that names a missing
+   `sl.dlss_d.dll` or `nvngx_dlssd.dll` (run 1 downloads them first: the
+   launcher says so before the title starts).
+2. At the device: `DLSS Ray Reconstruction loaded streamline=2.14.16 ...`,
+   `the G-buffer is read as: ...` with the defaults (`oct24`,
+   `0,1,gloss:1.r,f0:2`, `view`), `the guide pass is built` and `G-buffer
+   survey: the pass is built`.
+3. In gameplay: `the G-buffer is render target slots 0 to 3 of the draws
+   whose slot 4 is the motion target ...` (slot 0's view format answers
+   whether target 0 is read through an sRGB view), `the guide textures are
+   made (WxH)` at the render size.
+4. The survey: `G-buffer survey sample 1/8: ...` with `oct24 (the reading's)
+   fits`, then `the normals layout (VICTORY_RR_NORMALS) is confirmed; Ray
+   Reconstruction draws from here`, and 1200 upscalings later `the fit turned by ... the normals are
+   stored in world space` (or `moved by`, when the camera did not turn). In
+   run 8 instead: the warning `the reading's normals (octahedral) do not fit
+   the depth's surfaces, oct24 does (VICTORY_RR_NORMALS=oct24)`. The column
+   lengths, cosines and spread of the fitting and of the refused decode in
+   runs 1 and 8 are the margin the survey's bounds have; they belong in this
+   section.
+5. Drawing: `DLSS Ray Reconstruction: upscaling recorded in place of the
+   title's FidelityFX` (mode, render size, the tags with `specular motion
+   vectors`, `preset`, `specular_motion=true`) and `estimated video memory
+   for the upscaling (slDLSSDGetState)` with `vram_mb`.
+6. Every second after the confirmation: `DLSS per frame: ... ; x by Ray
+   Reconstruction, y by Super Resolution in its place` with x near the
+   upscalings a frame and y near 0; with frame generation also `DLSS Frame
+   Generation: ... presents with it on, ... frames shown by it`.
+7. With HDR10: `HDR: swap chain set to HDR10 (G2084, P2020)`. Only that line
+   counts as HDR output having run.
+8. Nowhere: `DLSS Ray Reconstruction failed and is off for this run`, a
+   device removal, `its counters did not arrive in 30 s`, `no sample of 8
+   decided`; in Streamline's log no "Missing DLSSDContext inputs".
+
+A failure in 4 to 6 has a remedy the code allows without a new build:
+`VICTORY_RR_SPECULAR_MOTION=0` when Streamline's log blames the specular
+motion vectors, the `VICTORY_RR_NORMALS` value the survey names when it
+refutes the default, and `VICTORY_RR_SURVEY=0` only to see Ray
+Reconstruction draw on a reading the survey left undecided (the survey line
+says which). Then this section takes the log names and numbers, and the F1
+row loses "(UNTESTED)" only when runs 1 to 6 all show 4 to 8.
+
+## What is verified and what is not
+
+Verified:
+
+- The plugin loads, is supported and answers in the title, at 2560x1440 and
+  5120x1440, with frame generation on (the nine runs with
+  `VICTORY_RR_TARGETS`; a build without the guide pass).
+- Ray Reconstruction evaluates on stand-in guides at 16:9, 21:9 and 32:9
+  outputs, in the mode and model asked for, with every tag this layer gives,
+  and Super Resolution runs after it with its history reset ("The first Ray
+  Reconstruction runs without the title"). The model hint reaches NGX.
+- An unknown `VICTORY_RR_PRESET` leaves Ray Reconstruction off and the rest
+  of DLSS on.
+- `get-nvidia-sdks.ps1 -RayReconstruction` fetches the two files, and fetches
+  only those when the rest are there.
+- The guide pass and the survey compile with the host's shader compiler for
+  every reading, and the survey's fit, refusal and undecided cases hold on
+  made-up numbers (the crate's tests).
+- The G-buffer reading, from the title's shaders read offline ("The title's
+  G-buffer, from its shaders"): evidence from code, not from a run.
+
+Not verified:
+
+- Ray Reconstruction drawing in the title at all, at any size, with or
+  without frame generation or HDR10.
+- The guide pass on the title's own targets, the slot match, the view
+  formats, and the survey's verdict; the survey's bounds against real
+  numbers.
+- The launcher's fetch of the two files on a first start.
+- The roughness, albedo and reflectance readings (`VICTORY_RR_GBUFFER`,
+  `VICTORY_RR_ALBEDO`): they are from shader code, and the survey only logs
+  them (roughness by eighths, albedo mean, grey and dark reflectance codes);
+  its verdict judges the normals alone.
+- The specular motion vectors and the missing hit distance in a real frame
+  (the plugin took them on stand-ins only).
+- The survey's cost on the card (at most eight samples a run; not measured).
+- Picture quality: judged by nobody.
+
 ## Limits
 
-- Ray Reconstruction (`VICTORY_DLSS_RR`) loads and reports only. It takes no
-  upscale, adds no video memory beyond the plugin's own load, and is set at the
-  start only (the F1 item applies at the next start).
+- Ray Reconstruction (`VICTORY_DLSS_RR`) has evaluated only without the
+  title, on stand-in guides; in the title it is not run yet. Its reading of
+  the G-buffer is from shader code, and the survey that confirms it in a run
+  is not run yet either. It adds about 26 MB of video memory beyond the
+  plugin's own (303 to 598 MB in the runs without the title), and is set at
+  the start only (the F1 items apply at the next start).
+- Zero jitter: the title's upscale call reports a jitter of zero (all nine
+  runs: `jitter=[-0.0, -0.0]`), which limits what Ray Reconstruction, like
+  every DLSS mode, can reconstruct below the output size.
+- The specular albedo's N.V comes from the surface the depth describes, not
+  from the title's normal (the layer has no view rotation): bump detail of
+  the normal maps is missing from it, and at depth edges the nearer neighbour
+  stands in.
+- No reflection-true motion: the specular motion vectors are the surfaces'
+  own, right for rough surfaces and wrong for mirrors, whose reflections may
+  then smear (not run yet); there is no hit distance for Ray Reconstruction to work them
+  out from.
+- Ray Reconstruction is a guided upscaler here, not the title's denoiser: the
+  colour it is given is already lit and resolved by the title.
+- The survey reads back 1 KB of counters a sample, at most eight a run (the
+  one read-back of the feature; `VICTORY_RR_SURVEY=0`: none).
+- DLSS 5 (3D-guided neural rendering) is not available to this layer: see
+  "DLSS 5 (3D-guided neural rendering)".
 - Motion vectors: blocks of wrong motion inside character silhouettes (likely
   the heat-haze pass `731a39171b568298`) show as smearing with DLSS and as
   warped shapes in generated frames.
