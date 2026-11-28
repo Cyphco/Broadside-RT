@@ -618,7 +618,7 @@ mod tests {
         ];
         // Read where each is used: none of these changes what `translate`
         // gives for a container.
-        const NOT_A_TRANSLATION: [&str; 17] = [
+        const NOT_A_TRANSLATION: [&str; 18] = [
             // Which card the device is made on, and the software one: what
             // the card then tells the translator is keyed (`host_settings`).
             "VICTORY_ADAPTER",
@@ -643,6 +643,8 @@ mod tests {
             "VICTORY_PROBE",
             "VICTORY_REF_PS",
             "VICTORY_REF_VS",
+            // The folder of saved containers the walk survey test reads.
+            "VICTORY_WALKS_DIR",
             // Not switches: the two values its `build.rs` hands `env!`.
             "VICTORY_SHADER_SOURCE_HASH",
             "VICTORY_SHADER_SWITCHES",
