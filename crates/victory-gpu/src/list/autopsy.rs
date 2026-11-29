@@ -160,6 +160,81 @@ enum Finding {
     NotReproduced,
 }
 
+/// The ceiling of the base 2 logarithm of `n` (0 for 0 and 1).
+const fn log2_ceil(n: usize) -> u32 {
+    usize::BITS - n.saturating_sub(1).leading_zeros()
+}
+
+/// The most new host lists a search over `body` calls may need: one for each
+/// translation that can be refused (the search over the calls, then the one
+/// over the close steps, each `1 + ceil(log2 n)` translations, [`first_failing`])
+/// and one for the report's own translation.
+const fn lists_most(body: usize) -> u32 {
+    (1 + log2_ceil(body)) + (1 + log2_ceil(CLOSE_STEPS)) + 1
+}
+
+/// What the answer to "is this list usable again" was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Renewed {
+    /// The list had not been refused: it is reset by the next recording.
+    Kept,
+    /// A new host list took the place of the one that was refused.
+    Made,
+    /// The list was refused and a new host list could not be made.
+    Failed,
+    /// The list was refused and the most new host lists were made already.
+    Most,
+}
+
+/// What is known of the host list the search translates on. A list whose
+/// close the driver refused is left open and in error: Direct3D 12 resets only
+/// a list that was closed, so the next recording of it (which begins with a
+/// reset) cannot be made and a refused probe would end the search. A refused
+/// list is spent for good: never reset, never given back; the next probe
+/// gets a new host list with an allocator of its own, and there are only as
+/// many of those as the search needs ([`lists_most`]).
+struct Spent {
+    /// The driver refused the close of the list as it is.
+    spent: std::cell::Cell<bool>,
+    /// New host lists made so far.
+    made: std::cell::Cell<u32>,
+    /// The most that may be made.
+    most: u32,
+}
+
+impl Spent {
+    fn new(most: u32) -> Self {
+        Self { spent: std::cell::Cell::new(false), made: std::cell::Cell::new(0), most }
+    }
+
+    /// The driver refused the close of the list.
+    fn refuse(&self) {
+        self.spent.set(true);
+    }
+
+    /// Whether the list was refused and must go.
+    fn is_spent(&self) -> bool {
+        self.spent.get()
+    }
+
+    /// The list can be used for another recording: as it is, or after `make`
+    /// (which puts a new host list in its place) if it was refused.
+    fn renewed(&self, make: impl FnOnce() -> bool) -> Renewed {
+        if !self.spent.get() {
+            return Renewed::Kept;
+        }
+        if self.made.get() >= self.most {
+            return Renewed::Most;
+        }
+        if !make() {
+            return Renewed::Failed;
+        }
+        self.made.set(self.made.get() + 1);
+        self.spent.set(false);
+        Renewed::Made
+    }
+}
+
 /// A list of our own that the recording is translated on again.
 struct Scratch<'a> {
     list: This,
@@ -167,12 +242,64 @@ struct Scratch<'a> {
     calls: &'a [Call],
     /// Translations made.
     probes: std::cell::Cell<u32>,
-    /// A reset of the list was refused: it cannot be used, and nothing found
-    /// with it can be trusted.
-    broken: std::cell::Cell<bool>,
+    /// Whether the host list of `list` can be used again, and how many were
+    /// made for it.
+    lists: Spent,
+    /// Why the search cannot go on, if it cannot: a reset of the list was
+    /// refused (it cannot be used, and nothing found with it can be
+    /// trusted), or no new host list could be had.
+    broken: std::cell::Cell<Option<&'static str>>,
+    /// The refusal that was seen with the fewest calls: how many calls the
+    /// prefix had and how many steps of the close were done. What is known
+    /// when the search cannot go on.
+    refused_at: std::cell::Cell<Option<(usize, usize)>>,
 }
 
 impl Scratch<'_> {
+    /// The list is ready for a recording: a refused one gets a new host list
+    /// ([`super::renew_host`]). `false` (and [`Scratch::broken`] says why) if
+    /// it cannot be had.
+    fn renew(&self) -> bool {
+        let list = self.list;
+        let why = match self.lists.renewed(|| super::renew_host(list)) {
+            Renewed::Kept | Renewed::Made => return true,
+            Renewed::Failed => "no new host list could be made for the list of our own",
+            Renewed::Most => "the most new host lists were made for the list of our own",
+        };
+        self.broken.set(Some(why));
+        false
+    }
+
+    /// What is known of the refusal so far, as words.
+    fn known(&self) -> String {
+        let Some((k, upto)) = self.refused_at.get() else {
+            return "no translation was refused".to_string();
+        };
+        let last = self.calls.get(k.wrapping_sub(1)).map_or_else(|| "none".to_string(), |c| describe(self.streams, c));
+        let steps = if upto > 1 { format!(" and {upto} steps of its close") } else { String::new() };
+        format!("its first {k} calls{steps} were refused, the last of them call {}: {last}", k.wrapping_sub(1))
+    }
+
+    /// Lets the list go: given back to the lists nobody uses if it can be
+    /// used again, else (it was refused, or a reset of it was) freed, with its
+    /// descriptor slots given back, for good.
+    fn finish(&self) {
+        if self.broken.get().is_some() || self.lists.is_spent() {
+            thin::discard_scratch(self.list);
+            return;
+        }
+        // SAFETY: a list of ours that nothing else holds.
+        unsafe { (*self.list.cast::<List>()).state.lock().unwrap_or_else(|e| e.into_inner()).tables_done(true) };
+        // A replay cuts the list at a wait, and a part whose close was
+        // refused stays in `earlier`: it is dropped here, neither reset nor
+        // submitted, as the list's own reset does, so none goes to the pool.
+        // SAFETY: as above.
+        let list = unsafe { &mut *self.list.cast_mut().cast::<List>() };
+        list.earlier.clear();
+        list.gate.clear();
+        thin::give_scratch(self.list);
+    }
+
     /// Whether the first `k` calls, then the first `upto` steps of the
     /// close, are refused by the driver on the list of our own.
     ///
@@ -190,7 +317,9 @@ impl Scratch<'_> {
     /// not made again ([`prefix`]), and a texture is not claimed again for
     /// an upload (that is done at a submission, which this is not).
     fn probe(&self, k: usize, upto: usize) -> bool {
-        if self.broken.get() {
+        // A list whose close was refused by the probe before is not reset:
+        // a new host list takes its place first.
+        if self.broken.get().is_some() || !self.renew() {
             return false;
         }
         self.probes.set(self.probes.get() + 1);
@@ -202,13 +331,24 @@ impl Scratch<'_> {
             thin::replay(self.list, &words);
             super::close_part(self.list, upto, usize::MAX).is_err()
         });
+        // The close was refused: the list is open and in error, and is not
+        // reset again.
+        if refused {
+            self.lists.refuse();
+        }
         // A reset the driver refused (the list this replays on cannot be
         // used) is not an answer about any call.
         if quiet::resets_failed() != resets {
-            self.broken.set(true);
+            self.broken.set(Some("a reset of the list of our own was refused"));
             return false;
         }
-        refused || cut_refused > 0
+        let answer = refused || cut_refused > 0;
+        // (The pair is compared: in the search over the close steps every
+        // probe has the same calls and the fewest steps is what is kept.)
+        if answer && self.refused_at.get().is_none_or(|least| (k, upto) < least) {
+            self.refused_at.set(Some((k, upto)));
+        }
+        answer
     }
 }
 
@@ -507,7 +647,9 @@ fn investigate(kind: u32, back: This, streams: &[&[u64]], mode: u8, autopsy: boo
         streams,
         calls: &found,
         probes: std::cell::Cell::new(0),
-        broken: std::cell::Cell::new(false),
+        lists: Spent::new(lists_most(body)),
+        broken: std::cell::Cell::new(None),
+        refused_at: std::cell::Cell::new(None),
     };
     // The first call whose prefix is refused; else the close step.
     let finding = if let Some(k) = first_failing(body, |k| scratch.probe(k, 1)) {
@@ -518,21 +660,26 @@ fn investigate(kind: u32, back: This, streams: &[&[u64]], mode: u8, autopsy: boo
     } else {
         Finding::NotReproduced
     };
-    if scratch.broken.get() {
-        // The driver refused a reset of the list of ours: it goes unused
-        // (the run ends with the text of the close that failed).
-        tracing::error!(translations = scratch.probes.get(), "close autopsy: a reset of the list of our own was refused: nothing found");
+    if let Some(why) = scratch.broken.get() {
+        // The search cannot go on (the driver refused a reset of the list of
+        // ours, or no new host list could be had): what it found before is
+        // not trusted as a finding, but what was refused is told. The run
+        // ends with the text of the close that failed.
+        tracing::error!(
+            translations = scratch.probes.get(),
+            new_lists = scratch.lists.made.get(),
+            "close autopsy: the search cannot go on ({why}): nothing found; known so far: {}",
+            scratch.known()
+        );
+        scratch.finish();
         return None;
     }
     let text = text_of(streams, &found, finding, &left_out);
     report(kind, streams, &found, body, unread, &scratch, finding, &text, &left_out);
     // The list of our own goes back, closed ([`report`] closed it again after
-    // reading it), its tables' slots first, as a submitted list gives them.
-    if !scratch.broken.get() {
-        // SAFETY: a list of ours that nothing else holds.
-        unsafe { (*scratch.list.cast::<List>()).state.lock().unwrap_or_else(|e| e.into_inner()).tables_done(true) };
-        thin::give_scratch(scratch.list);
-    }
+    // reading it) with its tables' slots given back, as a submitted list gives
+    // them; one that was refused, or reset in vain, is freed instead.
+    scratch.finish();
     if mode == 2 {
         let (skip, leave) = match finding {
             Finding::Call(i) => (Some(i), usize::MAX),
@@ -594,21 +741,29 @@ fn report(kind: u32, streams: &[&[u64]], found: &[Call], body: usize, unread: us
     // and then closed (its words, which the records point into, stay alive
     // until then).
     let words = prefix(streams, found, i, None);
+    // The last probe may have left the list refused: a new host list first.
+    if !scratch.renew() {
+        tracing::warn!("close autopsy: the resources of the call are not read: no host list for the calls before it");
+        return;
+    }
     let resets = quiet::resets_failed();
-    let (lines, _) = quiet::quietly_on_scratch(|| {
+    let (lines, refused) = quiet::quietly_on_scratch(|| {
         if i > 0 {
             thin::replay(scratch.list, &words);
         }
         let lines = resources(streams, &found[i], super::host_list_held(scratch.list));
-        if i > 0 && quiet::resets_failed() == resets {
-            // (A refusal is not looked at: only the state of the list matters.)
-            let _ = super::close_part(scratch.list, CLOSE_STEPS, usize::MAX);
-        }
-        lines
-    });
+        // (A refusal is not looked at, only that the list is spent by it:
+        // the state of the list is what matters here.)
+        let spent = i > 0 && quiet::resets_failed() == resets && super::close_part(scratch.list, CLOSE_STEPS, usize::MAX).is_err();
+        (lines, spent)
+    })
+    .0;
+    if refused {
+        scratch.lists.refuse();
+    }
     if quiet::resets_failed() != resets {
         // The list was not reset and is not closed: it is not given back.
-        scratch.broken.set(true);
+        scratch.broken.set(Some("a reset of the list of our own was refused"));
     }
     for line in lines {
         tracing::warn!("close autopsy: {line}");
@@ -621,6 +776,9 @@ fn report(kind: u32, streams: &[&[u64]], found: &[Call], body: usize, unread: us
 ///
 /// Differences from the first translation, each so that nothing is made
 /// twice or lost:
+/// - the list's host list, whose close was refused and which cannot be reset,
+///   is replaced by a new one ([`super::renew_host`]) before the recording
+///   (which begins with a reset) is translated, and let go of;
 /// - the upload memory the first one gave the list is taken out before the
 ///   reset (which clears it) and put back: the card reads it at the
 ///   submission, and the words that name it are not translated again;
@@ -640,13 +798,23 @@ fn survive(back: This, streams: &[&[u64]], found: &[Call], body: usize, skip: Op
     let uploads = unsafe { &(*back.cast::<List>()).uploads };
     let held = std::mem::take(&mut *uploads.lock().unwrap_or_else(|e| e.into_inner()));
     let carried = super::host_list_held(back).map(HostList::carry_out);
+    // The host list of `back` had its close refused: it is open and in error
+    // and cannot be reset, which is how the recording begins. A new one takes
+    // its place for the submission, and the refused one is let go of.
+    let renewed = super::renew_host(back);
     let resets = quiet::resets_failed();
     let (_, cut_refused) = quiet::quietly(|| {
-        thin::replay(back, &words);
+        if renewed {
+            thin::replay(back, &words);
+        }
     });
     uploads.lock().unwrap_or_else(|e| e.into_inner()).extend(held);
     if let (Some(host), Some(carried)) = (super::host_list_held(back), carried) {
         host.carry_in(carried);
+    }
+    if !renewed {
+        tracing::error!("close autopsy: no new host list could be made to translate the list again ({why})");
+        return false;
     }
     if quiet::resets_failed() != resets {
         tracing::error!("close autopsy: a reset of the list was refused when translating it again ({why})");
@@ -938,6 +1106,102 @@ mod tests {
         let ((seen, active), _) = quiet::quietly_on_scratch(|| (quiet::on_scratch(), quiet::active()));
         assert!(seen && active);
         assert!(!quiet::on_scratch() && !quiet::active());
+    }
+
+    /// A list whose close was refused is spent: the next probe asks for a new
+    /// host list, a list that closed is kept, and a refusal to make one leaves
+    /// the list spent.
+    #[test]
+    fn a_refused_list_is_spent_and_replaced() {
+        let lists = Spent::new(2);
+        let mut made = 0;
+        // Not refused: kept as it is, nothing made.
+        assert_eq!(lists.renewed(|| unreachable!()), Renewed::Kept);
+        lists.refuse();
+        assert!(lists.is_spent());
+        // A new list could not be made: still spent, nothing counted.
+        assert_eq!(lists.renewed(|| false), Renewed::Failed);
+        assert!(lists.is_spent() && lists.made.get() == 0);
+        // Made: usable, and kept until it is refused in its turn.
+        assert_eq!(
+            lists.renewed(|| {
+                made += 1;
+                true
+            }),
+            Renewed::Made
+        );
+        assert!(!lists.is_spent());
+        assert_eq!(lists.renewed(|| unreachable!()), Renewed::Kept);
+        lists.refuse();
+        assert_eq!(lists.renewed(|| true), Renewed::Made);
+        // The most were made: no more, and the closure is not asked.
+        lists.refuse();
+        assert_eq!(lists.renewed(|| unreachable!()), Renewed::Most);
+        assert!(lists.is_spent());
+        assert_eq!((made, lists.made.get()), (1, 2));
+    }
+
+    /// Whatever the offender and however many calls, the two searches over a
+    /// recording ask for no more new lists than [`lists_most`] allows, each
+    /// refused probe leaving its list spent.
+    #[test]
+    fn the_new_lists_are_bounded_by_the_search() {
+        assert_eq!((log2_ceil(0), log2_ceil(1), log2_ceil(2), log2_ceil(3), log2_ceil(4096)), (0, 0, 1, 2, 12));
+        for body in [1usize, 2, 3, 7, 64, 1000, 4096] {
+            // The offender is a call, a close step, or none.
+            let mut cases: Vec<(Option<usize>, Option<usize>)> = vec![(None, None)];
+            cases.extend([1, body.div_ceil(2), body].into_iter().map(|k| (Some(k), None)));
+            cases.extend([1, CLOSE_STEPS / 2, CLOSE_STEPS].into_iter().map(|j| (None, Some(j))));
+            for (call, step) in cases {
+                let lists = Spent::new(lists_most(body));
+                // One translation: a new list if the last was refused; refused
+                // if the offender is in it.
+                let probe = |refused: bool| {
+                    assert!(matches!(lists.renewed(|| true), Renewed::Kept | Renewed::Made), "{body} {call:?} {step:?}");
+                    if refused {
+                        lists.refuse();
+                    }
+                    refused
+                };
+                let found = first_failing(body, |k| probe(call.is_some_and(|c| k >= c)));
+                if found.is_none() {
+                    first_failing(CLOSE_STEPS, |j| probe(body > 0 && step.is_some_and(|s| j >= s)));
+                }
+                // (The report's own translation.)
+                assert!(matches!(lists.renewed(|| true), Renewed::Kept | Renewed::Made));
+                assert!(lists.made.get() <= lists_most(body), "{} lists for {body} calls", lists.made.get());
+            }
+        }
+    }
+
+    /// With the most new lists made the search cannot go on and says why; what
+    /// it knows of the refusal is the prefix that was refused, with its last
+    /// call named.
+    #[test]
+    fn a_search_that_cannot_go_on_says_what_is_known() {
+        let (a, b) = recording();
+        let streams: [&[u64]; 2] = [&a, &b];
+        let (found, _) = calls(&streams);
+        let scratch = Scratch {
+            list: std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast(),
+            streams: &streams,
+            calls: &found,
+            probes: std::cell::Cell::new(0),
+            lists: Spent::new(0),
+            broken: std::cell::Cell::new(None),
+            refused_at: std::cell::Cell::new(None),
+        };
+        assert_eq!(scratch.known(), "no translation was refused");
+        // The first probe of the search: all the calls, the close bare.
+        scratch.refused_at.set(Some((3, 1)));
+        let known = scratch.known();
+        assert!(known.contains("its first 3 calls were refused"), "{known}");
+        assert!(known.contains("call 2: copy_resource(dst: 0x10, src: 0x10)"), "{known}");
+        // Its list is refused, and none may be made: the next probe stops.
+        scratch.lists.refuse();
+        assert!(!scratch.probe(2, 1));
+        assert_eq!(scratch.broken.get(), Some("the most new host lists were made for the list of our own"));
+        assert_eq!(scratch.probes.get(), 0);
     }
 
     /// The switch: unset and unknown are 1.

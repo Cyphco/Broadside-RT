@@ -915,6 +915,12 @@ pub(super) fn give_scratch(list: This) {
     held(&BACKS).push(list as usize);
 }
 
+/// Lets go of a list [`scratch_list`] gave that cannot be used again, for
+/// good: it is not given back to [`BACKS`].
+pub(super) fn discard_scratch(list: This) {
+    super::discard(list);
+}
+
 /// Writes down work of ours at this place of a title list's stream
 /// ([`super::external`]); gives it back if the list is not written down.
 pub(super) fn put_external(this: This, work: super::External) -> Result<(), super::External> {

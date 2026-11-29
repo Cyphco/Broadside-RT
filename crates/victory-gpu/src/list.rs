@@ -952,6 +952,55 @@ fn close_part(this: This, upto: usize, leave: usize) -> windows::core::Result<()
     }
 }
 
+/// Gives the list `this` a new host list, with an allocator of its own, in
+/// place of the one it has, and lets that one go (for the close autopsy,
+/// [`autopsy`]). A host list whose close the driver refused is left open and
+/// in error: it cannot be reset, and the next recording of the list (which
+/// begins with a reset) would be refused for that. The new list is left open
+/// and empty as a submission leaves the title's
+/// ([`crate::host::HostList::leave_open`]), so the reset that follows finds it
+/// so. Whether one could be made; if not, the list is as it was.
+#[cfg(windows)]
+pub(super) fn renew_host(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    // A list of its own, not an idle one: an idle list's allocator has
+    // served other recordings.
+    let fresh = match crate::host::host().map(|h| h.new_list()) {
+        Some(Ok(fresh)) => fresh,
+        Some(Err(e)) => {
+            tracing::warn!(error = %e, "no new host command list for the close autopsy");
+            return false;
+        }
+        None => return false,
+    };
+    fresh.leave_open();
+    // SAFETY: a list of ours that nothing records into or submits while the
+    // autopsy has it (a scratch list, or the recording's own back list, which
+    // belongs to the thread that translates it).
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    list.host = Some(fresh);
+    true
+}
+
+/// Lets go of a list of ours that the close autopsy took from
+/// [`thin::scratch_list`] and that must not be used again (its close was
+/// refused, or a reset of it): its descriptor slots are given back as a
+/// submitted list's are, the waits it recorded are dropped, and the list is
+/// freed, not given back to the lists nobody uses.
+#[cfg(windows)]
+pub(super) fn discard(this: This) {
+    if this.is_null() {
+        return;
+    }
+    VALUE_WAITS.lock().unwrap_or_else(|e| e.into_inner()).retain(|&(list, _)| list != this as usize);
+    // SAFETY: a list made by `boxed` that nothing else holds.
+    let list = unsafe { Box::from_raw(this.cast_mut().cast::<List>()) };
+    list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done(true);
+    drop(list);
+}
+
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
     if allocator.is_null() {
         return E_INVALIDARG;
