@@ -1,12 +1,24 @@
-# VIctory-NVIDIA-RT
+# Broadside-RT
 
-A fork of [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA), released on its own:
-higher frame rates, 32:9 and HDR10, a one-click launcher with every option, and the groundwork for the title's ray
-tracing on the RTX cores.
+> **For developers only. No copyrighted material.**
+> Broadside-RT is a research and development tool for studying how Xbox Series binaries run on a PC with an NVIDIA RTX
+> card. This repository holds **no game files, game code, assets, keys or dumps**, and none are provided or linked.
+> Use it only with builds you made yourself or are legally entitled to run. It is not affiliated with or endorsed by
+> Microsoft, NVIDIA or any publisher.
+>
+> **No titles, anywhere.** No file, commit message, issue or pull request in this project may name a copyrighted
+> title, its publisher, its characters or its places. Contributions that do are not accepted. See
+> [AGENTS.md](AGENTS.md) and [docs/asset-policy.md](docs/asset-policy.md).
 
-![PLAY.cmd, the launcher: resolution, window, console, DLSS, frame generation, Reflex, HDR10, frame cap, wide interface and speed on one screen](https://github.com/Kemerd/VIctory-NVIDIA-RT/releases/download/rt-test-7/launcher.png)
+The best performing NVIDIA native Xbox Series builds with ray-tracing, ray-reconstruction, 32:9 ultrawide, Nvidia
+Reflex, HDR10, DLSS, frame generation up to 6x, a one-click launcher, and real crash reports.
 
-**Download:** [latest test build](https://github.com/Kemerd/VIctory-NVIDIA-RT/releases) (`victory.exe`, `victory-win10.exe`, `PLAY.cmd` and `PRECOMPILE.cmd`).
+Based on [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA), GPL-3.0. A separate project, developed
+and released on its own.
+
+![PLAY.cmd, the launcher: resolution, window, console, DLSS, frame generation, Reflex, HDR10, frame cap, wide interface and speed on one screen](https://github.com/Kemerd/Broadside-RT/releases/download/rt-test-7/launcher.png)
+
+**Download:** [latest test build](https://github.com/Kemerd/Broadside-RT/releases) (`victory.exe`, `victory-win10.exe`, `PLAY.cmd` and `PRECOMPILE.cmd`).
 Put them next to your own `random_xbox_game.exe` and double-click `PLAY.cmd`.
 
 | RTX 5090, 2560x1440, DLSS Quality, open world, no frame generation | official settings | this fork (fast) |
@@ -149,8 +161,8 @@ The numbers behind each choice are in [docs/findings.md](docs/findings.md). How 
 ## Building it
 
 ```powershell
-git clone https://github.com/Kemerd/VIctory-NVIDIA-RT
-cd VIctory-NVIDIA-RT
+git clone https://github.com/Kemerd/Broadside-RT
+cd Broadside-RT
 .\Get-NVIDIA-DLSS.cmd
 powershell -ExecutionPolicy Bypass -File scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe' -Fast
 ```

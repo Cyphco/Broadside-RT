@@ -123,6 +123,27 @@ from a capture, disassembly, memory dumps or screenshots in the tree, in
 tests, or in comments. Work on such data outside the repository and bring
 back only what you learned, in your own words.
 
+## No titles, anywhere
+
+This project does not allow the mention of any copyrighted title in any
+file. That is a rule, not a preference, and it has no exceptions.
+
+- Never write the name of a game, its publisher, its studio, its series,
+  its characters or its places: not in code, comments, tests, fixtures,
+  docs, file or folder names, switch names, log text, commit messages,
+  branch names, tags, release notes, issues or pull requests. Abbreviations
+  and initials of a name count as the name.
+- Write "the title" for the build being run, and "a title" for any other.
+  A folder or file of the title's own is named by what it holds, not by
+  what it is called.
+- A path, log line or crash file from a run can carry a name. Take the
+  name out before any of it goes into the tree, a note or a message.
+- Text taken from elsewhere (an upstream change, a pull request, a bug
+  report) is cleaned the same way before it lands. Credit the person, not
+  the title.
+- If you find a name already in the tree, remove it in the change you are
+  making and say so.
+
 ## Comments and names
 
 - Plain lowercase prose that explains why, in the voice the files already
