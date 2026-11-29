@@ -529,11 +529,30 @@ struct Taken {
 }
 
 /// Since the last line: our own time on the title's threads around its
-/// builder calls (ns), beside the library's ([`Counts::nanos`]): the lengths
-/// asked again and the size slots kept for each batch ([`extents`], and with
-/// `VICTORY_BVH_STATS` the geometry read there), and each copy's length
-/// looked up and told to the GPU side.
-static OURS_NANOS: AtomicU64 = AtomicU64::new(0);
+/// builder calls (ns), beside the library's ([`Counts::nanos`]), by hook
+/// ([`OURS`]): the lengths asked again and the size slots kept for each
+/// batch ([`extents`], and with `VICTORY_BVH_STATS` the geometry read
+/// there), our hardware builds after a batch, each copy's length looked up
+/// and told to the GPU side, our copy after it, the unpacked structures'
+/// geometry read (`VICTORY_BVH_STATS`), and our builds of them.
+static OURS_NANOS: [AtomicU64; OURS.len()] = [const { AtomicU64::new(0) }; OURS.len()];
+/// Our hooks as the line names them, in the order of [`OURS_NANOS`].
+const OURS: [&str; 6] = ["build extents", "build hardware", "copy lengths", "copy hardware", "rehydrate statics", "rehydrate hardware"];
+const OURS_BUILD_SIZES: usize = 0;
+const OURS_BUILD_HW: usize = 1;
+const OURS_COPY_LENGTHS: usize = 2;
+const OURS_COPY_HW: usize = 3;
+const OURS_REHYDRATE_STATICS: usize = 4;
+const OURS_REHYDRATE_HW: usize = 5;
+
+/// Our time by hook ([`OURS`]), `nanos` over `seconds`, in ms/s: only the
+/// hooks that took any, the order kept; "none" if none did.
+fn ours_said(nanos: &[u64; OURS.len()], seconds: f64) -> String {
+    let seconds = if seconds > 0.0 { seconds } else { 1.0 };
+    let said: Vec<String> =
+        OURS.iter().zip(nanos).filter(|&(_, &n)| n != 0).map(|(name, &n)| format!("{name} {:.3}", n as f64 / 1e6 / seconds)).collect();
+    if said.is_empty() { "none".to_string() } else { said.join(", ") }
+}
 
 /// `took` as nanoseconds for the sums.
 fn nanos(took: Duration) -> u64 {
@@ -838,13 +857,14 @@ fn report() {
     // title's library, and ours beside it.
     let calls: u64 = [BUILD, REHYDRATE, PREBUILD, COPY].iter().map(|&i| take(&COUNTS.calls[i])).sum();
     let library: u64 = COUNTS.nanos.iter().map(take).sum();
-    let ours = take(&OURS_NANOS);
+    let ours_by: [u64; OURS.len()] = std::array::from_fn(|i| take(&OURS_NANOS[i]));
+    let ours = ours_by.iter().fold(0u64, |all, &n| all.saturating_add(n));
     let a_frame = |n: u64| n as f64 / frames;
     tracing::info!(
         "ray tracing (VICTORY_RT_NATIVE), over {frames:.0} frames in {seconds:.1} s: structures built {:.1}/s ({:.2} a frame: \
          {:.2} bottom, {:.2} top, {:.2} of them updates), {:.0} instances a top level; unpacked {:.1}/s; copies a frame: \
          compact {:.2}, clone {:.2}, other {:.2}; traced: {:.1} dispatches and {:.1} draws a frame walk the structures; \
-         {:.1} calls/s of the builder, {:.3} ms/s in the title's library and {:.3} ms/s in ours, on the title's threads",
+         {:.1} calls/s of the builder, {:.3} ms/s in the title's library and {:.3} ms/s in ours ({}), on the title's threads",
         built as f64 / seconds,
         a_frame(built),
         a_frame(made.bottom),
@@ -860,6 +880,7 @@ fn report() {
         calls as f64 / seconds,
         library as f64 / 1e6 / seconds,
         ours as f64 / 1e6 / seconds,
+        ours_said(&ours_by, seconds),
     );
     if stamps_on() || victory_gpu::structure_sizes_early() {
         stats_line(frames, &made);
@@ -878,6 +899,23 @@ fn report() {
 /// walks ran), `#other` for key 0, the programs past those kept apart.
 fn program_name(key: u64) -> String {
     if key == 0 { "#other".to_string() } else { format!("#{:015x}", key & 0x0FFF_FFFF_FFFF_FFFF) }
+}
+
+/// A walking program's direct dispatches on the trace line, per frame over
+/// `frames`, and their threads (groups times the program's group size): one
+/// count when every one had the same, else the fewest, the most and the
+/// mean. "indirect" when none was direct (the card's groups, not known
+/// here).
+fn threads_said(k: &victory_gpu::CallStampKey, frames: f64) -> String {
+    if k.direct == 0 {
+        return "indirect".to_string();
+    }
+    let direct = k.direct as f64 / frames.max(1e-9);
+    if k.least == k.most {
+        format!("{direct:.1} direct of {} threads", k.least)
+    } else {
+        format!("{direct:.1} direct of {} to {} threads ({:.0} mean)", k.least, k.most, k.threads as f64 / k.direct as f64)
+    }
 }
 
 /// How a walking program's walks ran, as its stamp key says: all of them
@@ -1000,15 +1038,16 @@ fn stats_line(frames: f64, made: &Taken) {
     // The programs the trace time is spent in, the most first: the key is
     // the last 15 digits of the program's logged hash, and its top three
     // bits say whether the walk was helped by the hardware's structures, and
-    // whether all or some of its walks were guided by the card.
+    // whether all or some of its walks were guided by the card; then its
+    // direct dispatches and their threads.
     let programs: Vec<String> = card
         .by_key
         .iter()
         .take(PROGRAMS_SAID)
-        .map(|&(key, ms, read)| {
-            let name = program_name(key);
-            let how = stamp_how(key);
-            format!("{name} {:.2} ({:.1}) {how}", ms / frames, read as f64 / frames)
+        .map(|k| {
+            let name = program_name(k.key);
+            let how = stamp_how(k.key);
+            format!("{name} {:.2} ({:.1}) {how} [{}]", k.ms / frames, k.read as f64 / frames, threads_said(k, frames))
         })
         .collect();
     let programs = if programs.is_empty() { "none".to_string() } else { format!("{} of {}", programs.join(", "), card.by_key.len()) };
@@ -1188,7 +1227,7 @@ extern "system" fn build_batched(this: *mut c_void, list: *mut c_void, count: u3
     // in there, per build, and that call is in no other number.)
     let ours = Instant::now();
     let mut seen = extents(this, descs.cast(), count);
-    OURS_NANOS.fetch_add(nanos(ours.elapsed()), Relaxed);
+    OURS_NANOS[OURS_BUILD_SIZES].fetch_add(nanos(ours.elapsed()), Relaxed);
     // The card's time for the calls the library records here, by what the
     // batch builds (stamps in the title's list, around the call).
     let stamp = stamps_on().then(|| victory_gpu::call_stamp_begin(list.cast_const(), seen.stamp())).flatten();
@@ -1206,7 +1245,7 @@ extern "system" fn build_batched(this: *mut c_void, list: *mut c_void, count: u3
     if victory_gpu::rt_on() {
         let ours = Instant::now();
         victory_gpu::structures_built_hw(list.cast_const(), std::mem::take(&mut seen.hw), std::mem::take(&mut seen.tops));
-        OURS_NANOS.fetch_add(nanos(ours.elapsed()), Relaxed);
+        OURS_NANOS[OURS_BUILD_HW].fetch_add(nanos(ours.elapsed()), Relaxed);
     }
     // The size written early must still be there: the call records for the
     // card and should not touch the title's memory.
@@ -1532,7 +1571,7 @@ extern "system" fn copy_structure(this: *mut c_void, list: *mut c_void, dest: u6
         }
         _ => (0, None),
     };
-    OURS_NANOS.fetch_add(nanos(ours.elapsed()), Relaxed);
+    OURS_NANOS[OURS_COPY_LENGTHS].fetch_add(nanos(ours.elapsed()), Relaxed);
     if traced() && COUNTS.ever[COPY].load(Relaxed) <= 64 {
         tracing::info!(
             dest = format_args!("{dest:#x}"),
@@ -1569,7 +1608,7 @@ extern "system" fn copy_structure(this: *mut c_void, list: *mut c_void, dest: u6
     if victory_gpu::rt_on() {
         let ours = Instant::now();
         victory_gpu::structure_copied_hw(list.cast_const(), dest, sized, source, mode);
-        OURS_NANOS.fetch_add(nanos(ours.elapsed()), Relaxed);
+        OURS_NANOS[OURS_COPY_HW].fetch_add(nanos(ours.elapsed()), Relaxed);
     }
     note(COPY, 1, took);
 }
@@ -1638,7 +1677,7 @@ extern "system" fn rehydrate_batched(
     if stats_on() {
         let ours = Instant::now();
         statics(descs, count);
-        OURS_NANOS.fetch_add(nanos(ours.elapsed()), Relaxed);
+        OURS_NANOS[OURS_REHYDRATE_STATICS].fetch_add(nanos(ours.elapsed()), Relaxed);
     }
     let stamp = stamps_on().then(|| victory_gpu::call_stamp_begin(list.cast_const(), STAMP_REHYDRATE)).flatten();
     let started = Instant::now();
@@ -1672,7 +1711,7 @@ extern "system" fn rehydrate_batched(
         if !builds.is_empty() {
             victory_gpu::structures_static_hw(list.cast_const(), builds);
         }
-        OURS_NANOS.fetch_add(nanos(ours.elapsed()), Relaxed);
+        OURS_NANOS[OURS_REHYDRATE_HW].fetch_add(nanos(ours.elapsed()), Relaxed);
     }
     result
 }
@@ -1965,6 +2004,33 @@ mod tests {
         ));
         assert!(check_said(&victory_gpu::RtCheck::default()).starts_with("ray tracing hardware check #other: traced 0"));
         assert_eq!(program_name(0), "#other");
+    }
+
+    /// The trace line labels a program's direct dispatches by their threads:
+    /// one size, a range with its mean, or indirect.
+    #[test]
+    fn a_programs_dispatches_are_said_by_their_threads() {
+        let key = |direct, threads, least, most| victory_gpu::CallStampKey { key: 7, ms: 1.0, read: 2, direct, threads, least, most };
+        assert_eq!(threads_said(&key(0, 0, 0, 0), 10.0), "indirect");
+        assert_eq!(threads_said(&key(10, 36_864_000, 3_686_400, 3_686_400), 10.0), "1.0 direct of 3686400 threads");
+        assert_eq!(threads_said(&key(4, 10_000, 1000, 5000), 2.0), "2.0 direct of 1000 to 5000 threads (2500 mean)");
+        // (No frames: no division by zero.)
+        assert!(!threads_said(&key(1, 64, 64, 64), 0.0).contains("NaN"));
+    }
+
+    /// Our time is split by hook, the hooks that took none left out.
+    #[test]
+    fn our_time_is_said_by_hook() {
+        let mut nanos = [0u64; OURS.len()];
+        assert_eq!(ours_said(&nanos, 10.0), "none");
+        nanos[OURS_BUILD_SIZES] = 25_000_000;
+        nanos[OURS_COPY_HW] = 1_000_000;
+        nanos[OURS_REHYDRATE_HW] = 6_000;
+        assert_eq!(ours_said(&nanos, 10.0), "build extents 2.500, copy hardware 0.100, rehydrate hardware 0.001");
+        nanos = [1_000_000; OURS.len()];
+        let all = ours_said(&nanos, 0.0);
+        assert_eq!(all.matches(" 1.000").count(), OURS.len(), "{all}");
+        assert_eq!([OURS_BUILD_HW, OURS_COPY_LENGTHS, OURS_REHYDRATE_STATICS].map(|i| OURS[i]), ["build hardware", "copy lengths", "rehydrate statics"]);
     }
 
     /// The trace line says per program whether its walks were all guided

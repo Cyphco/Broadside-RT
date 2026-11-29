@@ -23,6 +23,13 @@
 //! keyed by their program (`crate::pipeline::Shader`'s key), so the line can
 //! say which programs the trace time is spent in. Keyed pairs are added by
 //! key as well as by kind; past [`KEYS_MOST`] keys the rest go under key 0.
+//! A keyed pair of a direct dispatch also carries its threads (groups times
+//! the program's group size), so the line can say whether a program's
+//! dispatch is direct and of one size; an indirect one's are the card's.
+//!
+//! The ring and its two stamps are shared with `super::program_stamps`
+//! (`VICTORY_PROGRAM_STATS`), which keeps a larger ring of its own for every
+//! dispatch and the title's draws by pass.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -66,15 +73,60 @@ const PAIRS: usize = 4096;
 /// A pair that is not in use.
 const NONE: u8 = u8::MAX;
 /// Frames after which a pair's list has run (lists land at most three late).
-const AGE: u64 = 8;
+pub(super) const AGE: u64 = 8;
+/// The bit of a pair's threads that says its dispatch was direct; the rest
+/// are its threads. 0: indirect (the card's arguments), or not a dispatch.
+const DIRECT: u64 = 1 << 63;
 
 /// The query heap and the read-back memory of all the pairs.
-struct Ring {
+pub(super) struct Ring {
     heap: ID3D12QueryHeap,
     back: ID3D12Resource,
     /// The mapping of `back`, two words a pair.
     data: usize,
-    ticks_per_ms: f64,
+    /// Pairs the heap and the mapping hold.
+    pairs: usize,
+    pub(super) ticks_per_ms: f64,
+}
+
+impl Ring {
+    /// The first stamp of pair `at`, at this place of `host`'s calls.
+    pub(super) fn begin(&self, host: &HostList, at: usize) {
+        if at >= self.pairs {
+            return;
+        }
+        // SAFETY: a heap of ours with 2 * pairs slots, on a list being recorded.
+        unsafe { host.list.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * at as u32) };
+    }
+
+    /// The second stamp of pair `at`, and the pair resolved into the
+    /// read-back memory: 16 bytes, card to PC memory, when `host` runs.
+    pub(super) fn end(&self, host: &HostList, at: usize) {
+        if at >= self.pairs {
+            return;
+        }
+        // SAFETY: the heap and the read-back buffer are ours and live for the run; the pair's two slots and 16 bytes are inside them.
+        unsafe {
+            host.list.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * at as u32 + 1);
+            host.list.ResolveQueryData(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * at as u32, 2, &self.back, 16 * at as u64);
+        }
+    }
+
+    /// Reads pair `at`'s two stamps and clears them, for whoever took the
+    /// pair's kind out (so nobody else reads it). Zeros outside the ring.
+    pub(super) fn read_and_clear(&self, at: usize) -> (u64, u64) {
+        if at >= self.pairs {
+            return (0, 0);
+        }
+        // SAFETY: inside the mapping (`at < pairs`); the card writes whole words, and only the one who swapped the kind out reads or clears them.
+        unsafe {
+            let p = (self.data as *mut u64).add(2 * at);
+            let read = (p.read_volatile(), p.add(1).read_volatile());
+            p.write_volatile(0);
+            p.add(1).write_volatile(0);
+            read
+        }
+    }
 }
 
 // SAFETY: free-threaded objects; a pair of the mapping is read only by whoever swaps its kind out.
@@ -90,8 +142,11 @@ static KIND_AT: [AtomicU8; PAIRS] = [const { AtomicU8::new(NONE) }; PAIRS];
 static FRAME_AT: [AtomicU64; PAIRS] = [const { AtomicU64::new(0) }; PAIRS];
 /// By pair: the key of its call (0: none), stored before its kind.
 static KEY_AT: [AtomicU64; PAIRS] = [const { AtomicU64::new(0) }; PAIRS];
-/// By key since the last look: card ticks and pairs read ([`add_keyed`]).
-static BY_KEY: Mutex<Option<HashMap<u64, (u64, u64)>>> = Mutex::new(None);
+/// By pair: its dispatch's threads with [`DIRECT`], or 0 (indirect, or not a
+/// dispatch), stored before its kind.
+static THREADS_AT: [AtomicU64; PAIRS] = [const { AtomicU64::new(0) }; PAIRS];
+/// By key since the last look ([`add_keyed`]).
+static BY_KEY: Mutex<Option<HashMap<u64, KeySums>>> = Mutex::new(None);
 /// By kind since the last look: card ticks and pairs read.
 static TICKS: [AtomicU64; CALL_STAMP_KINDS] = [const { AtomicU64::new(0) }; CALL_STAMP_KINDS];
 static READ: [AtomicU64; CALL_STAMP_KINDS] = [const { AtomicU64::new(0) }; CALL_STAMP_KINDS];
@@ -103,6 +158,35 @@ static LOST: AtomicU64 = AtomicU64::new(0);
 #[must_use]
 pub struct CallStamp(usize);
 
+/// One key's pairs read since the last look: card ticks, pairs, and of the
+/// direct dispatches among them their count, threads added up, and the
+/// fewest and most threads one had.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct KeySums {
+    ticks: u64,
+    read: u64,
+    direct: u64,
+    threads: u64,
+    least: u64,
+    most: u64,
+}
+
+/// What one key's pairs add up to since the last look, for the line.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CallStampKey {
+    /// The key (a walking program's, with its bits of how it walked).
+    pub key: u64,
+    /// Card milliseconds and pairs read.
+    pub ms: f64,
+    pub read: u64,
+    /// Of those, the direct dispatches, their threads added up, and the
+    /// fewest and most threads of one (0 and 0 without a direct one).
+    pub direct: u64,
+    pub threads: u64,
+    pub least: u64,
+    pub most: u64,
+}
+
 /// What the pairs read since the last look add up to, by kind.
 #[derive(Default, Debug)]
 pub struct CallStampSums {
@@ -112,39 +196,45 @@ pub struct CallStampSums {
     pub read: [u64; CALL_STAMP_KINDS],
     /// Pairs that were not written.
     pub lost: u64,
-    /// The keyed pairs by key: the key, card milliseconds and pairs read,
-    /// the most milliseconds first. Key 0 holds the keys past the most kept.
-    pub by_key: Vec<(u64, f64, u64)>,
+    /// The keyed pairs by key, the most milliseconds first. Key 0 holds the
+    /// keys past the most kept.
+    pub by_key: Vec<CallStampKey>,
 }
 
 impl Host {
-    /// One query heap and one read-back buffer for [`PAIRS`] pairs. Made
-    /// once, on the first stamped call, so this one small creation happens on
-    /// the title's thread.
-    fn make_call_stamps(&self) -> windows::core::Result<Ring> {
+    /// One query heap and one read-back buffer for `pairs` pairs ([`PAIRS`]
+    /// here; `super::program_stamps` asks for its own). Made once, on the
+    /// first stamped call, so this one small creation happens on the title's
+    /// thread.
+    pub(super) fn make_stamp_ring(&self, pairs: usize) -> windows::core::Result<Ring> {
+        // (A heap of more than 2^32 stamps cannot be asked for.)
+        let Some(stamps) = pairs.checked_mul(2).and_then(|n| u32::try_from(n).ok()).filter(|&n| n > 0) else {
+            return Err(windows::core::Error::empty());
+        };
         // SAFETY: plain object creation and one mapping that stays; zeroed before any list can write it.
         unsafe {
             let mut heap: Option<ID3D12QueryHeap> = None;
             self.device.CreateQueryHeap(
                 &D3D12_QUERY_HEAP_DESC {
                     Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
-                    Count: 2 * PAIRS as u32,
+                    Count: stamps,
                     NodeMask: 0,
                 },
                 &mut heap,
             )?;
             let heap = heap.ok_or_else(windows::core::Error::empty)?;
-            let back = self.read_back_buffer(16 * PAIRS as u64).ok_or_else(windows::core::Error::empty)?;
+            let back = self.read_back_buffer(16 * pairs as u64).ok_or_else(windows::core::Error::empty)?;
             let mut data = std::ptr::null_mut();
             back.Map(0, None, Some(&mut data))?;
             if data.is_null() {
                 return Err(windows::core::Error::empty());
             }
-            std::ptr::write_bytes(data.cast::<u8>(), 0, 16 * PAIRS);
+            std::ptr::write_bytes(data.cast::<u8>(), 0, 16 * pairs);
             Ok(Ring {
                 heap,
                 back,
                 data: data as usize,
+                pairs,
                 ticks_per_ms: self.queue.GetTimestampFrequency()? as f64 / 1000.0,
             })
         }
@@ -158,7 +248,7 @@ fn ring() -> Option<&'static Ring> {
     // (No host yet is asked again by the next call; only a failed creation is kept.)
     let host = host()?;
     RING.get_or_init(|| {
-        host.make_call_stamps()
+        host.make_stamp_ring(PAIRS)
             .inspect_err(|e| tracing::warn!(error = %e, "ray tracing: no timestamps around the builder's calls"))
             .ok()
     })
@@ -166,7 +256,7 @@ fn ring() -> Option<&'static Ring> {
 }
 
 /// The ticks from `start` to `end`, if the card wrote both and in order.
-fn pair_ticks(start: u64, end: u64) -> Option<u64> {
+pub(super) fn pair_ticks(start: u64, end: u64) -> Option<u64> {
     if start == 0 || end < start {
         return None;
     }
@@ -174,34 +264,49 @@ fn pair_ticks(start: u64, end: u64) -> Option<u64> {
 }
 
 /// Whether a pair recorded in frame `taken` is old enough to be read at `now`.
-fn old_enough(taken: u64, now: u64) -> bool {
+pub(super) fn old_enough(taken: u64, now: u64) -> bool {
     now >= taken.saturating_add(AGE)
 }
 
-/// Adds `ticks` of one pair to `key`'s sums in `map`: a key that is not
-/// there yet is added under 0 once [`KEYS_MOST`] keys are, so the map stays
-/// bounded whatever keys come.
-fn add_keyed(map: &mut HashMap<u64, (u64, u64)>, key: u64, ticks: u64) {
+/// Adds `ticks` of one pair to `key`'s sums in `map`, with its dispatch's
+/// `threads` ([`DIRECT`] and the count; 0 for an indirect one): a key that
+/// is not there yet is added under 0 once [`KEYS_MOST`] keys are, so the map
+/// stays bounded whatever keys come.
+fn add_keyed(map: &mut HashMap<u64, KeySums>, key: u64, ticks: u64, threads: u64) {
     let key = if map.contains_key(&key) || map.len() < KEYS_MOST { key } else { 0 };
     let sums = map.entry(key).or_default();
-    sums.0 = sums.0.saturating_add(ticks);
-    sums.1 += 1;
+    sums.ticks = sums.ticks.saturating_add(ticks);
+    sums.read += 1;
+    if threads & DIRECT != 0 {
+        let threads = threads & !DIRECT;
+        // (The first direct one sets both bounds.)
+        sums.least = if sums.direct == 0 { threads } else { sums.least.min(threads) };
+        sums.most = sums.most.max(threads);
+        sums.direct += 1;
+        sums.threads = sums.threads.saturating_add(threads);
+    }
+}
+
+/// The threads of a direct dispatch of `groups` groups of `size` threads,
+/// as a pair keeps them ([`DIRECT`] set; saturating, a dispatch that large
+/// is not one the card runs). Without the group size the threads are not
+/// known and the dispatch counts as an indirect one does.
+pub(crate) fn direct_threads(groups: [u32; 3], size: Option<[u32; 3]>) -> u64 {
+    let Some(size) = size else {
+        return 0;
+    };
+    let product = |v: [u32; 3]| v.iter().fold(1u64, |n, &d| n.saturating_mul(u64::from(d)));
+    (product(groups).saturating_mul(product(size)) & !DIRECT) | DIRECT
 }
 
 /// Reads pair `at` and clears it; the swap of its kind makes the read
 /// exclusive, so two threads never count one pair twice.
 fn take(ring: &Ring, at: usize) {
     let kind = KIND_AT[at].swap(NONE, Acquire);
-    // (Acquire above: the key stored before the kind is this pair's.)
+    // (Acquire above: the key and threads stored before the kind are this pair's.)
     let key = KEY_AT[at].load(Relaxed);
-    // SAFETY: inside the mapping (`at < PAIRS`); the card writes whole words, and only the one who swapped the kind out reads or clears them.
-    let (start, end) = unsafe {
-        let p = (ring.data as *mut u64).add(2 * at);
-        let read = (p.read_volatile(), p.add(1).read_volatile());
-        p.write_volatile(0);
-        p.add(1).write_volatile(0);
-        read
-    };
+    let threads = THREADS_AT[at].load(Relaxed);
+    let (start, end) = ring.read_and_clear(at);
     let kind = usize::from(kind);
     if kind >= CALL_STAMP_KINDS {
         return;
@@ -214,7 +319,7 @@ fn take(ring: &Ring, at: usize) {
             // walking dispatches carry keys).
             if key != 0 {
                 let mut by_key = BY_KEY.lock().unwrap_or_else(|e| e.into_inner());
-                add_keyed(by_key.get_or_insert_with(HashMap::new), key, ticks);
+                add_keyed(by_key.get_or_insert_with(HashMap::new), key, ticks, threads);
             }
         }
         None => {
@@ -238,8 +343,9 @@ pub(crate) fn on() -> bool {
 }
 
 /// Takes the next pair for a call of `kind` keyed `key` (0: none), recorded
-/// in this frame. None if the timestamps cannot be had (no such kind, no heap).
-fn pair_for(kind: usize, key: u64) -> Option<usize> {
+/// in this frame, with its dispatch's `threads` ([`direct_threads`]; 0:
+/// none known). None if the timestamps cannot be had (no such kind, no heap).
+fn pair_for(kind: usize, key: u64, threads: u64) -> Option<usize> {
     if kind >= CALL_STAMP_KINDS {
         return None;
     }
@@ -249,7 +355,8 @@ fn pair_for(kind: usize, key: u64) -> Option<usize> {
     take(ring, at);
     FRAME_AT[at].store(crate::frame::current(), Relaxed);
     KEY_AT[at].store(key, Relaxed);
-    // (Release: whoever sees the kind sees this frame and key, not the pair's last ones.)
+    THREADS_AT[at].store(threads, Relaxed);
+    // (Release: whoever sees the kind sees this frame, key and threads, not the pair's last ones.)
     KIND_AT[at].store(kind as u8, Release);
     Some(at)
 }
@@ -257,29 +364,16 @@ fn pair_for(kind: usize, key: u64) -> Option<usize> {
 /// The first stamp of pair `at`, at this place of `host`'s calls.
 fn first_stamp(host: &HostList, at: usize) {
     // (The heap is read here, so a closure that calls this carries only the pair.)
-    let Some(ring) = RING.get().and_then(Option::as_ref) else {
-        return;
-    };
-    if at >= PAIRS {
-        return;
+    if let Some(ring) = RING.get().and_then(Option::as_ref) {
+        ring.begin(host, at);
     }
-    // SAFETY: a heap of ours with 2 * PAIRS slots, on a list being recorded.
-    unsafe { host.list.EndQuery(&ring.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * at as u32) };
 }
 
 /// The second stamp of pair `at`, and the pair resolved into the read-back
 /// memory: 16 bytes, card to PC memory, when `host` runs.
 fn second_stamp(host: &HostList, at: usize) {
-    let Some(ring) = RING.get().and_then(Option::as_ref) else {
-        return;
-    };
-    if at >= PAIRS {
-        return;
-    }
-    // SAFETY: the heap and the read-back buffer are ours and live for the run; the pair's two slots and 16 bytes are inside them.
-    unsafe {
-        host.list.EndQuery(&ring.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * at as u32 + 1);
-        host.list.ResolveQueryData(&ring.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * at as u32, 2, &ring.back, 16 * at as u64);
+    if let Some(ring) = RING.get().and_then(Option::as_ref) {
+        ring.end(host, at);
     }
 }
 
@@ -291,7 +385,7 @@ pub fn call_stamp_begin(list: *const c_void, kind: usize) -> Option<CallStamp> {
     if list.is_null() {
         return None;
     }
-    let at = pair_for(kind, 0)?;
+    let at = pair_for(kind, 0, 0)?;
     let asked = crate::list::external(
         list.cast(),
         Box::new(move |host| {
@@ -332,7 +426,14 @@ pub fn call_stamp_end(list: *const c_void, stamp: CallStamp) {
 /// the caller's own. The call is also added up by `key` (a walking dispatch
 /// by its program's key; 0: by kind alone).
 pub(crate) fn stamp_here_keyed(list: &HostList, kind: usize, key: u64) -> Option<CallStamp> {
-    let at = pair_for(kind, key)?;
+    stamp_here_threads(list, kind, key, 0)
+}
+
+/// [`stamp_here_keyed`] for a dispatch whose threads are known
+/// ([`direct_threads`]; 0 for an indirect one): they are added up by its key
+/// beside the card's time.
+pub(crate) fn stamp_here_threads(list: &HostList, kind: usize, key: u64, threads: u64) -> Option<CallStamp> {
+    let at = pair_for(kind, key, threads)?;
     first_stamp(list, at);
     Some(CallStamp(at))
 }
@@ -364,16 +465,39 @@ pub fn call_stamps_taken() -> CallStampSums {
     sums.lost = LOST.swap(0, Relaxed);
     // The keys' sums are swapped out whole (one lock), then sorted here.
     let by_key = BY_KEY.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
-    sums.by_key = by_key.into_iter().map(|(key, (ticks, read))| (key, ticks as f64 / ring.ticks_per_ms, read)).collect();
-    sums.by_key.sort_by(|a, b| b.1.total_cmp(&a.1));
+    sums.by_key = keyed_said(by_key, ring.ticks_per_ms);
     sums
+}
+
+/// The keys' sums as the line takes them: in milliseconds, the most first
+/// (the lower key first among equals, so the order does not depend on the
+/// map's). A clock of no frequency gives no milliseconds.
+fn keyed_said(by_key: HashMap<u64, KeySums>, ticks_per_ms: f64) -> Vec<CallStampKey> {
+    let ticks_per_ms = if ticks_per_ms > 0.0 { ticks_per_ms } else { f64::INFINITY };
+    let mut said: Vec<CallStampKey> = by_key
+        .into_iter()
+        .map(|(key, s)| CallStampKey {
+            key,
+            ms: s.ticks as f64 / ticks_per_ms,
+            read: s.read,
+            direct: s.direct,
+            threads: s.threads,
+            least: s.least,
+            most: s.most,
+        })
+        .collect();
+    said.sort_by(|a, b| b.ms.total_cmp(&a.ms).then(a.key.cmp(&b.key)));
+    said
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
 
-    use super::{AGE, CALL_STAMP_HW_BOTTOM, CALL_STAMP_KINDS, CALL_STAMP_TRACE, KEYS_MOST, add_keyed, old_enough, on, pair_for, pair_ticks};
+    use super::{
+        AGE, CALL_STAMP_HW_BOTTOM, CALL_STAMP_KINDS, CALL_STAMP_TRACE, DIRECT, KEYS_MOST, KeySums, add_keyed, direct_threads, keyed_said, old_enough, on,
+        pair_for, pair_ticks,
+    };
 
     /// Without the switches nothing of ours is stamped, and a kind there is
     /// no sum for takes no pair (asked before the heap is, so no host is
@@ -383,8 +507,8 @@ mod tests {
         // (The test process has neither VICTORY_BVH_STATS nor VICTORY_RT_NATIVE,
         // and no device noted a tier.)
         assert!(!on());
-        assert!(pair_for(CALL_STAMP_KINDS, 0).is_none());
-        assert!(pair_for(usize::MAX, 7).is_none());
+        assert!(pair_for(CALL_STAMP_KINDS, 0, 0).is_none());
+        assert!(pair_for(usize::MAX, 7, 0).is_none());
         assert!(CALL_STAMP_TRACE < CALL_STAMP_HW_BOTTOM);
     }
 
@@ -405,22 +529,53 @@ mod tests {
     #[test]
     fn keyed_pairs_add_up_by_key_and_overflow_to_none() {
         let mut map = HashMap::new();
-        add_keyed(&mut map, 0xabc, 10);
-        add_keyed(&mut map, 0xabc, 5);
-        add_keyed(&mut map, 0xdef, u64::MAX);
-        add_keyed(&mut map, 0xdef, 1);
-        assert_eq!(map[&0xabc], (15, 2));
-        assert_eq!(map[&0xdef], (u64::MAX, 2));
+        let sums = |ticks, read| KeySums { ticks, read, ..KeySums::default() };
+        add_keyed(&mut map, 0xabc, 10, 0);
+        add_keyed(&mut map, 0xabc, 5, 0);
+        add_keyed(&mut map, 0xdef, u64::MAX, 0);
+        add_keyed(&mut map, 0xdef, 1, 0);
+        assert_eq!(map[&0xabc], sums(15, 2));
+        assert_eq!(map[&0xdef], sums(u64::MAX, 2));
         // Two keys are kept already: the last two of these go under 0.
         for key in 1..=KEYS_MOST as u64 {
-            add_keyed(&mut map, 0x1000 + key, 1);
+            add_keyed(&mut map, 0x1000 + key, 1, 0);
         }
         assert_eq!(map.len(), KEYS_MOST + 1);
-        assert_eq!(map[&0], (2, 2));
-        add_keyed(&mut map, 0xabc, 1);
-        assert_eq!(map[&0xabc], (16, 3));
-        add_keyed(&mut map, 0x9999_9999, 4);
-        assert_eq!(map[&0], (6, 3));
+        assert_eq!(map[&0], sums(2, 2));
+        add_keyed(&mut map, 0xabc, 1, 0);
+        assert_eq!(map[&0xabc], sums(16, 3));
+        add_keyed(&mut map, 0x9999_9999, 4, 0);
+        assert_eq!(map[&0], sums(6, 3));
         assert_eq!(map.len(), KEYS_MOST + 1);
+    }
+
+    /// A direct dispatch's threads are its groups times the program's group
+    /// size, marked direct; without the size, or indirect, none are known.
+    /// A key adds them up with the fewest and most of one, and the line
+    /// takes the keys in card milliseconds, the most first.
+    #[test]
+    fn a_keys_direct_dispatches_add_up_their_threads() {
+        assert_eq!(direct_threads([120, 68, 1], Some([8, 8, 1])), DIRECT | (120 * 68 * 64));
+        assert_eq!(direct_threads([0, 4, 4], Some([64, 1, 1])), DIRECT);
+        assert_eq!(direct_threads([7, 1, 1], None), 0);
+        // (Saturating, and the direct bit is never taken for a count.)
+        assert_eq!(direct_threads([u32::MAX; 3], Some([u32::MAX; 3])), u64::MAX);
+        let mut map = HashMap::new();
+        add_keyed(&mut map, 0xa, 30, direct_threads([10, 1, 1], Some([64, 1, 1])));
+        add_keyed(&mut map, 0xa, 10, direct_threads([30, 1, 1], Some([64, 1, 1])));
+        add_keyed(&mut map, 0xa, 20, 0);
+        assert_eq!(map[&0xa], KeySums { ticks: 60, read: 3, direct: 2, threads: 2560, least: 640, most: 1920 });
+        add_keyed(&mut map, 0xb, 90, 0);
+        add_keyed(&mut map, 0xc, 60, direct_threads([1, 1, 1], Some([32, 1, 1])));
+        let said = keyed_said(map, 10.0);
+        let keys: Vec<u64> = said.iter().map(|k| k.key).collect();
+        assert_eq!(keys, [0xb, 0xa, 0xc]);
+        assert_eq!((said[1].ms, said[1].read, said[1].direct, said[1].threads, said[1].least, said[1].most), (6.0, 3, 2, 2560, 640, 1920));
+        assert_eq!((said[0].direct, said[0].least, said[0].most), (0, 0, 0));
+        assert_eq!((said[2].direct, said[2].threads, said[2].least, said[2].most), (1, 32, 32, 32));
+        // No frequency (a heap that said none): no milliseconds, not infinities.
+        let mut one = HashMap::new();
+        add_keyed(&mut one, 1, 5, 0);
+        assert_eq!(keyed_said(one, 0.0)[0].ms, 0.0);
     }
 }

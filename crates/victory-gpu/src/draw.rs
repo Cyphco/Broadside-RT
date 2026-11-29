@@ -732,6 +732,9 @@ pub(crate) struct State {
     /// slot table and views (`crate::rt::walk_binding`), so they may trace:
     /// its dispatch's stamp key says so (`CALL_STAMP_ASSISTED`).
     rt_slotted: bool,
+    /// With `VICTORY_PROGRAM_STATS`: the targets bound, as the runs of draws
+    /// into them are keyed and named (`crate::host::program_stamps`).
+    pass: crate::host::program_stamps::Pass,
     /// Calls to `SetGraphicsRootSignature` / `SetComputeRootSignature` on the host list (tests).
     #[cfg(test)]
     pub(crate) root_binds: [u64; 2],
@@ -2278,6 +2281,21 @@ impl State {
             self.ensured = kept;
         }
         let now = (keys, dsv.as_ref().map(|&(texture, key, _)| (texture.as_raw() as usize, key)));
+        // With `VICTORY_PROGRAM_STATS`: other targets end the run of draws
+        // open in the list, and the next run is keyed by these (each one's
+        // format and size, `crate::host::program_stamps::Pass`).
+        if crate::host::program_stamps::on() && self.host_targets.as_ref().is_none_or(|bound| bound.keys != now) {
+            crate::host::program_stamps::end_run(list);
+            let colour = views.iter().map(|&(texture, ref desc)| {
+                let (w, h) = texture.and_then(|t| rtv_bounds(t, desc.as_ref())).unwrap_or((0, 0));
+                (target_format(texture, desc.as_ref().map_or(DXGI_FORMAT(0), |d| d.Format)), w, h)
+            });
+            let depth = dsv.as_ref().map(|&(texture, _, ref desc)| {
+                let (w, h) = dsv_bounds(texture, desc.as_ref());
+                (target_format(Some(texture), desc.as_ref().map_or(DXGI_FORMAT(0), |d| d.Format)), w, h)
+            });
+            self.pass.set(colour, depth);
+        }
         static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *CACHE.get_or_init(|| std::env::var("VICTORY_BIND_CACHE").map_or(true, |v| v != "0"))
             && self.host_targets.as_ref().is_some_and(|bound| bound.keys == now)
@@ -5098,13 +5116,30 @@ impl State {
         // the structures, two timestamps around it in this list (16 bytes a
         // pair come back; nothing else moves), added up by its program too.
         // An indirect dispatch of such a program is stamped where it is
-        // recorded (`execute_indirect`).
-        let stamp = self.walk_stamped(p).then(|| walk_stamp(list, p, self.rt_slotted)).flatten();
+        // recorded (`execute_indirect`). Its threads (the groups times the
+        // program's group size) go with the stamp, so the line says whether
+        // the program's dispatch is direct and of one size.
+        // With `VICTORY_PROGRAM_STATS`: every dispatch's card time, by its
+        // program and groups, in a pair outside the walking one (the run
+        // of draws open in the list ends there).
+        let program = crate::host::program_stamps::on()
+            .then(|| crate::host::program_stamps::dispatch_begin(list, p.stages.first().map_or(0, |s| s.shader.key), Some([x, y, z])))
+            .flatten();
+        let stamp = self
+            .walk_stamped(p)
+            .then(|| {
+                let threads = crate::host::call_stamps::direct_threads([x, y, z], p.stages.first().and_then(|s| s.translated().threads));
+                walk_stamp(list, p, self.rt_slotted, threads)
+            })
+            .flatten();
         note_defrag(p, Some(u64::from(x) * u64::from(y) * u64::from(z)));
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         if let Some(stamp) = stamp {
             crate::host::call_stamps::stamp_done(list, stamp);
+        }
+        if let Some(program) = program {
+            crate::host::program_stamps::dispatch_end(list, program);
         }
         if crate::barstat::on() {
             let access = self.barstat_access(p, true);
@@ -5791,6 +5826,7 @@ impl State {
                     if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
                         list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, _total, &self.user);
                     }
+                    self.program_draw(list);
                     // SAFETY: an open list with the pipeline bound and a grid within host limits.
                     unsafe { l6.DispatchMesh(x, y, z) };
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
@@ -6448,6 +6484,7 @@ impl State {
         let rects = self.topology == RECTANGLES && !self.completes_rects();
         let ran = ready && (!rects || self.rectangles(list, vertices, first));
         if ran {
+            self.program_draw(list);
             // Rectangles were expanded into their own vertex buffers.
             let (count, from) = if rects {
                 (vertices / 3 * 6, 0)
@@ -6909,6 +6946,7 @@ impl State {
         }
         let ran = !lost && self.prepare(list, true);
         if ran {
+            self.program_draw(list);
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
             // SAFETY: an open list with everything set.
@@ -6933,6 +6971,16 @@ impl State {
     fn finish_depth_writes(&mut self, list: &HostList) {
         if list.twins_written() {
             self.replay(list);
+        }
+    }
+
+    /// With `VICTORY_PROGRAM_STATS`: a draw of the pipeline bound is
+    /// recorded into `list` next. It joins the run of draws the list has
+    /// open into these targets, or opens one keyed by them and its programs
+    /// (`crate::host::program_stamps::draw`). Off, one cached flag.
+    fn program_draw(&self, list: &HostList) {
+        if crate::host::program_stamps::on() {
+            crate::host::program_stamps::draw(list, &self.pass, crate::pipeline::host_pipeline(self.pipeline as This));
         }
     }
 
@@ -7417,8 +7465,17 @@ impl State {
                 // structures, as in `dispatch` (`VICTORY_BVH_STATS`). Only
                 // here: with `VICTORY_INDIRECT_MERGE=1` an execution held
                 // back is recorded later and a joined one has no call of
-                // its own, so those are in no stamp.
-                let stamp = (kind == DISPATCH && self.walk_stamped(p)).then(|| walk_stamp(list, p, self.rt_slotted)).flatten();
+                // its own, so those are in no stamp. (No threads: the
+                // groups are the card's.) The same holds for the stamps of
+                // `VICTORY_PROGRAM_STATS`: a dispatch by its program, a draw
+                // in the run into its targets.
+                let program = (kind == DISPATCH && crate::host::program_stamps::on())
+                    .then(|| crate::host::program_stamps::dispatch_begin(list, p.stages.first().map_or(0, |s| s.shader.key), None))
+                    .flatten();
+                if kind != DISPATCH && crate::host::program_stamps::on() {
+                    crate::host::program_stamps::draw(list, &self.pass, Some(p));
+                }
+                let stamp = (kind == DISPATCH && self.walk_stamped(p)).then(|| walk_stamp(list, p, self.rt_slotted, 0)).flatten();
                 // SAFETY: an open list with everything set; the scratch buffer and
                 // host copies are kept alive by the list, and the signature is cached.
                 unsafe {
@@ -7433,6 +7490,9 @@ impl State {
                 };
                 if let Some(stamp) = stamp {
                     crate::host::call_stamps::stamp_done(list, stamp);
+                }
+                if let Some(program) = program {
+                    crate::host::program_stamps::dispatch_end(list, program);
                 }
                 if kind == MESH {
                     self.mesh_scissor(list, false);
@@ -7545,9 +7605,10 @@ fn dispatch_groups(threads: [u32; 3], size: [u32; 3]) -> [u32; 3] {
 /// pipeline has no stage), with `CALL_STAMP_ASSISTED` when its walks were
 /// given the hardware's slots (`slotted`), and `CALL_STAMP_WHOLE` too when
 /// every one of them is guided by the card, `CALL_STAMP_MIXED` when only
-/// some are (the rest bound), so their card time is said apart. None if the
-/// timestamps cannot be had.
-fn walk_stamp(list: &HostList, p: &HostPipeline, slotted: bool) -> Option<crate::host::call_stamps::CallStamp> {
+/// some are (the rest bound), so their card time is said apart; with the
+/// dispatch's `threads` (`call_stamps::direct_threads`, 0 for an indirect
+/// one). None if the timestamps cannot be had.
+fn walk_stamp(list: &HostList, p: &HostPipeline, slotted: bool, threads: u64) -> Option<crate::host::call_stamps::CallStamp> {
     let key = p.stages.first().map_or(0, |s| s.shader.key);
     // (A key of 0 stays 0: by kind alone, never a program's.)
     let key = if slotted && key != 0 { key | crate::host::call_stamps::CALL_STAMP_ASSISTED } else { key };
@@ -7561,7 +7622,18 @@ fn walk_stamp(list: &HostList, p: &HostPipeline, slotted: bool) -> Option<crate:
         _ => 0,
     };
     let key = key | bit;
-    crate::host::call_stamps::stamp_here_keyed(list, crate::host::call_stamps::CALL_STAMP_TRACE, key)
+    crate::host::call_stamps::stamp_here_threads(list, crate::host::call_stamps::CALL_STAMP_TRACE, key, threads)
+}
+
+/// The format a target is drawn in, as `VICTORY_PROGRAM_STATS` names a pass:
+/// its view's, or its texture's where the view names none (0 without
+/// either).
+fn target_format(texture: Option<&ID3D12Resource>, view: DXGI_FORMAT) -> u32 {
+    if view.0 != 0 {
+        return view.0 as u32;
+    }
+    // SAFETY: a live resource.
+    texture.map_or(0, |t| unsafe { t.GetDesc() }.Format.0 as u32)
 }
 
 /// Where a compute pipeline's user data has a word the host computes: the

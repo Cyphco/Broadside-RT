@@ -2600,9 +2600,12 @@ fn topped_said(frames: f64, tied: usize) -> String {
     }
     let vetoed = if vetoed.is_empty() { "none".to_string() } else { vetoed.join(", ") };
     // The top levels built on the card: their verdicts are counted above
-    // as they come in, up to HOLD frames after the build.
+    // as they come in, up to HOLD frames after the build. Not run and no
+    // copy at the build are said as counts since the last line too: a rate
+    // of 0.0 a frame can hide a few events over ten seconds.
     let on_the_card = format!(
-        "on the card {:.1} a frame ({:.0} instances each; verdicts up to {HOLD} frames late; not run {:.1}, no copy at the build {:.1})",
+        "on the card {:.1} a frame ({:.0} instances each; verdicts up to {HOLD} frames late; not run {:.1} ({card_unrun} since the last line), \
+         no copy at the build {:.1} ({card_unread} since the last line))",
         per(card),
         card_instances as f64 / card.max(1) as f64,
         per(card_unrun),
@@ -6930,7 +6933,13 @@ mod tests {
         assert!(again.contains("top built 0.0 a frame, whole 0.0 (0 instances each), vetoed 0.0 (none)"), "{again}");
         assert!(again.contains("none free 0.0 a frame, not recorded 0"), "{again}");
         assert!(again.contains("walk dispatches bound to the slots 0.0, to none 0.0 a frame (with a slot's row left out for its veto or a pending verdict 0.0)"), "{again}");
-        assert!(again.contains("on the card 0.0 a frame (0 instances each; verdicts up to 8 frames late; not run 0.0, no copy at the build 0.0)"), "{again}");
+        assert!(
+            again.contains(
+                "on the card 0.0 a frame (0 instances each; verdicts up to 8 frames late; not run 0.0 (0 since the last line), \
+                 no copy at the build 0.0 (0 since the last line))"
+            ),
+            "{again}"
+        );
 
         // Top levels built on the card: counted as built when made (800
         // instances in two), and as what they were when their verdicts come
@@ -6958,7 +6967,7 @@ mod tests {
             said.contains(
                 "top built 1.0 a frame, whole 0.5 (500 instances each), vetoed 1.5 (bottom levels missing 0.5 (7 instances each: not yet named 0 \
                  (retried 0), inside another 0, refused 0, never built 7), no copy 0.5, short records 0.5); on the card 1.0 a frame (400 instances \
-                 each; verdicts up to 8 frames late; not run 0.5, no copy at the build 0.5)"
+                 each; verdicts up to 8 frames late; not run 0.5 (1 since the last line), no copy at the build 0.5 (1 since the last line))"
             ),
             "{said}"
         );

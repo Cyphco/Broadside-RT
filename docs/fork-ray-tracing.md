@@ -173,7 +173,13 @@ level, unpacked, copies by mode) and traced (dispatches and draws a frame
 that walk the structures), and the calls' time in the library and in ours.
 `VICTORY_BVH_STATS=1` adds the card's time per kind of call and for the
 dispatches that walk the structures (`trace`), and the geometry counts;
-`VICTORY_RT_TRACE=1` logs the first calls of each kind whole.
+`VICTORY_RT_TRACE=1` logs the first calls of each kind whole. Each program
+on the trace line ends with its direct dispatches and their threads
+(`[1.0 direct of N threads]`, a range with its mean when the size varies,
+or `[indirect]`), and our time on the title's threads is split by hook.
+`VICTORY_PROGRAM_STATS=1` does the same for every compute dispatch, and for
+the draws by run into one set of targets, in a line of its own every ten
+seconds (`card time by program`; see `crates/victory-gpu/src/host/program_stamps.rs`).
 
 ### The runs it was measured in
 

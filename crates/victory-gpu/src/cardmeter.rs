@@ -51,6 +51,11 @@ pub(crate) enum Kind {
 /// every other host list.
 static TOTALS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
+/// With `VICTORY_PROGRAM_STATS`: microseconds of every other host list (as
+/// `TOTALS[4]`) since its ten-second line last took them
+/// ([`lists_us_for_programs`]), the frame's card time its shares are of.
+static FOR_PROGRAMS: AtomicU64 = AtomicU64::new(0);
+
 /// Pairs of timestamps in the ring.
 const PAIRS: u32 = 32768;
 /// A pair is read this long after it was recorded.
@@ -185,6 +190,13 @@ pub(crate) fn line(frames: f64) {
         ms(check_us),
         checks as f64 / frames
     );
+}
+
+/// For the line of `VICTORY_PROGRAM_STATS` (`crate::host::program_stamps`):
+/// the card's microseconds in the title's lists and our present copies since
+/// it last asked, read a second after they ran. None with the meter off.
+pub(crate) fn lists_us_for_programs() -> Option<u64> {
+    on().then(|| FOR_PROGRAMS.swap(0, Relaxed))
 }
 
 /// A list of `kind` begins here: the first timestamp of a pair.
@@ -329,6 +341,9 @@ pub(crate) fn collect() {
             Kind::Lists => {
                 TOTALS[4].fetch_add(us, Relaxed);
                 TOTALS[5].fetch_add(1, Relaxed);
+                if crate::host::program_stamps::on() {
+                    FOR_PROGRAMS.fetch_add(us, Relaxed);
+                }
                 if let Some(name) = m.names.remove(&pair) {
                     let e = m.by_name.entry(name).or_insert((0, 0));
                     e.0 += 1;

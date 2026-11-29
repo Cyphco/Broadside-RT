@@ -1912,6 +1912,10 @@ pub(crate) struct HostList {
     /// With `crate::cardmeter::pipelines`: the pair of the pipeline bound
     /// last, open until the next one is bound or the list closes.
     pipeline_meter: AtomicU32,
+    /// With `VICTORY_PROGRAM_STATS`: the run of draws into one set of
+    /// targets that is open in this list ([`program_stamps`]), until the
+    /// targets change, a dispatch comes or the list closes.
+    program_run: Mutex<Option<program_stamps::Run>>,
     /// The texts of the markers `note_op` set, in order (for device-removed
     /// data without marker texts), with the host GPU range a copy reads.
     #[cfg(feature = "diagnostics")]
@@ -2514,7 +2518,7 @@ fn record_twin_copy(
 }
 
 /// Whether device-removed data is on (`VICTORY_D3D12_DRED`, diagnostics
-/// builds).
+/// builds; `=faults` alone is in every build, [`dred_faults`]).
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_DRED") && !dred_faults() && !dred_light())
@@ -2538,12 +2542,15 @@ pub(crate) fn dred_any() -> bool {
 
 /// Whether only the faulting address of a removed device is kept
 /// (`VICTORY_D3D12_DRED=faults`): no breadcrumbs, no markers and no texts, so
-/// it costs next to nothing and can stay on while the title is played.
+/// it costs next to nothing and can stay on while the title is played. In
+/// every build, release too (the other two need a diagnostics build): a
+/// removal in a release run could not be told a fault or a hang, because
+/// the page-fault tracking was compiled out (the removal of 2026-11-28).
+/// It names our objects as well, so the faulting address can be said by
+/// allocation.
 pub(crate) fn dred_faults() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "faults")
-    })
+    *ON.get_or_init(|| std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "faults"))
 }
 
 /// The lists alive while device-removed data is on, by the number their name
@@ -6509,6 +6516,7 @@ mod send_thread;
 pub(crate) mod sets;
 pub(crate) use send::{goes_as_words, own as own_sends, words_under};
 pub(crate) mod call_stamps;
+pub(crate) mod program_stamps;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
 mod torn;
@@ -6972,6 +6980,7 @@ impl Host {
                 _alive: Counted::new(),
                 meter: AtomicU32::new(meter),
                 pipeline_meter: AtomicU32::new(u32::MAX),
+                program_run: Mutex::new(None),
                 #[cfg(feature = "diagnostics")]
                 notes,
                 #[cfg(feature = "diagnostics")]
@@ -9981,6 +9990,12 @@ impl HostList {
         let _closing = crate::timeline::span("closing a host list");
         self.left_open[0].store(0, Ordering::Release);
         self.flush_indirect();
+        // The run of draws open here ends with the title's last draw (and
+        // the executions held back, just recorded), not with what we record
+        // below to close the list.
+        if program_stamps::on() {
+            program_stamps::end_run(self);
+        }
         self.leave_mesh();
         self.twins_to_depth(false);
         self.textures_back();
@@ -10165,6 +10180,9 @@ impl HostList {
         self.has_prelude_uploads.store(false, Ordering::Relaxed);
         self.has_twins.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if program_stamps::on() {
+            program_stamps::list_reset(self);
+        }
         #[cfg(feature = "diagnostics")]
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
@@ -14521,6 +14539,8 @@ impl Meter {
         crate::resource::slot_evict_line();
         card_clock_line(frames, ms);
         crate::cardmeter::line(frames);
+        // (Every ten seconds of these, with `VICTORY_PROGRAM_STATS`.)
+        program_stamps::line();
         two_queues::line(frames);
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
