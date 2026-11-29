@@ -416,6 +416,9 @@ struct Lower<'a> {
     numbers: OnceCell<HashSet<Value>>,
     /// The instructions reading each value, made on first use ([`Self::computed_with`]).
     readers: OnceCell<HashMap<Value, Vec<&'a Inst>>>,
+    /// Which descriptors pick from each scalar load, made on first use
+    /// ([`Self::descriptor_data`]).
+    load_uses: OnceCell<descriptor_data::LoadUses>,
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
@@ -1670,6 +1673,7 @@ impl<'a> Lower<'a> {
             scalar: x.res.scalar.iter().copied().collect(),
             numbers: OnceCell::new(),
             readers: OnceCell::new(),
+            load_uses: OnceCell::new(),
             exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
             interps: {
                 let mut m: HashMap<Site, &Interp> = x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
@@ -3203,7 +3207,7 @@ impl<'a> Lower<'a> {
     /// lane's back and compares the lanes' with them.
     fn computed_with(&self, v: Value, depth: u32) -> bool {
         // Indexed: a scan of the whole program per call, again for each move it follows,
-        // took 39f0e9aeb156a61c (13890 blocks, 2453 descriptor loads) 25-45 s.
+        // took one program of the title (13890 blocks, 2453 descriptor loads) 25-45 s.
         let readers = self.readers.get_or_init(|| {
             let mut readers: HashMap<Value, Vec<&'a Inst>> = HashMap::default();
             for i in self.x.p.blocks.iter().flat_map(|b| &b.insts) {
@@ -8510,7 +8514,7 @@ impl<'a> Lower<'a> {
     /// the host's heap).
     ///
     /// Tables too: a view that does not begin on 16 bytes cannot be raw, and
-    /// a pixel program of the main pass (3711fdad456538a1, stopped at in the
+    /// a pixel program of the main pass (stopped at in the
     /// device losses of runs n03 and n04) reads a structured one of 8 byte
     /// elements at 8 as raw bytes per lane.
     fn raw_twin(&mut self, src: &Source, index: V, sampler: bool, props: (u32, u32)) -> (V, bool) {

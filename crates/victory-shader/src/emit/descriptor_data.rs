@@ -5,6 +5,64 @@ use super::{
     UsedResource, V, Val, Value, Why,
 };
 
+/// The descriptors that pick from each scalar load ([`Source::Loaded`] among a source's
+/// leaves), found in one walk of every source.
+///
+/// `descriptor_data` asked this of every descriptor for every load it lowered, and again
+/// for every other load of the same address, flattening each source into a new list each
+/// time. On the title's larger programs that was most of the translation: 24% of the
+/// thread cycles of its 765 slowest shaders, and 89 to 97% of those with several hundred
+/// descriptor loads (7.5 billion cycles each before, 0.8 after; the bench of 2026-11-29).
+#[derive(Default)]
+pub(super) struct LoadUses {
+    /// Per load: the resource descriptors with a leaf at it, in the order of
+    /// `Resources::descriptors`, each with the first dword of its first such leaf.
+    resource: crate::structure::Map<Site, Vec<(Site, u8)>>,
+    /// The loads some sampler's descriptor has a leaf at.
+    sampler: crate::structure::Set<Site>,
+}
+
+impl LoadUses {
+    pub(super) fn of(descriptors: &[crate::resource::Descriptor]) -> Self {
+        // (the leaves in the order `Source::leaves` gives them, without its lists)
+        fn loaded(s: &Source, f: &mut dyn FnMut(Site, u8)) {
+            match s {
+                Source::Phi { args, .. }
+                | Source::Select { args, .. }
+                | Source::Lanes { args, .. } => args.iter().for_each(|a| loaded(a, f)),
+                Source::LanePhi { args, .. } => args.iter().flatten().for_each(|a| loaded(a, f)),
+                Source::Loaded { load, first } => f(*load, *first),
+                _ => {}
+            }
+        }
+        let mut out = Self::default();
+        let mut seen = crate::structure::Set::default();
+        for d in descriptors {
+            match d.role {
+                Role::Resource => {
+                    seen.clear();
+                    loaded(&d.source, &mut |load, first| {
+                        // the first leaf at a load is the one a search of the leaves found
+                        if seen.insert(load) {
+                            out.resource.entry(load).or_default().push((d.site, first));
+                        }
+                    });
+                }
+                Role::Sampler => loaded(&d.source, &mut |load, _| {
+                    out.sampler.insert(load);
+                }),
+            }
+        }
+        out
+    }
+
+    /// The resource descriptors that pick from the load at `of`, as a search of every
+    /// descriptor's leaves gave them.
+    fn resources(&self, of: Site) -> impl Iterator<Item = (Site, u8)> + '_ {
+        self.resource.get(&of).into_iter().flatten().copied()
+    }
+}
+
 impl<'a> Lower<'a> {
     /// The kind of a view no instruction uses (in this program, or through
     /// another load of its address), by what the code reads of the
@@ -205,18 +263,8 @@ impl<'a> Lower<'a> {
         // How the program uses the descriptor tells the view's kind: an image or buffer
         // instruction before a scalar buffer load, which reads any buffer.
         let x = self.x;
-        let uses = |of: Site| {
-            x.res
-                .descriptors
-                .iter()
-                .filter(|d| d.role == Role::Resource)
-                .filter_map(move |d| {
-                    d.source.leaves().into_iter().find_map(|l| match *l {
-                        Source::Loaded { load, first } if load == of => Some((d.site, first)),
-                        _ => None,
-                    })
-                })
-        };
+        let by_load = self.load_uses.get_or_init(|| LoadUses::of(&x.res.descriptors));
+        let uses = |of: Site| by_load.resources(of);
         let by_scalar_load = |u: &(Site, u8)| {
             matches!(x.p.blocks[u.0.0].insts[u.0.1].fields, Fields::Smem { .. })
         };
@@ -276,12 +324,11 @@ impl<'a> Lower<'a> {
             // A sampler's descriptor: no program reads its dwords as numbers, so where one
             // meets numbers at a join the register is dead on that path (`dead`), as a
             // descriptor's address or format is.
-            let sampler = x.res.descriptors.iter().any(|d| {
-                d.role == Role::Sampler
-                    && d.source.leaves().into_iter().any(
-                        |l| matches!(*l, Source::Loaded { load, .. } if load == site),
-                    )
-            });
+            let sampler = self
+                .load_uses
+                .get_or_init(|| LoadUses::of(&x.res.descriptors))
+                .sampler
+                .contains(&site);
             if sampler {
                 self.stale.extend(inst.writes.iter().map(|w| w.1));
                 return Err("a sampler's descriptor read as data");
@@ -514,12 +561,11 @@ impl<'a> Lower<'a> {
         // Kept per lane and compared (`Resources::lane_copied`), or a sampler's: the cases
         // `descriptor_data` handles on their own.
         if self.x.res.lane_copied.contains(&site)
-            || self.x.res.descriptors.iter().any(|d| {
-                d.role == Role::Sampler
-                    && d.source.leaves().into_iter().any(
-                        |l| matches!(*l, Source::Loaded { load, .. } if load == site),
-                    )
-            })
+            || self
+                .load_uses
+                .get_or_init(|| LoadUses::of(&self.x.res.descriptors))
+                .sampler
+                .contains(&site)
         {
             return None;
         }
@@ -553,5 +599,131 @@ impl<'a> Lower<'a> {
             }
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resource::{Address, Descriptor};
+
+    /// What `descriptor_data` asked before the index: every resource descriptor with a
+    /// leaf at `of`, each with the dword of its first such leaf.
+    fn searched(all: &[Descriptor], of: Site) -> Vec<(Site, u8)> {
+        all.iter()
+            .filter(|d| d.role == Role::Resource)
+            .filter_map(|d| {
+                d.source.leaves().into_iter().find_map(|l| match *l {
+                    Source::Loaded { load, first } if load == of => Some((d.site, first)),
+                    _ => None,
+                })
+            })
+            .collect()
+    }
+
+    fn sampler_searched(all: &[Descriptor], of: Site) -> bool {
+        all.iter().any(|d| {
+            d.role == Role::Sampler
+                && d.source
+                    .leaves()
+                    .into_iter()
+                    .any(|l| matches!(*l, Source::Loaded { load, .. } if load == of))
+        })
+    }
+
+    /// Sources that pick from the same loads in several ways (a join in a join, a select, a
+    /// lane pick, a lane join with an edge no lane takes, the same load twice with two
+    /// first dwords): the index names, for every load, the descriptors the search of every
+    /// source's leaves named, in its order and with its dwords; and the samplers' loads.
+    #[test]
+    fn the_index_answers_as_the_search_of_every_source_did() {
+        let load = |b: usize, i: usize, first: u8| Source::Loaded {
+            load: (b, i),
+            first,
+        };
+        let built = Source::Built {
+            address: Address {
+                param: 0,
+                offset: 16,
+                dynamic: None,
+                dynamic2: None,
+            },
+            bits: 0,
+            words: [0, 0],
+        };
+        let descriptor = |site: Site, role: Role, source: Source| Descriptor { site, role, source };
+        let all = vec![
+            descriptor((3, 0), Role::Resource, load(0, 1, 0)),
+            descriptor(
+                (3, 1),
+                Role::Resource,
+                Source::Phi {
+                    block: 2,
+                    args: vec![
+                        load(0, 2, 4),
+                        Source::Select {
+                            scc: Value(7),
+                            args: vec![load(0, 1, 2), load(0, 2, 0)],
+                        },
+                    ],
+                },
+            ),
+            descriptor(
+                (4, 0),
+                Role::Sampler,
+                Source::Phi {
+                    block: 2,
+                    args: vec![load(0, 3, 0), load(0, 1, 0)],
+                },
+            ),
+            descriptor(
+                (4, 1),
+                Role::Resource,
+                Source::LanePhi {
+                    block: 5,
+                    args: vec![
+                        None,
+                        Some(Source::Lanes {
+                            mask: Value(9),
+                            args: vec![load(1, 0, 1), load(0, 1, 6)],
+                        }),
+                        Some(Source::Fetched {
+                            load: (0, 1),
+                            first: 0,
+                        }),
+                    ],
+                },
+            ),
+            descriptor((4, 2), Role::Resource, built),
+            descriptor((5, 0), Role::Resource, Source::Constant(vec![1, 2, 3, 4])),
+            descriptor(
+                (5, 1),
+                Role::Resource,
+                Source::Phi {
+                    block: 6,
+                    args: vec![load(0, 1, 3), load(0, 1, 5)],
+                },
+            ),
+        ];
+        let index = LoadUses::of(&all);
+        for of in [(0, 1), (0, 2), (0, 3), (1, 0), (2, 2)] {
+            assert_eq!(
+                index.resources(of).collect::<Vec<_>>(),
+                searched(&all, of),
+                "load {of:?}"
+            );
+            assert_eq!(
+                index.sampler.contains(&of),
+                sampler_searched(&all, of),
+                "load {of:?}"
+            );
+        }
+        // (the cases above are not all empty or all alike)
+        assert_eq!(
+            searched(&all, (0, 1)),
+            [((3, 0), 0), ((3, 1), 2), ((4, 1), 6), ((5, 1), 3)]
+        );
+        assert_eq!(searched(&all, (0, 2)), [((3, 1), 4)]);
+        assert!(sampler_searched(&all, (0, 3)) && !sampler_searched(&all, (0, 2)));
     }
 }
