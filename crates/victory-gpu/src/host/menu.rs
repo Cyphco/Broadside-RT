@@ -321,12 +321,18 @@ const ITEMS: &[Item] = &[
     // but keeps the title's full walk, to count what the bound would have changed. BOUND ONLY is the bound as
     // ON first shipped it (the trace only says where the title's boxes begin), to measure ON against. CHECK GUIDED
     // counts as CHECK does, with the walks the card ends or guides beside the full walk, to prove they answer the same.
+    // NATIVE has the card drive the lane walks (the title's own triangle test on the leaf handed over), NATIVE (CARD
+    // TRIANGLE) answers that leaf from the card's own hit, and CHECK NATIVE runs the title's whole walk behind the driven
+    // one and counts both.
     Item {
         var: "VICTORY_RT_HW",
         label: "RAY TRACING HARDWARE (RTX)",
-        values: &[("", "OFF"), ("1", "ON"), ("bound", "BOUND ONLY"), ("check", "CHECK (SLOW)"), ("check-guided", "CHECK GUIDED (SLOW)")],
+        values: &[("", "OFF"), ("1", "ON"), ("bound", "BOUND ONLY"), ("check", "CHECK (SLOW)"), ("check-guided", "CHECK GUIDED (SLOW)"), ("native", "NATIVE"), ("native-card", "NATIVE (CARD TRIANGLE)"), ("check-native", "CHECK NATIVE (SLOW)")],
         live: false,
     },
+    // The native modes' trace using the walk's own instance mask where one is recognised (`crate::rt`,
+    // VICTORY_RT_HW_MASK). Only read in the native modes; unset, every instance is presented.
+    Item { var: "VICTORY_RT_HW_MASK", label: "RAY TRACING NATIVE: WALK MASK", values: UNSET_ON, live: false },
     // Reflex by itself (`streamline::reflex`): its sleep and the frame's own markers. Needs DLSS or frame
     // generation on, which load Streamline.
     Item { var: "VICTORY_REFLEX", label: "REFLEX (UNTESTED)", values: &[("", "OFF"), ("on", "ON"), ("boost", "ON + BOOST")], live: false },
@@ -620,8 +626,13 @@ fn about_item(var: &str) -> [&'static str; 3] {
         ],
         "VICTORY_RT_HW" => [
             "RAY TRACING ON THE RTX CARD CORES: THE WALKS THE GAME ASKS",
-            "FOR GO TO THE CARD. NEEDS RAY TRACING NATIVE ON. CHECK AND",
-            "BOUND ONLY ARE FOR MEASURING, CHECK IS SLOW.",
+            "FOR GO TO THE CARD. NEEDS RAY TRACING NATIVE ON. NATIVE",
+            "LETS THE CARD DRIVE THEM. THE CHECK MODES ARE SLOW.",
+        ],
+        "VICTORY_RT_HW_MASK" => [
+            "THE NATIVE MODES SKIP THE INSTANCES THE WALK ITSELF WOULD",
+            "SKIP BY ITS MASK. NEEDS A NATIVE HARDWARE MODE. IF CHECK",
+            "NATIVE COUNTS A MASK WRONG, LEAVE IT OFF.",
         ],
         "VICTORY_RT_NATIVE" => [
             "RAY TRACING BUILT AND WALKED ON THE CARD AS THE GAME ASKS.",

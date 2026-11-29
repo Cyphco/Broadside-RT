@@ -890,6 +890,9 @@ fn report() {
     if victory_gpu::rt_on() {
         for check in victory_gpu::rt_check_taken() {
             tracing::info!("{}", check_said(&check));
+            if check.native != 0 {
+                tracing::info!("{}", native_said(&check));
+            }
         }
     }
 }
@@ -924,11 +927,17 @@ fn threads_said(k: &victory_gpu::CallStampKey, frames: f64) -> String {
 /// (`CALL_STAMP_MIXED`), all bound (`CALL_STAMP_ASSISTED` alone, the trace
 /// only says where their boxes begin), or emulated (none). The guided bits
 /// are only ever set with the assisted one; alone they are not believed.
-fn stamp_how(key: u64) -> &'static str {
+///
+/// With the native modes on (`native`), the guided names are the native ones:
+/// the walks the card drives are said "hardware (native)", with the bound ones
+/// among them "hardware (native and bound)".
+fn stamp_how(key: u64, native: bool) -> &'static str {
     let assisted = key & victory_gpu::CALL_STAMP_ASSISTED != 0;
     let whole = key & victory_gpu::CALL_STAMP_WHOLE != 0;
     let mixed = key & victory_gpu::CALL_STAMP_MIXED != 0;
     match (assisted, whole, mixed) {
+        (true, true, _) if native => "hardware (native)",
+        (true, false, true) if native => "hardware (native and bound)",
         (true, true, _) => "hardware (guided)",
         (true, false, true) => "hardware (guided and bound)",
         (true, false, false) => "hardware (bound)",
@@ -995,6 +1004,49 @@ fn check_said(c: &victory_gpu::RtCheck) -> String {
     )
 }
 
+/// The native modes' line of one program, after [`check_said`]'s (printed when
+/// the program's walks were driven): the walks the card drove, of those the
+/// ones whose seal said not whole and the ones that found no slot; the
+/// instances entered and declined; the leaves handed, a walk, with the
+/// commits; the rounds (box and triangle tests past a driven walk's first), a
+/// walk; the lanes left to the title's own walk; the title's hits short of
+/// the driven walk's extent, as most lost, with its part of the leaves
+/// handed; and the instances a recognised mask would have hidden (must be 0
+/// for the mask to be asked for). The parts a walk are over the walks driven
+/// (1 for none), the lost part over the leaves handed (1 for none).
+/// Totals since the last line.
+fn native_said(c: &victory_gpu::RtCheck) -> String {
+    let walks = c.native.max(1) as f64;
+    // (a walk takes one round to begin, and one for every instance entered or declined)
+    let rounds = 1.0 + (c.rounds + c.entered + c.declined_instance) as f64 / walks;
+    format!(
+        "ray tracing native check {}: native {} (not whole {}, no slot {}); instances entered {}, declined {}; \
+         leaves handed {} ({:.1} a walk), commits {}; rounds {} ({:.1} a walk); left to the title's own walk {}; \
+         lost at most {} ({:.1e} of the handed); mask wrong {}",
+        program_name(c.key),
+        c.native,
+        c.not_whole,
+        c.unassisted,
+        c.entered,
+        c.declined_instance,
+        c.leaf_given,
+        c.leaf_given as f64 / walks,
+        c.commits,
+        c.rounds,
+        rounds,
+        c.nat_own,
+        c.native_lost,
+        c.native_lost as f64 / c.leaf_given.max(1) as f64,
+        c.mask_wrong,
+    )
+}
+
+/// The seal's part of the stats line (`victory_gpu::rt_seal_said`) as a clause
+/// to append to it; nothing when the seal said nothing (outside the native modes).
+fn seal_part(said: String) -> String {
+    if said.is_empty() { said } else { format!("; {said}") }
+}
+
 /// The line of `VICTORY_BVH_STATS` and `VICTORY_BVH_SIZE_EARLY`, per frame
 /// over the `frames` since the last one, with the standing counts the report
 /// took (`made`). The card's milliseconds are of calls recorded at least
@@ -1040,13 +1092,14 @@ fn stats_line(frames: f64, made: &Taken) {
     // bits say whether the walk was helped by the hardware's structures, and
     // whether all or some of its walks were guided by the card; then its
     // direct dispatches and their threads.
+    let native = victory_gpu::rt_native();
     let programs: Vec<String> = card
         .by_key
         .iter()
         .take(PROGRAMS_SAID)
         .map(|k| {
             let name = program_name(k.key);
-            let how = stamp_how(k.key);
+            let how = stamp_how(k.key, native);
             format!("{name} {:.2} ({:.1}) {how} [{}]", k.ms / frames, k.read as f64 / frames, threads_said(k, frames))
         })
         .collect();
@@ -1060,7 +1113,7 @@ fn stats_line(frames: f64, made: &Taken) {
             victory_gpu::rt_top_said(frames),
             card.ms[victory_gpu::CALL_STAMP_HW_BOTTOM] / frames,
             card.ms[victory_gpu::CALL_STAMP_HW_TOP] / frames
-        )
+        ) + &seal_part(victory_gpu::rt_seal_said(frames))
     } else {
         String::new()
     };
@@ -2008,6 +2061,40 @@ mod tests {
         assert_eq!(program_name(0), "#other");
     }
 
+    /// The native line says every count, the parts a walk over the walks
+    /// driven and the lost part over the leaves handed, with no division by 0.
+    #[test]
+    fn a_programs_native_counts_are_said_whole() {
+        let c = victory_gpu::RtCheck {
+            key: 0x7123_4567_89ab_cdef,
+            native: 100,
+            not_whole: 4,
+            unassisted: 3,
+            entered: 150,
+            declined_instance: 50,
+            leaf_given: 200,
+            commits: 90,
+            rounds: 250,
+            nat_own: 6,
+            native_lost: 2,
+            mask_wrong: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            native_said(&c),
+            "ray tracing native check #123456789abcdef: native 100 (not whole 4, no slot 3); instances entered 150, declined 50; \
+             leaves handed 200 (2.0 a walk), commits 90; rounds 250 (5.5 a walk); left to the title's own walk 6; \
+             lost at most 2 (1.0e-2 of the handed); mask wrong 0"
+        );
+        let none = native_said(&victory_gpu::RtCheck::default());
+        assert!(none.starts_with("ray tracing native check #other: native 0 (not whole 0, no slot 0)"), "{none}");
+        assert!(none.contains("rounds 0 (1.0 a walk)") && none.ends_with("mask wrong 0"), "{none}");
+        assert!(!none.contains("NaN") && !none.contains("inf"), "{none}");
+        // The seal's clause is appended with its separator, or not at all.
+        assert_eq!(seal_part(String::new()), "");
+        assert_eq!(seal_part("seal a frame: sealed 1.0".to_string()), "; seal a frame: sealed 1.0");
+    }
+
     /// The trace line labels a program's direct dispatches by their threads:
     /// one size, a range with its mean, or indirect.
     #[test]
@@ -2044,14 +2131,20 @@ mod tests {
         assert_eq!(whole, 1 << 62, "the bit below the assisted one");
         assert_eq!(mixed, 1 << 61, "the bit below that");
         let key = 0x0123_4567_89ab_cdef;
-        assert_eq!(stamp_how(key), "emulated");
-        assert_eq!(stamp_how(key | assisted), "hardware (bound)");
-        assert_eq!(stamp_how(key | assisted | whole), "hardware (guided)");
-        assert_eq!(stamp_how(key | assisted | mixed), "hardware (guided and bound)");
+        assert_eq!(stamp_how(key, false), "emulated");
+        assert_eq!(stamp_how(key | assisted, false), "hardware (bound)");
+        assert_eq!(stamp_how(key | assisted | whole, false), "hardware (guided)");
+        assert_eq!(stamp_how(key | assisted | mixed, false), "hardware (guided and bound)");
         // (guided bits without assisted are never stamped: not believed)
-        assert_eq!(stamp_how(key | whole), "emulated");
-        assert_eq!(stamp_how(key | mixed), "emulated");
-        assert_eq!(stamp_how(0), "emulated");
+        assert_eq!(stamp_how(key | whole, false), "emulated");
+        assert_eq!(stamp_how(key | mixed, false), "emulated");
+        assert_eq!(stamp_how(0, false), "emulated");
+        // The native modes name the same walks natively; bound and emulated stay as they are.
+        assert_eq!(stamp_how(key | assisted | whole, true), "hardware (native)");
+        assert_eq!(stamp_how(key | assisted | mixed, true), "hardware (native and bound)");
+        assert_eq!(stamp_how(key | assisted, true), "hardware (bound)");
+        assert_eq!(stamp_how(key | whole, true), "emulated");
+        assert_eq!(stamp_how(0, true), "emulated");
         // The name is the program's alone, bits 61 and 62 set or not.
         for bits in [0, assisted, whole, mixed, assisted | whole, assisted | mixed] {
             assert_eq!(program_name(key | bits), "#123456789abcdef", "{bits:#x}");
