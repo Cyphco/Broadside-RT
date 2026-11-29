@@ -130,14 +130,9 @@ pub(super) struct Advance {
     pub(super) index: V,
     /// `check-native`: which link failed, 0 none, then [`OWN_COUNTS`] in order.
     pub(super) reason: Option<V>,
-    /// `check-native` with places: the node was found at a place other than the
-    /// candidate's own index.
-    pub(super) moved: Option<V>,
     /// `check-native`: the index is at or past the header's instance count, with
     /// the table's entry empty.
     pub(super) past: Option<V>,
-    /// `check-native`: the instance node's id is not the candidate's.
-    pub(super) id_off: Option<V>,
 }
 
 impl<'a> Lower<'a> {
@@ -515,6 +510,7 @@ impl<'a> Lower<'a> {
                 (rt_count::NAT_OWN, strayed),
                 (rt_count::OWN_STRAY, strayed),
             ];
+            self.nat_offer_counts(quiet, w, give_instance, &mut counts);
             if let Some(hidden) = w.n.hidden {
                 // (the title entered an instance the recognised mask would have
                 // hidden from the trace: the mask is wrong, and stays off)
@@ -586,7 +582,7 @@ impl<'a> Lower<'a> {
             phi
         });
         self.cur = step;
-        let Advance { outcome, index: candidate_index, reason, moved, past, id_off } = self.nat_advance(w, site);
+        let Advance { outcome, index: candidate_index, reason, past } = self.nat_advance(w, site);
         let s = self.cur;
         let found = self.nat_is(s, outcome, 1);
         let nothing = self.nat_is(s, outcome, 0);
@@ -688,17 +684,7 @@ impl<'a> Lower<'a> {
                     counts.push((rt_count::OWN_NO_ENTRY_STATIC, marked));
                 }
             }
-            // (the instances offered whose node holds another id than the candidate's)
-            if let Some(id_off) = id_off {
-                let offered = self.nat_and(s, give_instance, id_off);
-                counts.push((rt_count::ID_OFF, offered));
-            }
-            // (with places: the instances offered whose node is not at their own
-            // index, a part of entered + declined)
-            if let Some(moved) = moved {
-                let moved = self.nat_and(s, give_instance, moved);
-                counts.push((rt_count::PLACE_MOVED, moved));
-            }
+            self.nat_offer_counts(s, w, give_instance, &mut counts);
             self.hw_count(check, &counts);
         }
         let step_end = self.cur;
@@ -743,6 +729,29 @@ impl<'a> Lower<'a> {
         out
     }
 
+    /// `check-native`, in `block`: the counts of the instance a walk offers to
+    /// the title (`give`, at the step that found it or a later quiet one), from
+    /// the flags `nat_advance` kept for the candidate: `ID_OFF` where the node's
+    /// id is not the candidate's, and with places `PLACE_MOVED` where the node
+    /// is not at the candidate's own index (a part of entered + declined).
+    fn nat_offer_counts(&mut self, block: usize, w: Native, give: V, counts: &mut Vec<(u32, V)>) {
+        let Some(var) = w.n.offer else {
+            return;
+        };
+        let (flags, zero) = (self.s.m.load(block, var), self.s.m.i32(0));
+        let mut bits = vec![(rt_count::ID_OFF, 2)];
+        if w.places {
+            bits.push((rt_count::PLACE_MOVED, 1));
+        }
+        for (count, bit) in bits {
+            let bit = self.s.m.i32(bit);
+            let set = self.s.m.bin(block, Bin::And, flags, bit);
+            let set = self.s.m.cmp(block, pred::NE, set, zero);
+            let offered = self.nat_and(block, give, set);
+            counts.push((count, offered));
+        }
+    }
+
     /// The card's next candidate for a driven walk, from the current block:
     /// `Proceed` in a loop that passes over the candidates of the instance the
     /// title declined and resolves the first other one to the title's instance,
@@ -760,11 +769,10 @@ impl<'a> Lower<'a> {
     /// 6 the table's place is empty, 7 it holds the conflict value, 8 not at
     /// the root, 9 no table, 10 outside the table's prefix, 11 no entry, 12 not
     /// an element, 13 another leaf (the codes after 1 are [`OWN_COUNTS`] less
-    /// one). With places in `check-native` `moved` says whether the candidate's
-    /// instance node was found at a place other than its own index; `past` and
-    /// `id_off` are [`Resolved::past`] and [`Resolved::id_off`]. A candidate
-    /// that resolved also leaves its bottom level's rehydrated mark in
-    /// `walk_nat_static`.
+    /// one). `past` is [`Resolved::past`]. A candidate that resolved also leaves
+    /// its bottom level's rehydrated mark in `walk_nat_static` and, in
+    /// `check-native`, the flags of its offer (the node found at a place other
+    /// than its own index, its id not the candidate's) in `walk_nat_offer`.
     pub(super) fn nat_advance(&mut self, w: Native, site: Site) -> Advance {
         let q = w.n.query;
         let (step, cand, tri, resolve, out) = (
@@ -862,6 +870,19 @@ impl<'a> Lower<'a> {
             let mark = self.s.m.select(e, mark, yes, no);
             self.s.m.store(e, var, mark);
         }
+        // (check native: the offer's flags, for the counts where it is handed)
+        if let Some(var) = w.n.offer {
+            let (zero, one, two) = (self.s.m.i32(0), self.s.m.i32(1), self.s.m.i32(2));
+            let mut bits = zero;
+            if let Some(moved) = moved {
+                bits = self.s.m.select(e, moved, one, bits);
+            }
+            if let Some(id_off) = id_off {
+                let with = self.s.m.bin(e, Bin::Or, bits, two);
+                bits = self.s.m.select(e, id_off, with, bits);
+            }
+            self.s.m.store(e, var, bits);
+        }
         let (one, two) = (self.s.m.i32(1), self.s.m.i32(2));
         let got = self.s.m.select(e, ok, one, two);
         // (the first link that failed, the earliest check winning: the
@@ -904,11 +925,9 @@ impl<'a> Lower<'a> {
                 phi
             })
         };
-        let moved = flagged(self, moved);
         let past = flagged(self, past);
-        let id_off = flagged(self, id_off);
         self.cur = out;
-        Advance { outcome, index: candidate_index, reason, moved, past, id_off }
+        Advance { outcome, index: candidate_index, reason, past }
     }
 
     /// Check native, in the current block of a triangle test (`own`, the

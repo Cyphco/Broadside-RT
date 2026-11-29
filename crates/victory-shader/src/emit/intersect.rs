@@ -171,7 +171,8 @@ pub const RAY_QUERY_MASKED: u32 = 0x100;
 /// [`RAY_QUERY_CHECK_NATIVE`]), beside [`RAY_QUERY_MASKED`] or alone: the
 /// resolve finds the title's instance node of a candidate by the table of
 /// places the host fills on the card, not at the candidate's own index
-/// (on in the native modes unless `VICTORY_RT_HW_PLACES=0`, `guide.rs` `hw_resolve`).
+/// (on in `native` and `check-native` unless `VICTORY_RT_HW_PLACES=0`, in `native-card`
+/// only with `=1`, `guide.rs` `hw_resolve`).
 pub const RAY_QUERY_PLACES: u32 = 0x200;
 
 static HOST_RAY_QUERY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(RAY_QUERY_OFF);
@@ -389,7 +390,9 @@ pub(super) struct HardwareNative {
     pub(super) had: Option<V>,
     /// `check-native`: the extent the title's own walk began with once the
     /// driven walk was over (an `f32`, -inf until then): `rt_count::LATE_COMMIT`
-    /// counts the walk once its extent is below it, and takes it back to -inf.
+    /// counts the walk once its extent at a node test is below it (a lower bound
+    /// of the walks that committed nearer: a commit in the walk's last node is
+    /// not seen), and takes it back to -inf.
     pub(super) after: Option<V>,
     /// `check-native`: whether a hit of the title's was lost in this walk
     /// already (0 or 1, an `i32`), for the counts of walks apart from those of
@@ -398,6 +401,12 @@ pub(super) struct HardwareNative {
     /// `check-native`: whether the bottom level of the last candidate that
     /// resolved carries the rehydrated mark (0 or 1, an `i32`).
     pub(super) statics: Option<V>,
+    /// `check-native`: what the last candidate that resolved says of the instance
+    /// it offers (an `i32`, bit 0 the node was found at a place other than the
+    /// candidate's index, bit 1 the node's id is not the candidate's). Kept
+    /// because the instance is handed either at the step that found it or, when
+    /// the title was not at the top root then, at a later one: both count from it.
+    pub(super) offer: Option<V>,
 }
 
 /// What a guided lane walk keeps of its trace's hit (`guide.rs`), made in
@@ -1311,6 +1320,7 @@ impl<'a> Lower<'a> {
                 after: check_mode.then(|| self.s.m.private_global("walk_nat_after", gone)),
                 lost: check_mode.then(|| self.s.m.private_global("walk_nat_lost", word)),
                 statics: check_mode.then(|| self.s.m.private_global("walk_nat_static", word)),
+                offer: check_mode.then(|| self.s.m.private_global("walk_nat_offer", word)),
             }
         });
         // Check mode: the counts buffer, where this program's counts begin,

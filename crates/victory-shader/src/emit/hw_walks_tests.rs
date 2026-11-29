@@ -679,6 +679,13 @@ const GUIDED_ROUNDS: u32 = 3;
 /// The rounds stand for the steps of a walk the title's code would take; the walk is one
 /// nest, reset once.
 pub(super) fn guided_walk_program(rounds: u32) -> NativeProgram {
+    guided_walk_masked(rounds, &[])
+}
+
+/// [`guided_walk_program`] with `tests` (each one instruction with its literal, if any) right
+/// after each round's node test, where the title tests the instance node's mask word `v13` the
+/// node test returned (as `walks_tests::lane_walk_masked` does).
+pub(super) fn guided_walk_masked(rounds: u32, tests: &[&[u32]]) -> NativeProgram {
     assert!((1..=64).contains(&rounds), "an inline constant");
     let mut program = card_walk_program();
     let mut a = Asm::default();
@@ -716,6 +723,11 @@ pub(super) fn guided_walk_program(rounds: u32) -> NativeProgram {
         0x0504_0302,
         0x0908_0706,
         0x000C_0B0A,
+    ]);
+    for t in tests {
+        a.put(t);
+    }
+    a.put(&[
         0xE078_1000,
         0x0703_0D15, // buffer_store_dwordx4 v[13:16], v21, s[12:15], s7 offen
         0xD834_0000,

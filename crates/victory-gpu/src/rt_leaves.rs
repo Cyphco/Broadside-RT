@@ -47,7 +47,7 @@
 //! (dword 3) and the elements' offset (dword 13), and the geometry and
 //! primitive indices of each leaf (dwords 12-14), and writes its entries.
 //!
-//! # The places (on in the native modes unless `VICTORY_RT_HW_PLACES=0`)
+//! # The places (on in `native` and `check-native` unless `VICTORY_RT_HW_PLACES=0`; in `native-card` only with `=1`)
 //!
 //! The native walks find the title's instance node of a candidate by the
 //! candidate's index (`victory_shader::emit` `hw_resolve`), and test that the

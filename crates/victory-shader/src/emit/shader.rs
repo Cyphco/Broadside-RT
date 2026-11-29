@@ -306,8 +306,10 @@ pub mod rt_count {
     /// Guided walks, done, whose extent at a later node test is below what
     /// it was when they were done (once a walk): a nearer hit of the
     /// title's that ending at the card's would have lost. Must be 0. In check
-    /// native: the walks whose own walk after the driven one committed nearer
-    /// than the extent it began with (once a walk).
+    /// native: the walks whose extent at a later node test of the own walk after
+    /// the driven one is below the extent it began with (once a walk; a lower
+    /// bound: a commit in the walk's last node, with the stack empty after it, is
+    /// not seen).
     pub const LATE_COMMIT: u32 = 16;
     /// The title's triangle hits short of the extent in guided walks once
     /// done: work an ended walk skips (0 for a walk that commits its nearest
@@ -409,7 +411,9 @@ pub mod rt_count {
     pub const OWN_NAMED_NONE: u32 = 44;
     /// With places (`VICTORY_RT_HW_PLACES`): instances offered to the title's
     /// walk (a part of entered + declined) whose instance node is not at the
-    /// place of the candidate's own index. Not exclusive with any other count.
+    /// place of the candidate's own index, counted where the instance is handed,
+    /// at the step that found it or at a later top-level root. Not exclusive
+    /// with any other count.
     pub const PLACE_MOVED: u32 = 45;
     /// At the first step, with places: the table's entry for the candidate's
     /// index is none (no instance node of the title's names it, or its page
@@ -446,7 +450,8 @@ pub mod rt_count {
     /// and not [`T_OFF`]).
     pub const FACING_ONLY: u32 = 67;
     /// Instances offered to the title's walk whose node's id (the low 24 bits
-    /// of its dword 12) is not the candidate's `InstanceID`.
+    /// of its dword 12) is not the candidate's `InstanceID`, counted where the
+    /// instance is handed, at the step that found it or at a later top-level root.
     pub const ID_OFF: u32 = 68;
     /// Of [`OWN_NO_ENTRY`], those whose bottom level carries the rehydrated
     /// mark. Not exclusive.

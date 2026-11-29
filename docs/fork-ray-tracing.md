@@ -1187,7 +1187,7 @@ entered that the recognised mask would have hidden) only when the mask was
 asked for, through the lane's `hidden` variable. Without the switch,
 `check-native` emits no `MASK_WRONG` count and it reads 0.
 
-#### The places, `VICTORY_RT_HW_PLACES` (on in the native modes unless `0`, read once with `toggled!`)
+#### The places, `VICTORY_RT_HW_PLACES` (on in `native` and `check-native` unless `0`, read once with `toggled!`; in `native-card` only with `1`, read once with `asked_for!`)
 
 The resolve of a candidate reads the title's instance node at
 `elements + 128 * CandidateInstanceIndex` and requires its dword 28 to hold the
@@ -1225,8 +1225,14 @@ The 183928 run (check-native with the places, 2026-11-29) drove 92.8 % of the la
 walks (7.2 % left to the title's own, against 58.7 % before it, with 19.3 fps where
 the run without them made 4 to 10) and `place moved` was 427.4 M of 624.5 M instances
 entered: the title's nodes are out of record order for about two thirds of the
-instances offered. So the places are the default in the native modes, and
-`VICTORY_RT_HW_PLACES=0` turns them off only to compare. The native programs' word
+instances offered. So the places are the default in `native` and `check-native`,
+where the title's own test still decides what is committed, and
+`VICTORY_RT_HW_PLACES=0` turns them off only to compare. In `native-card` they stay
+off unless `VICTORY_RT_HW_PLACES=1`: that mode commits the card's triangle in place of
+the title's test, and with the places it hands over about 93 % of the walks, of which
+the title's own test disagreed with the card's triangle on 6.5 % of the hand-overs
+(2.34 % in the steady lines, 14 to 28 % in three small programs) [log]. Do not make it
+the default there until `t off` reads near 0. The native programs' word
 gains `RAY_QUERY_PLACES` by default, so they retranslate once; with `VICTORY_RT_HW`
 unset nothing changes.
 
@@ -1619,11 +1625,16 @@ is not the candidate's `InstanceID`, `OWN_NO_ENTRY_STATIC` (69) the part of `OWN
 `NATIVE_LOST_WALKS` (70) and `LOST_ON_MISS_WALKS` (71) count `NATIVE_LOST` and `LOST_ON_MISS` once a walk
 (`NATIVE_LOST` counts the title's triangle tests after the card's end, several a walk, and includes
 candidates the title declined during the driven walk, which it meets again). `LATE_COMMIT` (16) in check native counts
-the walks whose own walk after the driven one committed nearer than the extent it began with, once a walk: the real
-loss of a program that commits its nearest hit. `DECLINED_HIDDEN` (72) counts declines of an instance the
+the walks whose extent at a later node test of the own walk is below the extent it began with, once a walk: a lower
+bound of the loss of a program that commits its nearest hit (a commit in the walk's last node, with the stack empty
+after it, ends with no further node test and is not seen). It prints on the hardware check line under `after done
+nearer commits`, which is not 0-checked there. Do not use it alone to decide whether `native` can be the default. `DECLINED_HIDDEN` (72) counts declines of an instance the
 recognised mask would have hidden, with `VICTORY_RT_HW_MASK=1` only (as `MASK_WRONG`); the check line says
-`mask wrong not counted` without it. The per-walk variables are `walk_nat_after`, `walk_nat_lost` and
-`walk_nat_static`, declared in check-native only.
+`mask wrong not counted` without it. The per-walk variables are `walk_nat_after`, `walk_nat_lost`, `walk_nat_static` and
+`walk_nat_offer`, declared in check-native only. `walk_nat_offer` keeps the flags of the
+last candidate that resolved (bit 0 the node is not at the candidate's own index, bit 1
+its id is not the candidate's): an instance is handed at the step that found it or, when the title was not at the top
+root then, at a later one, and `ID_OFF` and `PLACE_MOVED` count at both from it.
 
 What to read in a check-native run, per program, once one exists:
 `leaf given` over `native` is c and `entered` over `native` is k (the

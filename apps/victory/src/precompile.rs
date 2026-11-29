@@ -1440,7 +1440,7 @@ fn ray_tracing_switches() -> Vec<(&'static str, Option<String>)> {
 /// [`ray_tracing_switches`] with the environment given as `read`.
 #[cfg(windows)]
 fn ray_tracing_pairs(read: impl Fn(&str) -> Option<String>) -> Vec<(&'static str, Option<String>)> {
-    let values: Vec<(&'static str, Option<String>)> = ["VICTORY_RT_HW", "VICTORY_RT_NATIVE", "VICTORY_RT_HW_MASK"]
+    let values: Vec<(&'static str, Option<String>)> = ["VICTORY_RT_HW", "VICTORY_RT_NATIVE", "VICTORY_RT_HW_MASK", "VICTORY_RT_HW_PLACES"]
         .into_iter()
         .map(|name| (name, read(name)))
         .collect();
@@ -1686,7 +1686,19 @@ mod tests {
         assert_ne!(check, card);
         // the native switch alone counts too
         let native = ray_tracing_pairs(|name| if name == "VICTORY_RT_NATIVE" { Some("1".to_owned()) } else { None });
-        assert_eq!(native.len(), 3);
+        assert_eq!(native.len(), 4);
+        // the places switch changes the host ray-query word, so it is in the mark
+        let places = |value: Option<&str>| {
+            let mut values = base.to_vec();
+            values.extend(ray_tracing_pairs(|name| match name {
+                "VICTORY_RT_NATIVE" => Some("1".to_owned()),
+                "VICTORY_RT_HW_PLACES" => value.map(str::to_owned),
+                _ => None,
+            }));
+            mark_of(b"p", &values)
+        };
+        assert_ne!(places(None), places(Some("0")));
+        assert_ne!(places(None), places(Some("1")));
     }
 
     /// The line says what is waited for: one, or several, and how long.

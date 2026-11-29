@@ -964,7 +964,9 @@ fn stamp_how(key: u64, native: bool) -> &'static str {
 /// (check guided; all 0 in check mode): the walks guided, the first traces
 /// the title's top level did not agree with (must be 0) and those with no
 /// leaf; the steps the walks took, the declines also as a part of the walks
-/// guided; after done, the nearer commits (must be 0) and the title's hits
+/// guided; after done, the nearer commits (must be 0 in check guided; in check
+/// native the field carries `LATE_COMMIT` with its other meaning, a lower bound
+/// that [`native_said`] says) and the title's hits
 /// an ended walk skips; the title's tests of the card's triangle with those
 /// whose distance, barycentrics or face are off the card's; and the node
 /// tests of the guided part, a walk, with the walks past the long mark.
@@ -1035,7 +1037,8 @@ fn check_said(c: &victory_gpu::RtCheck) -> String {
 /// says how many of the title's hit tests, and in how many walks, came after the
 /// card's end, and of those how many in walks whose card found no candidate, then
 /// the walks whose own walk after the card's end committed nearer than the extent
-/// it began with. The own walk's causes carry the empty and conflicting places
+/// it began with, at a node test after the commit (a lower bound: a commit in the
+/// walk's last node is not seen). The own walk's causes carry the empty and conflicting places
 /// (with those past the header's count) and the later steps' causes; the card's
 /// triangle clause says what the title's test of the presented triangle disagreed
 /// on (in statics, with the test a miss, with the ray off or the same, on the face

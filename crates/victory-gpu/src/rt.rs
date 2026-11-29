@@ -205,8 +205,8 @@ pub(crate) fn mode() -> Mode {
 /// own mode only with all three, else off, and the walks are lowered as
 /// before. `masked` (`VICTORY_RT_HW_MASK=1`) or's the translator's mask bit
 /// into a native mode (the trace uses the walk's own instance mask) and is
-/// dropped for every other; `places` (on in the native modes unless
-/// `VICTORY_RT_HW_PLACES=0`, [`places_asked`])
+/// dropped for every other; `places` (on in `native` and `check-native` unless
+/// `VICTORY_RT_HW_PLACES=0`, in `native-card` only with `=1`, [`places_asked`])
 /// or's the places bit in the same way (the resolve finds the title's
 /// instance node by the table of places).
 fn walks_asked(mode: Mode, inline: bool, no_slots: bool, masked: bool, places: bool) -> u32 {
@@ -242,8 +242,7 @@ fn walks_asked(mode: Mode, inline: bool, no_slots: bool, masked: bool, places: b
     asked
 }
 
-/// `VICTORY_RT_HW_PLACES` (read once, on in the native modes unless it is
-/// `0`; the native modes alone): the resolve of a candidate finds the title's
+/// `VICTORY_RT_HW_PLACES` (read once; the native modes alone): the resolve of a candidate finds the title's
 /// instance node of it by a table of places made on the card after each top
 /// level's build ([`leaves::Places`]), not at the candidate's own index. For a
 /// title whose instance nodes do not lie in the order of its records, where
@@ -251,9 +250,27 @@ fn walks_asked(mode: Mode, inline: bool, no_slots: bool, masked: bool, places: b
 /// (the run of check-native without places drove 0.05 to 0.27 % of its walks;
 /// with them 93 %). Off, the tables' buffer is made without them and no pass
 /// fills one.
+///
+/// On unless `0` in `native` and `check-native`, where the title's own test
+/// still decides what is committed. In `native-card` it is on only with `1`:
+/// there the card's triangle is committed in place of the title's test, and with
+/// the places that is about 93 % of the walks, of which the title's own test
+/// disagreed with the card's triangle on 6.5 % in the 183928 run, so it stays
+/// as it was until asked for.
 #[cfg(windows)]
 pub(crate) fn places_asked() -> bool {
-    native(mode()) && crate::toggled!("VICTORY_RT_HW_PLACES")
+    places_for(mode(), || crate::toggled!("VICTORY_RT_HW_PLACES"), || crate::asked_for!("VICTORY_RT_HW_PLACES"))
+}
+
+/// [`places_asked`] for `mode`: `on_unless_zero` reads the switch as on unless
+/// it is `0`, `only_with_one` as on only with `1`. Each is read only for the
+/// modes that use it.
+fn places_for(mode: Mode, on_unless_zero: impl FnOnce() -> bool, only_with_one: impl FnOnce() -> bool) -> bool {
+    match mode {
+        Mode::Native | Mode::CheckNative => on_unless_zero(),
+        Mode::NativeCard => only_with_one(),
+        _ => false,
+    }
 }
 
 /// `VICTORY_RT_HW_MASK=1` (read once, off by default; the native modes alone):
@@ -3023,7 +3040,8 @@ pub struct RtCheck {
     pub revisit_done: u64,
     pub declined_instance: u64,
     pub declined_triangle: u64,
-    /// After done: a nearer commit (must be 0), and the title's hits short of
+    /// After done: a nearer commit (must be 0; in check native this field holds
+    /// the lower bound `LATE_COMMIT` counts there), and the title's hits short of
     /// the extent (what an ended walk skips).
     pub late_commit: u64,
     pub late_candidate: u64,
@@ -7260,6 +7278,28 @@ mod tests {
                     assert_eq!(walks_asked(mode, false, false, masked, places), RAY_QUERY_OFF);
                 }
             }
+        }
+    }
+
+    /// The places are on by default where the title's own test decides
+    /// (`native`, `check-native`), and only asked for in `native-card`, which
+    /// commits the card's triangle; never outside the native modes.
+    #[test]
+    fn the_places_are_on_by_default_only_where_the_titles_test_decides() {
+        for (mode, unset, zero, one) in [
+            (Mode::Native, true, false, true),
+            (Mode::CheckNative, true, false, true),
+            (Mode::NativeCard, false, false, true),
+            (Mode::Off, false, false, false),
+            (Mode::On, false, false, false),
+            (Mode::Check, false, false, false),
+            (Mode::Bound, false, false, false),
+            (Mode::CheckGuided, false, false, false),
+        ] {
+            // (unset: `toggled!` reads on, `asked_for!` off; `0`: both off; `1`: both on)
+            assert_eq!(places_for(mode, || true, || false), unset, "{mode:?} unset");
+            assert_eq!(places_for(mode, || false, || false), zero, "{mode:?} 0");
+            assert_eq!(places_for(mode, || true, || true), one, "{mode:?} 1");
         }
     }
 

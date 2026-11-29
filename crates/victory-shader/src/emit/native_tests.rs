@@ -12,8 +12,8 @@
 //! the title's own walk, answer for answer.
 
 use super::hw_walks_tests::{
-    CARD_BASE, CARD_RECORD, THREADS, asks, card_shader, declares, guided_walk_program,
-    lane_program, lowered, lowered_reading, validate, wave_program,
+    CARD_BASE, CARD_RECORD, THREADS, asks, card_shader, declares, guided_walk_masked,
+    guided_walk_program, lane_program, lowered, lowered_reading, validate, wave_program,
 };
 use super::shader::{Query, SLOT_RT_COUNTS};
 use super::walks_tests::{
@@ -91,7 +91,7 @@ fn a_lane_walk_in_the_native_modes_is_driven_by_the_candidates() {
         );
         // (and the same for what the lost counts per walk, the nearer commits after the end and the
         // statics' mark keep)
-        for name in ["walk_nat_after", "walk_nat_lost", "walk_nat_static"] {
+        for name in ["walk_nat_after", "walk_nat_lost", "walk_nat_static", "walk_nat_offer"] {
             assert_eq!(
                 declares(&l.dxil, name),
                 mode == RAY_QUERY_CHECK_NATIVE,
@@ -346,7 +346,7 @@ fn a_recognised_mask_is_the_traces_only_when_asked_for_and_never_in_check_native
 /// literal mask test, and its program is the one it was before `MASK_WRONG`: that count is made
 /// only when the mask is asked for, so plain check-native has no extra wave reduction. The bare
 /// lane walk's program is pinned (length and FNV-1a), as the older modes' are above; check native's was
-/// pinned again when it began to tell the causes of a walk left to the title's own apart, and again when it told apart what an instance node that does not name itself holds, and again when it counted the empty and conflicting places, the later causes and the triangle's disagreements apart.
+/// pinned again when it began to tell the causes of a walk left to the title's own apart, and again when it told apart what an instance node that does not name itself holds, and again when it counted the empty and conflicting places, the later causes and the triangle's disagreements apart, and again when it kept the flags of an offered instance for its counts.
 #[test]
 fn plain_check_native_makes_no_mask_count() {
     let literal = masked_lane(&[], &[&and_literal(0x3C00_0000, 13)]);
@@ -355,7 +355,7 @@ fn plain_check_native_makes_no_mask_count() {
     let bare = lowered(&lane_program(LANE), RAY_QUERY_CHECK_NATIVE, false);
     assert_eq!(
         (bare.dxil.len(), fnv(&bare.dxil)),
-        (21396, 0xb797_28ee_cb19_b609)
+        (21576, 0xdd42_a1da_db99_7141)
     );
 }
 
@@ -411,6 +411,14 @@ fn a_walk_the_card_cannot_resolve_is_counted_by_its_cause() {
         Fault::PlaceEmpty,
         Fault::PlaceConflict,
         Fault::SecondNoEntry,
+        Fault::Offered,
+        Fault::Missed,
+        Fault::Flipped,
+        Fault::StaticShifted,
+        Fault::PlaceEmptyPast,
+        Fault::MovedWide,
+        Fault::Declined,
+        Fault::DeclinedHidden,
     ] {
         driven_card_scene(fault);
     }
@@ -459,6 +467,32 @@ enum Fault {
     /// A second instance behind the first on the rays, whose triangle's entry in the table is
     /// `NO_LEAF`: the first resolves and is driven, the second is an anomaly at a later step.
     SecondNoEntry,
+    /// The places swapped as in `Order`, and a second instance behind the first on the rays, whose
+    /// node (at place 0) holds another id than the card's: the first is offered at the step that
+    /// found it, the second, found at the bottom level's root where the title declined the first
+    /// leaf, at the top level's root a round later (the quiet path). Both nodes are off their own
+    /// index; only the second's id is wrong.
+    Offered,
+    /// The title's leaf is far from the rays while the card's square is across them: the title's
+    /// test of the presented triangle is a miss.
+    Missed,
+    /// The card's square winds the other way than the title's leaf: the same distance, the face
+    /// off.
+    Flipped,
+    /// `Static` and `Shifted` together: the distance off in a rehydrated static's leaves.
+    StaticShifted,
+    /// `PlaceEmpty` with the header's instance count 0: the empty place is past the count.
+    PlaceEmptyPast,
+    /// `Moved`, with a title's leaf of two big triangles that every ray crosses: the title's walk
+    /// after the card's end commits two hits a lane.
+    MovedWide,
+    /// The title is handed the instance and goes back to the top level's root without entering it,
+    /// in a program with a recognised mask the instance's mask byte (0xFF) does not hide: the decline
+    /// is counted, not as one the mask would have hidden.
+    Declined,
+    /// `Declined` with the instance node's mask byte (0x03) one the recognised mask (0x3C) hides:
+    /// the decline counts as hidden too.
+    DeclinedHidden,
 }
 
 /// The driven card test's scene, with `fault` in it (`Fault::None`: the whole test above).
@@ -497,13 +531,29 @@ fn driven_card_scene(fault: Fault) {
     let instance = bvh::instance_child(ELEMENTS, 0).expect("a pointer");
     put(top + 48, &[ROOT_POINTER, ELEMENTS]);
     // (the header's instance count, dword 3)
-    put(top + 12, &[if matches!(fault, Fault::Order | Fault::SecondNoEntry) { 2 } else { 1 }]);
-    // (`Fault::Id`: the node's dword 12, whose low 24 bits are its instance id)
+    let instance_count = match fault {
+        Fault::Order | Fault::SecondNoEntry | Fault::Offered => 2,
+        Fault::PlaceEmptyPast => 0,
+        _ => 1,
+    };
+    put(top + 12, &[instance_count]);
+    // (`Fault::Id`, `Fault::Offered`: the node's dword 12, whose low 24 bits are its instance id;
+    // in `Offered` the node at place 0 is instance 1's, which the card calls 1)
     if fault == Fault::Id {
         put(top + u64::from(ELEMENTS) + 48, &[5]);
     }
+    if fault == Fault::Offered {
+        put(top + u64::from(ELEMENTS) + 48, &[7]);
+    }
+    // (the mask byte, bits 31:24 of the same dword)
+    match fault {
+        Fault::Declined => put(top + u64::from(ELEMENTS) + 48, &[0xFF00_0000]),
+        Fault::DeclinedHidden => put(top + u64::from(ELEMENTS) + 48, &[0x0300_0000]),
+        _ => {}
+    }
+    let declined = matches!(fault, Fault::Declined | Fault::DeclinedHidden);
     // (`Fault::Static`: the rehydrated mark in the bottom level's header)
-    let static_mark = matches!(fault, Fault::Static | Fault::StaticNoEntry);
+    let static_mark = matches!(fault, Fault::Static | Fault::StaticNoEntry | Fault::StaticShifted);
     if static_mark {
         put(bottom, &[1 << 17]);
     }
@@ -524,12 +574,12 @@ fn driven_card_scene(fault: Fault) {
     );
     // (the node's dword 28: the instance it is)
     let named = match fault {
-        Fault::Order => 1,
+        Fault::Order | Fault::Offered => 1,
         Fault::HighHalf => 0x0001_0000,
         _ => 0,
     };
     put(top + u64::from(ELEMENTS) + 112, &[named]);
-    if fault == Fault::Order {
+    if matches!(fault, Fault::Order | Fault::Offered) {
         // The node at place 1: the same bottom level, naming instance 0.
         put(
             top + u64::from(ELEMENTS) + 128 + 56,
@@ -565,16 +615,26 @@ fn driven_card_scene(fault: Fault) {
         [5.0, 2.0, 2.0],
         [5.0, -2.0, 2.0],
     );
-    let mut pair = nodes::triangles(&[b, a, c, d], 0b1000 | 0b0110 << 8);
+    // The title's leaf holds the square as the card's does, but for `Missed` (far from the rays)
+    // and `MovedWide` (two big triangles, each across every ray).
+    let (ta, tb, tc, td) = match fault {
+        Fault::Missed => {
+            let far = |v: [f32; 3]| [v[0], v[1] + 100.0, v[2]];
+            (far(a), far(b), far(c), far(d))
+        }
+        Fault::MovedWide => ([5.0f32, -20.0, -20.0], [5.0, 20.0, -20.0], [5.0, 0.0, 40.0], [5.0, 20.0, -20.0]),
+        _ => (a, b, c, d),
+    };
+    let mut pair = nodes::triangles(&[tb, ta, tc, td], 0b1000 | 0b0110 << 8);
     pair[12..15].copy_from_slice(&[bvh::TRIANGLE_PAIR | 1, 0, 1]);
     assert_eq!(
         bvh::triangle_vertices(&pair, 0),
-        [a, b, c],
+        [ta, tb, tc],
         "triangle 0 as the input's"
     );
     assert_eq!(
         bvh::triangle_vertices(&pair, 1),
-        [a, c, d],
+        [ta, tc, td],
         "triangle 1 as the input's"
     );
     if fault == Fault::Primitive {
@@ -584,10 +644,14 @@ fn driven_card_scene(fault: Fault) {
     // The card's structure: the same two triangles, geometry 0, primitives 0 and 1.
     let square = [a, b, c, a, c, d];
     let square = match fault {
-        Fault::Moved => square.map(|v| [v[0], v[1] + 100.0, v[2]]),
-        Fault::Shifted => square.map(|v| [v[0] + 1.0, v[1], v[2]]),
+        Fault::Moved | Fault::MovedWide => square.map(|v| [v[0], v[1] + 100.0, v[2]]),
+        Fault::Shifted | Fault::StaticShifted => square.map(|v| [v[0] + 1.0, v[1], v[2]]),
+        // (the same triangles wound the other way: A C B and A D C)
+        Fault::Flipped => [a, c, b, a, d, c],
         _ => square,
     };
+    // (`Fault::Offered`: a second instance's square a unit behind the first's)
+    let next = square.map(|v| [v[0] + 1.0, v[1], v[2]]);
     // (`Fault::Order`: a second instance, its square far from the rays)
     let far = square.map(|v| [v[0], v[1] + 100.0, v[2]]);
     // (`Fault::SecondNoEntry`: a second geometry of three triangles, the first two far off and the
@@ -614,6 +678,18 @@ fn driven_card_scene(fault: Fault) {
             flags: 0,
             geometry: Geometry::Triangles {
                 vertices: &far,
+                opaque: true,
+            },
+        });
+    }
+    if fault == Fault::Offered {
+        instances.push(Instance {
+            transform: Instance::IDENTITY,
+            id: 1,
+            mask: 0xFF,
+            flags: 0,
+            geometry: Geometry::Triangles {
+                vertices: &next,
                 opaque: true,
             },
         });
@@ -666,6 +742,8 @@ fn driven_card_scene(fault: Fault) {
     for (t, (ray, lane, _)) in lanes.iter().enumerate() {
         for r in 0..ROUNDS {
             let node = match r {
+                // (`Declined`: the title goes back to the top level's root, not into the instance)
+                1 if declined => pointer(top + 64, 5),
                 0 | 5 => pointer(top + 64, 5),
                 1 | 4 => pointer(bottom + 64, 5),
                 2 => pointer(leaf_at, 0),
@@ -713,7 +791,13 @@ fn driven_card_scene(fault: Fault) {
         );
     }
     let miss = bvh::MISS.map(f32::to_bits);
-    let program = guided_walk_program(ROUNDS);
+    // (the declined scenes are of a program that tests the instance's mask byte, which the
+    // translator recognises: `v_and_b32 v30, 0x3C000000, v13` after each node test)
+    let program = if declined {
+        guided_walk_masked(ROUNDS, &[&and_literal(0x3C00_0000, 13)])
+    } else {
+        guided_walk_program(ROUNDS)
+    };
     // (mode, the slot's seal whole, the places asked for)
     let modes: &[(u32, bool, bool)] = match fault {
         Fault::None => &[
@@ -734,7 +818,7 @@ fn driven_card_scene(fault: Fault) {
             (RAY_QUERY_NATIVE_CARD, true, true),
         ],
         // (the table of places made, and holding nothing useful for the instance)
-        Fault::PlaceEmpty | Fault::PlaceConflict => &[(RAY_QUERY_CHECK_NATIVE, true, true)],
+        Fault::PlaceEmpty | Fault::PlaceEmptyPast | Fault::PlaceConflict | Fault::Offered => &[(RAY_QUERY_CHECK_NATIVE, true, true)],
         _ => &[(RAY_QUERY_CHECK_NATIVE, true, false)],
     };
     for &(mode, whole, places) in modes {
@@ -743,17 +827,23 @@ fn driven_card_scene(fault: Fault) {
         let checking = mode == RAY_QUERY_CHECK_NATIVE;
         // (with the places, the faults of the instance nodes' order and naming are healed: the
         // walk is driven and answered as the scene without a fault is)
-        let healed = places && matches!(fault, Fault::Order | Fault::HighHalf);
-        let clean = matches!(fault, Fault::None | Fault::Id | Fault::Static | Fault::SecondNoEntry) || healed;
+        let healed = places && matches!(fault, Fault::Order | Fault::HighHalf | Fault::Offered);
+        let clean = matches!(
+            fault,
+            Fault::None | Fault::Id | Fault::Static | Fault::SecondNoEntry | Fault::Missed | Fault::Flipped
+        ) || healed;
         // (the title's instance node the card hands over: place 1 for `Fault::Order`'s table)
-        let given = if healed && fault == Fault::Order {
+        let given = if healed && matches!(fault, Fault::Order | Fault::Offered) {
             bvh::instance_child(ELEMENTS, 1).expect("a pointer")
         } else {
             instance
         };
         TEST_SEAL_AT.set(Some(SEAL_AT));
         TEST_PLACES_AT.set(Some(PLACES_AT));
-        let shader = card_shader(&program, mode | if places { RAY_QUERY_PLACES } else { 0 });
+        let shader = card_shader(
+            &program,
+            mode | if places { RAY_QUERY_PLACES } else { 0 } | if declined { RAY_QUERY_MASKED } else { 0 },
+        );
         TEST_SEAL_AT.set(None);
         TEST_PLACES_AT.set(None);
         assert_eq!(shader.root_srvs, vec![super::SLOT_RT_TABLE], "mode {mode}");
@@ -786,8 +876,8 @@ fn driven_card_scene(fault: Fault) {
         }
         // (slot 0's table of places: where the node of each instance is, by the instance)
         let table_of_places: &[u32] = match fault {
-            Fault::Order => &[1, 0],
-            Fault::PlaceEmpty => &[NONE],
+            Fault::Order | Fault::Offered => &[1, 0],
+            Fault::PlaceEmpty | Fault::PlaceEmptyPast => &[NONE],
             Fault::PlaceConflict => &[u32::MAX - 1],
             _ => &[0],
         };
@@ -852,7 +942,7 @@ fn driven_card_scene(fault: Fault) {
         // every round; the shifted square's answers differ by the distance moved: only its
         // counts are read)
         for (t, (ray, lane, half)) in lanes.iter().enumerate() {
-            if matches!(fault, Fault::Shifted | Fault::Transform) {
+            if matches!(fault, Fault::Shifted | Fault::Transform | Fault::StaticShifted) || declined {
                 break;
             }
             let own_walk = !clean;
@@ -887,6 +977,15 @@ fn driven_card_scene(fault: Fault) {
                 // the half the card presented (the title's test of it, or the card's), the other
                 // half a miss, then nothing twice: the card has no more candidates.
                 let handed = |kind: u32| if kind == *half { own(kind) } else { miss };
+                // (`Offered`: a lane that declined its leaf is offered the second instance at the
+                // top level's root, instead of going on with its own walk)
+                let last = if fault == Fault::Offered && *lane == Lane::Declines {
+                    [instance, ROOT_POINTER, NONE, NONE]
+                } else if checking {
+                    title_root[t]
+                } else {
+                    [NONE; 4]
+                };
                 [
                     [given, ROOT_POINTER, NONE, NONE],
                     [leaf, (bottom_pointer(ROOT_POINTER)), NONE, NONE],
@@ -895,7 +994,7 @@ fn driven_card_scene(fault: Fault) {
                     [NONE; 4],
                     // (check native: back at the top level's root with the card done, the
                     // title's own walk goes on)
-                    if checking { title_root[t] } else { [NONE; 4] },
+                    last,
                 ]
             };
             for (r, want) in want.iter().enumerate() {
@@ -955,7 +1054,15 @@ fn driven_card_scene(fault: Fault) {
             // (the lanes the card hands their leaf, and the lanes that left at the first step)
             let handed = if matches!(
                 fault,
-                Fault::None | Fault::Shifted | Fault::Transform | Fault::Id | Fault::Static | Fault::SecondNoEntry
+                Fault::None
+                    | Fault::Shifted
+                    | Fault::Transform
+                    | Fault::Id
+                    | Fault::Static
+                    | Fault::SecondNoEntry
+                    | Fault::Missed
+                    | Fault::Flipped
+                    | Fault::StaticShifted
             ) || healed
             {
                 crossing
@@ -963,7 +1070,7 @@ fn driven_card_scene(fault: Fault) {
                 0
             };
             // (the title's test of the presented triangle is off by distance; the rays alike or not)
-            let t_off = matches!(fault, Fault::Shifted | Fault::Transform);
+            let t_off = matches!(fault, Fault::Shifted | Fault::Transform | Fault::StaticShifted | Fault::Missed);
             // (a second instance that does not resolve, after the first was driven)
             // (only the lanes that decline their hit: a lane that commits shortens the card's ray to
             // the first instance's distance, which culls the one behind it)
@@ -972,7 +1079,7 @@ fn driven_card_scene(fault: Fault) {
                 Fault::Order if !places => Some(rt_count::OWN_NAMED_OTHER),
                 Fault::HighHalf if !places => Some(rt_count::OWN_NAMED_LOW),
                 Fault::NoEntry | Fault::StaticNoEntry => Some(rt_count::OWN_NO_ENTRY),
-                Fault::PlaceEmpty => Some(rt_count::OWN_PLACE_EMPTY),
+                Fault::PlaceEmpty | Fault::PlaceEmptyPast => Some(rt_count::OWN_PLACE_EMPTY),
                 Fault::PlaceConflict => Some(rt_count::OWN_PLACE_CONFLICT),
                 Fault::Header | Fault::OtherBottom => Some(rt_count::OWN_NOT_ELEMENT),
                 Fault::Primitive => Some(rt_count::OWN_OTHER_LEAF),
@@ -981,44 +1088,75 @@ fn driven_card_scene(fault: Fault) {
             };
             let later_lanes = if later { lanes_of(Lane::Declines) } else { 0 };
             let left = if cause.is_some() { crossing } else { later_lanes };
-            let lost = if fault == Fault::Moved { crossing } else { 0 };
+            // (the walks that lose a hit; in `MovedWide` every lane does, and each loses two tests)
+            let on_miss = match fault {
+                Fault::Moved => crossing,
+                Fault::MovedWide => u64::from(THREADS),
+                _ => 0,
+            };
+            let on_miss_tests = if fault == Fault::MovedWide { 2 * on_miss } else { on_miss };
+            // (a declined instance is met again by the title's own walk after the card's end: the
+            // one hit each crossing lane has is lost, in a walk that had a candidate)
+            let declined_lanes = if declined { crossing } else { 0 };
+            let (lost, lost_tests) = (on_miss + declined_lanes, on_miss_tests + declined_lanes);
             let mut want = vec![
                 (rt_count::NATIVE, u64::from(THREADS)),
                 (rt_count::COMMITS, if handed > 0 { lanes_of(Lane::Takes) } else { 0 }),
                 (rt_count::NAT_OWN, left),
                 (rt_count::MASK_WRONG, 0),
-                (rt_count::ROUNDS, 5 * handed - later_lanes),
+                // (a declined instance costs the one round it was declined in)
+                (rt_count::ROUNDS, 5 * handed - later_lanes + declined_lanes),
                 (rt_count::NOT_WHOLE, 0),
-                (rt_count::NATIVE_LOST, lost),
-                (rt_count::LOST_ON_MISS, lost),
+                (rt_count::NATIVE_LOST, lost_tests),
+                (rt_count::LOST_ON_MISS, on_miss_tests),
                 (rt_count::UNASSISTED, 0),
                 (rt_count::ENTERED, handed),
                 (rt_count::LEAF_GIVEN, handed),
-                (rt_count::DECLINED_INSTANCE, 0),
+                (rt_count::DECLINED_INSTANCE, declined_lanes),
                 (rt_count::LEAF_TESTED, handed),
                 (rt_count::T_OFF, if t_off { handed } else { 0 }),
                 // (the lanes whose title commits at the bottom level's root after the card's end: the
                 // records' extent shortens on the own walk the card's miss left)
-                (rt_count::LATE_COMMIT, if fault == Fault::Moved { lanes_of(Lane::Takes) } else { 0 }),
+                (rt_count::LATE_COMMIT, if matches!(fault, Fault::Moved | Fault::MovedWide) || declined { lanes_of(Lane::Takes) } else { 0 }),
                 (rt_count::NATIVE_LOST_WALKS, lost),
-                (rt_count::LOST_ON_MISS_WALKS, lost),
-                (rt_count::PLACE_EMPTY_PAST, 0),
+                (rt_count::LOST_ON_MISS_WALKS, on_miss),
+                // (the empty place of an instance past the header's count of none)
+                (rt_count::PLACE_EMPTY_PAST, if fault == Fault::PlaceEmptyPast { crossing } else { 0 }),
                 (rt_count::LEAF_TESTED_STATIC, if static_mark { handed } else { 0 }),
-                (rt_count::T_OFF_STATIC, 0),
-                (rt_count::T_MISS, 0),
+                (rt_count::T_OFF_STATIC, if fault == Fault::StaticShifted { handed } else { 0 }),
+                // (the title's test of the presented triangle a miss)
+                (rt_count::T_MISS, if fault == Fault::Missed { handed } else { 0 }),
                 (rt_count::RAY_OFF, if fault == Fault::Transform { handed } else { 0 }),
-                (rt_count::T_OFF_RAY_SAME, if fault == Fault::Shifted { handed } else { 0 }),
-                (rt_count::FACING_ONLY, 0),
-                (rt_count::ID_OFF, if fault == Fault::Id { crossing } else { 0 }),
+                (rt_count::T_OFF_RAY_SAME, if matches!(fault, Fault::Shifted | Fault::StaticShifted | Fault::Missed) { handed } else { 0 }),
+                (rt_count::FACING_ONLY, if fault == Fault::Flipped { handed } else { 0 }),
+                // (`Offered`: the second instance's node alone holds another id, and it is offered
+                // where a lane declined its leaf, at the top level's root a round after the step
+                // that found it)
+                (
+                    rt_count::ID_OFF,
+                    match fault {
+                        Fault::Id => crossing,
+                        Fault::Offered => lanes_of(Lane::Declines),
+                        _ => 0,
+                    },
+                ),
                 (rt_count::OWN_NO_ENTRY_STATIC, if fault == Fault::StaticNoEntry { crossing } else { 0 }),
-                (rt_count::DECLINED_HIDDEN, 0),
+                // (only with the mask recognised, and only the instance whose byte the mask hides)
+                (rt_count::DECLINED_HIDDEN, if fault == Fault::DeclinedHidden { crossing } else { 0 }),
                 // (the instances found at a place other than their own index)
                 (
                     rt_count::PLACE_MOVED,
-                    if healed && fault == Fault::Order { handed } else { 0 },
+                    match fault {
+                        Fault::Order if healed => handed,
+                        // (the first instance at its step, the second at the quiet root)
+                        Fault::Offered => handed + lanes_of(Lane::Declines),
+                        _ => 0,
+                    },
                 ),
-                (rt_count::UV_OFF, 0),
-                (rt_count::FACING_OFF, 0),
+                // (a title's test that missed has no barycentrics and no face to agree with the card's; a square wound
+                // the other way names its vertices in another order, which swaps its barycentrics)
+                (rt_count::UV_OFF, if matches!(fault, Fault::Missed | Fault::Flipped) { handed } else { 0 }),
+                (rt_count::FACING_OFF, if matches!(fault, Fault::Flipped | Fault::Missed) { handed } else { 0 }),
             ];
             // (every cause, each in the one fault that has it)
             for n in (rt_count::OWN_STRAY..=rt_count::OWN_OTHER_LEAF)
