@@ -145,6 +145,13 @@ fn deal(sizes: &[usize], tiers: &[(Vec<usize>, Vec<usize>)]) -> Vec<Vec<usize>> 
 
 /// As the runs count one that takes long.
 const SLOW_MS: f64 = 1000.0;
+/// Pipelines whose longest recorded time ([`slow_times`]) is at least this long are made by the
+/// precompile process itself, into the library, from the start of the pipelines step
+/// ([`make_giants`]), not by a child. Today that is four keys, all compute; three of them are the
+/// ray tracing trace programs, which take two minutes or more in the driver and which a child has
+/// been ended on for silence (`LONGEST`) before. Made at the end of the library step, they were
+/// what the start waited for.
+const GIANT_MS: u64 = 60_000;
 /// The span the pipelines' rate (and with it the ETA) is measured over: one
 /// takes a millisecond, the next a minute, so it is longer than the shaders'.
 const PIPELINE_WINDOW: f64 = 30.0;
@@ -303,18 +310,35 @@ fn fingerprint() -> (String, String) {
 /// the fingerprint. From TaynanGT's Vice-Tay#316, adapting BlueCatsz's
 /// Belobug#294.
 fn bad_keys<'a>(text: &'a str, fingerprint: &str) -> HashSet<&'a str> {
-    let hex = |word: &str, len| word.len() == len && word.bytes().all(|b| b.is_ascii_hexdigit());
     text.lines()
-        .filter_map(|line| {
-            let mut words = line.split_whitespace();
-            let first = words.next()?;
-            let second = words.next();
-            let (key, recorded) = match second {
-                Some(key) if hex(first, 16) && hex(key, 32) => (key, Some(first)),
-                _ => (first, second.and_then(|word| word.strip_prefix("fp=")).filter(|fp| hex(fp, 16))),
-            };
-            (hex(key, 32) && recorded.is_none_or(|fp| fp.eq_ignore_ascii_case(fingerprint))).then_some(key)
-        })
+        .filter_map(bad_line)
+        .filter(|(_, recorded)| recorded.is_none_or(|fp| fp.eq_ignore_ascii_case(fingerprint)))
+        .map(|(key, _)| key)
+        .collect()
+}
+
+/// The key of one `warm-bad.txt` line, and the fingerprint it was recorded under when the line
+/// has one, in the three forms [`bad_keys`] lists. `None` for a line without a key.
+fn bad_line(line: &str) -> Option<(&str, Option<&str>)> {
+    let hex = |word: &str, len| word.len() == len && word.bytes().all(|b| b.is_ascii_hexdigit());
+    let mut words = line.split_whitespace();
+    let first = words.next()?;
+    let second = words.next();
+    let (key, recorded) = match second {
+        Some(key) if hex(first, 16) && hex(key, 32) => (key, Some(first)),
+        _ => (first, second.and_then(|word| word.strip_prefix("fp=")).filter(|fp| hex(fp, 16))),
+    };
+    hex(key, 32).then_some((key, recorded))
+}
+
+/// The keys of the `warm-bad.txt` lines (`text`), under any fingerprint, whose process ended by
+/// itself and not for silence: a crash or another exit. A hang (`Ended::Bad("hung for ..")`) is not
+/// one: the watchdog's kill after `LONGEST` is what the slow giants ([`GIANT_MS`]) met in a child,
+/// and the precompile process has no such limit.
+fn crashed_keys(text: &str) -> HashSet<&str> {
+    text.lines()
+        .filter(|line| !line.contains("hung for "))
+        .filter_map(|line| bad_line(line).map(|(key, _)| key))
         .collect()
 }
 
@@ -334,7 +358,27 @@ pub fn used_pipelines_recorded() -> Result<bool> {
     }
 }
 
-pub(crate) fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, which: Which<'_>, these: Option<String>) -> Result<Made> {
+/// Whether the pipeline with `key` is one a [`run`] makes: one `which` asks for (`early`: the early
+/// list, for [`Which::Used`]) that is not in `leave` (the giants the precompile process makes
+/// itself, [`make_giants`]).
+fn wanted(which: &Which<'_>, early: &HashSet<&str>, leave: &HashSet<String>, key: &str) -> bool {
+    !leave.contains(key)
+        && match which {
+            Which::Every => true,
+            Which::Used => early.contains(key),
+            Which::Keys(these) => these.contains(key),
+        }
+}
+
+/// Makes the pipelines `which` asks for, minus `leave`, in processes of their own.
+pub(crate) fn run(
+    jobs: Option<usize>,
+    limit: Option<usize>,
+    again: bool,
+    which: Which<'_>,
+    these: Option<String>,
+    leave: &HashSet<String>,
+) -> Result<Made> {
     // `VICTORY_WARM_SHARED` applies to `--used` alone (upstream's `used` flag).
     let used = matches!(which, Which::Used);
     let dir = folder()?;
@@ -392,11 +436,7 @@ pub(crate) fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, which:
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let early: HashSet<&str> = early.lines().collect();
     // Whether the pipeline with `key` is one asked for.
-    let wanted = |key: &str| match &which {
-        Which::Every => true,
-        Which::Used => early.contains(key),
-        Which::Keys(these) => these.contains(key),
-    };
+    let wanted = |key: &str| wanted(&which, &early, leave, key);
     let asked = keys.iter().filter(|k| wanted(k.as_str())).count();
     let before = keys.iter().filter(|k| wanted(k.as_str()) && done.contains(k.as_str())).count();
     // Those earlier runs drew with first, the others in no order (by key).
@@ -848,6 +888,137 @@ fn library_workers(jobs: Option<usize>, pipelines: usize) -> usize {
     requested.max(1).min(pipelines)
 }
 
+/// The pipelines [`into_library`] makes, as numbers in the book (`keys`): those earlier runs drew
+/// with ([`drawn_with`]), and with `VICTORY_WARM_LIBRARY=1` the compute pipelines of the files
+/// (`computes`, those `run` was asked for), less the ones `warm-bad.txt` holds against
+/// `fingerprint`: as `run` took them, one that ended a process for another translator, driver or
+/// card was tried again there. Early ones first, then by key.
+fn library_set(dir: &Path, keys: &[String], computes: &HashSet<String>, fingerprint: &str) -> Vec<usize> {
+    let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap_or_default();
+    let (bad, early) = (read("warm-bad.txt"), read("early-pipelines.txt"));
+    let bad = bad_keys(&bad, fingerprint);
+    let early: HashSet<&str> = early.lines().collect();
+    let drawn = drawn_with(dir);
+    // `VICTORY_WARM_LIBRARY=1`: the compute pipelines of the files go in too: a child made or
+    // quarantined each, so none is compiled cold here, where a compiler crash would end the
+    // whole warm.
+    let no_keys = HashSet::new();
+    let compute = if library_on() { computes } else { &no_keys };
+    let mut all: Vec<usize> = (0..keys.len())
+        .filter(|&n| {
+            let key = keys[n].as_str();
+            !bad.contains(key) && (drawn.contains(key) || compute.contains(key))
+        })
+        .collect();
+    all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    all
+}
+
+/// The giants: the keys in `stored` (what the library step makes) that took [`GIANT_MS`] or more
+/// to make (`times`, [`slow_times`]) and that no process ended on by itself (`crashed`).
+fn giants_of(times: &HashMap<String, u64>, stored: &HashSet<&str>, crashed: &HashSet<&str>) -> HashSet<String> {
+    times
+        .iter()
+        .filter(|(key, ms)| **ms >= GIANT_MS && stored.contains(key.as_str()) && !crashed.contains(key.as_str()))
+        .map(|(key, _)| key.clone())
+        .collect()
+}
+
+/// The giants of this PC's book: their numbers in it (in [`library_set`]'s order) and their keys.
+/// The keys are what `run` is told to leave ([`run`]'s `leave`). Empty when no key took
+/// [`GIANT_MS`] yet.
+pub(crate) fn giants(computes: &HashSet<String>) -> Result<(Vec<usize>, HashSet<String>)> {
+    let dir = folder()?;
+    let keys = known::keys(&dir);
+    let set = library_set(&dir, &keys, computes, &fingerprint().0);
+    let bad = std::fs::read_to_string(dir.join("warm-bad.txt")).unwrap_or_default();
+    let stored: HashSet<&str> = set.iter().map(|&n| keys[n].as_str()).collect();
+    let keys_of = giants_of(&slow_times(&dir), &stored, &crashed_keys(&bad));
+    let numbers = set.into_iter().filter(|&n| keys_of.contains(keys[n].as_str())).collect();
+    Ok((numbers, keys_of))
+}
+
+/// What [`make_giants`] has done, read by the precompile's status line while it works.
+pub(crate) struct Giants {
+    /// How many there are.
+    pub(crate) total: usize,
+    /// How many are over (made, or found to have no host pipeline).
+    pub(crate) made: AtomicUsize,
+    /// When the pipelines step began.
+    pub(crate) began: Instant,
+    /// Each one's number in the book and the milliseconds it took.
+    times: Mutex<Vec<(usize, f64)>>,
+}
+
+impl Giants {
+    /// Nothing done yet, `total` to make, the clock running.
+    pub(crate) fn new(total: usize) -> Self {
+        Self { total, made: AtomicUsize::new(0), began: Instant::now(), times: Mutex::new(Vec::new()) }
+    }
+
+    /// What is done so far: number in the book and milliseconds.
+    pub(crate) fn times(&self) -> Vec<(usize, f64)> {
+        lock(&self.times).clone()
+    }
+}
+
+/// Makes the giants `list` (numbers in the book, [`giants`]) in this process, into the host
+/// pipeline library, on threads of their own, until all are over or a stop is asked for (between
+/// pipelines: a compile running is waited for). The precompile calls it beside [`run`], so the
+/// longest compiles run while the children make the rest, and [`into_library`] finds them stored.
+///
+/// The library is opened here, before `run` has ended: see [`into_library`] for why that is safe.
+/// Nothing is written to the warm's files: `warm-times.txt` has one writer while `run` lives
+/// ([`note_times`] writes what is learnt here afterwards).
+pub(crate) fn make_giants(list: &[usize], giants: &Giants) -> Result<()> {
+    if list.is_empty() {
+        return Ok(());
+    }
+    let dir = folder()?;
+    let cfg = victory_core::Config::load()?;
+    known::use_library(cfg.cache_subdir("shaders")?);
+    let threads = library_workers(None, list.len());
+    // (the threads pull off one index, so that one with a long compile does not hold the others)
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            let (dir, next) = (&dir, &next);
+            s.spawn(move || {
+                if precompile::stopped() {
+                    return;
+                }
+                known::make_pulled(dir, list, next, |n, came| {
+                    // before a pipeline: on unless a stop was asked for
+                    let Some((ms, why)) = came else { return !precompile::stopped() };
+                    lock(&giants.times).push((n, ms));
+                    giants.made.fetch_add(1, Ordering::Relaxed);
+                    let why = why.map(|why| format!(", no host pipeline: {why}")).unwrap_or_default();
+                    precompile::between(&format!("large pipeline {n}: made in {}{why}", precompile::clock(ms / 1e3)));
+                    true
+                });
+            });
+        }
+    });
+    known::keep_library();
+    Ok(())
+}
+
+/// What [`make_giants`] learnt about how long pipelines take (`times`: number in the book and
+/// milliseconds, `keys` the book): one line each for those at [`SLOW_MS`] or more goes to the
+/// warm's notes, which are then written back with the longest time of each key. Called when `run`
+/// and [`make_giants`] are both over: until then `run` is the notes' only writer.
+pub(crate) fn note_times(dir: &Path, keys: &[String], times: &[(usize, f64)]) -> std::io::Result<()> {
+    let mut out = times_out(dir)?;
+    for &(n, ms) in times {
+        if let (true, Some(key)) = (ms >= SLOW_MS, keys.get(n)) {
+            writeln!(out, "
+{key} {ms:.0}")?;
+        }
+    }
+    drop(out);
+    compact_times(dir)
+}
+
 /// `victory preload`'s last step: the pipelines a run makes while it loads
 /// (the early list) and those that take a second or more, made again in this
 /// process and stored in the host pipeline library the runs load at their
@@ -858,33 +1029,18 @@ fn library_workers(jobs: Option<usize>, pipelines: usize) -> usize {
 /// pipelines, and what was stored is written out once a `KEEP_EVERY` and at
 /// the end, so a stop keeps it. How many were stored, of how many asked.
 ///
-/// The library's save writes the slow list back from its first reading:
-/// nothing in this process may read that list (through the library) before
-/// `run` has ended, or the lines `run` added would be written over.
+/// The giants ([`GIANT_MS`]) are made before, by [`make_giants`] beside `run`, so they load here
+/// in milliseconds; one that was not stored there is made here as any other.
+///
+/// The library's save writes the slow list and the early list back from its first reading. Nothing
+/// in this process or in the children `run` starts writes either list (`run` notes its slow
+/// pipelines in `warm-times.txt`), so the library may be opened before `run` has ended.
 pub(crate) fn into_library(jobs: Option<usize>, computes: &HashSet<String>) -> Result<(usize, usize)> {
     let dir = folder()?;
     let cfg = victory_core::Config::load()?;
     known::use_library(cfg.cache_subdir("shaders")?);
     let keys = known::keys(&dir);
-    let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap_or_default();
-    let (bad, early) = (read("warm-bad.txt"), read("early-pipelines.txt"));
-    // As `run` took them: one that ended a process for another translator,
-    // driver or card was tried again there.
-    let bad = bad_keys(&bad, &fingerprint().0);
-    let early: HashSet<&str> = early.lines().collect();
-    let drawn = drawn_with(&dir);
-    // `VICTORY_WARM_LIBRARY=1`: the compute pipelines of the files (`computes`, those
-    // `run` was asked for) go in too: a child made or quarantined each, so none is
-    // compiled cold here, where a compiler crash would end the whole warm.
-    let no_keys = HashSet::new();
-    let compute = if library_on() { computes } else { &no_keys };
-    let mut all: Vec<usize> = (0..keys.len())
-        .filter(|&n| {
-            let key = keys[n].as_str();
-            !bad.contains(key) && (drawn.contains(key) || compute.contains(key))
-        })
-        .collect();
-    all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    let all = library_set(&dir, &keys, computes, &fingerprint().0);
     let threads = library_workers(jobs, all.len());
     println!("into the pipeline library: {} pipelines (loading and slow ones), {threads} threads", all.len());
     let began = Instant::now();
@@ -1714,6 +1870,86 @@ mod tests {
         assert_eq!(ended(Some(0xC000_0005_u32 as i32), false, false), Some(Ended::Bad("exit code: 0xc0000005".to_owned())));
         assert_eq!(ended(Some(1), false, false), Some(Ended::Bad("exit code: 1".to_owned())));
         assert_eq!(ended(None, false, false), Some(Ended::Bad("no exit status".to_owned())));
+    }
+
+    /// The giants are the stored keys of a minute or more, less those a process ended on by itself.
+    #[test]
+    fn giants_are_the_stored_keys_of_a_minute_or_more() {
+        let times = HashMap::from([("a".to_owned(), 59_999), ("b".to_owned(), 60_000), ("c".to_owned(), 150_000), ("d".to_owned(), 200_000)]);
+        let stored = HashSet::from(["a", "b", "c"]);
+        // (d is not made by the library step: no giant)
+        assert_eq!(giants_of(&times, &stored, &HashSet::new()), HashSet::from(["b".to_owned(), "c".to_owned()]));
+        assert!(giants_of(&HashMap::new(), &stored, &HashSet::new()).is_empty());
+    }
+
+    /// A crash keeps a key with the children; a hang does not: the watchdog's kill is the reason
+    /// the giants are made here.
+    #[test]
+    fn a_key_a_child_crashed_on_is_no_giant_but_one_it_hung_on_is() {
+        let [b, c] = ['b', 'c'].map(|d| d.to_string().repeat(32));
+        let text = format!("{c} fp=0123456789abcdef exit code: 0xc0000005\n{b} fp=fedcba9876543210 hung for 180 s\n");
+        let crashed = crashed_keys(&text);
+        assert_eq!(crashed, HashSet::from([c.as_str()]));
+        let times = HashMap::from([(b.clone(), 100_000), (c.clone(), 100_000)]);
+        let stored = HashSet::from([b.as_str(), c.as_str()]);
+        assert_eq!(giants_of(&times, &stored, &crashed), HashSet::from([b.clone()]));
+        // the older line forms are read as `bad_keys` reads them
+        let first = format!("0123456789abcdef {c} exit code: 1\n{b} exit code: 1\n");
+        assert_eq!(crashed_keys(&first), HashSet::from([b.as_str(), c.as_str()]));
+    }
+
+    /// The library step's set: the drawn pipelines less the bad ones of the fingerprint, early first.
+    #[test]
+    fn the_library_set_is_what_into_library_took() {
+        let dir = std::env::temp_dir().join(format!("victory-library-set-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a folder");
+        let key = |d: char| d.to_string().repeat(32);
+        let keys: Vec<String> = ['1', '2', '3', '4', '5'].map(key).to_vec();
+        // 5 and 3 early, 2 and 4 slow, 1 neither; 4 bad under this fingerprint, 2 under another
+        std::fs::write(dir.join("early-pipelines.txt"), format!("{}\n{}\n", keys[4], keys[2])).expect("the early list");
+        std::fs::write(dir.join("slow-pipelines.txt"), format!("\n{} 2000\n\n{} 3000\n", keys[1], keys[3])).expect("the slow list");
+        std::fs::write(
+            dir.join("warm-bad.txt"),
+            format!("{} fp=0123456789abcdef exit code: 1\n{} fp=fedcba9876543210 exit code: 1\n", keys[3], keys[1]),
+        )
+        .expect("the bad list");
+        let set = library_set(&dir, &keys, &HashSet::new(), "0123456789abcdef");
+        // early ones first (by key), then the slow one; the one of this fingerprint is out
+        assert_eq!(set, [2, 4, 1]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What a run is told to leave is never wanted, for each way of asking.
+    #[test]
+    fn run_leaves_out_what_it_is_told() {
+        let early = HashSet::from(["k", "m"]);
+        let asked = HashSet::from(["k".to_owned(), "m".to_owned()]);
+        let leave = HashSet::from(["k".to_owned()]);
+        for which in [Which::Every, Which::Used, Which::Keys(&asked)] {
+            assert!(!wanted(&which, &early, &leave, "k"));
+            assert!(wanted(&which, &early, &HashSet::new(), "k"));
+        }
+        assert!(wanted(&Which::Every, &early, &leave, "m"));
+        assert!(wanted(&Which::Used, &early, &leave, "m"));
+        assert!(wanted(&Which::Keys(&asked), &early, &leave, "m"));
+        // not asked for stays not asked for
+        assert!(!wanted(&Which::Used, &early, &HashSet::new(), "z"));
+        assert!(!wanted(&Which::Keys(&asked), &early, &HashSet::new(), "z"));
+    }
+
+    /// The notes keep the longest time of a key and a line for each; a quick one is not noted.
+    #[test]
+    fn note_times_keeps_the_longest_and_one_line_a_key() {
+        let dir = std::env::temp_dir().join(format!("victory-note-times-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a folder");
+        std::fs::write(dir.join(WARM_TIMES), "\nk 70000\n").expect("the notes");
+        let keys = vec!["k".to_owned(), "m".to_owned(), "n".to_owned()];
+        note_times(&dir, &keys, &[(0, 50_000.0), (1, 900.0), (2, 61_000.0), (9, 99_000.0)]).expect("noted");
+        let text = std::fs::read_to_string(dir.join(WARM_TIMES)).unwrap();
+        assert_eq!(text, "\nk 70000\n\nn 61000\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The pipelines earlier runs drew with: both lists, as the runs write them.

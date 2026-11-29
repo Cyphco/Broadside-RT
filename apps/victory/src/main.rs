@@ -775,7 +775,7 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Command::Warm { jobs, limit, again, used, these } => {
             let which = if used { warm::Which::Used } else { warm::Which::Every };
-            warm::run(jobs, limit, again, which, these).map(drop)
+            warm::run(jobs, limit, again, which, these, &std::collections::HashSet::new()).map(drop)
         }
         #[cfg(windows)]
         Command::Preload { .. } => unreachable!("handled above"),
