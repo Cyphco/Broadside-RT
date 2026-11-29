@@ -3664,10 +3664,64 @@ pub fn set_range_lock(on: bool) {
 pub struct Remapping(
     #[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>,
     #[allow(dead_code)] rangelock::RangeWrite<'static>,
+    /// When the change began holding, for [`REMAP`].
+    std::time::Instant,
 );
+
+/// Since the start, for the long-frame line (`host::long_frame`, which takes differences between
+/// presents): changes of what title memory shows, the nanoseconds they waited for the lock
+/// (reads in place to leave, and other changes ahead of them), and the nanoseconds they held it.
+/// Written on the runtime's threads.
+pub(crate) static REMAP: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Since the start, as [`REMAP`]: places 0 and 1 are reads of title memory under the mapping or
+/// range lock that met a change in progress and had to wait for it, and the nanoseconds they
+/// waited. Places 2 and 3 are reads that copied in place without the lock, faulted, and waited
+/// for a change to end before trying again ([`change_done`], [`change_over`]), and the
+/// nanoseconds they waited. The clock is read only after the uncontended attempt failed, so a
+/// read that waits for nothing pays nothing.
+pub(crate) static READ_WAITED: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Notes a read that waited `since` until now in [`READ_WAITED`], at `place` (0 or 2).
+fn read_waited_at(place: usize, since: std::time::Instant) {
+    READ_WAITED[place].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    READ_WAITED[place + 1].fetch_add(since.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Notes a read that waited `since` for the lock until now in [`READ_WAITED`].
+fn read_waited(since: std::time::Instant) {
+    read_waited_at(0, since);
+}
+
+/// A shared hold of [`MAPPING`], counting the wait when a change is in the way.
+fn mapping_read() -> std::sync::RwLockReadGuard<'static, ()> {
+    match MAPPING.try_read() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let since = std::time::Instant::now();
+            let guard = MAPPING.read().unwrap_or_else(|e| e.into_inner());
+            read_waited(since);
+            guard
+        }
+    }
+}
+
+/// A shared hold of `range` in [`RANGES`], counting the wait when a change is in the way.
+fn ranges_read(range: rangelock::Range) -> rangelock::RangeRead<'static> {
+    if let Some(held) = RANGES.try_read(range) {
+        return held;
+    }
+    let since = std::time::Instant::now();
+    let held = RANGES.read(range);
+    read_waited(since);
+    held
+}
 
 impl Drop for Remapping {
     fn drop(&mut self) {
+        REMAP[2].fetch_add(self.2.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         // The change is done: what is there now may be guarded.
         if CHANGING.replace((false, false)).1 {
             guards().changing.clear();
@@ -3724,10 +3778,24 @@ pub(crate) fn change_over() {
             std::hint::spin_loop();
         }
     }
+    read_waited_at(2, started);
 }
 
-/// [`changes`], when no change is under way (or one has been for a second).
+/// [`changes`], when no change is under way (or one has been for a second). A wait is counted in
+/// [`READ_WAITED`]; one that is not needed is not timed.
 fn change_done() -> u64 {
+    let first = changes();
+    if first.is_multiple_of(2) {
+        return first;
+    }
+    let since = std::time::Instant::now();
+    let done = change_done_waiting();
+    read_waited_at(2, since);
+    done
+}
+
+/// [`change_done`] when a change is under way: spins, then gives the processor away.
+fn change_done_waiting() -> u64 {
     let mut tries = 0;
     let mut started = None;
     loop {
@@ -3829,12 +3897,16 @@ pub fn title_memory_remapping_of(ranges: &[(usize, usize)]) -> Remapping {
             tracing::info!(met, "accesses of title threads that waited for a change of mapping");
         }
     }
+    let asked = std::time::Instant::now();
     let changing = MAPPING.write().unwrap_or_else(|e| e.into_inner());
     let ranges: Vec<rangelock::Range> = ranges.iter().map(|&(at, len)| rangelock::range(at, len)).collect();
     let alone = RANGES.write(&ranges);
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     CHANGING.set((true, false));
-    Remapping(changing, alone)
+    let held = std::time::Instant::now();
+    REMAP[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    REMAP[1].fetch_add(held.duration_since(asked).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    Remapping(changing, alone, held)
 }
 
 /// What a read of title memory in place holds ([`title_memory_reading`]).
@@ -3851,9 +3923,9 @@ enum Held {
 /// maps title memory.
 pub fn title_memory_reading() -> Reading {
     if range_lock() {
-        return Reading(Held::Range(RANGES.read(rangelock::ALL)));
+        return Reading(Held::Range(ranges_read(rangelock::ALL)));
     }
-    Reading(Held::All(MAPPING.read().unwrap_or_else(|e| e.into_inner())))
+    Reading(Held::All(mapping_read()))
 }
 
 /// [`title_memory_reading`] for a read of `[at, at + len)` alone: with
@@ -3861,7 +3933,7 @@ pub fn title_memory_reading() -> Reading {
 /// meanwhile, so nothing outside the range may be read in place under it.
 pub fn title_memory_reading_of(at: usize, len: usize) -> Reading {
     if range_lock() {
-        return Reading(Held::Range(RANGES.read(rangelock::range(at, len))));
+        return Reading(Held::Range(ranges_read(rangelock::range(at, len))));
     }
     title_memory_reading()
 }
@@ -6595,6 +6667,61 @@ mod mapping_tests {
         drop(changing);
         reader.join().unwrap();
         assert!(read.load(Ordering::SeqCst));
+    }
+
+    /// A read that meets a change is counted with the time it waited, and a change is counted
+    /// with the time it held ([`crate::watch::READ_WAITED`], [`crate::watch::REMAP`]). Other tests
+    /// of the crate take the same locks at the same time, so the counters are only required to
+    /// have grown by at least this test's share.
+    #[test]
+    fn a_read_that_waits_for_a_change_is_counted() {
+        use crate::watch::{READ_WAITED, REMAP};
+        let _one = crate::watch::one_view_test();
+        let before = (READ_WAITED[0].load(Ordering::Relaxed), READ_WAITED[1].load(Ordering::Relaxed));
+        let changes = REMAP[0].load(Ordering::Relaxed);
+        let held_before = REMAP[2].load(Ordering::Relaxed);
+        let changing = title_memory_remapping();
+        let (began, wait) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            began.send(()).unwrap();
+            let _reading = title_memory_reading();
+        });
+        wait.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        drop(changing);
+        reader.join().unwrap();
+        assert!(READ_WAITED[0].load(Ordering::Relaxed) > before.0);
+        assert!(READ_WAITED[1].load(Ordering::Relaxed) >= before.1 + 10_000_000);
+        assert!(REMAP[0].load(Ordering::Relaxed) > changes);
+        assert!(REMAP[2].load(Ordering::Relaxed) >= held_before + 25_000_000);
+    }
+
+    /// A read in place that faults and waits for a change to end before trying again is counted
+    /// apart from the reads under the lock ([`crate::watch::READ_WAITED`], places 2 and 3), and a
+    /// wait that is not needed is not.
+    #[test]
+    fn a_retry_after_a_change_is_counted() {
+        use crate::watch::READ_WAITED;
+        let _one = crate::watch::one_view_test();
+        // no change under way: nothing is waited for or counted
+        let idle = READ_WAITED[2].load(Ordering::Relaxed);
+        crate::watch::change_over();
+        let _ = crate::watch::again_after_change(crate::watch::changes(), || false);
+        assert_eq!(READ_WAITED[2].load(Ordering::Relaxed), idle);
+        let before = (READ_WAITED[2].load(Ordering::Relaxed), READ_WAITED[3].load(Ordering::Relaxed));
+        let since = crate::watch::changes();
+        let changing = title_memory_remapping();
+        let (began, wait) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            began.send(()).unwrap();
+            crate::watch::again_after_change(since, || true)
+        });
+        wait.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        drop(changing);
+        assert!(reader.join().unwrap());
+        assert!(READ_WAITED[2].load(Ordering::Relaxed) > before.0);
+        assert!(READ_WAITED[3].load(Ordering::Relaxed) >= before.1 + 10_000_000);
     }
 }
 

@@ -609,6 +609,13 @@ pub(crate) fn behind_line(frames: f64) {
     }
 }
 
+/// [`behind::peek`] for the long-frame line: microseconds our submitting thread worked, threads
+/// of the title waited at presents and for room, and unfolding, since the last frame-rate line.
+#[cfg(windows)]
+pub(crate) fn behind_waits() -> [u64; 4] {
+    behind::peek()
+}
+
 /// Whether each queue's submissions are counted for the frame-rate line
 /// (`VICTORY_QUEUE_CENSUS=1`): how much of its work the title gives its
 /// compute and copy queues, which all run on our one direct queue.

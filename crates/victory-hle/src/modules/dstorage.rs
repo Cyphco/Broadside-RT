@@ -984,6 +984,18 @@ fn walls_trace() -> u8 {
 /// (for the walls trace: a request names its file by that address).
 static WALLS_FILES: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
 
+/// Counts a finished request into `victory_gpu::loading::DSTORAGE_DONE` (requests, destination
+/// bytes of the ones that succeeded, worker nanoseconds) for the long-frame line. On the worker
+/// that ran it, three relaxed adds, no lock.
+fn note_done(request: &Request, result: &Result<(), HRESULT>, started: std::time::Instant) {
+    let done = &victory_gpu::loading::DSTORAGE_DONE;
+    done[0].fetch_add(1, Ordering::Relaxed);
+    if result.is_ok() {
+        done[1].fetch_add(u64::from(request.destination_size), Ordering::Relaxed);
+    }
+    done[2].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+}
+
 /// The walls trace's line for a request that is done.
 fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::time::Instant) {
     let level = walls_trace();
@@ -1285,6 +1297,7 @@ fn work(scheduler: &'static Scheduler) {
         let reading = victory_gpu::timeline::span("streaming: a request");
         let result = execute(&job.request);
         reading.end();
+        note_done(&job.request, &result, started);
         walls_request(&job.request, &result, started);
         stream_log::request(&job, started, &result);
         if let Some(traced) = traced {
@@ -3005,6 +3018,27 @@ mod tests {
         assert_eq!(wait(array, 0), S_OK);
         assert_eq!(raw, plain[5000..6000]);
         assert_eq!(inflated, plain);
+        void(queue, 0x40);
+    }
+
+    /// A finished request is counted for the long-frame line: other tests run workers at the
+    /// same time, so the counters only have to grow by this request's share.
+    #[test]
+    fn a_finished_request_is_counted_for_the_long_frame_line() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let plain = pattern(8192);
+        let (_dir, file) = file_with(&plain);
+        let (queue, array) = (new_queue(0), status_array(1));
+        let done = &victory_gpu::loading::DSTORAGE_DONE;
+        let before = [0, 1].map(|i| done[i].load(Relaxed));
+        let mut raw = vec![0u8; 4096];
+        enqueue(queue, &request(0, raw.as_mut_ptr().cast(), 4096, file, 0, 4096));
+        enqueue_status(queue, array, 0);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        assert_eq!(raw, plain[..4096]);
+        assert!(done[0].load(Relaxed) > before[0]);
+        assert!(done[1].load(Relaxed) >= before[1] + 4096);
         void(queue, 0x40);
     }
 

@@ -6991,6 +6991,7 @@ fn late_line(frames: f64) {
 
 pub(crate) mod aside;
 mod frame_log;
+mod long_frame;
 pub(crate) mod awake;
 #[cfg(test)]
 mod bus;
@@ -15249,6 +15250,8 @@ fn frame_times_line(intervals: &mut Vec<f32>) {
 
 struct Meter {
     frame_log: Option<frame_log::FrameLog>,
+    /// The line for a frame much longer than its neighbours ([`long_frame`]).
+    long: long_frame::LongFrames,
     since: std::time::Instant,
     frames: u32,
     #[cfg(feature = "diagnostics")]
@@ -15341,6 +15344,7 @@ impl Meter {
         let drawn = crate::draw::drawn();
         Meter {
             frame_log: frame_log::FrameLog::open(now, drawn),
+            long: long_frame::LongFrames::new(),
             since: now,
             frames: 0,
             #[cfg(feature = "diagnostics")]
@@ -15428,6 +15432,10 @@ impl Meter {
         }
         self.intervals.push(elapsed_frame.as_secs_f32() * 1000.0);
         crate::hot::presented(elapsed_frame.as_secs_f32() * 1000.0);
+        // The counters of the frame that ended, before the frame-rate line below empties any.
+        if interval.is_some() {
+            self.long.present(elapsed_frame.as_secs_f64() * 1000.0);
+        }
         self.last = now;
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
@@ -15508,6 +15516,8 @@ impl Meter {
         spans::line(frames);
         crate::shadow::back_line(frames);
         submit_split_line(frames);
+        // The lines above put the counters the long-frame line reads back to 0.
+        self.long.emptied();
         fresh_open_line(frames);
         crate::mesh_rest::line(frames);
         crate::heap_marks::line(frames);
