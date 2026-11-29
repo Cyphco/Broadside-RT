@@ -164,18 +164,31 @@ pub(super) struct Resolved {
     /// a page with no copy or an instance past 32 bits; the instance node,
     /// with every page there, not naming the index, told apart by what its
     /// dword 28 holds (the index in its low 16 bits only; another instance's
-    /// number, below the header's count; neither); the walk not at the top
+    /// number, below the header's count; neither of those, nor either of the
+    /// next two); with places, the table's entry none; the table's entry the
+    /// conflict value; the walk not at the top
     /// level's root; the instance with no table; the (geometry, primitive)
     /// outside the table's prefix; the entry `bvh::NONE`; the entry not one of
     /// the bottom level's elements (or the page of its header or its node with
     /// no copy); the node there holding another geometry or primitive.
-    /// Independent of one another except the three that tell the naming apart
+    /// Independent of one another except the five that tell the naming apart
     /// (the caller takes the first that holds).
-    pub(super) why: Option<[V; 10]>,
+    pub(super) why: Option<[V; 12]>,
     /// Where `places` was given: the lane's resolve found the instance node at
     /// a place other than its own index (a resolved lane counts it,
     /// `rt_count::PLACE_MOVED`).
     pub(super) moved: Option<V>,
+    /// Where `explain` was asked for: the candidate's index is at or past the
+    /// header's instance count (dword 3).
+    pub(super) past: Option<V>,
+    /// Where `explain` was asked for: the low 24 bits of the instance node's
+    /// dword 12 differ from the hit's instance id (false where a page had no
+    /// copy).
+    pub(super) id_off: Option<V>,
+    /// Where `explain` was asked for: the bottom level's header carries the
+    /// mark of a rehydrated static (bit 17 of its dword 0; false where the entry
+    /// was never read).
+    pub(super) rehydrated: Option<V>,
 }
 
 impl<'a> Lower<'a> {
@@ -517,9 +530,10 @@ impl<'a> Lower<'a> {
         let i64t = self.s.m.int(64);
         self.s.flags |= flags::INT64;
         let c = self.cur;
-        let (index_q, t_q, contribution_q, geometry_q, primitive_q) = match hit {
+        let (index_q, id_q, t_q, contribution_q, geometry_q, primitive_q) = match hit {
             HitOf::Committed => (
                 Query::CommittedInstanceIndex,
+                Query::CommittedInstanceId,
                 Query::CommittedRayT,
                 Query::CommittedInstanceContribution,
                 Query::CommittedGeometryIndex,
@@ -527,6 +541,7 @@ impl<'a> Lower<'a> {
             ),
             HitOf::Candidate => (
                 Query::CandidateInstanceIndex,
+                Query::CandidateInstanceId,
                 Query::CandidateTriangleRayT,
                 Query::CandidateInstanceContribution,
                 Query::CandidateGeometryIndex,
@@ -559,7 +574,7 @@ impl<'a> Lower<'a> {
         let top = self.join64(row_lo, row_hi);
         let (offset, seven) = (wide(self, elements), k64(self, 7));
         // (with places, the node's place, not the candidate's own index)
-        let past = wide(self, place.map_or(index, |(at, _)| at));
+        let past = wide(self, place.map_or(index, |(at, _, _)| at));
         let past = self.s.m.bin(c, Bin::Shl, past, seven);
         let step = self.s.m.bin(c, Bin::Add, offset, past);
         let (step_lo, step_hi) = self.split64(step);
@@ -576,6 +591,8 @@ impl<'a> Lower<'a> {
         let (instance_node, instance_there) = self.hw_node(instance_lo, instance_hi);
         let words = self.bvh_node_words(instance_node, None, 56, 2);
         let (bottom_pointer, bottom_base) = (words[0], words[1]);
+        // (explain: the node's dword 12, whose low 24 bits are its instance id)
+        let id_word = explain.then(|| self.bvh_node_words(instance_node, None, 48, 1)[0]);
         let second = self.bvh_second_half(instance_node);
         let second_there = match second {
             NodeAt::Memory { mapped, .. } => mapped,
@@ -617,7 +634,7 @@ impl<'a> Lower<'a> {
         let low_match = low.map(|low| {
             let m = self.s.m.cmp(c, pred::EQ, low, index);
             match place {
-                Some((_, placed)) => self.s.m.bin(c, Bin::And, m, placed),
+                Some((_, placed, _)) => self.s.m.bin(c, Bin::And, m, placed),
                 None => m,
             }
         });
@@ -628,7 +645,7 @@ impl<'a> Lower<'a> {
             _ => self.s.m.cmp(c, pred::EQ, numbered, index),
         };
         // (with places: the instance node is not at the index's own place)
-        let moved = place.map(|(at, placed)| {
+        let moved = place.map(|(at, placed, _)| {
             let apart = self.s.m.cmp(c, pred::NE, at, index);
             self.s.m.bin(c, Bin::And, apart, placed)
         });
@@ -695,12 +712,25 @@ impl<'a> Lower<'a> {
             let not_low = self.s.m.bin(c, Bin::And, unnamed, not_low);
             let below = self.s.m.cmp(c, pred::IULT, low, instances);
             let below = match place {
-                Some((_, placed)) => self.s.m.bin(c, Bin::And, below, placed),
+                Some((_, placed, _)) => self.s.m.bin(c, Bin::And, below, placed),
                 None => below,
             };
             let named_other = self.s.m.bin(c, Bin::And, not_low, below);
             let past = self.nat_not(c, below);
             let named_none = self.s.m.bin(c, Bin::And, not_low, past);
+            // (with places, the entry told apart: none, or the conflict of two
+            // nodes; these two are carved out of the naming's last cause)
+            let (empty, conflict) = match place {
+                Some((_, _, raw)) => {
+                    let (none, both) = (self.s.m.i32(bvh::NONE), self.s.m.i32(crate::emit::shader::RT_PLACE_CONFLICT));
+                    let (is_none, is_both) = (self.s.m.cmp(c, pred::EQ, raw, none), self.s.m.cmp(c, pred::EQ, raw, both));
+                    (self.s.m.bin(c, Bin::And, named_none, is_none), self.s.m.bin(c, Bin::And, named_none, is_both))
+                }
+                None => (self.s.m.bool(false), self.s.m.bool(false)),
+            };
+            let carved = self.s.m.bin(c, Bin::Or, empty, conflict);
+            let carved = self.nat_not(c, carved);
+            let named_none = self.s.m.bin(c, Bin::And, named_none, carved);
             let off_root = self.nat_not(c, at_root);
             let no_table = self.nat_not(c, has_table);
             let mut in_prefix = prefix[0];
@@ -709,7 +739,15 @@ impl<'a> Lower<'a> {
             }
             let outside = self.nat_not(c, in_prefix);
             let outside = self.s.m.bin(c, Bin::And, has_table, outside);
-            [unmapped, named_low, named_other, named_none, off_root, no_table, outside]
+            // (the empty place's index at or past the header's count)
+            let beyond = self.s.m.cmp(c, pred::IUGE, index, instances);
+            let beyond = self.s.m.bin(c, Bin::And, empty, beyond);
+            // (the instance node's id against the hit's, where its page is there)
+            let (low24, id) = (self.s.m.i32(0x00FF_FFFF), self.s.query(c, q, id_q));
+            let node_id = self.s.m.bin(c, Bin::And, id_word.expect("explain makes it"), low24);
+            let apart = self.s.m.cmp(c, pred::NE, node_id, id);
+            let id_off = self.s.m.bin(c, Bin::And, apart, there);
+            ([unmapped, named_low, named_other, named_none, empty, conflict, off_root, no_table, outside], beyond, id_off)
         });
         let word = self.s.m.bin(c, Bin::Add, k2, g);
         let word = self.s.m.bin(c, Bin::Add, word, before);
@@ -740,6 +778,8 @@ impl<'a> Lower<'a> {
         let (bottom_header, bottom_there) = self.hw_node(base_lo, base_hi);
         let held = self.bvh_node_words(bottom_header, None, 12, 1)[0];
         let first_element = self.bvh_node_words(bottom_header, None, 52, 1)[0];
+        // (explain: dword 0, whose bit 17 marks a rehydrated static)
+        let header_word = explain.then(|| self.bvh_node_words(bottom_header, None, 0, 1)[0]);
         let r = self.cur;
         let elements = self.s.m.cast(r, Cast::ZExt, first_element, i64t);
         let held = self.s.m.cast(r, Cast::ZExt, held, i64t);
@@ -787,6 +827,12 @@ impl<'a> Lower<'a> {
             let other_leaf = self.s.m.bin(r, Bin::And, located, other_ids);
             [no_entry, not_element, other_leaf]
         });
+        let rehydrated = header_word.map(|word| {
+            let (k17, one) = (self.s.m.i32(17), self.s.m.i32(1));
+            let bit = self.s.m.bin(r, Bin::LShr, word, k17);
+            let bit = self.s.m.bin(r, Bin::And, bit, one);
+            self.s.m.cmp(r, pred::NE, bit, zero)
+        });
         // Check guided: the triangle the card hit as the title's walk will
         // name it, the leaf's node and the kind of the half that holds the
         // primitive (a node is on 64 bytes: its low bits are free).
@@ -809,14 +855,20 @@ impl<'a> Lower<'a> {
             [lo, hi]
         });
         // (false where the entry was never read: those links did not fail)
-        let why = early.zip(late).map(|([unmapped, named_low, named_other, named_none, off_root, no_table, outside], late)| {
+        let why = early.as_ref().zip(late).map(|(&([unmapped, named_low, named_other, named_none, empty, conflict, off_root, no_table, outside], _, _), late)| {
             let never = self.s.m.bool(false);
             let [no_entry, not_element, other_leaf] = late.map(|from_r| {
                 let phi = self.s.m.phi(k, self.s.t.i1);
                 self.s.m.set_phi(phi, vec![(never, before_read), (from_r, r)]);
                 phi
             });
-            [unmapped, named_low, named_other, named_none, off_root, no_table, outside, no_entry, not_element, other_leaf]
+            [unmapped, named_low, named_other, named_none, empty, conflict, off_root, no_table, outside, no_entry, not_element, other_leaf]
+        });
+        let rehydrated = rehydrated.map(|from_r| {
+            let never = self.s.m.bool(false);
+            let phi = self.s.m.phi(k, self.s.t.i1);
+            self.s.m.set_phi(phi, vec![(never, before_read), (from_r, r)]);
+            phi
         });
         Resolved {
             checked,
@@ -831,6 +883,9 @@ impl<'a> Lower<'a> {
             triangle,
             why,
             moved,
+            past: early.as_ref().map(|e| e.1),
+            id_off: early.as_ref().map(|e| e.2),
+            rehydrated,
         }
     }
 
@@ -841,9 +896,10 @@ impl<'a> Lower<'a> {
     /// index or slot outside it has none, and a read past the buffer is zeros
     /// anyway). Returns the place the node is read at (0 where there is none:
     /// a node is still read, and the resolve fails by `placed`), and whether
-    /// the table's entry is a place below the header's instance `count`. Every
+    /// the table's entry is a place below the header's instance `count`, then the
+    /// raw entry read (none for an index or slot outside the table). Every
     /// lane in the block runs the load; no block is made.
-    fn hw_place(&mut self, kept: HardwareGuide, slot: V, index: V, count: V) -> (V, V) {
+    fn hw_place(&mut self, kept: HardwareGuide, slot: V, index: V, count: V) -> (V, V, V) {
         let c = self.cur;
         let (zero, none) = (self.s.m.i32(0), self.s.m.i32(bvh::NONE));
         let slots = self.s.m.i32(RT_SLOTS);
@@ -862,7 +918,7 @@ impl<'a> Lower<'a> {
         let read = self.bvh_node_words(NodeAt::Buffer { handle: kept.leaves, byte }, None, 0, 1)[0];
         let place = self.s.m.select(c, inside, read, none);
         let placed = self.s.m.cmp(c, pred::IULT, place, count);
-        (self.s.m.select(c, placed, place, zero), placed)
+        (self.s.m.select(c, placed, place, zero), placed, place)
     }
 
     /// Check mode's counts, where the program keeps them

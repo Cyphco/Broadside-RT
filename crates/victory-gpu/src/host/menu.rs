@@ -334,8 +334,9 @@ const ITEMS: &[Item] = &[
     // VICTORY_RT_HW_MASK). Only read in the native modes; unset, every instance is presented.
     Item { var: "VICTORY_RT_HW_MASK", label: "RAY TRACING NATIVE: WALK MASK", values: UNSET_ON, live: false },
     // The native modes finding the title's instance node of a candidate by a table of places made on the
-    // card (`crate::rt`, VICTORY_RT_HW_PLACES). Only read in the native modes; unset, by the candidate's index.
-    Item { var: "VICTORY_RT_HW_PLACES", label: "RAY TRACING NATIVE: INSTANCE PLACES", values: UNSET_ON, live: false },
+    // card (`crate::rt`, VICTORY_RT_HW_PLACES). Only read in the native modes; on unless "0", off finds it by the
+    // candidate's index.
+    Item { var: "VICTORY_RT_HW_PLACES", label: "RAY TRACING NATIVE: INSTANCE PLACES", values: &[("", "ON"), ("0", "OFF")], live: false },
     // Reflex by itself (`streamline::reflex`): its sleep and the frame's own markers. Needs DLSS or frame
     // generation on, which load Streamline.
     Item { var: "VICTORY_REFLEX", label: "REFLEX", values: &[("", "OFF"), ("on", "ON"), ("boost", "ON + BOOST")], live: false },
@@ -636,8 +637,8 @@ fn about_item(var: &str) -> [&'static str; 3] {
         ],
         "VICTORY_RT_HW_PLACES" => [
             "THE NATIVE MODES FIND THE INSTANCE OF A HIT BY A TABLE MADE",
-            "ON THE CARD, FOR INSTANCES KEPT OUT OF ORDER. NEEDS A NATIVE",
-            "HARDWARE MODE. LEAVE IT OFF UNLESS CHECK NATIVE ASKS FOR IT.",
+            "ON THE CARD. ON BY DEFAULT. OFF ONLY TO COMPARE: THIS TITLE",
+            "DOES NOT KEEP ITS INSTANCES IN ORDER. NEEDS A NATIVE MODE.",
         ],
         "VICTORY_RT_HW_MASK" => [
             "THE NATIVE MODES SKIP THE INSTANCES THE WALK ITSELF WOULD",

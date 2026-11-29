@@ -233,7 +233,7 @@ pub const USER_RT_COUNTS: u32 = 0x108;
 /// two dwords (the high one gets the carry of the low one's add, from the
 /// one wave whose add went past it). The host never zeroes them: it reads
 /// what they are and takes the last read away.
-pub const RT_COUNTS: u32 = 46;
+pub const RT_COUNTS: u32 = 73;
 /// Bytes of one count (a low and a high dword).
 pub const RT_COUNT_BYTES: u32 = 8;
 /// Bytes of one program's counts: the step between two programs'
@@ -305,7 +305,9 @@ pub mod rt_count {
     pub const DECLINED_TRIANGLE: u32 = 15;
     /// Guided walks, done, whose extent at a later node test is below what
     /// it was when they were done (once a walk): a nearer hit of the
-    /// title's that ending at the card's would have lost. Must be 0.
+    /// title's that ending at the card's would have lost. Must be 0. In check
+    /// native: the walks whose own walk after the driven one committed nearer
+    /// than the extent it began with (once a walk).
     pub const LATE_COMMIT: u32 = 16;
     /// The title's triangle hits short of the extent in guided walks once
     /// done: work an ended walk skips (0 for a walk that commits its nearest
@@ -401,16 +403,66 @@ pub mod rt_count {
     /// naming another instance (a stale or unfilled table).
     pub const OWN_NAMED_OTHER: u32 = 43;
     /// As [`OWN_NAMED_LOW`], neither of the above: the low 16 bits are past the
-    /// instance count, or no node names the index (with places: the table's
-    /// entry is none, never filled, or the conflict value of two nodes that
-    /// name one number).
+    /// instance count, or no node names the index (with places: the entry of the
+    /// table is neither none nor the conflict value, which [`OWN_PLACE_EMPTY`] and
+    /// [`OWN_PLACE_CONFLICT`] count apart; at a place past the count it is the rest).
     pub const OWN_NAMED_NONE: u32 = 44;
     /// With places (`VICTORY_RT_HW_PLACES`): instances offered to the title's
     /// walk (a part of entered + declined) whose instance node is not at the
     /// place of the candidate's own index. Not exclusive with any other count.
     pub const PLACE_MOVED: u32 = 45;
+    /// At the first step, with places: the table's entry for the candidate's
+    /// index is none (no instance node of the title's names it, or its page
+    /// had no copy when the pass ran). Check native only; exclusive with
+    /// [`OWN_NAMED_NONE`] and the other first-step causes, which it is carved
+    /// out of.
+    pub const OWN_PLACE_EMPTY: u32 = 46;
+    /// At the first step, with places: the table's entry is the conflict value
+    /// (two different nodes carry the number). Exclusive, as the one before.
+    pub const OWN_PLACE_CONFLICT: u32 = 47;
+    /// Of [`OWN_PLACE_EMPTY`], those whose index is at or past the title's
+    /// header instance count (dword 3): the title's top level holds fewer
+    /// nodes than the host's records. Not exclusive.
+    pub const PLACE_EMPTY_PAST: u32 = 48;
+    /// Lane walks left to the title's own walk at a step after the first, told
+    /// apart by the same thirteen causes as the first step (procedural, then
+    /// the twelve of `Resolved::why`); entry `n` is cause `n + 1`. They add up
+    /// to [`OWN_LATER`]. Thirteen counts, `OWN_LATER_BY` to `OWN_LATER_BY + 12`.
+    pub const OWN_LATER_BY: u32 = 49;
+    /// Of [`LEAF_TESTED`], those where the bottom level's header carries the
+    /// mark of a rehydrated static (bit 17 of its dword 0).
+    pub const LEAF_TESTED_STATIC: u32 = 62;
+    /// Of [`T_OFF`], the same condition as [`LEAF_TESTED_STATIC`].
+    pub const T_OFF_STATIC: u32 = 63;
+    /// Of [`T_OFF`], those where the title's test answered a miss.
+    pub const T_MISS: u32 = 64;
+    /// Of [`LEAF_TESTED`], those where the title's object-space ray (origin or
+    /// direction, any component) is further from the card's
+    /// (`CandidateObjectRayOrigin`, `Direction`) than the walks' slack.
+    pub const RAY_OFF: u32 = 65;
+    /// Of [`T_OFF`], those where the rays agree ([`RAY_OFF`] false).
+    pub const T_OFF_RAY_SAME: u32 = 66;
+    /// Of [`LEAF_TESTED`], a disagreement on the face alone ([`FACING_OFF`]
+    /// and not [`T_OFF`]).
+    pub const FACING_ONLY: u32 = 67;
+    /// Instances offered to the title's walk whose node's id (the low 24 bits
+    /// of its dword 12) is not the candidate's `InstanceID`.
+    pub const ID_OFF: u32 = 68;
+    /// Of [`OWN_NO_ENTRY`], those whose bottom level carries the rehydrated
+    /// mark. Not exclusive.
+    pub const OWN_NO_ENTRY_STATIC: u32 = 69;
+    /// [`NATIVE_LOST`], once a walk.
+    pub const NATIVE_LOST_WALKS: u32 = 70;
+    /// [`LOST_ON_MISS`], once a walk (a part of [`NATIVE_LOST_WALKS`]).
+    pub const LOST_ON_MISS_WALKS: u32 = 71;
+    /// Declines ([`DECLINED_INSTANCE`]) of an instance the recognised mask would
+    /// have hidden from the trace. Only with the mask asked for.
+    pub const DECLINED_HIDDEN: u32 = 72;
 }
-const _: () = assert!(rt_count::PLACE_MOVED + 1 == RT_COUNTS);
+const _: () = assert!(rt_count::DECLINED_HIDDEN + 1 == RT_COUNTS);
+/// The table of places' entry for a number two nodes carry
+/// (`rt_leaves::PLACE_CONFLICT`, which asserts it is this).
+pub const RT_PLACE_CONFLICT: u32 = u32::MAX - 1;
 
 /// Ray flags of DXR (`RAY_FLAG_*`), for [`Shader::ray_query`] and
 /// [`Shader::trace_ray_inline`].

@@ -178,7 +178,9 @@ programs have host pipelines pipelines=53". Every ten seconds a standing line
 "ray tracing (VICTORY_RT_NATIVE), over N frames ..." says what was built
 (structures a second and a frame, bottom, top, updates, instances a top
 level, unpacked, copies by mode) and traced (dispatches and draws a frame
-that walk the structures), and the calls' time in the library and in ours.
+that walk the structures), and the calls' time in the library and in ours, ending in
+"statics keyed short K": the unpackings since the last line whose packed header did not read, which are
+keyed by 256 bytes alone (`STATIC_EXTENT_LEAST`), so their leaf tables are scanned over 256 bytes.
 `VICTORY_BVH_STATS=1` adds the card's time per kind of call and for the
 dispatches that walk the structures (`trace`), and the geometry counts;
 `VICTORY_RT_TRACE=1` logs the first calls of each kind whole. Each program
@@ -1185,7 +1187,7 @@ entered that the recognised mask would have hidden) only when the mask was
 asked for, through the lane's `hidden` variable. Without the switch,
 `check-native` emits no `MASK_WRONG` count and it reads 0.
 
-#### The places, `VICTORY_RT_HW_PLACES=1` (off by default, read once with `asked_for!`)
+#### The places, `VICTORY_RT_HW_PLACES` (on in the native modes unless `0`, read once with `toggled!`)
 
 The resolve of a candidate reads the title's instance node at
 `elements + 128 * CandidateInstanceIndex` and requires its dword 28 to hold the
@@ -1218,6 +1220,15 @@ so every read lies in one page). The translator is told by
 `RAY_QUERY_PLACES` (0x200) or'ed into a native mode word, which keys the shader
 cache; without the switch the native programs are what they were.
 `check-native` counts `PLACE_MOVED`.
+
+The 183928 run (check-native with the places, 2026-11-29) drove 92.8 % of the lane
+walks (7.2 % left to the title's own, against 58.7 % before it, with 19.3 fps where
+the run without them made 4 to 10) and `place moved` was 427.4 M of 624.5 M instances
+entered: the title's nodes are out of record order for about two thirds of the
+instances offered. So the places are the default in the native modes, and
+`VICTORY_RT_HW_PLACES=0` turns them off only to compare. The native programs' word
+gains `RAY_QUERY_PLACES` by default, so they retranslate once; with `VICTORY_RT_HW`
+unset nothing changes.
 
 #### What a driven walk costs (derived, not measured)
 
@@ -1484,8 +1495,8 @@ stats line, and the native check line follows "The check modes".
 ### The check modes
 
 CHECK, CHECK GUIDED and CHECK NATIVE count by program into a buffer of
-mapped card memory held for the run (root UAV u251, 42 counts of 64 bits a
-program, 336 bytes, 256 places: 84 KiB; `emit/shader.rs` `rt_count`), added
+mapped card memory held for the run (root UAV u251, 73 counts of 64 bits a
+program, 584 bytes, 256 places: 146 KiB; `emit/shader.rs` `rt_count`), added
 up over the wave and added once a wave. They are never zeroed: every ten
 seconds the CPU reads them where they lie and takes away the last read.
 Neither ON, BOUND, NATIVE, NATIVE CARD nor off emits or binds any of it.
@@ -1547,7 +1558,7 @@ CHECK NATIVE drives the lane walks as NATIVE does and goes on past their
 end: once the card has no more candidates and the title is back at the top
 root, the walk becomes the title's own from the origin (`AFTER`), and what it
 finds short of the extent is `NATIVE_LOST`. Counts 24-41 are its own. Of the
-older counts the driven lane walk writes only `UNASSISTED` (a walk the card
+older counts (and `LATE_COMMIT`, which check native uses for its own meaning) the driven lane walk writes only `UNASSISTED` (a walk the card
 could not drive, counted once), `ENTERED` (an instance the title entered:
 the first leaf of an instance run handed at the bottom root), `LEAF_GIVEN`
 (every leaf handed, the first of a run included) and `DECLINED_INSTANCE`
@@ -1569,7 +1580,11 @@ dword 28, told apart by what dword 28 holds: `OWN_NAMED_LOW` (42: the index in
 its low 16 bits only, the title's own hit code reads it as 16 bits),
 `OWN_NAMED_OTHER` (43: the low 16 bits are another instance's number, below the
 header's count in dword 3: the title's instance nodes are not in the order of
-its records), `OWN_NAMED_NONE` (44: neither). The study of the 164815 run
+its records), `OWN_NAMED_NONE` (44: neither; with places, the entry of the table is none or the conflict value
+counted apart as `OWN_PLACE_EMPTY` (46) and `OWN_PLACE_CONFLICT` (47), carved out of it, so these
+add up to `NAT_OWN` as before; `PLACE_EMPTY_PAST` (48, not exclusive) is the part of the empty
+places whose index is at or past the header's count: the title's top level holds fewer nodes
+than the host's records). The study of the 164815 run
 (2026-11-29) found nearly every walk at the first step in this link (the old
 `no copy or not named`, 99.9 % of the walks left to the title's own), and its
 read of the pages said they all had copies. Then
@@ -1586,10 +1601,29 @@ instance node is not at the place of their own index; counted at the
 instances offered (a part of `entered` + `declined`), so its share of those
 says the places are what made the resolve hold (high: the title's nodes are out
 of the records' order; 0: they were in order and only dword 28's high half was
-set). `LEAF_TESTED`, `T_OFF`, `UV_OFF`
+set). `OWN_LATER_BY` (49 to 61, thirteen counts) tells `OWN_LATER` apart by the same causes as the first step
+(procedural, then the twelve of `Resolved::why`; entry `n` is cause `n + 1`), exclusive, adding up to `OWN_LATER`.
+`LEAF_TESTED`, `T_OFF`, `UV_OFF`
 and `FACING_OFF` are counted in check-native too, at the title's test of the
 triangle the card presented (`nat_compared`), against the candidate's
-distance, barycentrics and face: the evidence `native-card` waits on.
+distance, barycentrics and face: the evidence `native-card` waits on. The 183928 run found 6.5 % of them
+off by distance and by barycentrics together, which is the pattern of the title's test missing the triangle
+the card presented, not of rounding; `LEAF_TESTED_STATIC` (62) and `T_OFF_STATIC` (63) split them by whether the
+bottom level's header carries the rehydrated mark (bit 17 of its dword 0, from the arena dumps; if
+`LEAF_TESTED_STATIC` reads 0 the mark is wrong, since statics are most of the world), `T_MISS` (64) the part of
+`T_OFF` where the title's test answered a miss, `RAY_OFF` (65) the tests whose object-space ray at the leaf
+(origin or direction, any component) is further from the card's (`CandidateObjectRayOrigin`, `Direction`) than
+the distance slack allows, `T_OFF_RAY_SAME` (66) the part of `T_OFF` with the rays alike, `FACING_ONLY` (67) the
+face off with the distance right, `ID_OFF` (68) the instances offered whose node's id (dword 12, low 24 bits)
+is not the candidate's `InstanceID`, `OWN_NO_ENTRY_STATIC` (69) the part of `OWN_NO_ENTRY` in a static.
+`NATIVE_LOST_WALKS` (70) and `LOST_ON_MISS_WALKS` (71) count `NATIVE_LOST` and `LOST_ON_MISS` once a walk
+(`NATIVE_LOST` counts the title's triangle tests after the card's end, several a walk, and includes
+candidates the title declined during the driven walk, which it meets again). `LATE_COMMIT` (16) in check native counts
+the walks whose own walk after the driven one committed nearer than the extent it began with, once a walk: the real
+loss of a program that commits its nearest hit. `DECLINED_HIDDEN` (72) counts declines of an instance the
+recognised mask would have hidden, with `VICTORY_RT_HW_MASK=1` only (as `MASK_WRONG`); the check line says
+`mask wrong not counted` without it. The per-walk variables are `walk_nat_after`, `walk_nat_lost` and
+`walk_nat_static`, declared in check-native only.
 
 What to read in a check-native run, per program, once one exists:
 `leaf given` over `native` is c and `entered` over `native` is k (the
@@ -1623,15 +1657,19 @@ The native check line is `native_said` in `bvh_builder.rs`, printed after
 
     ray tracing native check #key: native N (not whole W, no slot U); instances entered E, declined X;
     leaves handed F (f a walk), commits C; rounds R (r a walk); left to the title's own walk O;
-    lost at most L (m on a miss; l of the walks that ended); mask wrong M;
-    own walk by cause: stray .., later .., procedural .., no copy .., names itself in 16 bits .., names another ..,
-    names none .., not at root .., no table .., outside table .., no entry .., not an element .., other leaf ..;
-    places moved ..
+    lost at most L tests in W walks (w of the walks that ended; on a miss m tests in M walks),
+    nearer commits after the end N; mask wrong M (or "not counted");
+    own walk by cause: stray .., later .. (by cause: procedural .., no copy .., ..), procedural .., no copy ..,
+    names itself in 16 bits .., names another .., names none .., place empty .. (past ..), place conflict ..,
+    not at root .., no table .., outside table .., no entry .., not an element .., other leaf ..;
+    places moved ..; the card's triangle: statics S (t off s), title missed X, ray off R
+    (t off with the ray the same Q), facing only F; instances offered with another id I;
+    declines the mask hides H (or "not counted")
 
 The parts "a walk" are over `native` (1 for none): `f` is leaves handed over
 `native`, and `r` is `1 + (rounds + entered + declined) / native`. The lost
 part is over `native - left to the title's own walk`, the walks that ended
-(1 for none). `no slot U` is `UNASSISTED`. The causes add up to the walks
+(1 for none); it is the walks that lost a hit, not the tests, over the walks that ended. `no slot U` is `UNASSISTED`. The causes add up to the walks
 left to the title's own.
 
 ### Measured (2026-11-28)

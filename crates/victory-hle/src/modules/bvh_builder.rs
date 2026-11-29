@@ -466,6 +466,10 @@ struct Made {
     static_bottom: AtomicU64,
     static_geometries: [AtomicU64; 2],
     static_ranges: [AtomicU64; 3],
+    /// Statics keyed by [`STATIC_EXTENT_LEAST`] because their packed header did
+    /// not read when the unpacking was recorded: their leaf tables are scanned
+    /// over 256 bytes alone. Taken by the standing line, a relaxed add each.
+    keyed_short: AtomicU64,
 }
 
 static MADE: Made = Made {
@@ -488,6 +492,7 @@ static MADE: Made = Made {
     static_bottom: AtomicU64::new(0),
     static_geometries: [const { AtomicU64::new(0) }; 2],
     static_ranges: [const { AtomicU64::new(0) }; 3],
+    keyed_short: AtomicU64::new(0),
 };
 
 /// Where a geometry's ranges lie, by place in [`Made::ranges`].
@@ -841,6 +846,7 @@ fn report() {
     let take = |a: &AtomicU64| a.swap(0, Relaxed);
     // What the calls named, as the title counted them.
     let (built, unpacked) = (take(&COUNTS.structures[BUILD]), take(&COUNTS.structures[REHYDRATE]));
+    let keyed_short = take(&MADE.keyed_short);
     // What the builds and copies were, from their descriptions: taken here,
     // once, for this line and the stats line.
     let made = Taken {
@@ -864,7 +870,7 @@ fn report() {
         "ray tracing (VICTORY_RT_NATIVE), over {frames:.0} frames in {seconds:.1} s: structures built {:.1}/s ({:.2} a frame: \
          {:.2} bottom, {:.2} top, {:.2} of them updates), {:.0} instances a top level; unpacked {:.1}/s; copies a frame: \
          compact {:.2}, clone {:.2}, other {:.2}; traced: {:.1} dispatches and {:.1} draws a frame walk the structures; \
-         {:.1} calls/s of the builder, {:.3} ms/s in the title's library and {:.3} ms/s in ours ({}), on the title's threads",
+         {:.1} calls/s of the builder, {:.3} ms/s in the title's library and {:.3} ms/s in ours ({}), on the title's threads; statics keyed short {}",
         built as f64 / seconds,
         a_frame(built),
         a_frame(made.bottom),
@@ -881,6 +887,7 @@ fn report() {
         library as f64 / 1e6 / seconds,
         ours as f64 / 1e6 / seconds,
         ours_said(&ours_by, seconds),
+        keyed_short,
     );
     if stamps_on() || victory_gpu::structure_sizes_early() {
         stats_line(frames, &made);
@@ -1025,21 +1032,55 @@ fn check_said(c: &victory_gpu::RtCheck) -> String {
 /// entry, an entry that is not an element of the bottom level, and a node holding
 /// another leaf; then, with the places asked for, the resolved lanes whose instance
 /// node is not at the place of their own index. The lost part
-/// says how many of the title's hits were in walks whose card found no candidate.
-/// The parts a walk are over the walks driven (1 for none), the lost part over the
-/// walks that were not left to the title's own (1 for none).
-/// Totals since the last line.
+/// says how many of the title's hit tests, and in how many walks, came after the
+/// card's end, and of those how many in walks whose card found no candidate, then
+/// the walks whose own walk after the card's end committed nearer than the extent
+/// it began with. The own walk's causes carry the empty and conflicting places
+/// (with those past the header's count) and the later steps' causes; the card's
+/// triangle clause says what the title's test of the presented triangle disagreed
+/// on (in statics, with the test a miss, with the ray off or the same, on the face
+/// alone), the instances offered with another id and the declines the mask would
+/// have hidden. `mask wrong` and the declines are not counted without
+/// `VICTORY_RT_HW_MASK=1`, which the line says. The parts a walk are over the
+/// walks driven (1 for none), the lost part over the walks that were not left to
+/// the title's own (1 for none). Totals since the last line.
 fn native_said(c: &victory_gpu::RtCheck) -> String {
     let walks = c.native.max(1) as f64;
+    // (without the mask asked for, check native does not make these two counts)
+    let (mask_wrong, hidden) = if c.mask_counted {
+        (c.mask_wrong.to_string(), c.declined_hidden.to_string())
+    } else {
+        ("not counted".to_string(), "not counted".to_string())
+    };
+    // (the later steps' causes, in `rt_count::OWN_LATER_BY` order)
+    const LATER: [&str; 13] = [
+        "procedural",
+        "no copy",
+        "names itself in 16 bits",
+        "names another",
+        "names none",
+        "place empty",
+        "place conflict",
+        "not at root",
+        "no table",
+        "outside table",
+        "no entry",
+        "not an element",
+        "other leaf",
+    ];
+    let later: Vec<String> = LATER.iter().zip(c.own_later_by).map(|(what, n)| format!("{what} {n}")).collect();
     // (a walk takes one round to begin, and one for every instance entered or declined)
     let rounds = 1.0 + (c.rounds + c.entered + c.declined_instance) as f64 / walks;
     format!(
         "ray tracing native check {}: native {} (not whole {}, no slot {}); instances entered {}, declined {}; \
          leaves handed {} ({:.1} a walk), commits {}; rounds {} ({:.1} a walk); left to the title's own walk {}; \
-         lost at most {} ({} on a miss; {:.1e} of the walks that ended); mask wrong {}; \
-         own walk by cause: stray {}, later {}, procedural {}, no copy {}, names itself in 16 bits {}, names another {}, \
-         names none {}, not at root {}, no table {}, outside table {}, no entry {}, not an element {}, other leaf {}; \
-         places moved {}",
+         lost at most {} tests in {} walks ({:.1e} of the walks that ended; on a miss {} tests in {} walks), \
+         nearer commits after the end {}; mask wrong {}; \
+         own walk by cause: stray {}, later {} (by cause: {}), procedural {}, no copy {}, names itself in 16 bits {}, \
+         names another {}, names none {}, place empty {} (past {}), place conflict {}, not at root {}, no table {}, \
+         outside table {}, no entry {}, not an element {}, other leaf {}; places moved {}; \
+         the card's triangle: statics {} (t off {}), title missed {}, ray off {} (t off with the ray the same {}), \
+         facing only {}; instances offered with another id {}; declines the mask hides {}",
         program_name(c.key),
         c.native,
         c.not_whole,
@@ -1053,16 +1094,23 @@ fn native_said(c: &victory_gpu::RtCheck) -> String {
         rounds,
         c.nat_own,
         c.native_lost,
+        c.native_lost_walks,
+        c.native_lost_walks as f64 / c.native.saturating_sub(c.nat_own).max(1) as f64,
         c.lost_on_miss,
-        c.native_lost as f64 / c.native.saturating_sub(c.nat_own).max(1) as f64,
-        c.mask_wrong,
+        c.lost_on_miss_walks,
+        c.late_commit,
+        mask_wrong,
         c.own_stray,
         c.own_later,
+        later.join(", "),
         c.own_procedural,
         c.own_unmapped,
         c.own_named_low,
         c.own_named_other,
         c.own_named_none,
+        c.own_place_empty,
+        c.place_empty_past,
+        c.own_place_conflict,
         c.own_root,
         c.own_no_table,
         c.own_entry_out,
@@ -1070,6 +1118,14 @@ fn native_said(c: &victory_gpu::RtCheck) -> String {
         c.own_not_element,
         c.own_other_leaf,
         c.place_moved,
+        c.leaf_tested_static,
+        c.t_off_static,
+        c.t_miss,
+        c.ray_off,
+        c.t_off_ray_same,
+        c.facing_only,
+        c.id_off,
+        hidden,
     )
 }
 
@@ -1844,7 +1900,13 @@ fn hw_statics(this: *mut c_void, descs: *const BuildDesc, count: u32) -> Vec<Bot
                 let packed = victory_gpu::packed_structure_len(desc.dest);
                 // (A builder's size of 0 says nothing: the header alone.)
                 let most = if needs.result == 0 { u64::MAX } else { needs.result };
-                packed.map_or(STATIC_EXTENT_LEAST, |len| len.min(most))
+                packed.map_or_else(
+                    || {
+                        MADE.keyed_short.fetch_add(1, Relaxed);
+                        STATIC_EXTENT_LEAST
+                    },
+                    |len| len.min(most),
+                )
             }
             // (Not sized: refused by its geometry when it is planned.)
             _ => 0,
@@ -2127,18 +2189,49 @@ mod tests {
             own_other_leaf: 0,
             ..Default::default()
         };
+        let mut later_by = [0u64; 13];
+        later_by[0] = 1;
+        later_by[10] = 1;
+        let c = victory_gpu::RtCheck {
+            own_place_empty: 4,
+            place_empty_past: 2,
+            own_place_conflict: 1,
+            own_later_by: later_by,
+            native_lost_walks: 1,
+            lost_on_miss_walks: 1,
+            late_commit: 3,
+            leaf_tested_static: 9,
+            t_off_static: 8,
+            t_miss: 7,
+            ray_off: 6,
+            t_off_ray_same: 5,
+            facing_only: 4,
+            id_off: 3,
+            declined_hidden: 2,
+            mask_counted: true,
+            ..c
+        };
         assert_eq!(
             native_said(&c),
             "ray tracing native check #123456789abcdef: native 100 (not whole 4, no slot 3); instances entered 150, declined 50; \
              leaves handed 200 (2.0 a walk), commits 90; rounds 250 (5.5 a walk); left to the title's own walk 6; \
-             lost at most 2 (1 on a miss; 2.1e-2 of the walks that ended); mask wrong 0; \
-             own walk by cause: stray 1, later 2, procedural 0, no copy 1, names itself in 16 bits 3, names another 5, \
-             names none 0, not at root 0, no table 0, outside table 0, no entry 1, not an element 1, other leaf 0; \
-             places moved 7"
+             lost at most 2 tests in 1 walks (1.1e-2 of the walks that ended; on a miss 1 tests in 1 walks), \
+             nearer commits after the end 3; mask wrong 0; \
+             own walk by cause: stray 1, later 2 (by cause: procedural 1, no copy 0, names itself in 16 bits 0, names another 0, \
+             names none 0, place empty 0, place conflict 0, not at root 0, no table 0, outside table 0, no entry 1, \
+             not an element 0, other leaf 0), procedural 0, no copy 1, names itself in 16 bits 3, names another 5, \
+             names none 0, place empty 4 (past 2), place conflict 1, not at root 0, no table 0, outside table 0, no entry 1, \
+             not an element 1, other leaf 0; places moved 7; \
+             the card's triangle: statics 9 (t off 8), title missed 7, ray off 6 (t off with the ray the same 5), \
+             facing only 4; instances offered with another id 3; declines the mask hides 2"
         );
+        // Without the mask asked for the check never made the two counts of it: the line says so.
+        let unmasked = victory_gpu::RtCheck { mask_counted: false, ..c };
+        let said = native_said(&unmasked);
+        assert!(said.contains("mask wrong not counted;") && said.ends_with("declines the mask hides not counted"), "{said}");
         let none = native_said(&victory_gpu::RtCheck::default());
         assert!(none.starts_with("ray tracing native check #other: native 0 (not whole 0, no slot 0)"), "{none}");
-        assert!(none.contains("rounds 0 (1.0 a walk)") && none.ends_with("other leaf 0; places moved 0"), "{none}");
+        assert!(none.contains("rounds 0 (1.0 a walk)") && none.contains("other leaf 0; places moved 0; the card's triangle: statics 0"), "{none}");
         assert!(!none.contains("NaN") && !none.contains("inf"), "{none}");
         // The seal's clause is appended with its separator, or not at all.
         assert_eq!(seal_part(String::new()), "");

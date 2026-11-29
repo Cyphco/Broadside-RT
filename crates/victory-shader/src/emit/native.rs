@@ -78,13 +78,15 @@ pub(in crate::emit) fn places_at() -> u32 {
 }
 
 /// The counts a lane walk left to the title's own walk at its first step is
-/// told by, `nat_advance`'s reason 1 to 11 in order (reason 0 is none).
-const OWN_COUNTS: [u32; 11] = [
+/// told by, `nat_advance`'s reason 1 to 13 in order (reason 0 is none).
+const OWN_COUNTS: [u32; 13] = [
     rt_count::OWN_PROCEDURAL,
     rt_count::OWN_UNMAPPED,
     rt_count::OWN_NAMED_LOW,
     rt_count::OWN_NAMED_OTHER,
     rt_count::OWN_NAMED_NONE,
+    rt_count::OWN_PLACE_EMPTY,
+    rt_count::OWN_PLACE_CONFLICT,
     rt_count::OWN_ROOT,
     rt_count::OWN_NO_TABLE,
     rt_count::OWN_ENTRY_OUT,
@@ -118,6 +120,24 @@ pub(super) struct Native {
     /// `VICTORY_RT_HW_PLACES`: the resolve finds the title's instance node by
     /// the table of places ([`super::RAY_QUERY_PLACES`]).
     pub(super) places: bool,
+}
+
+/// What [`Lower::nat_advance`] hands back, in the block it ends in.
+pub(super) struct Advance {
+    /// 0: no candidate, 1: a candidate resolved to a leaf, 2: an anomaly.
+    pub(super) outcome: V,
+    /// The candidate's instance index (-1 for the first and the last).
+    pub(super) index: V,
+    /// `check-native`: which link failed, 0 none, then [`OWN_COUNTS`] in order.
+    pub(super) reason: Option<V>,
+    /// `check-native` with places: the node was found at a place other than the
+    /// candidate's own index.
+    pub(super) moved: Option<V>,
+    /// `check-native`: the index is at or past the header's instance count, with
+    /// the table's entry empty.
+    pub(super) past: Option<V>,
+    /// `check-native`: the instance node's id is not the candidate's.
+    pub(super) id_off: Option<V>,
 }
 
 impl<'a> Lower<'a> {
@@ -324,7 +344,20 @@ impl<'a> Lower<'a> {
                 let is = self.nat_is(c, state, s);
                 rounds = self.nat_or(c, rounds, is);
             }
-            self.hw_count(check, &[(rt_count::ROUNDS, rounds)]);
+            let mut counts = vec![(rt_count::ROUNDS, rounds)];
+            // (the title's own walk after the driven one committed nearer than the
+            // extent it began with: once a walk, then the mark is taken back)
+            if let Some(after) = w.n.after {
+                let is_after = self.nat_is(c, state, bvh::NAT_AFTER);
+                let was = self.s.m.load(c, after);
+                let nearer = self.s.m.cmp(c, pred::OLT, ray.extent, was);
+                let late = self.nat_and(c, is_after, nearer);
+                let gone = self.s.m.f32(f32::NEG_INFINITY.to_bits());
+                let kept = self.s.m.select(c, late, gone, was);
+                self.s.m.store(c, after, kept);
+                counts.push((rt_count::LATE_COMMIT, late));
+            }
+            self.hw_count(check, &counts);
         }
         let entry = self.cur;
         self.s
@@ -442,6 +475,12 @@ impl<'a> Lower<'a> {
             next = self.s.m.select(quiet, holds, then, next);
         }
         self.s.m.store(quiet, w.n.state, next);
+        // (check native: the extent the title's own walk begins with)
+        if let Some(after) = w.n.after {
+            let was = self.s.m.load(quiet, after);
+            let kept = self.s.m.select(quiet, resume, ray.extent, was);
+            self.s.m.store(quiet, after, kept);
+        }
         let (waiting, inside) = (
             self.s.m.load(quiet, w.n.index),
             self.s.m.load(quiet, w.n.cur),
@@ -504,13 +543,18 @@ impl<'a> Lower<'a> {
         let skipped = self.s.m.select(ask, declined, waiting, skipped);
         self.s.m.store(ask, w.n.skip, skipped);
         if let Some(check) = w.check {
-            self.hw_count(
-                check,
-                &[
-                    (rt_count::COMMITS, arrived),
-                    (rt_count::DECLINED_INSTANCE, declined),
-                ],
-            );
+            let mut counts = vec![
+                (rt_count::COMMITS, arrived),
+                (rt_count::DECLINED_INSTANCE, declined),
+            ];
+            // (a decline of an instance the recognised mask would have hidden)
+            if let Some(hidden) = w.n.hidden {
+                let was = self.s.m.load(ask, hidden);
+                let set = self.nat_is(ask, was, 1);
+                let hid = self.nat_and(ask, declined, set);
+                counts.push((rt_count::DECLINED_HIDDEN, hid));
+            }
+            self.hw_count(check, &counts);
         }
         let ask_end = self.cur;
         self.s
@@ -542,7 +586,7 @@ impl<'a> Lower<'a> {
             phi
         });
         self.cur = step;
-        let (outcome, candidate_index, reason, moved) = self.nat_advance(w, site);
+        let Advance { outcome, index: candidate_index, reason, moved, past, id_off } = self.nat_advance(w, site);
         let s = self.cur;
         let found = self.nat_is(s, outcome, 1);
         let nothing = self.nat_is(s, outcome, 0);
@@ -586,6 +630,12 @@ impl<'a> Lower<'a> {
             next = self.s.m.select(s, holds, then, next);
         }
         self.s.m.store(s, w.n.state, next);
+        // (check native: the extent the title's own walk begins with)
+        if let Some(after) = w.n.after {
+            let was = self.s.m.load(s, after);
+            let kept = self.s.m.select(s, resume, ray.extent, was);
+            self.s.m.store(s, after, kept);
+        }
         let was = self.s.m.load(s, w.kept.extent);
         let extent = self.s.m.select(s, give_leaf, ray.extent, was);
         self.s.m.store(s, w.kept.extent, extent);
@@ -616,8 +666,32 @@ impl<'a> Lower<'a> {
             ];
             for (n, count) in OWN_COUNTS.into_iter().enumerate() {
                 let is = self.nat_is(s, reason, n as u32 + 1);
+                // (a later step: the same cause, apart)
+                let again = self.nat_and(s, later, is);
+                counts.push((rt_count::OWN_LATER_BY + n as u32, again));
                 let is = self.nat_and(s, first, is);
                 counts.push((count, is));
+                // (an empty place, the index past the header's count; the rehydrated
+                // mark of the bottom level of a candidate with no entry)
+                if count == rt_count::OWN_PLACE_EMPTY
+                    && let Some(past) = past
+                {
+                    let beyond = self.nat_and(s, is, past);
+                    counts.push((rt_count::PLACE_EMPTY_PAST, beyond));
+                }
+                if count == rt_count::OWN_NO_ENTRY
+                    && let Some(var) = w.n.statics
+                {
+                    let mark = self.s.m.load(s, var);
+                    let mark = self.nat_is(s, mark, 1);
+                    let marked = self.nat_and(s, is, mark);
+                    counts.push((rt_count::OWN_NO_ENTRY_STATIC, marked));
+                }
+            }
+            // (the instances offered whose node holds another id than the candidate's)
+            if let Some(id_off) = id_off {
+                let offered = self.nat_and(s, give_instance, id_off);
+                counts.push((rt_count::ID_OFF, offered));
             }
             // (with places: the instances offered whose node is not at their own
             // index, a part of entered + declined)
@@ -683,11 +757,15 @@ impl<'a> Lower<'a> {
     /// procedural candidate, then the first that held of the resolve's
     /// ([`Resolved::why`]): 2 a page with no copy, 3 the node names the index
     /// in its low 16 bits only, 4 it names another instance, 5 it names none,
-    /// 6 not at the root, 7 no table, 8 outside the table's prefix, 9 no entry,
-    /// 10 not an element, 11 another leaf. With places in `check-native` a
-    /// fourth says whether the candidate's instance node was found at a place
-    /// other than its own index.
-    pub(super) fn nat_advance(&mut self, w: Native, site: Site) -> (V, V, Option<V>, Option<V>) {
+    /// 6 the table's place is empty, 7 it holds the conflict value, 8 not at
+    /// the root, 9 no table, 10 outside the table's prefix, 11 no entry, 12 not
+    /// an element, 13 another leaf (the codes after 1 are [`OWN_COUNTS`] less
+    /// one). With places in `check-native` `moved` says whether the candidate's
+    /// instance node was found at a place other than its own index; `past` and
+    /// `id_off` are [`Resolved::past`] and [`Resolved::id_off`]. A candidate
+    /// that resolved also leaves its bottom level's rehydrated mark in
+    /// `walk_nat_static`.
+    pub(super) fn nat_advance(&mut self, w: Native, site: Site) -> Advance {
         let q = w.n.query;
         let (step, cand, tri, resolve, out) = (
             self.s.m.new_block(),
@@ -733,6 +811,9 @@ impl<'a> Lower<'a> {
             triangle,
             why,
             moved,
+            past,
+            id_off,
+            rehydrated,
             ..
         } = self.hw_resolve(w.kept, q, at, None, HitOf::Candidate, true, w.check.is_some(), places);
         // `check-native` with the mask asked for: whether the recognised mask
@@ -775,6 +856,12 @@ impl<'a> Lower<'a> {
             self.s.m.store(e, w.n.tri[1], triangle[1]);
         }
         self.s.m.store(e, w.n.index, index);
+        // (check native: whether this candidate's bottom level is a rehydrated static)
+        if let (Some(var), Some(mark)) = (w.n.statics, rehydrated) {
+            let (yes, no) = (self.s.m.i32(1), self.s.m.i32(0));
+            let mark = self.s.m.select(e, mark, yes, no);
+            self.s.m.store(e, var, mark);
+        }
         let (one, two) = (self.s.m.i32(1), self.s.m.i32(2));
         let got = self.s.m.select(e, ok, one, two);
         // (the first link that failed, the earliest check winning: the
@@ -808,15 +895,20 @@ impl<'a> Lower<'a> {
                 .set_phi(reason, vec![(none, step), (procedural, cand), (code, e)]);
             reason
         });
-        // (only the check program reads it)
-        let moved = moved.filter(|_| w.check.is_some()).map(|moved| {
-            let (i1, never) = (self.s.t.i1, self.s.m.bool(false));
-            let phi = self.s.m.phi(out, i1);
-            self.s.m.set_phi(phi, vec![(never, step), (never, cand), (moved, e)]);
-            phi
-        });
+        // (only the check program reads them)
+        let flagged = |l: &mut Self, flag: Option<V>| {
+            flag.filter(|_| w.check.is_some()).map(|flag| {
+                let (i1, never) = (l.s.t.i1, l.s.m.bool(false));
+                let phi = l.s.m.phi(out, i1);
+                l.s.m.set_phi(phi, vec![(never, step), (never, cand), (flag, e)]);
+                phi
+            })
+        };
+        let moved = flagged(self, moved);
+        let past = flagged(self, past);
+        let id_off = flagged(self, id_off);
         self.cur = out;
-        (outcome, candidate_index, reason, moved)
+        Advance { outcome, index: candidate_index, reason, moved, past, id_off }
     }
 
     /// Check native, in the current block of a triangle test (`own`, the
@@ -828,8 +920,11 @@ impl<'a> Lower<'a> {
     /// `Proceed` runs between a hand-over and the tests of its leaf. They are
     /// read in a block only the handed lanes enter, since a candidate's
     /// accessors are defined only at one. Leaves `self.cur` at the block
-    /// after; false for every lane not handed.
-    fn nat_compared(&mut self, w: Native, handed: V, own: [V; 4]) -> [V; 3] {
+    /// after; false for every lane not handed. A fourth answer says the title's
+    /// test missed, a fifth that its ray at the leaf (object-space origin or
+    /// direction, any component) is further from the card's than the walks'
+    /// slack allows.
+    fn nat_compared(&mut self, w: Native, handed: V, ray: &Ray, own: [V; 4]) -> [V; 5] {
         let (read, after) = (self.s.m.new_block(), self.s.m.new_block());
         let before = self.cur;
         self.s.m.terminate(before, Term::CondBr(handed, read, after));
@@ -846,6 +941,9 @@ impl<'a> Lower<'a> {
         self.cur = read;
         let [num, den, i, j] = own.map(|x| self.as_float(x));
         let c = self.cur;
+        // (the title's test answered a miss: bvh::MISS's numerator, plus infinity)
+        let miss_bits = self.s.m.i32(bvh::MISS[0].to_bits());
+        let missed = self.s.m.cmp(c, pred::EQ, own[0], miss_bits);
         let t = self.s.m.bin(c, Bin::SDiv, num, den);
         // bvh::hit_t_off
         let slack = self.s.m.f32(bvh::HW_START_SLACK.to_bits());
@@ -870,12 +968,30 @@ impl<'a> Lower<'a> {
         let fzero = self.s.m.f32(0);
         let clockwise = self.s.m.cmp(c, pred::OGT, den, fzero);
         let facing_off = self.s.m.bin(c, Bin::Xor, clockwise, front);
+        // The title's ray at the leaf against the card's object-space ray, each
+        // component with the same slack the distance has (relative, plus a floor).
+        let mut ray_off = self.s.m.bool(false);
+        for (what, mine) in [
+            (QueryVector::CandidateObjectRayOrigin, ray.origin),
+            (QueryVector::CandidateObjectRayDirection, ray.direction),
+        ] {
+            for (k, mine) in mine.into_iter().enumerate() {
+                let theirs = self.s.query_vector(c, q, what, k as u8);
+                let size = self.unary(6, theirs);
+                let part = self.s.m.bin(c, Bin::Mul, size, slack);
+                let part = self.s.m.bin(c, Bin::Add, part, near);
+                let apart = self.s.m.bin(c, Bin::Sub, mine, theirs);
+                let apart = self.unary(6, apart);
+                let off = self.s.m.cmp(c, pred::UGT, apart, part);
+                ray_off = self.s.m.bin(c, Bin::Or, ray_off, off);
+            }
+        }
         self.s.m.terminate(c, Term::Br(after));
         // The other lanes: none off.
         let i1 = self.s.t.i1;
         let never = self.s.m.bool(false);
         self.cur = after;
-        [t_off, uv_off, facing_off].map(|off| {
+        [t_off, uv_off, facing_off, missed, ray_off].map(|off| {
             let phi = self.s.m.phi(after, i1);
             self.s.m.set_phi(phi, vec![(never, before), (off, c)]);
             phi
@@ -958,18 +1074,49 @@ impl<'a> Lower<'a> {
             let (zero, seen) = (self.s.m.i32(0), self.s.m.load(c, had));
             let unseen = self.s.m.cmp(c, pred::EQ, seen, zero);
             let lost_on_miss = self.nat_and(c, lost, unseen);
-            let [t_off, uv_off, facing_off] = self.nat_compared(w, handed, own_test);
-            self.hw_count(
-                check,
-                &[
-                    (rt_count::NATIVE_LOST, lost),
-                    (rt_count::LOST_ON_MISS, lost_on_miss),
-                    (rt_count::LEAF_TESTED, handed),
-                    (rt_count::T_OFF, t_off),
-                    (rt_count::UV_OFF, uv_off),
-                    (rt_count::FACING_OFF, facing_off),
-                ],
-            );
+            let [t_off, uv_off, facing_off, t_miss, ray_off] = self.nat_compared(w, handed, ray, own_test);
+            let c = self.cur;
+            let mut counts = vec![
+                (rt_count::NATIVE_LOST, lost),
+                (rt_count::LOST_ON_MISS, lost_on_miss),
+                (rt_count::LEAF_TESTED, handed),
+                (rt_count::T_OFF, t_off),
+                (rt_count::UV_OFF, uv_off),
+                (rt_count::FACING_OFF, facing_off),
+            ];
+            // (the same, once a walk: the lane keeps whether it lost a hit already)
+            if let Some(var) = w.n.lost {
+                let (zero, was) = (self.s.m.i32(0), self.s.m.load(c, var));
+                let fresh = self.s.m.cmp(c, pred::EQ, was, zero);
+                let first = self.nat_and(c, lost, fresh);
+                let first_on_miss = self.nat_and(c, lost_on_miss, fresh);
+                let one = self.s.m.i32(1);
+                let now = self.s.m.select(c, lost, one, was);
+                self.s.m.store(c, var, now);
+                counts.push((rt_count::NATIVE_LOST_WALKS, first));
+                counts.push((rt_count::LOST_ON_MISS_WALKS, first_on_miss));
+            }
+            // (where the triangle compared is in a rehydrated static's leaves)
+            if let Some(var) = w.n.statics {
+                let (zero, mark) = (self.s.m.i32(0), self.s.m.load(c, var));
+                let marked = self.s.m.cmp(c, pred::NE, mark, zero);
+                let tested_static = self.nat_and(c, handed, marked);
+                let off_static = self.nat_and(c, t_off, marked);
+                counts.push((rt_count::LEAF_TESTED_STATIC, tested_static));
+                counts.push((rt_count::T_OFF_STATIC, off_static));
+            }
+            // (the distance off with the title's test a miss, or the rays alike; the
+            // face off alone; the ray off)
+            let t_miss = self.nat_and(c, t_off, t_miss);
+            let same_ray = self.nat_not(c, ray_off);
+            let same_ray = self.nat_and(c, t_off, same_ray);
+            let on_time = self.nat_not(c, t_off);
+            let facing_only = self.nat_and(c, facing_off, on_time);
+            counts.push((rt_count::T_MISS, t_miss));
+            counts.push((rt_count::RAY_OFF, ray_off));
+            counts.push((rt_count::T_OFF_RAY_SAME, same_ray));
+            counts.push((rt_count::FACING_ONLY, facing_only));
+            self.hw_count(check, &counts);
         }
         let test_end = self.cur;
         self.s.m.terminate(test_end, Term::Br(join));

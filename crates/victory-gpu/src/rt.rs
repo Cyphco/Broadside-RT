@@ -205,7 +205,8 @@ pub(crate) fn mode() -> Mode {
 /// own mode only with all three, else off, and the walks are lowered as
 /// before. `masked` (`VICTORY_RT_HW_MASK=1`) or's the translator's mask bit
 /// into a native mode (the trace uses the walk's own instance mask) and is
-/// dropped for every other; `places` (`VICTORY_RT_HW_PLACES=1`, [`places_asked`])
+/// dropped for every other; `places` (on in the native modes unless
+/// `VICTORY_RT_HW_PLACES=0`, [`places_asked`])
 /// or's the places bit in the same way (the resolve finds the title's
 /// instance node by the table of places).
 fn walks_asked(mode: Mode, inline: bool, no_slots: bool, masked: bool, places: bool) -> u32 {
@@ -241,16 +242,33 @@ fn walks_asked(mode: Mode, inline: bool, no_slots: bool, masked: bool, places: b
     asked
 }
 
-/// `VICTORY_RT_HW_PLACES=1` (read once, off by default; the native modes
-/// alone): the resolve of a candidate finds the title's instance node of it
-/// by a table of places made on the card after each top level's build
-/// ([`leaves::Places`]), not at the candidate's own index. For a title whose
-/// instance nodes do not lie in the order of its records, where the node at
-/// the index names another instance and the resolve never held. Off, the
-/// tables' buffer is made without them and no pass fills one.
+/// `VICTORY_RT_HW_PLACES` (read once, on in the native modes unless it is
+/// `0`; the native modes alone): the resolve of a candidate finds the title's
+/// instance node of it by a table of places made on the card after each top
+/// level's build ([`leaves::Places`]), not at the candidate's own index. For a
+/// title whose instance nodes do not lie in the order of its records, where
+/// the node at the index names another instance and the resolve never held
+/// (the run of check-native without places drove 0.05 to 0.27 % of its walks;
+/// with them 93 %). Off, the tables' buffer is made without them and no pass
+/// fills one.
 #[cfg(windows)]
 pub(crate) fn places_asked() -> bool {
-    native(mode()) && crate::asked_for!("VICTORY_RT_HW_PLACES")
+    native(mode()) && crate::toggled!("VICTORY_RT_HW_PLACES")
+}
+
+/// `VICTORY_RT_HW_MASK=1` (read once, off by default; the native modes alone):
+/// the trace uses the instance mask the walk's own code tests, where one is
+/// recognised. Check native counts `MASK_WRONG` and `DECLINED_HIDDEN` only
+/// with it, which [`RtCheck::mask_counted`] says.
+#[cfg(windows)]
+pub(crate) fn masked_asked() -> bool {
+    native(mode()) && crate::asked_for!("VICTORY_RT_HW_MASK")
+}
+
+/// Off the card's platform nothing asks for the mask.
+#[cfg(not(windows))]
+pub(crate) fn masked_asked() -> bool {
+    false
 }
 
 /// Whether the walks of `mode` read the tables of the title's leaves: only
@@ -3058,6 +3076,41 @@ pub struct RtCheck {
     /// Of `native_lost`, those in walks whose card found no candidate.
     pub lost_on_miss: u64,
     pub place_moved: u64,
+    /// Check native, apart from the causes above (`rt_count` `OWN_PLACE_EMPTY`
+    /// on): with places, the first-step lanes whose table entry was none or
+    /// the conflict value (carved out of `own_named_none`), and of the empty
+    /// ones those whose index is past the header's instance count; the later
+    /// steps' lanes by cause (`own_later_by[n]` is cause `n + 1`: procedural,
+    /// unmapped, named low, named other, named none, place empty, place
+    /// conflict, root, no table, entry out, no entry, not an element, other
+    /// leaf; they add up to `own_later`); and the lanes with no entry whose
+    /// bottom level is a rehydrated static.
+    pub own_place_empty: u64,
+    pub own_place_conflict: u64,
+    pub place_empty_past: u64,
+    pub own_later_by: [u64; 13],
+    pub own_no_entry_static: u64,
+    /// Check native, the triangle the card presented: tests in a static's
+    /// leaves and of those the distance off, the distance off with the title's
+    /// test a miss, the rays at the leaf off the card's, the distance off with
+    /// the rays alike, the face off alone, and the instances offered whose
+    /// node holds another id than the candidate's.
+    pub leaf_tested_static: u64,
+    pub t_off_static: u64,
+    pub t_miss: u64,
+    pub ray_off: u64,
+    pub t_off_ray_same: u64,
+    pub facing_only: u64,
+    pub id_off: u64,
+    /// Walks (not tests) that lost a hit after the driven walk, and of those
+    /// the ones whose card never found a candidate; declines of an instance the
+    /// recognised mask would have hidden.
+    pub native_lost_walks: u64,
+    pub lost_on_miss_walks: u64,
+    pub declined_hidden: u64,
+    /// Whether the mask was asked for (`VICTORY_RT_HW_MASK=1`): without it the
+    /// check never made `mask_wrong` or `declined_hidden`, they are not zero.
+    pub mask_counted: bool,
 }
 
 impl RtCheck {
@@ -3113,6 +3166,22 @@ impl RtCheck {
             own_other_leaf: at(OWN_OTHER_LEAF),
             lost_on_miss: at(LOST_ON_MISS),
             place_moved: at(PLACE_MOVED),
+            own_place_empty: at(OWN_PLACE_EMPTY),
+            own_place_conflict: at(OWN_PLACE_CONFLICT),
+            place_empty_past: at(PLACE_EMPTY_PAST),
+            own_later_by: std::array::from_fn(|n| at(OWN_LATER_BY + n as u32)),
+            own_no_entry_static: at(OWN_NO_ENTRY_STATIC),
+            leaf_tested_static: at(LEAF_TESTED_STATIC),
+            t_off_static: at(T_OFF_STATIC),
+            t_miss: at(T_MISS),
+            ray_off: at(RAY_OFF),
+            t_off_ray_same: at(T_OFF_RAY_SAME),
+            facing_only: at(FACING_ONLY),
+            id_off: at(ID_OFF),
+            native_lost_walks: at(NATIVE_LOST_WALKS),
+            lost_on_miss_walks: at(LOST_ON_MISS_WALKS),
+            declined_hidden: at(DECLINED_HIDDEN),
+            mask_counted: masked_asked(),
         }
     }
 }
@@ -3679,7 +3748,7 @@ mod card {
         // `VICTORY_RT_HW_MASK=1` (read once here, off by default): a native
         // mode's trace uses the instance mask the walk's own code tests, where
         // one is recognised; the other modes ignore it.
-        let masked = super::native(super::mode()) && crate::asked_for!("VICTORY_RT_HW_MASK");
+        let masked = super::masked_asked();
         victory_shader::emit::set_host_ray_query(walks_asked(super::mode(), inline, no_slots, masked, super::places_asked()));
         if let (true, Some(device5)) = (walks, device5)
             && !NO_MEMORY.load(Relaxed)
@@ -8854,8 +8923,8 @@ mod tests {
         assert_eq!(last, 25);
         assert_eq!(risen((1 << 32) + 3, &mut last), (1 << 32) + 3 - 25);
         // The card's order of counts, every one of them mapped once.
-        assert_eq!(COUNTS, 46);
-        assert_eq!(CHECK_BYTES, (CHECK_PROGRAMS * 46 * 8) as u64);
+        assert_eq!(COUNTS, 73);
+        assert_eq!(CHECK_BYTES, (CHECK_PROGRAMS * 73 * 8) as u64);
         let counts: [u64; COUNTS] = std::array::from_fn(|n| n as u64 + 1);
         let c = RtCheck::of(7, &counts);
         let got = [
@@ -8905,8 +8974,27 @@ mod tests {
             c.own_named_other,
             c.own_named_none,
             c.place_moved,
-        ];
-        assert_eq!(got, std::array::from_fn::<u64, COUNTS, _>(|n| n as u64 + 1));
+            c.own_place_empty,
+            c.own_place_conflict,
+            c.place_empty_past,
+        ]
+        .into_iter()
+        .chain(c.own_later_by)
+        .chain([
+            c.leaf_tested_static,
+            c.t_off_static,
+            c.t_miss,
+            c.ray_off,
+            c.t_off_ray_same,
+            c.facing_only,
+            c.id_off,
+            c.own_no_entry_static,
+            c.native_lost_walks,
+            c.lost_on_miss_walks,
+            c.declined_hidden,
+        ])
+        .collect::<Vec<u64>>();
+        assert_eq!(got, (0..COUNTS as u64).map(|n| n + 1).collect::<Vec<u64>>());
         assert_eq!(c.key, 7);
     }
 

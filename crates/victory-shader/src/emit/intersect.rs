@@ -171,7 +171,7 @@ pub const RAY_QUERY_MASKED: u32 = 0x100;
 /// [`RAY_QUERY_CHECK_NATIVE`]), beside [`RAY_QUERY_MASKED`] or alone: the
 /// resolve finds the title's instance node of a candidate by the table of
 /// places the host fills on the card, not at the candidate's own index
-/// (`VICTORY_RT_HW_PLACES=1`, `guide.rs` `hw_resolve`).
+/// (on in the native modes unless `VICTORY_RT_HW_PLACES=0`, `guide.rs` `hw_resolve`).
 pub const RAY_QUERY_PLACES: u32 = 0x200;
 
 static HOST_RAY_QUERY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(RAY_QUERY_OFF);
@@ -387,6 +387,17 @@ pub(super) struct HardwareNative {
     /// hit of the title's after the card's end in a walk that never had one
     /// is counted apart ([`rt_count::LOST_ON_MISS`]). None otherwise.
     pub(super) had: Option<V>,
+    /// `check-native`: the extent the title's own walk began with once the
+    /// driven walk was over (an `f32`, -inf until then): `rt_count::LATE_COMMIT`
+    /// counts the walk once its extent is below it, and takes it back to -inf.
+    pub(super) after: Option<V>,
+    /// `check-native`: whether a hit of the title's was lost in this walk
+    /// already (0 or 1, an `i32`), for the counts of walks apart from those of
+    /// tests.
+    pub(super) lost: Option<V>,
+    /// `check-native`: whether the bottom level of the last candidate that
+    /// resolved carries the rehydrated mark (0 or 1, an `i32`).
+    pub(super) statics: Option<V>,
 }
 
 /// What a guided lane walk keeps of its trace's hit (`guide.rs`), made in
@@ -1285,6 +1296,7 @@ impl<'a> Lower<'a> {
         let native = (native_mode && lanes && guided.is_some()).then(|| {
             let query = self.s.ray_query(ray_flags::FORCE_NON_OPAQUE);
             let (start, minus, word, none) = (self.s.m.i32(bvh::NAT_START), self.s.m.i32(u32::MAX), self.s.m.i32(0), self.s.m.i32(bvh::NONE));
+            let gone = self.s.m.f32(f32::NEG_INFINITY.to_bits());
             HardwareNative {
                 query,
                 state: self.s.m.private_global("walk_nat_state", start),
@@ -1296,6 +1308,9 @@ impl<'a> Lower<'a> {
                 tri: [self.s.m.private_global("walk_nat_tri_lo", none), self.s.m.private_global("walk_nat_tri_hi", word)],
                 hidden: (check_mode && masked).then(|| self.s.m.private_global("walk_nat_hidden", word)),
                 had: check_mode.then(|| self.s.m.private_global("walk_nat_had", word)),
+                after: check_mode.then(|| self.s.m.private_global("walk_nat_after", gone)),
+                lost: check_mode.then(|| self.s.m.private_global("walk_nat_lost", word)),
+                statics: check_mode.then(|| self.s.m.private_global("walk_nat_static", word)),
             }
         });
         // Check mode: the counts buffer, where this program's counts begin,
@@ -1355,6 +1370,19 @@ impl<'a> Lower<'a> {
             if let Some(had) = n.had {
                 let unseen = self.s.m.i32(0);
                 self.s.m.store(c, had, unseen);
+            }
+            // (nor has the new walk lost a hit or begun its own walk after the card's)
+            if let Some(lost) = n.lost {
+                let none_lost = self.s.m.i32(0);
+                self.s.m.store(c, lost, none_lost);
+            }
+            if let Some(statics) = n.statics {
+                let not_static = self.s.m.i32(0);
+                self.s.m.store(c, statics, not_static);
+            }
+            if let Some(after) = n.after {
+                let gone = self.s.m.f32(f32::NEG_INFINITY.to_bits());
+                self.s.m.store(c, after, gone);
             }
         }
         // (check guided: the new walk has no triangle of the card's yet, so

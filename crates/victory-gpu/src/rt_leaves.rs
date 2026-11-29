@@ -47,7 +47,7 @@
 //! (dword 3) and the elements' offset (dword 13), and the geometry and
 //! primitive indices of each leaf (dwords 12-14), and writes its entries.
 //!
-//! # The places (`VICTORY_RT_HW_PLACES=1`)
+//! # The places (on in the native modes unless `VICTORY_RT_HW_PLACES=0`)
 //!
 //! The native walks find the title's instance node of a candidate by the
 //! candidate's index (`victory_shader::emit` `hw_resolve`), and test that the
@@ -124,6 +124,7 @@ const _: () = assert!(
     PLACES_AT == victory_shader::emit::RT_PLACES_AT as u64
         && PLACES_COUNT == victory_shader::emit::RT_PLACES_COUNT
         && PLACES_STEP == victory_shader::emit::RT_PLACES_STEP as u64
+        && PLACE_CONFLICT == victory_shader::emit::RT_PLACE_CONFLICT
         && TOP_SLOTS as u32 == victory_shader::emit::RT_SLOTS
 );
 /// Dwords of one item of the pass's job list ([`Planned`]).
