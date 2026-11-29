@@ -181,6 +181,13 @@ level, unpacked, copies by mode) and traced (dispatches and draws a frame
 that walk the structures), and the calls' time in the library and in ours, ending in
 "statics keyed short K": the unpackings since the last line whose packed header did not read, which are
 keyed by 256 bytes alone (`STATIC_EXTENT_LEAST`), so their leaf tables are scanned over 256 bytes.
+`VICTORY_RT_GEOMETRY_READY=1` (off unless exactly `1`; only with the hardware's structures) places the pages
+of an unpacked static's vertex and index ranges by address when the unpacking is recorded, and takes them
+whole again when the list is submitted, in front of the arenas' bring-up, so the unpacking reads the bytes
+the title had streamed by then. The line then ends with "statics' geometry pages: placed before the
+unpacking P, with no place at the submission N, differing at the submission from the recording D". D is the
+race itself: pages whose bytes were not those taken at recording. N and D both 0 with t off still near 20%
+refutes the bytes read by the unpacking as the cause.
 `VICTORY_BVH_STATS=1` adds the card's time per kind of call and for the
 dispatches that walk the structures (`trace`), and the geometry counts;
 `VICTORY_RT_TRACE=1` logs the first calls of each kind whole. Each program

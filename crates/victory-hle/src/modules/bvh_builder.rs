@@ -470,6 +470,11 @@ struct Made {
     /// not read when the unpacking was recorded: their leaf tables are scanned
     /// over 256 bytes alone. Taken by the standing line, a relaxed add each.
     keyed_short: AtomicU64,
+    /// Pages of the unpacked bottom levels' geometry ranges given a place before
+    /// the unpacking ([`geometry_ready`]); the pages with no place at the
+    /// submission and those that differed from the recording come from
+    /// `victory_gpu::title_ranges_late`.
+    geometry_placed: AtomicU64,
 }
 
 static MADE: Made = Made {
@@ -493,6 +498,7 @@ static MADE: Made = Made {
     static_geometries: [const { AtomicU64::new(0) }; 2],
     static_ranges: [const { AtomicU64::new(0) }; 3],
     keyed_short: AtomicU64::new(0),
+    geometry_placed: AtomicU64::new(0),
 };
 
 /// Where a geometry's ranges lie, by place in [`Made::ranges`].
@@ -680,6 +686,16 @@ fn stamps_on() -> bool {
     stats_on() || victory_gpu::rt_on()
 }
 
+/// `VICTORY_RT_GEOMETRY_READY=1` makes the vertex and index ranges of
+/// unpacked bottom levels ready by address before the title's unpacking
+/// call and takes them again when the list is submitted
+/// ([`geometry_ready`]). Off unless "1": the modes that run the title's own
+/// walk (`victory_gpu::rt_on`) unpack from other bytes with it. Read once.
+fn geometry_ready_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_GEOMETRY_READY").is_some_and(|v| v == "1"))
+}
+
 /// Calls of each kind logged in full, at most.
 const TRACED: u64 = 12;
 /// Bytes of a description of unknown length that are logged, at most.
@@ -847,6 +863,8 @@ fn report() {
     // What the calls named, as the title counted them.
     let (built, unpacked) = (take(&COUNTS.structures[BUILD]), take(&COUNTS.structures[REHYDRATE]));
     let keyed_short = take(&MADE.keyed_short);
+    let geometry_placed = take(&MADE.geometry_placed);
+    let [geometry_none, geometry_differed] = victory_gpu::title_ranges_late();
     // What the builds and copies were, from their descriptions: taken here,
     // once, for this line and the stats line.
     let made = Taken {
@@ -870,7 +888,8 @@ fn report() {
         "ray tracing (VICTORY_RT_NATIVE), over {frames:.0} frames in {seconds:.1} s: structures built {:.1}/s ({:.2} a frame: \
          {:.2} bottom, {:.2} top, {:.2} of them updates), {:.0} instances a top level; unpacked {:.1}/s; copies a frame: \
          compact {:.2}, clone {:.2}, other {:.2}; traced: {:.1} dispatches and {:.1} draws a frame walk the structures; \
-         {:.1} calls/s of the builder, {:.3} ms/s in the title's library and {:.3} ms/s in ours ({}), on the title's threads; statics keyed short {}",
+         {:.1} calls/s of the builder, {:.3} ms/s in the title's library and {:.3} ms/s in ours ({}), on the title's threads; statics keyed short {}; \
+         statics' geometry pages: placed before the unpacking {}, with no place at the submission {}, differing at the submission from the recording {}",
         built as f64 / seconds,
         a_frame(built),
         a_frame(made.bottom),
@@ -888,6 +907,9 @@ fn report() {
         ours as f64 / 1e6 / seconds,
         ours_said(&ours_by, seconds),
         keyed_short,
+        geometry_placed,
+        geometry_none,
+        geometry_differed,
     );
     if stamps_on() || victory_gpu::structure_sizes_early() {
         stats_line(frames, &made);
@@ -1786,6 +1808,51 @@ extern "system" fn prebuild_info(this: *mut c_void, inputs: *const Inputs, strea
     }
 }
 
+/// The triangle geometries of the bottom levels of the `count` unpackings at
+/// `descs`, as the title's unpacking stage reads them: those that read as
+/// triangles ([`ranges_read`] names a range for them). Read through the
+/// kernel once an unpacking call; the descriptions are owned, since the
+/// ranges are asked again when the list is submitted
+/// ([`geometry_ranges`]).
+fn geometry_read(descs: *const BuildDesc, count: u32) -> Vec<GeometryDesc> {
+    if descs.is_null() {
+        return Vec::new();
+    }
+    let mut geometries = Vec::new();
+    for n in 0..count.min(BATCH_MOST) as usize {
+        // SAFETY: `count` descriptions at `descs`, as the title says.
+        let desc = unsafe { descs.add(n).read_unaligned() };
+        if desc.inputs.kind != BOTTOM_LEVEL {
+            continue;
+        }
+        geometries.extend(read_geometries(&desc.inputs).into_iter().flatten().filter(|d| ranges_read(d, victory_gpu::read_title_memory).is_some()));
+    }
+    geometries
+}
+
+/// The vertex and index ranges ([`ranges_read`]) of `geometries`, as the
+/// title memory holds them now: a cluster stream's length is read from its
+/// header, which is not there before the title has streamed it in.
+fn geometry_ranges(geometries: &[GeometryDesc]) -> Vec<(u64, u64)> {
+    geometries.iter().filter_map(|d| ranges_read(d, victory_gpu::read_title_memory)).flatten().flatten().collect()
+}
+
+/// For the unpacking being recorded on `list`: the ranges of `geometries`
+/// are given a place by address now (`victory_gpu::title_ranges_ready`), and
+/// taken whole from title memory when the list is submitted
+/// (`victory_gpu::title_ranges_retake`). The unpacking stage reads a static's
+/// vertices and indices through the by-address memory, where a page with no
+/// place reads as zeros and is placed a frame late, under the faults'
+/// budget; and the title may stream the geometry in after the call is
+/// recorded, so the bytes the arenas hold are those of the submission, not of
+/// the recording. The leaves the stage writes stay wrong for the life of the
+/// static otherwise. Counted in [`Made::geometry_placed`] and by
+/// `victory_gpu::title_ranges_late`.
+fn geometry_ready(list: *const c_void, geometries: Vec<GeometryDesc>) {
+    MADE.geometry_placed.fetch_add(victory_gpu::title_ranges_ready(&geometry_ranges(&geometries)), Relaxed);
+    victory_gpu::title_ranges_retake(list, Box::new(move || geometry_ranges(&geometries)));
+}
+
 /// `count` packed structures unpacked, recorded on `list`: each of `descs`
 /// names where the packed bytes are and where the structure goes; `more` is
 /// an array of one value a structure (not named publicly).
@@ -1824,6 +1891,15 @@ extern "system" fn rehydrate_batched(
         let ours = Instant::now();
         statics(descs, count);
         OURS_NANOS[OURS_REHYDRATE_STATICS].fetch_add(nanos(ours.elapsed()), Relaxed);
+    }
+    // With the hardware's structures on and `VICTORY_RT_GEOMETRY_READY=1`: the
+    // geometry the unpacking reads is made ready by address first and taken
+    // again when the list is submitted.
+    if geometry_ready_on() && victory_gpu::rt_on() {
+        let geometries = geometry_read(descs, count);
+        if !geometries.is_empty() {
+            geometry_ready(list.cast_const(), geometries);
+        }
     }
     let stamp = stamps_on().then(|| victory_gpu::call_stamp_begin(list.cast_const(), STAMP_REHYDRATE)).flatten();
     let started = Instant::now();
@@ -2107,6 +2183,31 @@ mod tests {
         let boxes = GeometryDesc { kind: 1, transform: 5, index_format: 0x1000, ..descs[0] };
         assert!(plausible(&boxes));
         assert_eq!((box_count(&boxes), triangle_count(&boxes), format_key(&boxes)), (5, 0, 1 << 24));
+    }
+
+    /// The title memory an unpacking reads is the vertex and index ranges of
+    /// its bottom levels' triangle geometries; a top level, a null array and
+    /// a geometry that does not read name none, and a count past the batch's
+    /// bound is not followed. The ranges are asked of the owned descriptions
+    /// again (the submission's retake does).
+    #[test]
+    fn an_unpackings_geometry_ranges_are_those_of_its_bottom_levels() {
+        let geometries = [triangles_of(57, 36, 20), triangles_of(0, 0, 9)];
+        let bottom = Inputs { kind: BOTTOM_LEVEL, flags: 0, count: 2, layout: LAYOUT_ARRAY, descs: geometries.as_ptr() as u64 };
+        let broken = [GeometryDesc { vertex_stride: 0, ..geometries[0] }];
+        let unread = Inputs { count: 1, descs: broken.as_ptr() as u64, ..bottom };
+        let descs = [
+            BuildDesc { dest: 0xd_0000_0000, inputs: bottom, source: 0xd_0000_0000, scratch: 0 },
+            BuildDesc { dest: 0xd_0001_0000, inputs: Inputs { kind: TOP_LEVEL, ..bottom }, source: 0, scratch: 0 },
+            BuildDesc { dest: 0xd_0002_0000, inputs: unread, source: 0xd_0002_0000, scratch: 0 },
+        ];
+        let read = geometry_read(descs.as_ptr(), 3);
+        assert_eq!(read.len(), 2);
+        // Two indices and vertices of the first geometry (36 16-bit indices,
+        // 20 vertices of 12 bytes), the second's vertices alone (no indices).
+        assert_eq!(geometry_ranges(&read), vec![(0x1_0000_0000, 72), (0x2_0000_0000, 19 * 12 + 12), (0x2_0000_0000, 8 * 12 + 12)]);
+        assert!(geometry_read(std::ptr::null(), 3).is_empty());
+        assert!(geometry_read(descs.as_ptr(), 0).is_empty());
     }
 
     /// Check mode's line names the program as the trace line does and says

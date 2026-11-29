@@ -1434,6 +1434,24 @@ impl Memory {
         self.bring(first, end);
     }
 
+    /// The frame's first look, for the first call made in `frame`: what the
+    /// title freed is given back, the pages shaders found empty are placed,
+    /// some held pages are looked at again. Returns the report's lines, for
+    /// the caller to write once it has let go of the mutex.
+    fn look_first(&mut self, frame: u64) -> Vec<String> {
+        self.frame = frame;
+        self.refused.clear();
+        self.let_go_freed();
+        self.take_faults();
+        self.look_again();
+        let lines = self.report();
+        #[cfg(feature = "diagnostics")]
+        self.trace.look(frame);
+        // (After the look: a quiet call finds it done.)
+        FRAME_LOOKED.store(frame, std::sync::atomic::Ordering::Release);
+        lines
+    }
+
     /// Takes the pages `[first, end)` that are in arenas from title memory
     /// where it wrote them.
     fn bring(&mut self, first: u64, end: u64) {
@@ -1617,9 +1635,11 @@ impl Memory {
 
     /// Bytes `from..to` of `page` from title memory into its arena's page, at
     /// a submission; `whole`: sent whether they differ from those last taken
-    /// or not.
-    fn take(&mut self, page: u64, from: usize, to: usize, whole: bool) {
-        let Some(held) = self.pages.get(&page) else { return };
+    /// or not. Whether any byte differed from what the arena held (false for
+    /// a page that is not held).
+    fn take(&mut self, page: u64, from: usize, to: usize, whole: bool) -> bool {
+        let Some(held) = self.pages.get(&page) else { return false };
+        let mut differed = false;
         let shadow = &self.copies[held.copy];
         let base = held.at - shadow.span().0 as usize;
         let mut title = [0u8; PIECE];
@@ -1630,6 +1650,7 @@ impl Memory {
             // SAFETY: a page of an arena of ours, under the mutex.
             let ours = unsafe { std::slice::from_raw_parts_mut((held.at + at) as *mut u8, n) };
             if *ours != title[..n] {
+                differed = true;
                 ours.copy_from_slice(&title[..n]);
                 crate::watch::wrote(held.at + at, n);
                 if land_sent() {
@@ -1666,6 +1687,7 @@ impl Memory {
             }
             shadow.resend(base + from, base + to);
         }
+        differed
     }
 
     /// The pages shaders found empty since the last frame.
@@ -2441,6 +2463,126 @@ fn structure_extent_over(page: u64) -> Option<(u64, u64)> {
     (start + len > from).then_some((start, len))
 }
 
+/// Whether `(at, len)` reads as title memory the by-address directory covers
+/// and a length worth believing ([`EXTENT_MOST`]): the range guard of
+/// [`title_ranges_ready`] and of the retake of [`title_ranges_retake`].
+fn readable_range(at: u64, len: u64) -> bool {
+    at >= 1 << 32 && len != 0 && len <= EXTENT_MOST && at.saturating_add(len) <= u64::from(MEMORY_PAGES) * PAGE
+}
+
+/// The distinct pages the readable ranges of `ranges` (address, bytes) lie
+/// on, in order: statics streamed next to each other share pages, and a page
+/// is taken once.
+fn range_pages(ranges: &[(u64, u64)]) -> std::collections::BTreeSet<u64> {
+    ranges.iter().filter(|&&(at, len)| readable_range(at, len)).flat_map(|&(at, len)| at / PAGE..=(at + len - 1) / PAGE).collect()
+}
+
+/// Makes the title memory of `ranges` (address, bytes) ready by address
+/// when the title's unpacking is recorded: every page of each range is given
+/// a place ([`Memory::ready`]), in this call and outside the faults' budget.
+/// The unpacking stage reads a static's vertex and index bytes through the
+/// directory, and a page with no place reads as zeros there; left to the
+/// faults it is placed a frame late, under [`FAULTS`] a frame, and the
+/// unpacked leaves are wrong for good. Returns the pages that got a place in
+/// this call (arena pages; a page in a title buffer takes none).
+///
+/// The bytes of the pages are not settled here: the title may stream them
+/// after this call and before the list is submitted, and `ready` looks at a
+/// page once a frame. [`title_ranges_retake`] takes them whole at the
+/// submission. The frame's first look is done here when this is the first
+/// call of the frame, and what the title freed before this call is given
+/// back first, so that a page placed now is not taken for the memory that
+/// was freed at its address. One lock for all the ranges; on the title's
+/// recording thread, once an unpacking call. A range that does not read as
+/// title memory ([`readable_range`]) is left alone.
+pub fn title_ranges_ready(ranges: &[(u64, u64)]) -> u64 {
+    // (Declared before the guard: written once the mutex is let go.)
+    let mut said = Said(Vec::new());
+    let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(m) = guard.as_mut() else {
+        return 0;
+    };
+    let frame = crate::frame::current();
+    if m.frame != frame {
+        said.0 = m.look_first(frame);
+    } else {
+        m.let_go_freed();
+    }
+    let before = m.pages.len();
+    for &(at, len) in ranges {
+        if readable_range(at, len) {
+            m.ready(at, len);
+        }
+    }
+    m.pages.len().saturating_sub(before) as u64
+}
+
+/// Since the last [`title_ranges_late`]: pages of the unpackings' ranges that
+/// had no place at the submission, and pages that held other bytes than
+/// the arena had when the title recorded the call.
+static RANGES_LATE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The pages counted by the submissions' retakes since the last call
+/// ([`title_ranges_retake`]): with no place, and with bytes that differed
+/// from what was taken at recording. The second is the race itself: the
+/// title wrote the geometry after the unpacking was recorded. Taken, so one
+/// caller (the builder's line).
+pub fn title_ranges_late() -> [u64; 2] {
+    [0, 1].map(|i| RANGES_LATE[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// At the submission of the list the title's unpacking was recorded on:
+/// every page of the ranges is taken whole from title memory, in front of
+/// the step that brings the arenas up ([`settle`]) and of the directory's
+/// refresh. `ranges` is asked again then, since a cluster stream's length
+/// is read from its header, which may not be streamed in when the call is
+/// recorded; a page with no place gets one if an arena page is free
+/// ([`Memory::place`]). Counted in [`title_ranges_late`]. False when the list
+/// records nowhere. Nothing is recorded in the list but steps.
+pub fn title_ranges_retake(list: *const std::ffi::c_void, ranges: Box<dyn Fn() -> Vec<(u64, u64)> + Send>) -> bool {
+    if list.is_null() {
+        return false;
+    }
+    crate::list::external(
+        list.cast(),
+        Box::new(move |host| {
+            let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(m) = guard.as_mut() else {
+                return false;
+            };
+            // Before the arenas' bring-up, as the landing of a dispatch is.
+            host.defer_host(move || retake_ranges(&*ranges));
+            m.bring_up(host, true);
+            false
+        }),
+    )
+}
+
+/// The step of [`title_ranges_retake`], on the submitting thread.
+fn retake_ranges(ranges: &(dyn Fn() -> Vec<(u64, u64)> + Send)) {
+    // (Read through the kernel before the mutex is taken.)
+    let pages = range_pages(&ranges());
+    if pages.is_empty() {
+        return;
+    }
+    let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(m) = guard.as_mut() else {
+        return;
+    };
+    let (mut none, mut differed) = (0u64, 0u64);
+    for page in pages {
+        if m.pages.contains_key(&page) {
+            // Whole, whatever the once-a-frame look and the write watch say
+            // of it: the geometry may be written after they looked.
+            differed += u64::from(m.take(page, 0, PAGE as usize, true));
+        } else if m.copy_of(page).is_none() && !m.place(page) {
+            none += 1;
+        }
+    }
+    RANGES_LATE[0].fetch_add(none, std::sync::atomic::Ordering::Relaxed);
+    RANGES_LATE[1].fetch_add(differed, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The builder was told to copy the structure at `source` to `dest`
 /// (compacting it). The title took the memory at `dest` by the compacted
 /// size it read at `size_at`, the title address the build was told to
@@ -2990,16 +3132,7 @@ pub(crate) fn ready(
     };
     let frame = crate::frame::current();
     if m.frame != frame {
-        m.frame = frame;
-        m.refused.clear();
-        m.let_go_freed();
-        m.take_faults();
-        m.look_again();
-        said.0 = m.report();
-        #[cfg(feature = "diagnostics")]
-        m.trace.look(frame);
-        // (After the look: a quiet call finds it done.)
-        FRAME_LOOKED.store(frame, std::sync::atomic::Ordering::Release);
+        said.0 = m.look_first(frame);
         did.set(true);
     }
     section(m, 0);
@@ -3532,6 +3665,35 @@ mod tests {
     }
 
     use super::*;
+
+    /// Ranges that are not title memory by address, or are empty or longer
+    /// than an extent is believed for, do not read; with no directory there
+    /// is nothing to place.
+    #[test]
+    fn ranges_that_do_not_read_are_neither_placed_nor_counted() {
+        let ranges = [(0x10, 4096), (0x5_0000_0000, 0), (0x5_0000_0000, EXTENT_MOST + 1), (u64::MAX - 8, 64)];
+        assert!(ranges.iter().all(|&(at, len)| !readable_range(at, len)));
+        assert!(readable_range(0x5_0000_0000, 1));
+        assert!(readable_range(0x5_0000_0000, EXTENT_MOST));
+        assert!(range_pages(&ranges).is_empty());
+        assert_eq!(title_ranges_ready(&ranges), 0);
+        assert_eq!(title_ranges_ready(&[]), 0);
+    }
+
+    /// The pages a submission takes again: each page once however many
+    /// ranges lie on it (statics streamed side by side share pages), a range
+    /// ending on a page's last byte stops on that page, one that does not
+    /// read adds none.
+    #[test]
+    fn ranges_sharing_pages_are_taken_once() {
+        let base = 0x5_0000_0000u64;
+        let page = base / PAGE;
+        let ranges = [(base + 100, 200), (base + 5000, PAGE - 5000), (base + PAGE, 1), (base + 3 * PAGE - 1, 2), (0x10, 64)];
+        let pages: Vec<u64> = range_pages(&ranges).into_iter().collect();
+        assert_eq!(pages, vec![page, page + 1, page + 2, page + 3]);
+        // Ends exactly on the page's last byte: no second page.
+        assert_eq!(range_pages(&[(base, PAGE)]).len(), 1);
+    }
 
     /// A page placed with the asking it was taken under is looked at again
     /// only when the title wrote it after that asking.
