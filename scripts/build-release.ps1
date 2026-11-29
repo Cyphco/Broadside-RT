@@ -20,14 +20,17 @@
   script stops with an error if either is there and stages nothing.
 
   Staged into the output folder: victory.exe, victory-win10.exe (a copy of
-  it: the D3D12 version is picked at run time) and PLAY.cmd.
+  it: the D3D12 version is picked at run time) and PLAY.cmd. README.txt is not
+  tracked in the repo: pass -Readme <path> to copy one in as well.
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1 -Out dist
 #>
 param(
     # Where the exes and the launcher are copied (relative to the checkout, or absolute).
-    [string]$Out = 'dist'
+    [string]$Out = 'dist',
+    # Optional README.txt (not tracked in the repo) copied in beside the exes.
+    [string]$Readme = ''
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -67,7 +70,7 @@ $bytes = [System.IO.File]::ReadAllBytes($built)
 $ascii = [System.Text.Encoding]::GetEncoding(28591).GetString($bytes)
 $leaks = @()
 foreach ($dir in @($cargoHome, $profileDir)) {
-    $forms = @($dir, ($dir -replace '\', '/'))
+    $forms = @($dir, $dir.Replace('\', '/'))
     foreach ($form in $forms) {
         if ($ascii.IndexOf($form, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { $leaks += $form }
         $wide = [System.Text.Encoding]::GetEncoding(28591).GetString([System.Text.Encoding]::Unicode.GetBytes($form))
@@ -83,6 +86,10 @@ New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 Copy-Item $built (Join-Path $outDir 'victory.exe') -Force
 Copy-Item $built (Join-Path $outDir 'victory-win10.exe') -Force
 Copy-Item (Join-Path $root 'PLAY.cmd') $outDir -Force
+if ($Readme) {
+    if (-not (Test-Path $Readme)) { throw "No readme at $Readme" }
+    Copy-Item $Readme (Join-Path $outDir 'README.txt') -Force
+}
 $hash = (Get-FileHash (Join-Path $outDir 'victory.exe') -Algorithm SHA256).Hash
 ''
 "commit  $(git -C $root rev-parse HEAD)"
