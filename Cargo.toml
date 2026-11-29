@@ -43,6 +43,9 @@ walkdir = "2.5.1"
 tempfile = "3.27.0"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
+# The allocator `VICTORY_HEAP=mi` selects (MIT, C library built by cc; no `override` feature, so only our
+# global allocator uses it).
+mimalloc = { version = "0.1.52", default-features = false }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -71,6 +74,13 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
+# Thin LTO lets the hot translator calls inline across crates; it changes no output byte.
+lto = "thin"
+
+# One codegen unit for the translator: the lowering and the optimiser call each other all the time and
+# the default 16 units cut inlining between them. The only cost is a longer build of this crate.
+[profile.release.package.victory-shader]
+codegen-units = 1
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p victory --features diagnostics`),

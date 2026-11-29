@@ -157,6 +157,7 @@ pub mod streamline;
 #[cfg(windows)]
 pub mod upscale_fallback;
 mod switch;
+mod heap;
 mod hot;
 // Also in builds with the `ab` feature alone (A/B in a release build).
 #[cfg(all(windows, any(feature = "diagnostics", feature = "ab")))]
