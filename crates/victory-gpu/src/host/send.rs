@@ -74,9 +74,9 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
-struct Pass {
-    root: ID3D12RootSignature,
-    pso: ID3D12PipelineState,
+pub(super) struct Pass {
+    pub(super) root: ID3D12RootSignature,
+    pub(super) pso: ID3D12PipelineState,
 }
 
 /// Whether the submitting thread leaves the pass to a thread of its own
@@ -96,7 +96,7 @@ fn away() -> bool {
     })
 }
 
-fn pass(host: &Host) -> Option<&'static Pass> {
+pub(super) fn pass(host: &Host) -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     if !away() {
         return PASS.get_or_init(|| make_pass(&host.device)).as_ref();

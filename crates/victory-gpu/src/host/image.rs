@@ -1,0 +1,151 @@
+//! The image: a host copy of title memory that lies in the card's memory
+//! with no CPU side beside it (`VICTORY_IMAGE`, off by default).
+//!
+//! Where the bytes are, for the parts in this directory:
+//!
+//! 1. Title memory (PC): the title's CPU writes it.
+//! 2. A capture, on the image's own copy queue ([`queue`]): title memory ->
+//!    a stage buffer in the card's memory, one bus crossing, no CPU copy.
+//! 3. The merge, in a list of ours ahead of a submission's lists (a
+//!    "prelude"): stage -> the copy shaders read (LIVE), card to card
+//!    ([`passes`]).
+//! 4. Shaders read and write LIVE.
+//! 5. The gather, in a list of ours behind the submission's lists: the dwords
+//!    shaders changed, as (offset, value) pairs in a stream buffer in the
+//!    card's memory ([`passes`]).
+//! 6. The landing, on the relay thread: the pairs are fetched and written into
+//!    title memory, with the gate ([`gate`]) ordering the writes against the
+//!    captures.
+//!
+//! What is here: the gate, the two compute passes, the copy queue, the pool
+//! the stage and stream buffers come from, and `model.rs`, the reference the
+//! tests hold the passes to. What reads them (the capture, the landing, the
+//! submission's wiring) is `ring.rs`, `source.rs`, `probe.rs`, `landing.rs`
+//! and `submit.rs`, each with its own module doc.
+
+// until host::image is wired (frame-build P8): nothing outside this directory
+// calls what is declared here, and the crate is held to no dead code.
+#![allow(dead_code)]
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+
+use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+
+use crate::shadow::Shadow;
+
+pub(in crate::host) mod gate;
+mod landing;
+#[cfg(test)]
+mod model;
+pub(super) mod passes;
+pub(super) mod pool;
+mod probe;
+pub(super) mod queue;
+mod ring;
+mod source;
+pub(super) mod submit;
+
+/// One copy's share of a stream: `pairs` (offset, value) pairs of 8 bytes
+/// each, starting `base` bytes into the stream buffer. The shadow is kept so
+/// the landing knows whose title memory the offsets are relative to.
+pub(super) struct Stretch {
+    pub shadow: Arc<Shadow>,
+    /// Bytes into the stream buffer where this copy's pairs begin.
+    pub base: u32,
+    /// Pairs the copy gave back (at most the stretch's capacity).
+    pub pairs: u32,
+}
+
+/// The buffer in the card's memory one submission's gather writes pairs into,
+/// and which copy has which part of it. Alive from the take that made it
+/// until the submission that applied it has landed (then it goes back to a
+/// pool).
+pub(super) struct Stream {
+    pub buffer: ID3D12Resource,
+    /// Bytes of `buffer`.
+    pub size: u64,
+    pub stretches: Vec<Stretch>,
+}
+
+/// The order of captures and landings (see `gate.rs`): the streams whose
+/// landing is written into title memory and not yet applied to the twins of
+/// the copies they belong to are on its list.
+pub(super) static GATE: gate::Gate<Arc<Stream>> = gate::Gate::new();
+
+/// Indices into [`STATS`]. Each is a count since the start of the run, added
+/// to by the thread named in its line; the periodic line of the image
+/// (`log`, with the wiring) prints them per frame.
+pub(super) mod stat {
+    /// Captures enqueued (submitting thread, `ring::capture`).
+    pub const CAPTURES: usize = 0;
+    /// Runs captured (submitting thread, `ring::capture`).
+    pub const RUNS: usize = 1;
+    /// Bytes the copy queue took straight out of our view of title memory
+    /// (capture thread, `ring`).
+    pub const BYTES_CARD: usize = 2;
+    /// Bytes memcpy'd into upload memory first (capture thread, `ring`).
+    pub const BYTES_MEMCPY: usize = 3;
+    /// Bytes merged by dword, under a declared shader write (submitting
+    /// thread, `submit::take`).
+    pub const BYTES_WORDS: usize = 4;
+    /// Runs that went by memcpy though they lie beside an opened part
+    /// (submitting thread, `ring::capture`).
+    pub const RUNS_BESIDE_PART: usize = 5;
+    /// Apply dispatches recorded, one per stretch (submitting thread,
+    /// `submit::record`).
+    pub const APPLIES: usize = 6;
+    /// Pairs applied to SEEN (submitting thread, `submit::record`).
+    pub const PAIRS_APPLIED: usize = 7;
+    /// Gather dispatches recorded (submitting thread,
+    /// `landing::record_gather`).
+    pub const GATHERS: usize = 8;
+    /// Pairs the gathers gave back, read at the landing (relay thread,
+    /// `landing::land`).
+    pub const PAIRS: usize = 9;
+    /// Pairs whose page of title memory was not there at the landing (relay
+    /// thread, `land::words` through `landing::land`).
+    pub const PAIRS_NOT_THERE: usize = 10;
+    /// Dwords stored into title memory (relay thread, `landing::land`).
+    pub const DWORDS_PUT: usize = 11;
+    /// Second gathers, for a copy that gave more pairs than its stretch held
+    /// (relay thread, `landing::land`).
+    pub const OVERFLOWS: usize = 12;
+    /// Times the submitting thread waited for the copy fence before writing
+    /// title memory itself (submitting thread, `submit::wait_issued`).
+    pub const WAITS_TITLE_WRITES: usize = 13;
+    /// Microseconds of the plan (submitting thread, `submit::plan`).
+    pub const US_PLAN: usize = 14;
+    /// Microseconds of `submit::take`, twins and capture enqueue included
+    /// (submitting thread).
+    pub const US_TAKE: usize = 15;
+    /// Microseconds of `submit::record`, the prelude's wait for the capture
+    /// included (submitting thread).
+    pub const US_RECORD: usize = 16;
+    /// Microseconds the gate's lock was waited for or held across a wait
+    /// (submitting and relay threads).
+    pub const US_GATE: usize = 17;
+    /// Microseconds of the landing's writes into title memory (relay thread).
+    pub const US_LAND: usize = 18;
+    /// Microseconds of the landing's fetch of the pairs (relay thread).
+    pub const US_FETCH: usize = 19;
+    /// Copies refused twins because the budget was reached (submitting
+    /// thread, `submit::take`).
+    pub const NO_TWINS: usize = 20;
+    /// Parts of our view of title memory opened (opener thread, `source`).
+    pub const PARTS_OPEN: usize = 21;
+    /// MiB of our view of title memory opened (opener thread, `source`).
+    pub const MB_OPEN: usize = 22;
+    /// Parts the opener refused (opener thread, `source`).
+    pub const PARTS_REFUSED: usize = 23;
+    /// Bytes of stream buffers made (submitting thread,
+    /// `landing::plan_gather`).
+    pub const STREAM_BYTES: usize = 24;
+    /// Microseconds spent making twins (submitting thread, `submit::take`).
+    pub const TWINS_US: usize = 25;
+    /// How many there are.
+    pub const COUNT: usize = 26;
+}
+
+/// The image's counters, indexed by [`stat`].
+pub(super) static STATS: [AtomicU64; stat::COUNT] = [const { AtomicU64::new(0) }; stat::COUNT];

@@ -6947,6 +6947,7 @@ fn recycled(
     recycle::keep(kind, class, &buffer, data);
     Some((buffer, data))
 }
+mod image;
 mod send;
 mod send_thread;
 pub(crate) mod sets;
