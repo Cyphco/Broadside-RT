@@ -1,6 +1,6 @@
 //! Host-memory admission for speculative texture work and reusable upload storage.
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
 const MIB: u64 = 1 << 20;
@@ -269,6 +269,11 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
         return false;
     }
+    // A new block is more of the shared memory; a bake is let through as it is
+    // for commit, as its textures cannot wait.
+    if !bake && shared_room() == SharedRoom::Critical {
+        return false;
+    }
     has_growth_reserve(sample_commit(now), bake)
 }
 
@@ -310,13 +315,233 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
     }
 }
 
+/// How full the PC's memory that the card may use is (the shared group of the
+/// system's video memory budget). Windows lets a card take about half the RAM
+/// there, upload and shared buffers, host command lists and their allocators
+/// all count against it, and a call that finds it full answers
+/// `E_OUTOFMEMORY` while commit and the pagefile still have room (a 16 GB PC
+/// with an 8 GB card ran its shared use from 0.6 to 6.2 of 7.5 GB in a minute
+/// and then could not make a command list). The order is the order of
+/// severity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum SharedRoom {
+    /// Room enough: nothing is held back.
+    Plenty,
+    /// From 80 % of the budget in use: pools shrink to one block, texture
+    /// prefetch is limited, idle storage is let go sooner.
+    Tight,
+    /// From 92 % in use, or with the PC's own RAM nearly gone: pools are
+    /// emptied and new storage waits.
+    Critical,
+}
+
+impl SharedRoom {
+    /// The word the log uses for the room.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Plenty => "plenty",
+            Self::Tight => "tight",
+            Self::Critical => "critical",
+        }
+    }
+
+    fn from_u8(value: u8) -> Self {
+        match value {
+            0 => Self::Plenty,
+            1 => Self::Tight,
+            _ => Self::Critical,
+        }
+    }
+}
+
+/// The room from the shared group's budget and use and the PC's free RAM,
+/// given the room it was in (so it does not flap at a line). A budget under
+/// 1 GiB is not judged (an answer that small is not one we can hold a line
+/// against). `Critical` begins at 92 % of the budget in use or under 512 MiB
+/// of RAM free and ends at 88 % and 768 MiB; `Tight` begins at 80 % and ends
+/// at 75 %, also when coming down from `Critical`.
+fn shared_room_of(was: SharedRoom, budget: u64, used: u64, physical_free: u64) -> SharedRoom {
+    if budget < GIB {
+        return SharedRoom::Plenty;
+    }
+    // In 128 bits, so a use of any size cannot overflow the product.
+    let at = |percent: u64| u128::from(used) * 100 >= u128::from(budget) * u128::from(percent);
+    let critical = if was == SharedRoom::Critical {
+        at(88) || physical_free < 768 * MIB
+    } else {
+        at(92) || physical_free < 512 * MIB
+    };
+    if critical {
+        SharedRoom::Critical
+    } else if if was >= SharedRoom::Tight { at(75) } else { at(80) } {
+        SharedRoom::Tight
+    } else {
+        SharedRoom::Plenty
+    }
+}
+
+/// Whether a buffer of `size` bytes fits under the ceiling: 96 % of the
+/// shared budget, counting the use at the last look (`used`) and what was
+/// admitted since (`since`). The 4 % left is for the driver's own
+/// allocations, the command lists first. A budget under 1 GiB is not
+/// judged.
+fn shared_fits(budget: u64, used: u64, since: u64, size: u64) -> bool {
+    budget < GIB || used.saturating_add(since).saturating_add(size) <= budget / 100 * 96
+}
+
+/// What the layer takes as the room left for new storage: the smaller of the
+/// PC's free RAM and what is left to commit, and from `Tight` on also what is
+/// left of the shared budget.
+fn headroom_of(physical: u64, commit: u64, room: SharedRoom, shared_left: u64) -> u64 {
+    let head = physical.min(commit);
+    if room >= SharedRoom::Tight { head.min(shared_left) } else { head }
+}
+
+/// The shared group's budget, its use at the last look, and the bytes of
+/// buffers admitted since that look ([`shared_admit`]).
+static SHARED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// The room now, as [`SharedRoom`] in a byte.
+static ROOM: AtomicU8 = AtomicU8::new(0);
+/// What [`next_pressure`] said at the last look, apart from the shared room.
+static PLAIN: AtomicBool = AtomicBool::new(false);
+/// Buffers not made for the ceiling, and their bytes.
+static SHARED_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The guard of the shared memory (`VICTORY_SHARED_GUARD=0` turns it off: the
+/// room stays `Plenty` and every buffer is admitted, as before the guard).
+/// Read once.
+fn guard_on() -> bool {
+    crate::toggled!("VICTORY_SHARED_GUARD")
+}
+
+/// The most the shared budget is taken as, in bytes (`VICTORY_SHARED_BUDGET_MB=<n>`,
+/// 1024 at least; not given: what the system says). It lets the guard be
+/// tried on a PC that has plenty of memory. Read once.
+fn shared_budget_cap() -> Option<u64> {
+    static CAP: OnceLock<Option<u64>> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let mb = std::env::var("VICTORY_SHARED_BUDGET_MB").ok()?.trim().parse::<u64>().ok()?.max(1024);
+        tracing::info!(mb, "the PC's memory the card may use: no more than this is taken as the budget (VICTORY_SHARED_BUDGET_MB)");
+        Some(mb * MIB)
+    })
+}
+
+/// Asks the system for the shared group's budget and use, keeps both and
+/// starts the count of bytes admitted since. `None` when there is no host or
+/// the system does not answer.
+fn shared_look() -> Option<(u64, u64)> {
+    let [_, _, budget, used] = crate::host::host_made()?.video_memory()?;
+    let budget = shared_budget_cap().map_or(budget, |cap| budget.min(cap));
+    SHARED[0].store(budget, Ordering::Relaxed);
+    SHARED[1].store(used, Ordering::Relaxed);
+    SHARED[2].store(0, Ordering::Relaxed);
+    Some((budget, used))
+}
+
+/// The room at the last look ([`refresh`]).
+pub(crate) fn shared_room() -> SharedRoom {
+    SharedRoom::from_u8(ROOM.load(Ordering::Relaxed))
+}
+
+/// For the memory sample: the shared budget, its use at the last look, the
+/// room (0 plenty, 1 tight, 2 critical), the buffers refused for the ceiling
+/// and their bytes.
+pub(crate) fn shared_figures() -> [u64; 5] {
+    [
+        SHARED[0].load(Ordering::Relaxed),
+        SHARED[1].load(Ordering::Relaxed),
+        u64::from(ROOM.load(Ordering::Relaxed)),
+        SHARED_REFUSED[0].load(Ordering::Relaxed),
+        SHARED_REFUSED[1].load(Ordering::Relaxed),
+    ]
+}
+
+/// Whether a buffer of `size` bytes of the PC's memory the card may use can
+/// be made (see [`shared_fits`]). Asked by the places that make upload and
+/// shared buffers, from any thread. With the stored figures (the last look and
+/// what was admitted since) it admits; if they say no it looks again, as they
+/// may be old, and decides on that. No answer from the system admits. A
+/// buffer admitted is added to the bytes since the look. A refusal is
+/// counted by the caller that gives up ([`shared_refused`]).
+pub(crate) fn shared_admit(size: u64) -> bool {
+    if !guard_on() {
+        return true;
+    }
+    let [budget, used, since] = [0, 1, 2].map(|i| SHARED[i].load(Ordering::Relaxed));
+    if shared_fits(budget, used, since, size) {
+        SHARED[2].fetch_add(size, Ordering::Relaxed);
+        return true;
+    }
+    let Some((budget, used)) = shared_look() else { return true };
+    if shared_fits(budget, used, 0, size) {
+        SHARED[2].fetch_add(size, Ordering::Relaxed);
+        return true;
+    }
+    false
+}
+
+/// A buffer of `size` bytes that is not made for the ceiling, counted once for
+/// the memory sample ([`shared_figures`]). Kept apart from [`shared_admit`],
+/// which one buffer asks more than once.
+pub(crate) fn shared_refused(size: u64) {
+    SHARED_REFUSED[0].fetch_add(1, Ordering::Relaxed);
+    SHARED_REFUSED[1].fetch_add(size, Ordering::Relaxed);
+}
+
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
 pub(crate) fn refresh() {
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, available_commit(&status));
-    HEADROOM.store(physical.min(commit), Ordering::Relaxed);
+    // The shared group: its budget and use now, and the room they put us in.
+    // No answer from the system (or the guard off) leaves the room as it was.
+    if guard_on()
+        && let Some((budget, used)) = shared_look()
+    {
+        let was = shared_room();
+        let room = shared_room_of(was, budget, used, physical);
+        if room != was {
+            ROOM.store(room as u8, Ordering::Relaxed);
+            let [windows, window_bytes, copies, card_sides, window_card, private_cpu] = crate::shadow::shared_bytes();
+            let (budget_mib, used_mib, physical_free_mib) = (budget >> 20, used >> 20, physical >> 20);
+            if room > was {
+                tracing::warn!(
+                    room = room.name(),
+                    was = was.name(),
+                    budget_mib,
+                    used_mib,
+                    physical_free_mib,
+                    windows,
+                    window_mib = window_bytes >> 20,
+                    copies_mib = copies >> 20,
+                    card_copy_sides_mib = card_sides >> 20,
+                    window_card_mib = window_card >> 20,
+                    private_cpu_mib = private_cpu >> 20,
+                    "the PC's memory the card may use is filling up"
+                );
+            } else {
+                tracing::info!(
+                    room = room.name(),
+                    was = was.name(),
+                    budget_mib,
+                    used_mib,
+                    physical_free_mib,
+                    windows,
+                    window_mib = window_bytes >> 20,
+                    copies_mib = copies >> 20,
+                    "the PC's memory the card may use has room again"
+                );
+            }
+        }
+    }
+    let room = shared_room();
+    let shared_left = SHARED[0].load(Ordering::Relaxed).saturating_sub(SHARED[1].load(Ordering::Relaxed));
+    HEADROOM.store(headroom_of(physical, commit, room, shared_left), Ordering::Relaxed);
+    // The pressure of free RAM and commit keeps its own memory of itself
+    // ([`PLAIN`]), so the shared room cannot hold it on or off.
+    let plain = next_pressure(PLAIN.load(Ordering::Relaxed), physical, commit);
+    PLAIN.store(plain, Ordering::Relaxed);
+    let pressure = plain || room >= SharedRoom::Tight;
     let was = pressured();
-    let pressure = next_pressure(was, physical, commit);
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
@@ -329,6 +554,7 @@ pub(crate) fn refresh() {
                 texture_staging_mib = crate::texture::live_staging_bytes() >> 20,
                 spare_scratch_mib = crate::host::ALIVE[4].load(Ordering::Relaxed) >> 20,
                 game_filled_gpu_texture_mib = crate::resource::KINDS[1].load(Ordering::Relaxed) >> 20,
+                shared_room = room.name(),
                 "host memory pressure: limiting texture prefetch and idle upload storage"
             );
         } else {
@@ -392,11 +618,12 @@ fn host_texture_idle_for(head: u64, total: u64) -> Option<u64> {
     }
 }
 
-/// True when OS commit headroom is critically low (< 1.5 GiB) or an allocation
-/// just failed with `E_OUTOFMEMORY`, requiring emergency throttling.
+/// True when OS commit headroom is critically low (< 1.5 GiB), an allocation
+/// just failed with `E_OUTOFMEMORY`, or the PC's memory the card may use is
+/// nearly full ([`SharedRoom::Critical`]), requiring emergency throttling.
 pub(crate) fn critical_commit() -> bool {
     let now = crate::host::coarse_ms();
-    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB
+    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB || shared_room() == SharedRoom::Critical
 }
 
 /// A soft per-frame admission limit. A single texture can cross it. The
@@ -456,6 +683,63 @@ mod tests {
         assert!(next_pressure(true, 6 * GIB, 5 * GIB));
         assert!(!next_pressure(true, 5 * GIB, 6 * GIB));
         assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
+    }
+
+    /// The room's lines on the budget of a 16 GB PC (7463 MiB), counted in
+    /// MiB: in at 80 % and 92 %, out at 75 % and 88 %.
+    #[test]
+    fn the_shared_room_has_lines_in_and_lines_out() {
+        use SharedRoom::{Critical, Plenty, Tight};
+        let room = |was, used: u64| shared_room_of(was, 7463 * MIB, used * MIB, 16 * GIB);
+        assert_eq!(room(Plenty, 5970), Plenty);
+        assert_eq!(room(Plenty, 5971), Tight);
+        assert_eq!(room(Plenty, 6865), Tight);
+        assert_eq!(room(Plenty, 6866), Critical);
+        // Down from critical: held to 88 %, then tight (not plenty).
+        assert_eq!(room(Critical, 6568), Critical);
+        assert_eq!(room(Critical, 6567), Tight);
+        // Down from tight: held to 75 %.
+        assert_eq!(room(Tight, 5598), Tight);
+        assert_eq!(room(Tight, 5597), Plenty);
+    }
+
+    #[test]
+    fn little_free_ram_is_critical_with_a_line_out_above_the_line_in() {
+        use SharedRoom::{Critical, Plenty};
+        let room = |was, free_mib: u64| shared_room_of(was, 16384 * MIB, 6000 * MIB, free_mib * MIB);
+        assert_eq!(room(Plenty, 511), Critical);
+        assert_eq!(room(Plenty, 512), Plenty);
+        assert_eq!(room(Critical, 767), Critical);
+        assert_eq!(room(Critical, 768), Plenty);
+    }
+
+    #[test]
+    fn a_budget_that_is_unknown_or_small_is_not_judged() {
+        for was in [SharedRoom::Plenty, SharedRoom::Tight, SharedRoom::Critical] {
+            for budget in [0, 1023 * MIB] {
+                assert_eq!(shared_room_of(was, budget, u64::MAX, 0), SharedRoom::Plenty);
+            }
+        }
+        // A PC with plenty: a third of the budget, 3000 MiB of RAM free.
+        assert_eq!(shared_room_of(SharedRoom::Plenty, 16000 * MIB, 5400 * MIB, 3000 * MIB), SharedRoom::Plenty);
+    }
+
+    #[test]
+    fn buffers_stop_at_96_percent_of_the_shared_budget() {
+        let fits = |used: u64, since: u64| shared_fits(7463 * MIB, used * MIB, since * MIB, 4 * MIB);
+        assert!(fits(7160, 0));
+        assert!(!fits(7161, 0));
+        assert!(fits(7000, 160));
+        assert!(!fits(7000, 161));
+        assert!(shared_fits(0, u64::MAX, u64::MAX, u64::MAX), "no budget, no ceiling");
+        assert!(!shared_fits(7463 * MIB, u64::MAX, 0, 4), "a use of any size does not overflow");
+    }
+
+    #[test]
+    fn headroom_follows_the_shared_budget_from_tight_on() {
+        assert_eq!(headroom_of(6 * GIB, 40 * GIB, SharedRoom::Plenty, GIB), 6 * GIB);
+        assert_eq!(headroom_of(6 * GIB, 40 * GIB, SharedRoom::Tight, GIB), GIB);
+        assert_eq!(headroom_of(6 * GIB, 40 * GIB, SharedRoom::Critical, 8 * GIB), 6 * GIB);
     }
 
     /// The memory guard and the pressure switch count commit alike: where

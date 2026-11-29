@@ -1445,24 +1445,31 @@ pub(crate) fn made_host() -> Option<&'static Host> {
 /// Capture the budgets at the failing reset; an earlier periodic sample may
 /// describe a different frame. The original error survives unavailable counters.
 fn reset_error(part: &str, error: &windows::core::Error) -> String {
-    use std::fmt::Write;
-
     let mut text = format!("a host command {part} did not reset ({error})");
     if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
-        if let Some(m) = crate::residency::memory_status() {
-            let _ = write!(
-                text, "; available RAM {} MiB, available commit {} MiB",
-                m.ullAvailPhys >> 20, m.ullAvailPageFile >> 20
-            );
-        }
-        if let Some([local, shared]) = made_host().and_then(Host::video_memory_groups) {
-            let _ = write!(
-                text, "; DXGI usage/budget: local {}/{} MiB, non-local {}/{} MiB",
-                local[1] >> 20, local[0] >> 20, shared[1] >> 20, shared[0] >> 20
-            );
-        }
+        out_of_memory_figures(&mut text);
     }
     text
+}
+
+/// The memory figures that go with a refusal for want of memory: the PC's free
+/// RAM and commit, and the system's use and budget of both memory groups of
+/// the card. Appended to `text`; whatever the system does not say is left out.
+fn out_of_memory_figures(text: &mut String) {
+    use std::fmt::Write;
+
+    if let Some(m) = crate::residency::memory_status() {
+        let _ = write!(
+            text, "; available RAM {} MiB, available commit {} MiB",
+            m.ullAvailPhys >> 20, m.ullAvailPageFile >> 20
+        );
+    }
+    if let Some([local, shared]) = made_host().and_then(Host::video_memory_groups) {
+        let _ = write!(
+            text, "; DXGI usage/budget: local {}/{} MiB, non-local {}/{} MiB",
+            local[1] >> 20, local[0] >> 20, shared[1] >> 20, shared[0] >> 20
+        );
+    }
 }
 
 /// The host GPU, created on first use; `None` without one (a run then
@@ -3713,12 +3720,14 @@ pub fn trim_spare_chunks() -> u64 {
 /// buffers in the same budget, the PC's memory the card may use, which can run out while the
 /// PC still has memory free. The bytes freed.
 fn free_all_spares() -> u64 {
-    let chunks: Vec<(Chunk, u64)> = {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    // Both scratch pools, each emptied under its own lock and freed after it.
+    let mut chunks: Vec<(Chunk, u64)> = Vec::new();
+    for pool in [&SPARE, &SPARE_SHARED] {
+        let mut spare = pool.lock().unwrap_or_else(|e| e.into_inner());
         spare.bytes = 0;
         spare.old = 0;
-        std::mem::take(&mut spare.kept)
-    };
+        chunks.append(&mut spare.kept);
+    }
     let count = chunks.len() as u64;
     let mut bytes: u64 = chunks.iter().map(|(_, s)| *s).sum();
     ALIVE[1].fetch_sub(count, Ordering::Relaxed);
@@ -3753,6 +3762,39 @@ fn make_or_free_and_retry<T>(
         },
         made => (made, 0),
     }
+}
+
+/// Whether a buffer of `size` bytes of the PC's memory the card may use is not
+/// to be made: that memory is at its ceiling, 96 % of the budget the system
+/// gives ([`crate::residency::shared_admit`]). The 4 % left is for the driver's
+/// own allocations, the command lists first; what asked for the buffer waits
+/// or is left out, as when the system refuses it. Before it is refused the
+/// spares no list holds are freed ([`free_all_spares`]) and it is looked at
+/// again, as they are buffers of the same memory. Warned once a second at most.
+///
+/// Called without a lock held that `free_all_spares` takes (`SPARE`,
+/// `SPARE_SHARED`, `UPLOAD_SPARE`).
+fn over_the_ceiling(size: u64) -> bool {
+    if crate::residency::shared_admit(size) || (free_all_spares() != 0 && crate::residency::shared_admit(size)) {
+        return false;
+    }
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = coarse_ms();
+    let before = LAST.load(Ordering::Relaxed);
+    if (before == 0 || now >= before.saturating_add(1000))
+        && LAST.compare_exchange(before, now.max(1), Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    {
+        let [budget, used, ..] = crate::residency::shared_figures();
+        tracing::warn!(
+            "the PC's memory the card may use is at its ceiling ({} of {} MB): a buffer of {} KiB is not made; what needs it waits or is left out",
+            used >> 20,
+            budget >> 20,
+            size >> 10
+        );
+    }
+    // Counted here, once per buffer refused: `shared_admit` is asked twice for one.
+    crate::residency::shared_refused(size);
+    true
 }
 
 /// Upload buffers made on the second try ([`make_or_free_and_retry`]).
@@ -5054,9 +5096,21 @@ fn split_send() -> bool {
         && host_made().is_some_and(|host| host.relay_copying().is_some())
 }
 
+/// The two lists of a plan for copies in the card's memory, taken before the
+/// plan takes anything else ([`Host::card_lists`]): the one that sends what
+/// changed on the copies' CPU sides, and the one that compares what the
+/// submission's shaders may write. A plan with both in hand cannot fail for want
+/// of a list.
+struct CardLists {
+    sync: Prelude,
+    check: Prelude,
+}
+
 /// What [`Host::submit`] took for copies in the card's memory, for
 /// [`Host::card_record`].
 struct CardTake {
+    /// The plan's two lists, from the pools or made.
+    lists: CardLists,
     declared: Vec<Declared>,
     looked: Vec<crate::picked::Range>,
     sent_as: u64,
@@ -6951,6 +7005,7 @@ pub(crate) mod indirects;
 mod font;
 mod lean;
 mod memory_sample;
+pub(crate) mod short;
 mod lazy;
 pub(crate) mod gaps;
 mod menu;
@@ -7351,9 +7406,12 @@ impl Host {
 
     /// An allocator and a closed list for a prelude.
     fn make_prelude(&self) -> Option<Prelude> {
+        // When the system says it is out of memory (the PC's memory the card
+        // may use can be full while the PC has plenty), the spares are
+        // freed and it is asked once more.
         // SAFETY: plain object creation.
-        let made: windows::core::Result<Prelude> = unsafe {
-            (|| {
+        let (made, _): (windows::core::Result<Prelude>, u64) = make_or_free_and_retry(
+            || unsafe {
                 let allocator: ID3D12CommandAllocator =
                     self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
                 let list: ID3D12GraphicsCommandList =
@@ -7361,8 +7419,9 @@ impl Host {
                         .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
                 list.Close()?;
                 Ok((allocator, list))
-            })()
-        };
+            },
+            free_all_spares,
+        );
         LISTS[1].fetch_add(1, Ordering::Relaxed);
         match made {
             Ok(prelude) => {
@@ -7370,6 +7429,7 @@ impl Host {
                 Some(prelude)
             }
             Err(e) => {
+                crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, "no host list for a prelude");
                 None
             }
@@ -7377,17 +7437,26 @@ impl Host {
     }
 
     fn make_list(&self) -> windows::core::Result<HostList> {
-        // SAFETY: plain object creation.
-        unsafe {
-            let allocator: ID3D12CommandAllocator = self
-                .device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-            let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
-                0,
-                D3D12_COMMAND_LIST_TYPE_DIRECT,
-                &allocator,
-                None,
-            )?;
+        // As in `make_prelude`: out of memory frees the spares and asks once more,
+        // and the refusal is noted so the sweep and the pools hold back.
+        let (made, _) = make_or_free_and_retry(
+            // SAFETY: plain object creation.
+            || unsafe {
+                let allocator: ID3D12CommandAllocator = self
+                    .device
+                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
+                    0,
+                    D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    &allocator,
+                    None,
+                )?;
+                Ok((allocator, list))
+            },
+            free_all_spares,
+        );
+        let (allocator, list) = made.inspect_err(crate::residency::allocation_error)?;
+        {
             let prelude = Mutex::new(None);
             if !lazy_prelude() {
                 *prelude.lock().unwrap_or_else(|e| e.into_inner()) = self.make_prelude().map(|p| (p, now_ms()));
@@ -7590,6 +7659,62 @@ impl Host {
         }
     }
 
+    /// The two lists a plan for copies in the card's memory needs, from the pools
+    /// or made, taken before anything of the plan is: the plan then cannot end for
+    /// want of a list, and the copies it takes are not lost to one. `None` at
+    /// once without copies in the card's memory or before the card's work is made.
+    ///
+    /// When neither the pools nor the system give a list, `wait` is called (it
+    /// lets the flights in the line land; what counts and says a wait is the caller's,
+    /// as `wait` may be a no-op) and they are asked again: each list is
+    /// in a pool, in a plan of a flight in the line, or in a take, and none is
+    /// destroyed, so after the landings both pools hold at least one.
+    ///
+    /// Thread: the submitting thread, under the submission lock (the only one that
+    /// takes from the pools; `Host::card_done` gives back from the landing thread).
+    fn card_lists(&self, wait: &mut dyn FnMut()) -> Option<CardLists> {
+        if !crate::shadow::cards() {
+            return None;
+        }
+        // One lock for the first look and the first take: no card work (not made
+        // yet) is `None` at once. (The lock is not held while a list is made: that
+        // is a call into the driver.)
+        let mut first = Some(match CARD_WORK.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            Some(work) => (work.sync.pop(), work.check.pop()),
+            None => return None,
+        });
+        let (sync, check) = short::reserve_pair(
+            &mut || match first.take() {
+                Some(taken) => taken,
+                None => match CARD_WORK.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                    Some(work) => (work.sync.pop(), work.check.pop()),
+                    None => (None, None),
+                },
+            },
+            &mut || self.make_prelude(),
+            wait,
+            &mut |is_check, list| self.card_list_back(is_check, list),
+        )?;
+        Some(CardLists { sync, check })
+    }
+
+    /// A plan's list back to its pool ([`Host::card_lists`]).
+    fn card_list_back(&self, is_check: bool, list: Prelude) {
+        if let Some(work) = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            if is_check { work.check.push(list) } else { work.sync.push(list) }
+        }
+    }
+
+    /// Both lists of a plan that did not need them, back to their pools.
+    fn card_lists_back(&self, lists: CardLists) {
+        let CardLists { sync, check } = lists;
+        let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(work) = work.as_mut() {
+            work.sync.push(sync);
+            work.check.push(check);
+        }
+    }
+
     /// Before a submission's lists run, for copies in the card's memory
     /// ([`crate::shadow::cards`]): what changed on their CPU side since
     /// the last submission goes to their card side (a list of ours, run
@@ -7602,11 +7727,17 @@ impl Host {
     /// `relay`).
     /// `picked`: ranges that may be written too, and ranges to look at
     /// (`crate::picked`).
-    fn card_before(&self, declared: &[Declared], picked: &crate::picked::Ranges, flown: bool) -> Option<CardPlan> {
+    fn card_before(
+        &self,
+        declared: &[Declared],
+        picked: &crate::picked::Ranges,
+        flown: bool,
+        lists: Option<CardLists>,
+    ) -> Option<CardPlan> {
         // With the relay: the order of the queue is held from here until
         // what is taken is on the queue, and the taking is numbered.
         let mut order = relay().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
-        let take = self.card_take(declared, picked, order.as_deref_mut())?;
+        let take = self.card_take(declared, picked, order.as_deref_mut(), lists)?;
         self.card_record(take, order, flown)
     }
 
@@ -7614,9 +7745,19 @@ impl Host {
     /// sides is taken, numbered with `order` (the order of the queue, which
     /// the caller holds), with its bytes as they are now ([`send`]); copies
     /// declared for the first time get the buffers of their hashes.
-    fn card_take(&self, declared: &[Declared], picked: &crate::picked::Ranges, order: Option<&mut u64>) -> Option<CardTake> {
+    fn card_take(
+        &self,
+        declared: &[Declared],
+        picked: &crate::picked::Ranges,
+        order: Option<&mut u64>,
+        lists: Option<CardLists>,
+    ) -> Option<CardTake> {
         use std::sync::Arc;
+        // (Every way out below that makes no take gives the lists back.)
         if !crate::shadow::cards() {
+            if let Some(lists) = lists {
+                self.card_lists_back(lists);
+            }
             return None;
         }
         // The ranges this submission's shaders may write, per copy.
@@ -7638,13 +7779,36 @@ impl Host {
         lean::card_part(lean::CardPart::Dirty, began);
         gathering.end();
         if declared.is_empty() && dirty.is_empty() && looked.is_empty() {
+            if let Some(lists) = lists {
+                self.card_lists_back(lists);
+            }
             return None;
         }
         // (Not under CARD_WORK's lock, which the thread that sends holds while
         // it records: the work is made once, before any copy is the card's.)
         if !self.card_ready() {
+            if let Some(lists) = lists {
+                self.card_lists_back(lists);
+            }
             return None;
         }
+        // The lists, if the submission did not have them yet (the card's work is
+        // first made during this one). Asked without waiting: a wait here is a wait
+        // under the lock of the order of the queue. Without them the plan is not
+        // made: what was taken goes up with the next submission, and this one goes
+        // without its sync and compare.
+        let Some(lists) = lists.or_else(|| self.card_lists(&mut || {})) else {
+            for (shadow, ranges) in &dirty {
+                for &(a, b) in ranges.iter() {
+                    shadow.resend(a, b);
+                }
+            }
+            short::COUNTS[1].fetch_add(1, Ordering::Relaxed);
+            if short::said(1) {
+                tracing::error!("no host list for the copies in the card's memory: this submission goes without its sync and compare; what changed goes up with the next");
+            }
+            return None;
+        };
         // A copy whose shader writes are declared for the first time gets
         // its bytes from before, whole.
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
@@ -7667,6 +7831,7 @@ impl Host {
         lean::card_part(lean::CardPart::Take, began);
         taking.end();
         Some(CardTake {
+            lists,
             declared,
             looked,
             sent_as,
@@ -7682,6 +7847,7 @@ impl Host {
     fn card_record(&self, take: CardTake, order: Option<std::sync::MutexGuard<'_, u64>>, flown: bool) -> Option<CardPlan> {
         use std::sync::Arc;
         let CardTake {
+            lists,
             declared,
             looked,
             sent_as,
@@ -7689,7 +7855,11 @@ impl Host {
             whole,
             own,
         } = take;
-        let shared = CARD_SHARED.get()?;
+        let CardLists { sync, check } = lists;
+        let Some(shared) = CARD_SHARED.get() else {
+            self.card_lists_back(CardLists { sync, check });
+            return None;
+        };
         let mut used: Vec<(bool, Prelude)> = Vec::new();
         let mut looks = None;
         let mut upload_slot = None;
@@ -7697,15 +7867,6 @@ impl Host {
         let mut out_counted = false;
         let mut fallback_uploads = Vec::new();
         if !dirty.is_empty() {
-            let sync = CARD_WORK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_mut()
-                .and_then(|w| w.sync.pop())
-                .or_else(|| self.make_prelude());
-            let Some(sync) = sync else {
-                fail(format_args!("no host list to bring host copies in the card's memory up to date"));
-            };
             let _recording = crate::timeline::span("copies in the card's memory: the list");
             let (allocator, list) = &sync;
             // SAFETY: the list's last run finished (it ran ahead of a
@@ -7872,6 +8033,9 @@ impl Host {
                 fail(format_args!("host copies in the card's memory could not be brought up to date ({e})"));
             }
             used.push((false, sync));
+        } else {
+            // Nothing went up: the list was not needed.
+            self.card_list_back(false, sync);
         }
         drop(order);
         let mut plan = CardPlan {
@@ -7947,7 +8111,7 @@ impl Host {
                 prepared_ranges.push((shadow.clone(), *from, from + len, span, true, true, false));
             }
         }
-        let check_prelude = {
+        let check_wanted = {
             let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
             let work = work.as_mut()?;
             let mut at = work.taken;
@@ -7977,13 +8141,10 @@ impl Host {
                 work.out += 1;
                 out_counted = true;
             }
-            any_compared.then(|| work.check.pop())
+            any_compared
         };
-        if let Some(cached_check) = check_prelude {
+        if check_wanted {
             let comparing = std::time::Instant::now();
-            let Some(check) = cached_check.or_else(|| self.make_prelude()) else {
-                fail(format_args!("no host list for the compare of host copies in the card's memory"));
-            };
             let (allocator, list) = &check;
             // SAFETY: the list's last run finished (its submission was
             // waited for, and it came back after that); live buffers; the
@@ -8129,6 +8290,9 @@ impl Host {
                 Err(e) => fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})")),
             }
             plan.lists.push((true, check));
+        } else {
+            // No range is compared: the list was not needed.
+            self.card_list_back(true, check);
         }
         Some(plan)
     }
@@ -9817,6 +9981,23 @@ impl Host {
             self.settle(&mut submitted, WHY_MOST);
             settled += settling.elapsed();
         }
+        // The two lists of the plan for the copies in the card's memory, before
+        // anything of the plan is taken: with both in hand the plan cannot end for
+        // want of a list. When the system has none to give, this waits as the block
+        // above does, for the flights in the air to land and the spares to go, and
+        // that gives the pools both back. Published submissions too: they take
+        // from the pools here, under the lock, and the thread that sends only
+        // records.
+        let card_lists = self.card_lists(&mut || {
+            short::COUNTS[0].fetch_add(1, Ordering::Relaxed);
+            if short::said(0) {
+                tracing::warn!("no host list for a plan for the copies in the card's memory: waiting for the flights in the air to land");
+            }
+            snapped(&mut snapping);
+            let settling = std::time::Instant::now();
+            self.settle(&mut submitted, WHY_MOST);
+            settled += settling.elapsed();
+        });
         // What shaders may write through views they pick: last, so that no
         // refresh of this submission leaves it alone.
         let picked = crate::picked::declare(runs);
@@ -9836,9 +10017,9 @@ impl Host {
         // submission's steps and refreshes write the CPU sides ([`send`]);
         // the list that sends it is recorded by the thread that sends.
         let (card, take) = if publish {
-            (None, self.card_take(for_card, &picked, Some(&mut *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()))))
+            (None, self.card_take(for_card, &picked, Some(&mut *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner())), card_lists))
         } else {
-            (self.card_before(for_card, &picked, flown), None)
+            (self.card_before(for_card, &picked, flown, card_lists), None)
         };
         // With the image: twins, and the capture of the plan enqueued under the
         // gate (or the streams alone), under the submission lock, in
@@ -10905,9 +11086,19 @@ impl HostList {
             if !fresh && let Err(e) = unsafe { allocator.Reset() } {
                 fail(format_args!("{}", reset_error("allocator", &e)));
             }
-            // SAFETY: the list is not executing and its allocator is ready.
-            if let Err(e) = unsafe { self.list.Reset(&*allocator, None) } {
-                fail(format_args!("{}", reset_error("list", &e)));
+            // A reset refused for want of memory is asked again once the spares are
+            // freed; only a second refusal ends the run.
+            let (reset, freed) = make_or_free_and_retry(
+                // SAFETY: the list is not executing and its allocator is ready.
+                || unsafe { self.list.Reset(&*allocator, None) },
+                free_all_spares,
+            );
+            match reset {
+                Err(e) => fail(format_args!("{}", reset_error("list", &e))),
+                Ok(()) if freed != 0 => {
+                    short::COUNTS[5].fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(()) => {}
             }
         }
         // The list is open and empty. One left open was begun when it was reset
@@ -11497,11 +11688,35 @@ impl HostList {
         }
         let mut held = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
         if held.is_none() {
-            let kept = if prelude_pool() { PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).pop() } else { None };
-            *held = kept.or_else(|| host().and_then(|h| h.make_prelude()).map(|p| (p, now_ms())));
+            // A list that cannot be made is waited for: the flights in the line land and
+            // the spares are freed, which gives back the memory the system refused, and it
+            // is asked again, six times in all (5, 10, 20, 40 and 80 ms between).
+            let (made, waits) = short::asked_again(
+                6,
+                &mut || {
+                    let kept = if prelude_pool() { PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).pop() } else { None };
+                    kept.or_else(|| host().and_then(|h| h.make_prelude()).map(|p| (p, now_ms())))
+                },
+                &mut |n| {
+                    free_all_spares();
+                    if relay() {
+                        relay_wait(WHY_MOST, |line| line.line.is_empty() && !line.settling);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5 << n));
+                },
+            );
+            *held = made;
+            if waits > 0 && held.is_some() {
+                short::COUNTS[2].fetch_add(1, Ordering::Relaxed);
+                if short::said(2) {
+                    tracing::warn!(waits, "a state prelude had to wait for a host list: the PC's memory the card may use was full");
+                }
+            }
         }
         let Some(((allocator, list), made)) = held.as_mut() else {
-            fail(format_args!("no host list for a state prelude"));
+            let mut text = String::from("no host list for a state prelude after waiting for one six times");
+            out_of_memory_figures(&mut text);
+            fail(format_args!("{text}"));
         };
         // (`VICTORY_ALLOCATOR_TRIM=1`: an old allocator is taken anew here,
         // before the prelude records again; memory stack by skornuta,
@@ -14540,6 +14755,9 @@ impl Host {
 
     /// [`Host::upload_buffer`] as an allocation of its own.
     pub(crate) fn upload_buffer_own(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        if over_the_ceiling(size) {
+            return None;
+        }
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
         let (made, freed) = make_or_free_and_retry(|| self.make_upload_buffer(size), free_all_spares);
@@ -14644,6 +14862,10 @@ impl Host {
     /// CPU-cached (`WRITE_BACK`, `L0`) GPU buffer in `COMMON` state; returns
     /// the raw error so [`Host::upload_buffer_maybe_wb`] can fall back cleanly.
     pub(crate) fn writeback_upload_buffer(&self, size: u64) -> windows::core::Result<(ID3D12Resource, *mut u8)> {
+        // Above the ceiling it is refused as the system would refuse it.
+        if over_the_ceiling(size) {
+            return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_OUTOFMEMORY));
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
             CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
@@ -17546,10 +17768,29 @@ impl Host {
         self.shared_buffer_own(size)
     }
 
-    /// [`Host::shared_buffer_now`] as an allocation of its own.
+    /// [`Host::shared_buffer_now`] as an allocation of its own. Not made above the
+    /// ceiling of the PC's memory the card may use ([`over_the_ceiling`]); refused
+    /// for want of memory (`0x8007000E`) it is asked again once after the spares are
+    /// freed, as an upload buffer is ([`Host::upload_buffer`]).
     pub(crate) fn shared_buffer_own(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        if over_the_ceiling(size) {
+            return None;
+        }
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
+        let (made, _) = make_or_free_and_retry(|| self.make_shared_buffer(size), free_all_spares);
+        match made {
+            Ok(made) => Some(made),
+            Err(e) => {
+                crate::residency::allocation_error(&e);
+                tracing::warn!(error = %e, size, "no shared buffer");
+                None
+            }
+        }
+    }
+
+    /// [`Host::shared_buffer_own`]'s one try.
+    fn make_shared_buffer(&self, size: u64) -> windows::core::Result<(ID3D12Resource, *mut u8)> {
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
             CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
@@ -17596,13 +17837,8 @@ impl Host {
         {
             crate::book::made(b, || "a shared buffer".into());
         }
-        match made {
-            Ok(()) => Some((buffer?, data.cast())),
-            Err(e) => {
-                tracing::warn!(error = %e, size, "no shared buffer");
-                None
-            }
-        }
+        made?;
+        Ok((buffer.ok_or_else(windows::core::Error::empty)?, data.cast()))
     }
 
     /// Whether buffers can lie in the card's memory and be mapped by the CPU

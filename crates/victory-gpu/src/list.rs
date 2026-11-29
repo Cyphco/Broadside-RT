@@ -403,6 +403,18 @@ fn lazy() -> bool {
     })
 }
 
+/// Notes that a submitted title list was left without a host list for its
+/// reset, for want of one to take ([`crate::host::short::COUNTS`]); reported
+/// once a second at most.
+#[cfg(windows)]
+fn no_spare_list() {
+    use crate::host::short;
+    short::COUNTS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if short::said(3) {
+        tracing::warn!("no host list for a title list at its submission: it runs, and its next reset finds it without one");
+    }
+}
+
 /// A host list open for recording: one that has run, as a title's list is
 /// after its reset, or a new one.
 #[cfg(windows)]
@@ -584,14 +596,17 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         }
         let spare = if lazy() {
             None
-        } else {
-            let Some(fresh) = fresh_list() else {
-                continue;
-            };
+        } else if let Some(fresh) = fresh_list() {
             // A new host list is open; the title's next call on its list is a
             // reset, which finds it so (or wants it closed).
             fresh.leave_open();
             Some(fresh)
+        } else {
+            // No host list could be made (the PC's memory the card may use is
+            // full). The submitted list still runs, and the title's list waits for
+            // its reset without a host list, as with `lazy()`.
+            no_spare_list();
+            None
         };
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
@@ -663,14 +678,17 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         }
         let spare = if lazy() {
             None
-        } else {
-            let Some(fresh) = fresh_list() else {
-                continue;
-            };
+        } else if let Some(fresh) = fresh_list() {
             // A new host list is open; the title's next call on its list is a
             // reset, which finds it so (or wants it closed).
             fresh.leave_open();
             Some(fresh)
+        } else {
+            // No host list could be made (the PC's memory the card may use is
+            // full). The submitted list still runs, and the title's list waits for
+            // its reset without a host list, as with `lazy()`.
+            no_spare_list();
+            None
         };
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
@@ -933,11 +951,18 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.gate.clear();
         // Left without a host list at its submission (`lazy`): it takes one
         // now, as a submission would have left it.
-        if list.host.is_none()
-            && let Some(fresh) = fresh_list()
-        {
-            fresh.leave_open();
-            list.host = Some(fresh);
+        if list.host.is_none() {
+            if let Some(fresh) = fresh_list() {
+                fresh.leave_open();
+                list.host = Some(fresh);
+            } else {
+                // None could be made: the list stays without one, and what the
+                // title records on it until its next reset is left out.
+                crate::host::short::COUNTS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if crate::host::short::said(4) {
+                    tracing::warn!("no host list for a title list at its reset: what it records until the next reset is left out");
+                }
+            }
         }
     }
     #[cfg(windows)]

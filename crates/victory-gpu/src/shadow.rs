@@ -1125,6 +1125,7 @@ fn card_late_windows() {
         let gpu = unsafe { on_card.GetGPUVirtualAddress() };
         let mut shadow = Shadow::new(on_card, old.data, gpu, start, len);
         shadow.window = true;
+        window_counted(len);
         shadow.card = Some(Card {
             staging: CardCpu::Shared(old.buffer.clone()),
             before: std::sync::OnceLock::new(),
@@ -5133,12 +5134,45 @@ mod merge_tests {
 /// snapshot still holds) and the bytes of title memory they copy.
 static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Windows alive that are not in place (count, bytes of title memory they copy):
+/// each is a buffer of ours in the PC's memory or on the card, and with the other
+/// figures of [`shared_bytes`] it names what holds the PC's memory that the card
+/// may use. Counted where `window` is set, taken off in `Drop`.
+static WINDOWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Counts a window just made ([`WINDOWS`]); `Drop for Shadow` takes it off.
+fn window_counted(len: u64) {
+    WINDOWS[0].fetch_add(1, Ordering::Relaxed);
+    WINDOWS[1].fetch_add(len, Ordering::Relaxed);
+}
+
+/// What holds the PC's memory the card may use, for the log's line about it: the
+/// windows alive that are not in place, their bytes, the bytes of title memory
+/// the host copies cover, the bytes of copies' card sides, the bytes of windows'
+/// card sides, and the CPU sides kept in the process's own memory (not shared
+/// memory; listed to be told from it). The CPU side of every card copy is a
+/// shared buffer of its size unless it is one of those.
+pub(crate) fn shared_bytes() -> [u64; 6] {
+    [
+        WINDOWS[0].load(Ordering::Relaxed),
+        WINDOWS[1].load(Ordering::Relaxed),
+        LIVE[1].load(Ordering::Relaxed),
+        CARD_BYTES[0].load(Ordering::Relaxed),
+        WINDOW_CARD_BYTES.load(Ordering::Relaxed),
+        PRIVATE_CPU_BYTES.load(Ordering::Relaxed),
+    ]
+}
+
 impl Drop for Shadow {
     fn drop(&mut self) {
         if self.place.is_some() {
             // Never counted with the copies (`Shadow::placed`).
             crate::inplace::gone(self.window, self.len);
             return;
+        }
+        if self.window {
+            WINDOWS[0].fetch_sub(1, Ordering::Relaxed);
+            WINDOWS[1].fetch_sub(self.len, Ordering::Relaxed);
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
@@ -9658,6 +9692,7 @@ pub(crate) fn by_address(start: u64, len: u64, fresh: bool) -> Option<Arc<Shadow
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
+    window_counted(len);
     shadow.changes_only.store(true, Ordering::Relaxed);
     if fresh && fresh_memory() {
         shadow.start_fresh();
@@ -9764,6 +9799,7 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         shadow.window = true;
+        window_counted(len);
         shadow.mapped = true;
         return Some(Arc::new(shadow));
     }
@@ -9804,6 +9840,7 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     );
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
+    window_counted(len);
     shadow.card = card;
     shadow.imaged = imaged;
     if imaged {
