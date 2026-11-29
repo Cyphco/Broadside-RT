@@ -901,10 +901,12 @@ pub(crate) fn take_frame() -> Vec<String> {
 }
 
 /// Whether draws under the console's sample mask use the pixel shader that discards the
-/// pixels it leaves out (#1407; `VICTORY_SAMPLE_MASK=0`: not).
+/// pixels it leaves out (#1407). Only with `VICTORY_SAMPLE_MASK=1`: on by default, single
+/// objects (chairs, lamps, doors) came and went as the camera moved, which the plain
+/// pipeline, drawing both fading levels of detail whole, does not show.
 fn sample_mask_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SAMPLE_MASK").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SAMPLE_MASK").is_some_and(|v| v == "1"))
 }
 
 /// The draws dropped since [`take_dropped`].
@@ -2714,7 +2716,7 @@ impl State {
         }
         // Under a sample mask: the pipeline whose pixel shader discards the
         // pixels it leaves out, once made (the plain one meanwhile).
-        // (`VICTORY_SAMPLE_MASK=0`: the plain one always, as before #1407.)
+        // (Without `VICTORY_SAMPLE_MASK=1`: the plain one always, as before #1407.)
         let masked = self
             .pixel_mask()
             .filter(|_| sample_mask_on())

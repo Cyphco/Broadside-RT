@@ -150,7 +150,7 @@ Every switch keeps its name; "off" means it is there but off unless asked for.
 | `VICTORY_LIBRARY_STATIC_SAMPLERS` unset | accepted: pipelines whose static samplers were primed in a fixed order are kept in the library | the fix our own note asked for (the places are in the name) |
 | `VICTORY_LAND_BEFORE_REMAP` | accepted | flights that write remapped pages land first; waits only where one does |
 | `VICTORY_CARD_BATCH`, `VICTORY_SCRATCH_ANY_SIZE`, `VICTORY_UAV_POOL`, `VICTORY_GPU_RO_SKIP`, `VICTORY_ROOT_CACHE`, `VICTORY_LIBRARY_STORE_LATER`, `VICTORY_PIPELINE_PREFETCH`, `VICTORY_PIPELINE_COMPUTE_WAIT`, `VICTORY_PLACED_CONSTANTS` | accepted | upstream's defaults; reuse and batching that leave our send, landing and descriptor design as it is |
-| `VICTORY_GONE_NEUTRAL`, `VICTORY_SAMPLE_MASK` | accepted | correctness: streamed-out slots read a neutral texture, not black; the sample mask is kept |
+| `VICTORY_GONE_NEUTRAL`, `VICTORY_SAMPLE_MASK` | accepted | correctness: streamed-out slots read a neutral texture, not black; the sample mask is kept, but only with `VICTORY_SAMPLE_MASK=1` (off by default: objects came and went with it) |
 | `VICTORY_HDR_CLAMP` | accepted | holds pixel float outputs to the half-float range, so no infinity reaches our HDR path |
 | `VICTORY_WAVE_FOLDED`, `VICTORY_WAVE_PAIR`, `VICTORY_QUAD_DIVERGENT`, `VICTORY_MEMORY_NEAR` | accepted | translator correctness, in the shader cache's key |
 | `VICTORY_SEND_BAR`, `VICTORY_WINDOWS_BAR_MB` unset | accepted: on only with a small shared GPU budget (or, for the windows, a small host) | out-of-memory faults on 16 GB PCs (#1520); bigger machines keep them off |
