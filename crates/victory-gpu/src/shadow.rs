@@ -123,6 +123,10 @@ pub(crate) struct Shadow {
     before_me: Mutex<Vec<std::sync::Weak<Shadow>>>,
     /// With [`grow`]: a longer window took this one's place ([`TAKEN_OVER`]).
     taken_over: std::sync::atomic::AtomicBool,
+    /// With [`image_mode`] on: an imaged copy, the card's buffer alone. `data` is
+    /// null, `card.staging` is [`CardCpu::Absent`], and no old step may reach it.
+    /// Decided when the copy is made ([`image_wanted`]) and never changes.
+    imaged: bool,
 }
 
 /// From crossducking/RAZDA4A-XEN 76b58130 via vix0e0e/VIctory-LITE e66dcc25
@@ -132,6 +136,8 @@ pub(crate) struct Shadow {
 enum CardCpu {
     Shared(ID3D12Resource),
     Private { address: usize, size: u64 },
+    /// An imaged copy ([`image_mode`]): no CPU side at all, and `Shadow::data` is null.
+    Absent,
 }
 
 pub(crate) static PRIVATE_CPU_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -156,7 +162,7 @@ impl CardCpu {
     }
 
     fn shared(&self) -> Option<&ID3D12Resource> {
-        match self { Self::Shared(buffer) => Some(buffer), Self::Private { .. } => None }
+        match self { Self::Shared(buffer) => Some(buffer), Self::Private { .. } | Self::Absent => None }
     }
 }
 
@@ -173,10 +179,24 @@ impl Drop for CardCpu {
 
 /// Allocate the GPU side first only for the private-mirror experiment. The
 /// stock path keeps its allocation order and neither path allocates an unused mirror.
-fn buffer_sides(size: u64, make_card: fn(u64) -> Option<ID3D12Resource>, counted: &AtomicU64)
+///
+/// `image` ([`image_wanted`]): the card's buffer alone, `CardCpu::Absent` and a
+/// null `data`, no mirror made. If the card gives no buffer the copy is one
+/// buffer in the PC's memory, as the other paths make it when `make_card`
+/// gives none. Called by the thread that makes the copy.
+fn buffer_sides(size: u64, make_card: fn(u64) -> Option<ID3D12Resource>, counted: &AtomicU64, image: bool)
     -> Option<(ID3D12Resource, *mut u8, Option<CardCpu>)>
 {
     let host = host()?;
+    if image {
+        return match make_card(size) {
+            Some(gpu) => Some((gpu, std::ptr::null_mut(), Some(CardCpu::Absent))),
+            None => {
+                let (buffer, data) = host.shared_buffer(size)?;
+                Some((buffer, data, None))
+            }
+        };
+    }
     if CardCpu::private_enabled() {
         if let Some(gpu) = make_card(size) {
             if let Some((cpu, data)) = CardCpu::allocate(size) {
@@ -229,6 +249,13 @@ struct Card {
     /// Whether this is [`by_address`]'s copy of an arena, and where its card side lies: the bytes
     /// of those on the card are [`ARENA_CARD_BYTES`], not the windows' [`WINDOW_CARD_BYTES`].
     arena: Arena,
+    /// Of an imaged copy, once shader writes that come back are declared for
+    /// it: (SEEN, GATHERED), two buffers of the card's memory of `len` bytes
+    /// each, the copy's title length and not the rounded width of `buffer`
+    /// ([`Shadow::image_make_twins`]). SEEN is title memory as the
+    /// card last learned it, GATHERED the copy as it was when shader writes
+    /// were last looked for.
+    twins: std::sync::OnceLock<(ID3D12Resource, ID3D12Resource)>,
 }
 
 /// What a [`Card`] is of the ray-tracing arenas of title memory by address.
@@ -276,6 +303,93 @@ enum Arena {
 pub(crate) fn cards() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_BUFFERS").is_none_or(|v| v != "0"))
+}
+
+/// What `VICTORY_IMAGE` asks for ([`image_mode`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ImageMode {
+    /// Unset or anything else: the layer behaves as it did before the image.
+    Off,
+    /// `check`: the old path, and the count of what the image would take.
+    Check,
+    /// `1`: copies in the card's memory are imaged when they are made.
+    On,
+}
+
+/// `VICTORY_IMAGE`, read once (three values, so not `toggled!`): unset or
+/// `0` is [`ImageMode::Off`], `check` is [`ImageMode::Check`], `1` is
+/// [`ImageMode::On`].
+///
+/// An imaged copy is the card's buffer alone: no CPU side beside it, so the
+/// submitting thread does not copy title bytes into one, does not send it
+/// up, and does not hash, compare and fetch pieces of it back. The bytes go
+/// from title memory to the card by a copy queue of ours, and what shaders
+/// wrote comes back as (offset, value) pairs the relay thread writes into
+/// title memory. That path is in `host::image` and `Host::submit`; this
+/// file holds only the copy's side of it ([`Shadow::image_stale`] and the
+/// twins). With the switch unset no copy is imaged and every early return
+/// below tests `imaged` first, so the old path runs step for step.
+pub(crate) fn image_mode() -> ImageMode {
+    static MODE: std::sync::OnceLock<ImageMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_IMAGE") {
+        Ok(v) if v.trim() == "1" => ImageMode::On,
+        Ok(v) if v.trim().eq_ignore_ascii_case("check") => ImageMode::Check,
+        _ => ImageMode::Off,
+    })
+}
+
+/// Set once, by `host::image::start`, when the copy queue, the pipelines and
+/// the apply pass are made and every condition of the image holds. Copies
+/// made before are not imaged ([`IMAGE_COPIES`] counts them).
+pub(crate) static IMAGE_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// One stale stretch of an imaged copy: byte offset in the copy and bytes,
+/// both multiples of 4. `words`: a declared shader write not done with lies
+/// over it, so it is merged by dword and not whole.
+// until host::image is wired (frame-build P8)
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct ImageRun {
+    pub at: usize,
+    pub len: usize,
+    pub words: bool,
+}
+
+/// The names of [`Shadow::image_why`]'s values, for the census line.
+// until host::image is wired (frame-build P8)
+#[allow(dead_code)]
+pub(crate) const IMAGE_WHYS: [&str; 6] =
+    ["imaged", "not in the card's memory", "an arena", "in place", "mapped by the CPU", "not on 4 bytes"];
+
+/// Imaged copies alive, their bytes, the bytes of their twins alive, carded
+/// copies made before the image was ready, and windows promoted late
+/// ([`card_late_windows`]) that stay on the old path. The first three are
+/// gauges (given back in [`Drop`]), the last two only count.
+pub(crate) static IMAGE_COPIES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Refreshes of the old path that reached an imaged copy. No old step may:
+/// the count must stay 0, and the image line prints it.
+pub(crate) static IMAGE_STRAYS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a copy made now at title memory `[start, start + len)` in the
+/// card's memory is made imaged: the switch is on, the image is ready, and
+/// both numbers are on 4 bytes. The caller has ruled out arenas, copies in
+/// place and CPU-mapped ones (it is `lookup` or `made_window`), and a copy
+/// that gets no card side is not imaged whatever this says.
+fn image_wanted(start: u64, len: u64) -> bool {
+    image_mode() == ImageMode::On
+        && IMAGE_READY.load(Ordering::Acquire)
+        && start.is_multiple_of(4)
+        && len.is_multiple_of(4)
+        && len > 0
+}
+
+/// A carded copy was made without the image although it is on
+/// ([`IMAGE_COPIES`], the fourth number): the image was not ready yet.
+fn image_early(carded: bool, imaged: bool) {
+    if carded && !imaged && image_mode() == ImageMode::On && !IMAGE_READY.load(Ordering::Acquire) {
+        IMAGE_COPIES[3].fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Default `(min_mb, max_mb)` for [`card_limits`] chosen from the adapter's
@@ -1025,6 +1139,7 @@ fn card_late_windows() {
             me: std::sync::OnceLock::new(),
             size: len,
             arena: Arena::No,
+            twins: std::sync::OnceLock::new(),
         });
         for (to, from) in [
             (&shadow.used, &old.used),
@@ -1047,6 +1162,10 @@ fn card_late_windows() {
                 carded(&shadow);
                 map.insert(key, shadow);
                 moved.push(old);
+                // Stays on the old path though the image is on (`IMAGE_COPIES`, the fifth number).
+                if image_mode() == ImageMode::On {
+                    IMAGE_COPIES[4].fetch_add(1, Ordering::Relaxed);
+                }
             } else {
                 unused.push(shadow);
             }
@@ -1187,7 +1306,8 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut all: Vec<Arc<Shadow>> = buffers_read().values().filter_map(|e| e.shadow.clone()).collect();
     all.extend(LOOSE.write().unwrap_or_else(|e| e.into_inner()).values().cloned());
-    all.retain(|s| s.place.is_none() && s.watched.load(Ordering::Relaxed) == 1);
+    // (An imaged copy has no CPU side to compare with: `data` is null.)
+    all.retain(|s| s.place.is_none() && !s.imaged && s.watched.load(Ordering::Relaxed) == 1);
     all.sort_by_key(|s| s.id);
     let next = NEXT.load(Ordering::Relaxed);
     let turn = all.partition_point(|s| s.id < next);
@@ -3320,8 +3440,9 @@ pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, 
             // The snapshot's memory stays until the range is done with
             // (`copy_back_done`), which comes after this.
             match shadow.before.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                Some(before) => (shadow.data as usize, before.as_ptr() as usize, shadow.start as usize, from, to),
-                None => (0, 0, 0, 0, 0),
+                // (An imaged copy has no snapshot and a null `data`: nothing to scan.)
+                Some(before) if !shadow.data.is_null() => (shadow.data as usize, before.as_ptr() as usize, shadow.start as usize, from, to),
+                _ => (0, 0, 0, 0, 0),
             }
         })
         .collect();
@@ -5048,6 +5169,14 @@ impl Drop for Shadow {
             if card.before.get_mut().is_some() {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
             }
+            // The image's gauges: the copy, its title bytes and its twins.
+            if self.imaged {
+                IMAGE_COPIES[0].fetch_sub(1, Ordering::Relaxed);
+                IMAGE_COPIES[1].fetch_sub(self.len, Ordering::Relaxed);
+                if card.twins.get().is_some() {
+                    IMAGE_COPIES[2].fetch_sub(2 * self.len, Ordering::Relaxed);
+                }
+            }
         }
     }
 }
@@ -6140,6 +6269,7 @@ impl Shadow {
             place: None,
             before_me: Mutex::default(),
             taken_over: Default::default(),
+            imaged: false,
         }
     }
 
@@ -6445,7 +6575,8 @@ impl Shadow {
     /// [`Shadow::copy_back`]; `found`, if given, is the pieces of the range
     /// that differ from the snapshot, found beforehand ([`find_all`]).
     pub(crate) fn copy_back_with(&self, address: usize, len: usize, found: Option<Vec<(usize, usize)>>) -> usize {
-        if self.place.is_some() {
+        // An imaged copy has no snapshot and no CPU side: its shader writes come back by pairs.
+        if self.place.is_some() || self.imaged {
             return 0;
         }
         let snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
@@ -6603,6 +6734,9 @@ impl Shadow {
     /// `from` on), as (offset, bytes) in order; compared on several threads
     /// when the range is big.
     fn differing(&self, from: usize, to: usize, before: &[u8]) -> Vec<(usize, usize)> {
+        if self.data.is_null() {
+            return Vec::new();
+        }
         let (start, data) = (self.start as usize, self.data as usize);
         let scan = |a: usize, b: usize| -> Vec<(usize, usize)> {
             let mut found = Vec::new();
@@ -6751,6 +6885,10 @@ impl Shadow {
     /// (`crate::host::late`): the ranges are those of flights in the air,
     /// which are then settled before this refresh.
     pub(crate) fn stale_under_writes(&self, address: usize, len: usize) -> bool {
+        // An imaged copy takes title bytes under shader writes by dword on the card (the merge by dword).
+        if self.imaged {
+            return false;
+        }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
@@ -6795,6 +6933,10 @@ impl Shadow {
     /// cannot say what was written, a snapshot is missing, or `runs_left`
     /// ran out. Pages done before that stay done.
     pub(crate) fn merge_under_writes(&self, address: usize, len: usize, runs_left: &mut usize) -> bool {
+        // As `stale_under_writes`: nothing to merge on the CPU for an imaged copy.
+        if self.imaged {
+            return false;
+        }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
@@ -7101,14 +7243,24 @@ impl Shadow {
     /// write-watched). Returns the bytes copied.
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
         let n = self.update_ranges(address, len);
+        // (An imaged copy has no CPU side for the diagnostic to look at.)
         #[cfg(feature = "diagnostics")]
-        crate::facewatch::looked(self.face_side(), address as u64, len as u64, self.data.cast_const());
+        if !self.imaged {
+            crate::facewatch::looked(self.face_side(), address as u64, len as u64, self.data.cast_const());
+        }
         n
     }
 
     fn update_ranges(&self, address: usize, len: usize) -> usize {
         // In place: the card reads title memory itself.
         if self.place.is_some() {
+            return 0;
+        }
+        // Imaged: there is no CPU side to copy into. A refresh of the old path that
+        // gets here is a step the image did not take out of the way, counted
+        // ([`IMAGE_STRAYS`], which must stay 0); the bytes come by `image_stale`.
+        if self.imaged {
+            IMAGE_STRAYS.fetch_add(1, Ordering::Relaxed);
             return 0;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -7160,7 +7312,8 @@ impl Shadow {
 
     /// [`Shadow::nothing_new`] without the clock.
     fn nothing_new_untimed(&self, address: usize, len: usize) -> bool {
-        if self.place.is_some() {
+        // (Imaged: the old path has nothing to do for it. `image_stale` asks the journal itself.)
+        if self.place.is_some() || self.imaged {
             return true;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -7303,6 +7456,10 @@ impl Shadow {
     /// the copy and the address. One that differs once is a write of the
     /// title's that arrived between the refresh and the look.
     fn refresh_check(&self, from: usize, to: usize) {
+        // (An imaged copy has no CPU side to compare with.)
+        if self.data.is_null() {
+            return;
+        }
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_CHECK").is_some_and(|v| v == "1")) {
             return;
@@ -7453,6 +7610,9 @@ impl Shadow {
     /// 4 KiB that title memory and the CPU's side have alike are left as they
     /// are, and nothing of them is sent ([`land_echo`]).
     fn take_landed(&self, from: usize, to: usize) -> usize {
+        if self.imaged {
+            return 0;
+        }
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
@@ -7513,6 +7673,9 @@ impl Shadow {
     /// Copies title memory `[from, to)` (inside the buffer) into the copy;
     /// `known`: the copy held it before ([`send_changed`]).
     fn take(&self, from: usize, to: usize, known: bool) -> usize {
+        if self.imaged {
+            return 0;
+        }
         if refresh_split() {
             REFRESH_SPLIT[4].fetch_add(1, Ordering::Relaxed);
         }
@@ -7574,6 +7737,11 @@ impl Shadow {
 
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
     fn copy(&self, from: usize, to: usize) -> usize {
+        // Imaged: no CPU side. A title buffer copy done on the CPU (`send_copied`) leaves the pages
+        // stale by the journal, and they go up with the next read of them.
+        if self.imaged {
+            return 0;
+        }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
@@ -7620,6 +7788,10 @@ impl Shadow {
     /// The CPU side's bytes at offsets `[from, to)` changed: they go to the
     /// card's side before the next submission.
     fn card_changed(&self, from: usize, to: usize) {
+        // (Imaged: never dirty, there is no CPU side to go up from.)
+        if self.imaged {
+            return;
+        }
         self.card_changed_runs(std::iter::once((from, to)));
     }
 
@@ -7628,6 +7800,9 @@ impl Shadow {
         let Some(card) = &self.card else {
             return;
         };
+        if self.imaged {
+            return;
+        }
         let mut runs = runs.filter(|r| r.0 < r.1).peekable();
         if runs.peek().is_none() {
             return;
@@ -7655,7 +7830,8 @@ impl Shadow {
     /// is declared written by it, and its sends are taken.
     pub(crate) fn placed_copy(&self, address: usize, bytes: &[u8]) {
         let (from, to) = self.inside(address, bytes.len());
-        if from >= to || self.place.is_some() {
+        // (Imaged: no CPU side to take them. The step that places the copy is built to leave it out.)
+        if from >= to || self.place.is_some() || self.imaged {
             return;
         }
         let bytes = &bytes[self.start as usize + from - address..][..to - from];
@@ -7680,7 +7856,8 @@ impl Shadow {
     /// at offsets `[at, at + len)` (cut to the copy).
     pub(crate) fn card_held(&self, at: usize, len: usize) -> Vec<u8> {
         let to = (at + len).min(self.len as usize);
-        if self.card.is_none() || at >= to {
+        // (An imaged copy holds nothing on the CPU's side.)
+        if self.card.is_none() || self.imaged || at >= to {
             return Vec::new();
         }
         // SAFETY: inside the mapping; the caller holds the submission lock,
@@ -7697,6 +7874,10 @@ impl Shadow {
     /// Of a copy in the card's memory: the CPU's side (PC memory), the
     /// card side's bytes from before if made yet, and their size.
     pub(crate) fn card_sides(&self) -> Option<(Option<&ID3D12Resource>, Option<&ID3D12Resource>, u64)> {
+        // (An imaged copy has no CPU side and no hashes to name.)
+        if self.imaged {
+            return None;
+        }
         let card = self.card.as_ref()?;
         let before = card.before.get().map(|(b, _)| b);
         Some((card.staging.shared(), before, card.size))
@@ -7725,7 +7906,8 @@ impl Shadow {
         let Some(card) = &self.card else {
             return false;
         };
-        if card.before.get().is_some() {
+        // No hashes for an imaged copy: it has the twins instead.
+        if self.imaged || card.before.get().is_some() {
             return false;
         }
         // Defensive double-check lock (the sole current caller already holds `CARD_WORK`;
@@ -7843,7 +8025,8 @@ impl Shadow {
     /// Returns the bytes written to title memory.
     pub(crate) fn card_merge(&self, at: usize, gpu: &[u8], title: &mut Vec<u8>) -> usize {
         let start = self.start as usize;
-        if self.card.is_none() || at + gpu.len() > self.len as usize {
+        // (Imaged: no CPU side to compare the card's bytes with; shader writes come back by pairs.)
+        if self.card.is_none() || self.imaged || at + gpu.len() > self.len as usize {
             return 0;
         }
         // SAFETY: inside the mapping (checked above); only the submitting
@@ -7913,7 +8096,8 @@ impl Shadow {
         let Some(card) = &self.card else {
             return 0;
         };
-        if at + gpu.len() > self.len as usize {
+        // (Imaged: as `card_merge`.)
+        if self.imaged || at + gpu.len() > self.len as usize {
             return 0;
         }
         let _side = self.before.lock().unwrap_or_else(|e| e.into_inner());
@@ -7959,6 +8143,233 @@ impl Shadow {
     }
 }
 
+/// A copy was made imaged: counted in [`IMAGE_COPIES`] (alive, and its title bytes).
+fn image_counted(len: u64) {
+    IMAGE_COPIES[0].fetch_add(1, Ordering::Relaxed);
+    IMAGE_COPIES[1].fetch_add(len, Ordering::Relaxed);
+}
+
+/// The imaged copy's side of the image ([`image_mode`]). Nothing here is
+/// reached for a copy that is not imaged, and no copy is with the switch unset.
+impl Shadow {
+    /// Whether this is an imaged copy: the card's buffer alone, no CPU side
+    /// and no hashes, never in a dirty list and with no snapshot.
+    // until host::image is wired (frame-build P8)
+    #[allow(dead_code)]
+    pub(crate) fn imaged(&self) -> bool {
+        self.imaged
+    }
+
+    /// Why this copy is not imaged, or 0 if it would be ([`IMAGE_WHYS`] names
+    /// them): 3 in place, 4 mapped by the CPU (these two first: such copies
+    /// have no card side), 1 not in the card's memory, 2 an arena of memory by
+    /// address, 5 its first byte or its length is not on 4 bytes. The tests
+    /// are those of the image's rule for which copies are imaged, from the copy's own fields; the switch and
+    /// the image being ready are not part of it ([`image_wanted`]).
+    // until host::image is wired (frame-build P8)
+    #[allow(dead_code)]
+    pub(crate) fn image_why(&self) -> u8 {
+        // Copies in place and mapped by the CPU never have a card side, so they
+        // are told apart before the card test or they would all count as 1.
+        if self.place.is_some() {
+            return 3;
+        }
+        if self.mapped {
+            return 4;
+        }
+        let Some(card) = &self.card else {
+            return 1;
+        };
+        if card.arena != Arena::No {
+            2
+        } else if !self.start.is_multiple_of(4) || !self.len.is_multiple_of(4) {
+            5
+        } else {
+            0
+        }
+    }
+
+    /// For an imaged copy, the stretches of `[address, address + len)` (title
+    /// addresses, cut to the buffer and widened to whole dwords) that the title
+    /// wrote since the copy last took them, as runs of offsets in the copy.
+    /// This is `update_free` and `copy_stale` without the bytes: the walk is
+    /// the same ([`stale_runs`], [`by_parts`]) and the pages are stamped as
+    /// taken, but nothing is copied. Where the bytes are: still in title memory
+    /// (the PC's), and the caller has them captured to the card's memory
+    /// (`host::image`), who reads the runs. No hop is made here, and no CPU side
+    /// exists to receive one.
+    ///
+    /// The submitting thread, under the submission lock, inside the submission's
+    /// one asking (`crate::watch::ask_once`), as `copy_stale` is. The stamps go
+    /// in before the bytes are on the card. That is safe for an imaged copy and
+    /// for no other: only this thread under that lock, and [`Shadow::landed`]
+    /// (under `copy_lock`), read `copied` of such a copy, and the capture that
+    /// brings the bytes is ordered ahead of every list that reads them. That
+    /// holds only if the caller enqueues that capture, or else calls
+    /// [`Shadow::image_untaken`] with the runs it was given.
+    ///
+    /// `words` of a run: a declared shader write not done with lies over it, so
+    /// it is to be merged by dword and not whole.
+    // until host::image is wired (frame-build P8)
+    #[allow(dead_code)]
+    pub(crate) fn image_stale(&self, address: usize, len: usize) -> Vec<ImageRun> {
+        if !self.imaged {
+            return Vec::new();
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), address.saturating_add(len).min(end));
+        if from >= to {
+            return Vec::new();
+        }
+        // Whole dwords: the copy's start and end are on 4 bytes (`image_why`), so
+        // widening stays inside it and only takes a few bytes more.
+        let (from, to) = (from & !3, ((to + 3) & !3).min(end));
+        let watched = self.watched.load(Ordering::Relaxed);
+        // `nothing_new` answers true for an imaged copy, as every old reader must,
+        // so the question is asked of the journal directly.
+        if matches!(watched, 1 | GUARDED)
+            && crate::watch::nothing_new_single(from, to, start / PAGE, &self.copied, self.ranged_lockfree(from, to))
+        {
+            return Vec::new();
+        }
+        if watched != NOT_WATCHED {
+            if let Some((now, written)) = crate::watch::writes(from, to, true) {
+                // (A range whose blocks rest after a write has no guard now.)
+                let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
+                self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
+                let runs = {
+                    let base = start / PAGE;
+                    let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let ranged = if crate::watch::light() { self.ranged(from, to) } else { 0 };
+                    let (runs, again_at, stamp) = stale_runs(start, end, base, &self.copied, from, to, ranged, &written);
+                    // Only pages taken before can be cut to the parts written since.
+                    let runs = if again_at.is_empty() { runs } else { by_parts(runs, &again_at, &crate::watch::parts_written(&again_at)) };
+                    for i in stamp {
+                        self.copied[i].store(now, Ordering::Release);
+                    }
+                    self.image_ranged(from, to, now);
+                    runs
+                };
+                // After the lock: `pending` is never taken inside `copy_lock`.
+                return runs
+                    .into_iter()
+                    .map(|(a, b, _known)| (a & !3, ((b + 3) & !3).min(end)))
+                    .filter(|&(a, b)| a < b)
+                    .map(|(a, b)| ImageRun { at: a - start, len: b - a, words: self.writes_pending_in(a, b) })
+                    .collect();
+            }
+            self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+        }
+        // Not write-watched: the range goes up whole at every read, as its copy does today.
+        vec![ImageRun { at: from - start, len: to - from, words: self.writes_pending_in(from, to) }]
+    }
+
+    /// Undoes [`Shadow::image_stale`] for `runs` whose capture was not enqueued
+    /// (the capture, the take or a ring slot failed): every page the runs touch
+    /// counts as never taken, and both `ranged` slots are cleared, so the next
+    /// `image_stale` hands the stretches out again. Pages only partly in the
+    /// runs go up whole next time, which is the safe side. The submitting
+    /// thread, under the submission lock; takes `copy_lock` itself.
+    // until host::image is wired (frame-build P8)
+    #[allow(dead_code)]
+    pub(crate) fn image_untaken(&self, runs: &[ImageRun]) {
+        if !self.imaged || runs.is_empty() {
+            return;
+        }
+        let base = self.start as usize / PAGE;
+        let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
+        for run in runs {
+            // A run outside the copy or empty touches nothing.
+            if run.len == 0 || run.at >= self.len as usize {
+                continue;
+            }
+            let first = (self.start as usize + run.at) / PAGE;
+            let last = (self.start as usize + (run.at + run.len).min(self.len as usize) - 1) / PAGE;
+            for page in first..=last {
+                if let Some(copied) = page.checked_sub(base).and_then(|i| self.copied.get(i)) {
+                    copied.store(0, Ordering::Release);
+                }
+            }
+        }
+        // The seqlock protocol of `image_ranged`: odd, fence, bounds, even.
+        let seq = self.ranged_seq.load(Ordering::Relaxed);
+        self.ranged_seq.store(seq + 1, Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+        for slot in &self.ranged {
+            slot.0.store(0, Ordering::Relaxed);
+            slot.1.store(0, Ordering::Relaxed);
+            slot.2.store(0, Ordering::Relaxed);
+        }
+        self.ranged_seq.store(seq + 2, Ordering::Release);
+    }
+
+    /// The tail of `copy_stale` for [`Shadow::image_stale`]: all of `[from, to)` is
+    /// in the copy as of the asking `now`, noted in the two ranges of `ranged`.
+    /// The caller holds `copy_lock`.
+    // until host::image is wired (frame-build P8)
+    #[allow(dead_code)]
+    fn image_ranged(&self, from: usize, to: usize, now: u64) {
+        if !crate::watch::light() {
+            return;
+        }
+        let prev1_len = self.ranged[1].1.load(Ordering::Relaxed).saturating_sub(self.ranged[1].0.load(Ordering::Relaxed));
+        let update_longest = to - from >= prev1_len;
+        let seq = self.ranged_seq.load(Ordering::Relaxed);
+        self.ranged_seq.store(seq + 1, Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+        self.ranged[0].0.store(from, Ordering::Relaxed);
+        self.ranged[0].1.store(to, Ordering::Relaxed);
+        self.ranged[0].2.store(now, Ordering::Relaxed);
+        if update_longest {
+            self.ranged[1].0.store(from, Ordering::Relaxed);
+            self.ranged[1].1.store(to, Ordering::Relaxed);
+            self.ranged[1].2.store(now, Ordering::Relaxed);
+        }
+        self.ranged_seq.store(seq + 2, Ordering::Release);
+    }
+
+    /// The twins of an imaged copy, `(SEEN, GATHERED)`, if made
+    /// ([`Shadow::image_make_twins`]). Each is `self.len` bytes: anything
+    /// copying LIVE into them copies `self.len` bytes, never the width of
+    /// `buffer`. Lock-free.
+    // until host::image is wired (frame-build P8)
+    #[allow(dead_code)]
+    pub(crate) fn image_twins(&self) -> Option<(&ID3D12Resource, &ID3D12Resource)> {
+        self.card.as_ref()?.twins.get().map(|(seen, gathered)| (seen, gathered))
+    }
+
+    /// Makes the twins with `make` (bytes to a buffer in the card's memory) if
+    /// the copy has none. `Some(true)`: just made, and the caller copies LIVE
+    /// into both on the card before anything reads them. `Some(false)`: it had
+    /// them. `None`: not an imaged copy, or `make` gave no buffer (nothing is
+    /// kept, a later call tries again). Both twins are `self.len` bytes (the
+    /// copy's title length, not the 64 KiB-rounded width of `buffer`), so the
+    /// copy of LIVE into them is `self.len` bytes. The submitting thread, under
+    /// the submission lock: the twins are made once, there.
+    // until host::image is wired (frame-build P8)
+    #[allow(dead_code)]
+    pub(crate) fn image_make_twins(&self, make: impl Fn(u64) -> Option<ID3D12Resource>) -> Option<bool> {
+        if !self.imaged {
+            return None;
+        }
+        let card = self.card.as_ref()?;
+        if card.twins.get().is_some() {
+            return Some(false);
+        }
+        let seen = make(self.len)?;
+        let gathered = make(self.len)?;
+        let (start, len) = (self.start, self.len);
+        crate::host::name(&seen, || format!("title memory {start:#x}+{len:#x} as the card last learned it"));
+        crate::host::name(&gathered, || format!("title memory {start:#x}+{len:#x} as it was when shader writes were last looked for"));
+        if card.twins.set((seen, gathered)).is_err() {
+            // Another caller made them first: ours are dropped.
+            return Some(false);
+        }
+        IMAGE_COPIES[2].fetch_add(2 * len, Ordering::Relaxed);
+        Some(true)
+    }
+}
+
 /// For tests: copies with no host buffer behind them.
 #[cfg(test)]
 impl Shadow {
@@ -7998,8 +8409,33 @@ impl Shadow {
                 me: std::sync::OnceLock::new(),
                 size: len.next_multiple_of(PIECE as u64),
                 arena: Arena::No,
+                twins: std::sync::OnceLock::new(),
             });
         }
+        let shadow = Arc::new(shadow);
+        std::mem::forget(shadow.clone());
+        shadow
+    }
+
+    /// An imaged copy of title memory `[start, start + len)` with no device
+    /// behind it: no CPU side (`data` is null), as [`lookup`] makes one.
+    pub(crate) fn unbacked_imaged(start: u64, len: u64) -> Arc<Shadow> {
+        // SAFETY: an interface pointer nothing calls.
+        let none = || unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
+        let mut shadow = Shadow::new(none(), std::ptr::null_mut(), 0, start, len);
+        shadow.imaged = true;
+        shadow.card = Some(Card {
+            staging: CardCpu::Absent,
+            before: std::sync::OnceLock::new(),
+            before_lock: Mutex::new(()),
+            dirty: Mutex::default(),
+            sent: Mutex::default(),
+            touched: Default::default(),
+            me: std::sync::OnceLock::new(),
+            size: len.next_multiple_of(PIECE as u64),
+            arena: Arena::No,
+            twins: std::sync::OnceLock::new(),
+        });
         let shadow = Arc::new(shadow);
         std::mem::forget(shadow.clone());
         shadow
@@ -8047,6 +8483,10 @@ impl Shadow {
         let Some(card) = &self.card else {
             return 0;
         };
+        // (Imaged: pieces are not fetched for it; the landing writes pairs.)
+        if self.imaged {
+            return 0;
+        }
         let waiting = std::time::Instant::now();
         let _merging = self.merging.read().unwrap_or_else(|e| e.into_inner());
         crate::land::spent(crate::land::stat::LOCK, waiting);
@@ -8202,6 +8642,7 @@ mod land_tests {
                 me: std::sync::OnceLock::new(),
             size: len as u64,
             arena: super::Arena::No,
+            twins: std::sync::OnceLock::new(),
         });
         Some(shadow)
     }
@@ -8717,7 +9158,11 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(Arc::new(shadow));
             return entry.shadow.clone();
         }
-        let (buffer, data, cpu) = buffer_sides(size, card_for, &CARD_BYTES[0])?;
+        // With `VICTORY_IMAGE=1` and the image ready: the card's buffer alone, no CPU side (`image_wanted`).
+        let want_image = image_wanted(key.0, len);
+        let (buffer, data, cpu) = buffer_sides(size, card_for, &CARD_BYTES[0], want_image)?;
+        let imaged = matches!(cpu, Some(CardCpu::Absent));
+        image_early(cpu.is_some(), imaged);
         let card = cpu.map(|staging| {
             crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
             if let Some(cpu) = staging.shared() {
@@ -8734,6 +9179,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                 me: std::sync::OnceLock::new(),
                 size,
                 arena: Arena::No,
+                twins: std::sync::OnceLock::new(),
             }
         });
         if card.is_none() { crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0)); }
@@ -8754,6 +9200,10 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         }
         let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
         shadow.card = card;
+        shadow.imaged = imaged;
+        if imaged {
+            image_counted(len);
+        }
         let shadow = Arc::new(shadow);
         if shadow.card.is_some() {
             carded(&shadow);
@@ -9214,6 +9664,7 @@ pub(crate) fn by_address(start: u64, len: u64, fresh: bool) -> Option<Arc<Shadow
         me: std::sync::OnceLock::new(),
         size: len,
         arena,
+        twins: std::sync::OnceLock::new(),
     });
     let shadow = Arc::new(shadow);
     carded(&shadow);
@@ -9312,7 +9763,11 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // buffer there, and the CPU's side beside it. With `card_late`, later.
     let card_side: fn(u64) -> Option<ID3D12Resource> =
         |len| if card_late() > 0 && !windows_own() { None } else { window_card_for(len) };
-    let (buffer, data, cpu) = buffer_sides(len, card_side, &WINDOW_CARD_BYTES)?;
+    // With `VICTORY_IMAGE=1` and the image ready: the card's buffer alone, no CPU side (`image_wanted`).
+    let want_image = image_wanted(start, len);
+    let (buffer, data, cpu) = buffer_sides(len, card_side, &WINDOW_CARD_BYTES, want_image)?;
+    let imaged = matches!(cpu, Some(CardCpu::Absent));
+    image_early(cpu.is_some(), imaged);
     let card = cpu.map(|staging| {
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} on the card"));
         if let Some(cpu) = staging.shared() {
@@ -9328,6 +9783,7 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
             me: std::sync::OnceLock::new(),
             size: len,
             arena: Arena::No,
+            twins: std::sync::OnceLock::new(),
         }
     });
     if card.is_none() { crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}")); }
@@ -9341,6 +9797,10 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.card = card;
+    shadow.imaged = imaged;
+    if imaged {
+        image_counted(len);
+    }
     let shadow = Arc::new(shadow);
     if shadow.card.is_some() {
         carded(&shadow);
@@ -10848,6 +11308,223 @@ mod arena_card_tests {
         assert_eq!(arenas.load(Ordering::Relaxed), 3 << 30);
         assert!(take_under(&arenas, 1 << 30, 4 << 30), "exactly the most fits");
         assert!(!take_under(&windows, 1, 1 << 30));
+    }
+}
+
+/// The image's side of a copy ([`Shadow::image_stale`], [`Shadow::image_why`]),
+/// on constructed memory and copies with no device behind them.
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+
+    const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    /// Write-watched memory of ours, `pages` of 64 KiB, freed on drop.
+    struct Watched(usize);
+
+    impl Watched {
+        fn new(pages: usize) -> Watched {
+            // SAFETY: a fresh write-watched allocation, freed in `drop`.
+            let at = unsafe {
+                VirtualAlloc(std::ptr::null(), pages * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+            } as usize;
+            assert!(at != 0 && at.is_multiple_of(PAGE));
+            Watched(at)
+        }
+
+        /// The title writes one byte at `offset`.
+        fn write(&self, offset: usize) {
+            // SAFETY: committed pages of ours.
+            unsafe { ((self.0 + offset) as *mut u8).write_volatile(1) };
+        }
+    }
+
+    impl Drop for Watched {
+        fn drop(&mut self) {
+            // SAFETY: the allocation made in `new`.
+            unsafe { VirtualFree(self.0 as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+
+    /// A copy that is never dropped (no buffer behind it), with the fields
+    /// `image_why` reads set as asked.
+    fn plain(start: u64, len: u64, card: Option<Arena>, place: bool, mapped: bool) -> std::mem::ManuallyDrop<Shadow> {
+        // SAFETY: interface pointers nothing calls and nothing drops (`ManuallyDrop`).
+        let none = || unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
+        let mut shadow = Shadow::new(none(), std::ptr::null_mut(), 0, start, len);
+        shadow.card = card.map(|arena| Card {
+            staging: CardCpu::Absent,
+            before: std::sync::OnceLock::new(),
+            before_lock: Mutex::new(()),
+            dirty: Mutex::default(),
+            sent: Mutex::default(),
+            touched: Default::default(),
+            me: std::sync::OnceLock::new(),
+            size: len,
+            arena,
+            twins: std::sync::OnceLock::new(),
+        });
+        if place {
+            // SAFETY: as above.
+            shadow.place = Some((unsafe { std::mem::transmute::<usize, windows::Win32::Graphics::Direct3D12::ID3D12Heap>(8) }, 0));
+        }
+        shadow.mapped = mapped;
+        std::mem::ManuallyDrop::new(shadow)
+    }
+
+    fn run(at: usize, len: usize, words: bool) -> ImageRun {
+        ImageRun { at, len, words }
+    }
+
+    #[test]
+    fn a_copy_never_taken_gives_its_whole_span_then_nothing() {
+        let _one = crate::watch::one_view_test();
+        let title = Watched::new(4);
+        let copy = Shadow::unbacked_imaged(title.0 as u64, (4 * PAGE) as u64);
+        assert!(copy.imaged());
+        assert_eq!(copy.image_stale(title.0, 4 * PAGE), [run(0, 4 * PAGE, false)]);
+        // Taken: a second call, and one over part of it, find nothing.
+        assert!(copy.image_stale(title.0, 4 * PAGE).is_empty());
+        assert!(copy.image_stale(title.0 + PAGE, PAGE).is_empty());
+    }
+
+    #[test]
+    fn runs_not_enqueued_are_given_out_again() {
+        let _one = crate::watch::one_view_test();
+        let title = Watched::new(4);
+        let copy = Shadow::unbacked_imaged(title.0 as u64, (4 * PAGE) as u64);
+        let runs = copy.image_stale(title.0, 4 * PAGE);
+        assert_eq!(runs, [run(0, 4 * PAGE, false)]);
+        assert!(copy.image_stale(title.0, 4 * PAGE).is_empty());
+        copy.image_untaken(&runs);
+        assert_eq!(copy.image_stale(title.0, 4 * PAGE), [run(0, 4 * PAGE, false)]);
+        // Junk runs touch nothing.
+        copy.image_untaken(&[run(8 * PAGE, 4, false), run(0, 0, false)]);
+        assert!(copy.image_stale(title.0, 4 * PAGE).is_empty());
+    }
+
+    #[test]
+    fn a_part_the_title_wrote_is_a_run_at_its_offset() {
+        let _one = crate::watch::one_view_test();
+        let title = Watched::new(4);
+        let copy = Shadow::unbacked_imaged(title.0 as u64, (4 * PAGE) as u64);
+        copy.image_stale(title.0, 4 * PAGE);
+        // One byte in the 4 KiB part 5 of page 2.
+        let part = 2 * PAGE + 5 * KERNEL_PAGE;
+        title.write(part + 3);
+        let runs = copy.image_stale(title.0, 4 * PAGE);
+        // Cut to the 4 KiB part the byte is in, at its offset in the copy.
+        assert_eq!(runs, [run(part, KERNEL_PAGE, false)]);
+        // Taken again: nothing, until the next write.
+        assert!(copy.image_stale(title.0, 4 * PAGE).is_empty());
+        title.write(3 * PAGE);
+        let runs = copy.image_stale(title.0, 4 * PAGE);
+        assert_eq!(runs, [run(3 * PAGE, KERNEL_PAGE, false)]);
+    }
+
+    #[test]
+    fn a_page_under_a_pending_range_is_merged_by_dword() {
+        let _one = crate::watch::one_view_test();
+        let title = Watched::new(4);
+        let copy = Shadow::unbacked_imaged(title.0 as u64, (4 * PAGE) as u64);
+        copy.image_stale(title.0, 4 * PAGE);
+        // Shaders may write the first 256 bytes of page 1; the title writes in page 1 and in page 2.
+        copy.writing(title.0 + PAGE, 256);
+        title.write(PAGE + 8);
+        title.write(2 * PAGE + 8);
+        let runs = copy.image_stale(title.0, 4 * PAGE);
+        let under = runs.iter().filter(|r| r.at < 2 * PAGE).collect::<Vec<_>>();
+        let beside = runs.iter().filter(|r| r.at >= 2 * PAGE).collect::<Vec<_>>();
+        assert!(!under.is_empty() && under.iter().all(|r| r.words), "{runs:?}");
+        assert!(!beside.is_empty() && beside.iter().all(|r| !r.words), "{runs:?}");
+    }
+
+    #[test]
+    fn a_copy_off_the_64k_line_is_clipped_to_itself() {
+        let _one = crate::watch::one_view_test();
+        let title = Watched::new(4);
+        let (start, len) = (title.0 + 12, 2 * PAGE - 20);
+        let copy = Shadow::unbacked_imaged(start as u64, len as u64);
+        // Asked wider than the copy on both sides, and at odd bytes.
+        assert_eq!(copy.image_stale(title.0, 4 * PAGE), [run(0, len, false)]);
+        let again = Shadow::unbacked_imaged(start as u64, len as u64);
+        assert_eq!(again.image_stale(start + 1, 5), [run(0, 8, false)]);
+        // Nothing of the copy asked for: nothing.
+        assert!(again.image_stale(title.0 + 3 * PAGE, 64).is_empty());
+        assert!(again.image_stale(start + len, 64).is_empty());
+        assert!(again.image_stale(start, 0).is_empty());
+    }
+
+    #[test]
+    fn memory_not_write_watched_goes_up_whole_every_time() {
+        let _one = crate::watch::one_view_test();
+        // Ordinary heap memory: nothing watches it, so there is nothing to say what changed.
+        let room = vec![0u8; 3 * PAGE];
+        let start = (room.as_ptr() as usize).next_multiple_of(PAGE);
+        let copy = Shadow::unbacked_imaged(start as u64, PAGE as u64);
+        let first = copy.image_stale(start, PAGE);
+        let second = copy.image_stale(start, PAGE);
+        assert_eq!(first, [run(0, PAGE, false)]);
+        assert_eq!(second, first);
+        drop(room);
+    }
+
+    #[test]
+    fn the_old_path_copies_nothing_into_an_imaged_copy_and_counts_the_stray() {
+        let title = Watched::new(1);
+        let copy = Shadow::unbacked_imaged(title.0 as u64, PAGE as u64);
+        let strays = IMAGE_STRAYS.load(Ordering::Relaxed);
+        assert_eq!(copy.update(title.0, 128), 0);
+        assert!(IMAGE_STRAYS.load(Ordering::Relaxed) > strays);
+        assert!(copy.nothing_new(title.0, 128));
+        assert_eq!(copy.copy(title.0, title.0 + 128), 0);
+        assert_eq!(copy.take(title.0, title.0 + 128, false), 0);
+        assert_eq!(copy.take_landed(title.0, title.0 + 128), 0);
+        assert!(!copy.stale_under_writes(title.0, 128));
+        let mut left = 4;
+        assert!(!copy.merge_under_writes(title.0, 128, &mut left));
+        assert_eq!(copy.copy_back(title.0, 128), 0);
+        assert!(copy.card_held(0, 128).is_empty());
+        assert!(copy.card_sides().is_none());
+        assert!(copy.card_data().is_null());
+        assert!(!copy.card_make_before(|_| None));
+        assert!(copy.card_dirty_now().is_empty());
+        copy.placed_copy(title.0, &[1; 16]);
+        copy.resend(0, 64);
+        assert!(copy.card_dirty_now().is_empty());
+        assert!(copy.image_twins().is_none());
+    }
+
+    #[test]
+    fn a_copy_that_is_not_imaged_gives_no_runs() {
+        let title = Watched::new(1);
+        let copy = Shadow::unbacked(title.0 as u64, std::ptr::null_mut(), PAGE as u64, true);
+        assert!(!copy.imaged());
+        assert!(copy.image_stale(title.0, PAGE).is_empty());
+        assert_eq!(copy.image_make_twins(|_| None), None);
+    }
+
+    #[test]
+    fn why_a_copy_is_not_imaged() {
+        let words = |s: &Shadow| s.image_why();
+        assert_eq!(words(&plain(0x1000, 0x1000, Some(Arena::No), false, false)), 0);
+        assert_eq!(words(&plain(0x1000, 0x1000, None, false, false)), 1);
+        assert_eq!(words(&plain(0x1000, 0x1000, Some(Arena::OnCard), false, false)), 2);
+        assert_eq!(words(&plain(0x1000, 0x1000, Some(Arena::Spilled), false, false)), 2);
+        assert_eq!(words(&plain(0x1000, 0x1000, Some(Arena::No), true, false)), 3);
+        assert_eq!(words(&plain(0x1000, 0x1000, Some(Arena::No), false, true)), 4);
+        assert_eq!(words(&plain(0x1002, 0x1000, Some(Arena::No), false, false)), 5);
+        assert_eq!(words(&plain(0x1000, 0x1001, Some(Arena::No), false, false)), 5);
+        // Copies in place and mapped copies have no card side: they are 3 and 4, not 1.
+        assert_eq!(words(&plain(0x1000, 0x1000, None, true, false)), 3);
+        assert_eq!(words(&plain(0x1000, 0x1000, None, false, true)), 4);
+        assert_eq!(words(&plain(0x1002, 0x1000, None, true, true)), 3);
+        assert_eq!(IMAGE_WHYS.len(), 6);
+        // An imaged copy would be imaged.
+        assert_eq!(Shadow::unbacked_imaged(0x1000, 0x1000).image_why(), 0);
+        // Made now with the switch unset (as in these tests): never wanted.
+        assert!(!image_wanted(0x1000, 0x1000));
     }
 }
 
