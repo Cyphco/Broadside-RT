@@ -2370,7 +2370,7 @@ mod tests {
         stores: bool,
     ) -> Arc<Shader> {
         let translated = std::sync::OnceLock::new();
-        let _ = translated.set(Some(Translated {
+        let _ = translated.set(Ok(Translated {
             host: victory_shader::emit::HostShader {
                 ray_tracing: Default::default(),
                 stage: hw,
@@ -2404,6 +2404,8 @@ mod tests {
             masked: false,
             masked_twin: std::sync::OnceLock::new(),
             mirror: None,
+            ours: None,
+            ours_pieces: std::sync::OnceLock::new(),
         })
     }
 

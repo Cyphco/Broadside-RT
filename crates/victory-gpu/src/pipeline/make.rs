@@ -44,6 +44,8 @@ pub(crate) struct Pending {
     /// A compute one taken by a worker from [`Queue::early`] or
     /// [`Queue::slow`] while [`compute_kept`] is on.
     was_early_compute: AtomicBool,
+    /// Taken by a worker from the resolves' own line ([`Queue::resolves`]).
+    as_resolve: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
@@ -69,6 +71,10 @@ pub(crate) struct Pending {
     first_use: AtomicBool,
     /// A compute program known to take seconds to make ([`long_compute`]).
     long: bool,
+    /// A per-material ray-tracing resolve (`CS_RaytracingResolve`): when
+    /// requested it goes on [`Queue::resolves`], behind the other requested
+    /// pipelines ([`resolve_split`]).
+    resolve: bool,
     /// The last title frame a draw asked for it and found it not made
     /// ([`newest`]).
     asked_frame: AtomicU64,
@@ -400,18 +406,21 @@ impl Pending {
         }
         let left_out = left_out(&shaders, dead_rt);
         let long = long_compute(&shaders);
+        let resolve = named(&shaders, b"CS_RaytracingResolve");
         Pending {
             screen,
             character,
             scene_input,
             left_out,
             long,
+            resolve,
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             was_unasked: AtomicBool::new(false),
             was_early_compute: AtomicBool::new(false),
+            as_resolve: AtomicBool::new(false),
             asked_frame: AtomicU64::new(0),
             screen_dropped: AtomicU64::new(u64::MAX),
             dropped_draws: AtomicU64::new(0),
@@ -577,7 +586,7 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
             let failed: Vec<String> = p
                 .shaders
                 .iter()
-                .filter(|s| matches!(s.translated.get(), Some(None)))
+                .filter(|s| s.refusal().is_some())
                 .map(|s| format!("{} {}", s.stage, s.hash))
                 .collect();
             Some(if failed.is_empty() {
@@ -765,6 +774,11 @@ fn skip_wait(in_hand: bool, front: Option<Duration>, asked: Option<Duration>, bu
 /// the list is empty). Written under [`QUEUE`]'s lock, read by [`wait`]
 /// without it.
 static FRONT_MS: AtomicU64 = AtomicU64::new(0);
+
+/// The same for the front of [`Queue::resolves`] (0: empty). With the split
+/// ([`resolve_split`]) a resolve queues behind resolves only, so this is the
+/// age its [`Skip::Behind`] rule reads.
+static RESOLVES_FRONT_MS: AtomicU64 = AtomicU64::new(0);
 
 /// Whether [`wait`] counts what it does and says so every few seconds:
 /// `VICTORY_PIPELINE_WAIT_ONCE=1` or `=count` (the latter changes nothing
@@ -1269,7 +1283,10 @@ fn wait(p: &Pending, frame: u64, first: bool) {
         let now = stamp();
         let skip = skip_wait(
             p.queue_state.load(Ordering::Relaxed) == MAKING,
-            since(FRONT_MS.load(Ordering::Relaxed), now),
+            since(
+                if p.resolve && resolve_split() { &RESOLVES_FRONT_MS } else { &FRONT_MS }.load(Ordering::Relaxed),
+                now,
+            ),
             since(p.asked_ms.load(Ordering::Relaxed), now),
             budget,
         );
@@ -1513,6 +1530,29 @@ fn longest(list: &mut VecDeque<Arc<Pending>>, ms: impl Fn(&str) -> u64) -> Optio
     list.remove(at)
 }
 
+/// `VICTORY_PIPELINE_RESOLVES=0`: the ray-tracing resolves a draw asked for
+/// stay in the one requested line, as before. On by default: they take the
+/// driver seconds each and there are hundreds at once, so in the one line
+/// every other pipeline a draw asked for stood behind them (a 1 ms pipeline
+/// waited 245 s behind 7 to 25 s ray-tracing creates, in another fork's
+/// run). It matters only with `VICTORY_RT_NATIVE=1` or
+/// `VICTORY_BVH_BUILDER=1`, which are what request them.
+fn resolve_split() -> bool {
+    crate::toggled!("VICTORY_PIPELINE_RESOLVES")
+}
+
+/// How many workers may make requested ray-tracing resolves at once: all but
+/// a quarter of them, which stay free for the pipelines draws ask for.
+fn resolve_limit_for(workers: usize) -> usize {
+    (workers - workers / 4).max(1)
+}
+
+/// [`resolve_limit_for`] the workers that take any pipeline
+/// ([`GENERAL_WORKERS`], set before the first one runs).
+fn resolve_limit() -> usize {
+    resolve_limit_for(GENERAL_WORKERS.load(Ordering::Relaxed))
+}
+
 struct Queue {
     /// Requested passes over the screen: before all others, and the only ones
     /// [`SCREEN_WORKERS`] take.
@@ -1524,6 +1564,11 @@ struct Queue {
     slow_now: usize,
     promotions_since_sweep: usize,
     requested: VecDeque<Arc<Pending>>,
+    /// Requested ray-tracing resolves ([`Pending::resolve`]), taken after
+    /// everything else requested, and how many are being made
+    /// ([`resolve_limit`]).
+    resolves: VecDeque<Arc<Pending>>,
+    resolves_now: usize,
     /// Early and slow pipelines being made ([`keep_free`]).
     unasked_now: usize,
     /// When a pipeline last went into a list other than the slow one.
@@ -1545,6 +1590,8 @@ impl Queue {
             slow_now: 0,
             promotions_since_sweep: 0,
             requested: VecDeque::new(),
+            resolves: VecDeque::new(),
+            resolves_now: 0,
             unasked_now: 0,
             others_at: None,
             early_compute_now: 0,
@@ -1585,10 +1632,13 @@ impl Queue {
             self.screen.push_back(p.clone());
         } else if priority == REQUESTED {
             p.queued_ms.store(stamp(), Ordering::Relaxed);
+            // (A resolve has its own line, so the others a draw asked for are
+            // not behind it.)
+            let line = if p.resolve && resolve_split() { &mut self.resolves } else { &mut self.requested };
             if p.first_use.load(Ordering::Relaxed) {
-                self.requested.push_front(p.clone());
+                line.push_front(p.clone());
             } else {
-                self.requested.push_back(p.clone());
+                line.push_back(p.clone());
             }
         } else if slow {
             self.slow.push_back(p.clone());
@@ -1608,6 +1658,18 @@ impl Queue {
     /// As [`Queue::pop`]; `asked_only`: of what draws are waiting on alone
     /// ([`asked_workers`]), never the early or slow lists.
     fn pop_in(&mut self, screens_only: bool, asked_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
+        self.pop_with(screens_only, asked_only, slow_limit, resolve_limit())
+    }
+
+    /// As [`Queue::pop_in`], with the places for ray-tracing resolves given
+    /// ([`resolve_limit`]).
+    fn pop_with(
+        &mut self,
+        screens_only: bool,
+        asked_only: bool,
+        slow_limit: usize,
+        resolve_limit: usize,
+    ) -> Option<Arc<Pending>> {
         // Requested work can keep stale early entries behind an unclaimed one.
         // Sweep on a worker, only after enough promotions to pay for this scan.
         let early_slots = self.early.len() + self.slow.len();
@@ -1636,6 +1698,15 @@ impl Queue {
             if p.is_none() {
                 p = if most_dropped_first() { most_dropped(&mut self.requested) } else { newest(&mut self.requested) }
                     .map(|p| quickest(&mut self.requested, p));
+            }
+            // Resolves a draw asked for come after the other requested ones,
+            // and never on the workers kept free for those.
+            if p.is_none() && self.resolves_now < resolve_limit {
+                p = self.resolves.pop_front();
+                if let Some(p) = &p {
+                    p.as_resolve.store(true, Ordering::Relaxed);
+                    self.resolves_now += 1;
+                }
             }
             let free = keep_free() == 0 || self.unasked_now + keep_free() < GENERAL_WORKERS.load(Ordering::Relaxed);
             let mut early = p.is_none() && free && !asked_only;
@@ -1680,7 +1751,7 @@ impl Queue {
     /// screen waits. It does not count in `slow_now` and is not marked
     /// `was_slow`: the workers' own limit and places stay as they are.
     fn take_slow(&mut self) -> Option<Arc<Pending>> {
-        if !self.requested.is_empty() || !self.screen.is_empty() {
+        if !self.requested.is_empty() || !self.resolves.is_empty() || !self.screen.is_empty() {
             return None;
         }
         // (One promoted since it was queued is skipped, as in `pop`.)
@@ -1693,6 +1764,12 @@ impl Queue {
     /// ([`FRONT_MS`]).
     fn front_ms(&self) -> u64 {
         self.requested.front().map_or(0, |p| p.queued_ms.load(Ordering::Relaxed))
+    }
+
+    /// When the oldest resolve no worker has taken was queued
+    /// ([`RESOLVES_FRONT_MS`]).
+    fn resolves_front_ms(&self) -> u64 {
+        self.resolves.front().map_or(0, |p| p.queued_ms.load(Ordering::Relaxed))
     }
 }
 
@@ -1845,6 +1922,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
         // alone: it would leave the pipeline to nobody.)
         AVAILABLE.notify_all();
         FRONT_MS.store(queue.front_ms(), Ordering::Relaxed);
+        RESOLVES_FRONT_MS.store(queue.resolves_front_ms(), Ordering::Relaxed);
     }
 }
 
@@ -1890,10 +1968,12 @@ fn next(screens_only: bool, asked_only: bool) -> Arc<Pending> {
         let cap = if quiet { queue.slow_cap() } else { slow_limit() };
         if let Some(p) = queue.pop_in(screens_only, asked_only, cap) {
             FRONT_MS.store(queue.front_ms(), Ordering::Relaxed);
+            RESOLVES_FRONT_MS.store(queue.resolves_front_ms(), Ordering::Relaxed);
             // Nothing asked for is left: the extra threads may take slow
             // ones now ([`slow_extras`]).
             if EXTRAS.load(Ordering::Relaxed) > 0
                 && queue.requested.is_empty()
+                && queue.resolves.is_empty()
                 && queue.screen.is_empty()
                 && !queue.slow.is_empty()
             {
@@ -2060,12 +2140,14 @@ fn workers() -> bool {
                         let unasked = p.was_unasked.swap(false, Ordering::Relaxed);
                         let early_compute = p.was_early_compute.swap(false, Ordering::Relaxed);
                         let compute = p.graphics.is_none() && compute_ahead_places().is_some();
-                        if slow || unasked || early_compute || compute {
+                        let resolve = p.as_resolve.swap(false, Ordering::Relaxed);
+                        if slow || unasked || early_compute || compute || resolve {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                             queue.slow_now -= usize::from(slow);
                             queue.unasked_now -= usize::from(unasked);
                             queue.early_compute_now -= usize::from(early_compute);
                             queue.compute_now -= usize::from(compute);
+                            queue.resolves_now -= usize::from(resolve);
                             AVAILABLE.notify_all();
                         }
                         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
@@ -2454,6 +2536,10 @@ mod tests {
                 ambient: None,
                 #[cfg(windows)]
                 mirror: None,
+                #[cfg(windows)]
+                ours: None,
+                #[cfg(windows)]
+                ours_pieces: OnceLock::new(),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
                 #[cfg(windows)]
@@ -2955,7 +3041,9 @@ mod tests {
                 container: name.to_vec(),
                 ambient: None,
                 mirror: None,
-                translated: OnceLock::from(None),
+                ours: None,
+                ours_pieces: OnceLock::new(),
+                translated: OnceLock::from(Err(String::new())),
                 masked: false,
                 masked_twin: OnceLock::new(),
             })
@@ -3021,5 +3109,94 @@ mod tests {
             default_off,
         );
         assert_eq!(rt_skin_default.left_out, None);
+    }
+
+    /// A requested resolve waits behind the other requested pipelines, and
+    /// no more than the limit of them are made at once, so that workers stay
+    /// free for the others.
+    #[test]
+    fn resolves_queue_behind_draws_and_leave_workers_free() {
+        let of = |resolve| {
+            let mut p = Pending::new(Vec::new(), None);
+            p.resolve = resolve;
+            Arc::new(p)
+        };
+        let (r1, r2, r3, draw1, draw2) = (of(true), of(true), of(true), of(false), of(false));
+        let mut queue = Queue::new();
+        assert_eq!(queue.push(&r1, REQUESTED), Some(true));
+        assert_eq!(queue.push(&r2, REQUESTED), Some(true));
+        assert_eq!(queue.push(&r3, REQUESTED), Some(true));
+        assert_eq!(queue.push(&draw1, REQUESTED), Some(true));
+        // Draws jump ahead of queued resolves, wherever they were asked.
+        assert!(Arc::ptr_eq(&queue.pop_with(false, false, 1, 2).unwrap(), &draw1));
+        assert!(Arc::ptr_eq(&queue.pop_with(false, false, 1, 2).unwrap(), &r1));
+        assert!(Arc::ptr_eq(&queue.pop_with(false, false, 1, 2).unwrap(), &r2));
+        assert!(r1.as_resolve.load(Ordering::Relaxed) && r2.as_resolve.load(Ordering::Relaxed));
+        assert_eq!(queue.resolves_now, 2);
+        // At the limit the third waits, and a draw asked for meanwhile goes first.
+        assert!(queue.pop_with(false, false, 1, 2).is_none());
+        assert_eq!(queue.push(&draw2, REQUESTED), Some(true));
+        assert!(Arc::ptr_eq(&queue.pop_with(false, false, 1, 2).unwrap(), &draw2));
+        // One finishing frees its place.
+        queue.resolves_now -= 1;
+        assert!(Arc::ptr_eq(&queue.pop_with(false, false, 1, 2).unwrap(), &r3));
+        assert!(!draw1.as_resolve.load(Ordering::Relaxed));
+        assert_eq!(resolve_limit_for(16), 12);
+        assert_eq!(resolve_limit_for(8), 6);
+        assert_eq!(resolve_limit_for(1), 1);
+    }
+
+    /// The extra threads leave the slow list alone while a resolve is asked
+    /// for, and a first use that is no resolve still goes to the front of
+    /// the requested line.
+    #[test]
+    fn a_queued_resolve_is_something_asked_for_and_first_uses_keep_the_front() {
+        let mut resolve = Pending::new(Vec::new(), None);
+        resolve.resolve = true;
+        let (resolve, slow, older, first) = (
+            Arc::new(resolve),
+            Arc::new(Pending::new(Vec::new(), None)),
+            Arc::new(Pending::new(Vec::new(), None)),
+            Arc::new(Pending::new(Vec::new(), None)),
+        );
+        let mut queue = Queue::new();
+        assert_eq!(queue.push_as(&slow, EARLY, true), Some(true));
+        assert_eq!(queue.push_as(&resolve, REQUESTED, false), Some(true));
+        assert!(queue.take_slow().is_none());
+        assert_eq!(queue.push_as(&older, REQUESTED, false), Some(true));
+        first.first_use.store(true, Ordering::Relaxed);
+        assert_eq!(queue.push_as(&first, REQUESTED, false), Some(true));
+        assert!(Arc::ptr_eq(&queue.pop_with(false, false, 1, 1).unwrap(), &first));
+        assert!(Arc::ptr_eq(&queue.pop_with(false, false, 1, 1).unwrap(), &older));
+        assert!(Arc::ptr_eq(&queue.pop_with(false, false, 1, 1).unwrap(), &resolve));
+        // With nothing asked for left, the slow one is free for the extras.
+        assert!(Arc::ptr_eq(&queue.take_slow().unwrap(), &slow));
+    }
+
+    /// A resolve queued behind an old resolve front is skipped as `Behind`
+    /// by the resolves line's own stamp, while a draw with a young requested
+    /// front keeps its wait.
+    #[test]
+    fn a_resolve_behind_old_resolves_is_skipped_and_a_draw_keeps_its_wait() {
+        let of = |resolve| {
+            let mut p = Pending::new(Vec::new(), None);
+            p.resolve = resolve;
+            Arc::new(p)
+        };
+        let (old_resolve, draw) = (of(true), of(false));
+        let mut queue = Queue::new();
+        assert_eq!(queue.resolves_front_ms(), 0);
+        assert_eq!(queue.push(&old_resolve, REQUESTED), Some(true));
+        old_resolve.queued_ms.store(1, Ordering::Relaxed);
+        assert_eq!(queue.push(&draw, REQUESTED), Some(true));
+        draw.queued_ms.store(900, Ordering::Relaxed);
+        if resolve_split() {
+            // The resolves line has its own front; the draw line's is the draw's.
+            assert_eq!(queue.resolves_front_ms(), 1);
+            assert_eq!(queue.front_ms(), 900);
+            let budget = Duration::from_millis(500);
+            assert_eq!(skip_wait(false, since(queue.resolves_front_ms(), 1000), None, budget), Some(Skip::Behind));
+            assert_eq!(skip_wait(false, since(queue.front_ms(), 1000), None, budget), None);
+        }
     }
 }

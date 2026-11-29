@@ -62,6 +62,27 @@ pub fn use_pipeline_cache(dir: PathBuf) {
     let _ = DIR.set(dir);
 }
 
+/// Set by [`use_read_only`]: this process only loads from the library.
+static READ_ONLY: AtomicBool = AtomicBool::new(false);
+
+/// Keeps the pipeline library in `dir` as [`use_pipeline_cache`] does, but only
+/// to load from: a `victory warm` child (`VICTORY_WARM_LIBRARY=1`) opens the
+/// library the parent and the runs wrote, so that a pipeline already in it
+/// loads in milliseconds and is not compiled again. The file is mapped for
+/// reading and nothing else touches it: no saved library is renamed into its
+/// place (the parent or a run may be writing one), no pipeline made here is
+/// stored, nothing is saved at the end and the pipeline book is not opened.
+/// Call it once, before the first pipeline is made.
+pub fn use_read_only(dir: PathBuf) {
+    READ_ONLY.store(true, Ordering::Relaxed);
+    let _ = DIR.set(dir);
+}
+
+/// Whether this process only loads from the library ([`use_read_only`]).
+pub(super) fn read_only() -> bool {
+    READ_ONLY.load(Ordering::Relaxed)
+}
+
 /// The folder the library is kept in.
 pub(super) fn folder() -> Option<PathBuf> {
     DIR.get().cloned()
@@ -271,9 +292,16 @@ impl Blob {
     /// The library file in `dir`: a library a save left beside it
     /// ([`NEXT_FILE`]) takes its place first, unless another run is saving.
     fn of(dir: &std::path::Path) -> Blob {
+        Blob::of_as(dir, read_only())
+    }
+
+    /// As [`Blob::of`]; `read_only` leaves a library a save left beside it where it
+    /// is (a process that only loads, [`use_read_only`], must not rename files).
+    fn of_as(dir: &std::path::Path, read_only: bool) -> Blob {
         let path = dir.join(LIBRARY_FILE);
         let next = dir.join(NEXT_FILE);
-        if next.exists()
+        if !read_only
+            && next.exists()
             && let Some(_lock) = writer(dir, std::time::Duration::ZERO)
             && std::fs::rename(&next, &path).is_err()
         {
@@ -943,6 +971,10 @@ pub(crate) fn pipeline(
             began.elapsed().as_secs_f64() * 1e3
         )
     });
+    // read only (`use_read_only`): a pipeline made here is the driver's to keep, not stored
+    if read_only() {
+        return Ok(pso);
+    }
     note_live(&wide, &pso);
     let _all = one_call();
     match library.saving.try_read() {
@@ -1080,6 +1112,10 @@ fn store_waiting(library: &Library) {
 pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY_PRESSURED: std::time::Duration = std::time::Duration::from_secs(600);
+    // a read-only process (`use_read_only`) never writes the library or its lists
+    if read_only() {
+        return;
+    }
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -1323,6 +1359,9 @@ fn compact() {
 /// (Not for the tools that fill the library, `victory preload`: their few
 /// pipelines would take the place of the whole.)
 pub(crate) fn finish() {
+    if read_only() {
+        return;
+    }
     compact();
     save(true);
 }
@@ -1698,6 +1737,26 @@ mod tests {
         // SAFETY: a plain query on a live library.
         assert!(unsafe { library.library.GetSerializedSize() } > 0);
         assert!(matches!(library._blob, Blob::None));
+    }
+
+    /// A process that only loads leaves a saved library waiting beside the file
+    /// where it is, and loads the file that is there; one that writes takes the
+    /// waiting library as the file first.
+    #[test]
+    fn a_read_only_process_renames_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, next) = (dir.path().join(LIBRARY_FILE), dir.path().join(NEXT_FILE));
+        std::fs::write(&path, b"old library").unwrap();
+        std::fs::write(&next, b"new library").unwrap();
+        let blob = Blob::of_as(dir.path(), true);
+        assert_eq!(blob.bytes(), b"old library");
+        assert!(next.exists(), "the waiting library was not touched");
+        assert_eq!(std::fs::read(&path).unwrap(), b"old library");
+        drop(blob);
+        // a writer takes the waiting library in its place
+        let blob = Blob::of_as(dir.path(), false);
+        assert_eq!(blob.bytes(), b"new library");
+        assert!(!next.exists());
     }
 
     /// A mapped file reads as the file's bytes, a file written through a

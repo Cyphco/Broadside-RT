@@ -81,8 +81,15 @@ pub(crate) struct Shader {
     /// A pixel program's part in a mirror's view ([`crate::mirror`]).
     #[cfg(windows)]
     pub(crate) mirror: Option<crate::mirror::Part>,
+    /// The registry entry of ours that replaces this program (`crate::ours`), found by name or rule in the container's bytes; None with `VICTORY_OURS` unset. Read it through `ours_entry`, which also finds a container made from pieces.
     #[cfg(windows)]
-    translated: OnceLock<Option<Translated>>,
+    ours: Option<u8>,
+    /// The same for a container made from pieces, which holds no names: found on first ask through the book of earlier runs (`ours_entry`).
+    #[cfg(windows)]
+    ours_pieces: OnceLock<Option<u8>>,
+    /// Its translation, or why it does not translate ([`Shader::refusal`]).
+    #[cfg(windows)]
+    translated: OnceLock<Result<Translated, String>>,
     /// A pixel shader translated for draws under the console's sample mask
     /// ([`Shader::masked`]).
     #[cfg(windows)]
@@ -152,7 +159,13 @@ fn shader_keyed(stage: &'static str, bytes: std::borrow::Cow<[u8]>, find_program
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            Arc::new(shader_made(stage, bytes, find_program, &full))
+            let made = shader_made(stage, bytes, find_program, &full);
+            // counted here and not in `shader_made`, which the book's tool calls for containers it only writes down
+            #[cfg(windows)]
+            if let Some(index) = made.ours {
+                crate::ours::note_recognised(index);
+            }
+            Arc::new(made)
         })
         .clone()
 }
@@ -175,6 +188,11 @@ fn shader_made(stage: &'static str, bytes: std::borrow::Cow<[u8]>, find_program:
         stock: OnceLock::new(),
         #[cfg(windows)]
         mirror: (stage == "pixel").then(|| crate::mirror::part(&bytes)).flatten(),
+        // with VICTORY_OURS unset this is None without a look at the bytes
+        #[cfg(windows)]
+        ours: crate::ours::known(stage, &bytes),
+        #[cfg(windows)]
+        ours_pieces: OnceLock::new(),
         container: bytes.into_owned(),
         #[cfg(windows)]
         translated: OnceLock::new(),
@@ -336,9 +354,16 @@ impl Shader {
                 if done.is_err() {
                     pieces::note_untranslated(&self.container);
                 }
-                done.ok()
+                done
             })
             .as_ref()
+            .ok()
+    }
+
+    /// Why it does not translate, once its translation was tried
+    /// ([`Shader::translated`]) and failed.
+    pub(crate) fn refusal(&self) -> Option<&str> {
+        self.translated.get()?.as_ref().err().map(String::as_str)
     }
 }
 
@@ -375,8 +400,8 @@ pub(crate) fn note_unbuilt(this: This, shape: impl FnOnce() -> String) {
         .iter()
         .map(|s| {
             let state = match s.translated.get() {
-                Some(Some(_)) => "translated",
-                Some(None) => "not",
+                Some(Ok(_)) => "translated",
+                Some(Err(_)) => "not",
                 None => "pending",
             };
             format!("{} {} {state}", s.stage, s.hash)
@@ -405,10 +430,36 @@ impl Shader {
         self.hash == stock || self.stands_for().iter().any(|h| h == stock)
     }
 
-    /// Whether the program carries `name` (one of `known::NAMES`): in its own container, or for a shader from pieces, which holds no names as text, in a title container of the same program that the book of earlier runs has.
+    /// Whether the program carries `name` (one of `known::names()`): in its own container, or for a shader from pieces, which holds no names as text, in a title container of the same program that the book of earlier runs has.
     pub(crate) fn has_name(&self, name: &[u8]) -> bool {
         self.container.windows(name.len()).any(|w| w == name)
             || self.program.is_some_and(|p| known::program_named(&p, name))
+    }
+
+    /// The registry entry of ours that replaces this program, if there is one (`crate::ours`): the entry its container's bytes gave when it was made, or for a container made from pieces, which holds no names, the entry whose name, or whose rule's verdict, the book of earlier runs has for its program (decided once, on the first ask, which may wait for the book's index as `has_name` does). None everywhere with `VICTORY_OURS` unset. Any thread; after the first ask it is a read.
+    #[allow(dead_code)] // the dispatch seam of a later step is its caller
+    pub(crate) fn ours_entry(&self) -> Option<u8> {
+        self.ours_entry_by(|| {
+            crate::ours::known_in_book(
+                self.stage,
+                |name| self.has_name(name),
+                |entry| self.program.is_some_and(|p| known::program_ruled(&p, entry)),
+            )
+        })
+    }
+
+    /// `ours_entry` with the lookup through the book given: `find` runs at most once per shader, and only for a container made from pieces (a program, and no entry from its own bytes); a hit is counted once.
+    fn ours_entry_by(&self, find: impl FnOnce() -> Option<u8>) -> Option<u8> {
+        if self.ours.is_some() || self.program.is_none() {
+            return self.ours;
+        }
+        *self.ours_pieces.get_or_init(|| {
+            let found = find();
+            if let Some(index) = found {
+                crate::ours::note_recognised(index);
+            }
+            found
+        })
     }
 }
 
@@ -424,11 +475,14 @@ impl Shader {
                     stage: self.stage,
                     hash: format!("{}-mask", self.hash),
                     key: self.key,
-                    program: self.program.clone(),
+                    program: self.program,
                     stock: OnceLock::new(),
                     container: self.container.clone(),
                     ambient: None,
                     mirror: self.mirror,
+                    // the registry replaces compute programs; a pixel twin is a later step's
+                    ours: None,
+                    ours_pieces: OnceLock::from(None),
                     translated: OnceLock::new(),
                     masked: true,
                     masked_twin: OnceLock::new(),
@@ -1517,6 +1571,57 @@ pub fn save_pipeline_cache() {
 
 #[cfg(test)]
 mod tests {
+    /// A shader of `program` (a container made from pieces when Some), recognised as `ours` from its own bytes.
+    #[cfg(windows)]
+    fn shader_of(
+        program: Option<victory_shader::pieces::ProgramHash>,
+        ours: Option<u8>,
+    ) -> super::Shader {
+        super::Shader {
+            stage: "compute",
+            hash: "1122334455667788".to_owned(),
+            key: 1,
+            program,
+            stock: std::sync::OnceLock::new(),
+            container: Vec::new(),
+            ambient: None,
+            mirror: None,
+            ours,
+            ours_pieces: std::sync::OnceLock::new(),
+            translated: std::sync::OnceLock::from(Err(String::new())),
+            masked: false,
+            masked_twin: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// An entry found in the container's own bytes is returned without asking the book; a container with no program (the title's own) has nothing to ask it about; a container made from pieces asks once and keeps the answer.
+    #[cfg(windows)]
+    #[test]
+    fn ours_entry_asks_the_book_only_for_a_container_from_pieces_and_once() {
+        let never = || -> Option<u8> { panic!("the book was asked") };
+        assert_eq!(shader_of(Some([1; 16]), Some(0)).ours_entry_by(never), Some(0));
+        assert_eq!(shader_of(None, Some(3)).ours_entry_by(never), Some(3));
+        let plain = shader_of(None, None);
+        assert_eq!(plain.ours_entry_by(never), None);
+        assert!(plain.ours_pieces.get().is_none());
+        // the master is unset in the tests, so nothing is recognised through the book either
+        assert_eq!(shader_of(Some([1; 16]), None).ours_entry(), None);
+        // from pieces: asked once, whatever the answer, and the answer kept (an index past the registry is not counted)
+        let calls = std::cell::Cell::new(0);
+        let pieces = shader_of(Some([1; 16]), None);
+        for _ in 0..3 {
+            let found = pieces.ours_entry_by(|| {
+                calls.set(calls.get() + 1);
+                Some(u8::MAX)
+            });
+            assert_eq!(found, Some(u8::MAX));
+        }
+        assert_eq!(calls.get(), 1);
+        let none = shader_of(Some([2; 16]), None);
+        assert_eq!(none.ours_entry_by(|| None), None);
+        assert_eq!(none.ours_entry_by(never), None);
+    }
+
     /// `GetInformationX` (slot 0x58) fails for both of its types and leaves
     /// the blob null, whatever the caller's pointer held.
     #[test]

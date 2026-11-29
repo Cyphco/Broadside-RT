@@ -505,7 +505,19 @@ fn aligned(plan: &Plan, indices: u64, vertices: u64, transform: u64) -> bool {
 /// title address and bytes, false when they could not be read: the
 /// fault-safe reader on the card side; nothing is read of a geometry
 /// refused for any of the reasons checked before them).
+#[cfg(test)]
 pub(crate) fn geometry_plan(g: &GeometryDesc, read: impl FnMut(u64, &mut [u8]) -> bool) -> Result<Plan, Refused> {
+    geometry_plan_kept(g, read, None)
+}
+
+/// [`geometry_plan`] with the check of the indices `kept` from an earlier
+/// plan of the same geometry: when it was made of the same address, format
+/// and counts as this description says, the indices are not read again and
+/// the earlier check's finding is used. The caller has to know the bytes did
+/// not change since ([`KeptIndices::asked`], [`untouched_since`]); here only
+/// what the description itself says is held against the kept finding, and
+/// anything that differs is checked in full.
+pub(crate) fn geometry_plan_kept(g: &GeometryDesc, read: impl FnMut(u64, &mut [u8]) -> bool, kept: Option<&KeptIndices>) -> Result<Plan, Refused> {
     use decode::{CLUSTER_FORMAT, Part, QUANTIZED_FORMAT, QUANTIZED_HEADER};
     // Triangles only; any other kind is not one Direct3D has.
     match g.kind {
@@ -572,11 +584,29 @@ pub(crate) fn geometry_plan(g: &GeometryDesc, read: impl FnMut(u64, &mut [u8]) -
         (false, _) => None,
         (true, Some(bytes)) => {
             let triangles = g.index_count / 3;
-            decode::plain_checked(g.indices, bytes as u32, triangles, g.vertex_count, read)?;
-            Some((g.indices, Part::Plain { bytes: bytes as u32, triangles, vertex_count: g.vertex_count }))
+            let part = Part::Plain { bytes: bytes as u32, triangles, vertex_count: g.vertex_count };
+            // (A kept check is of this very part at this very address.)
+            if !kept.is_some_and(|k| k.at == g.indices && k.decode == part) {
+                decode::plain_checked(g.indices, bytes as u32, triangles, g.vertex_count, read)?;
+            }
+            Some((g.indices, part))
         }
         (true, None) => {
-            let stream = decode::stream_checked(g.indices, g.index_count, g.vertex_count, flip, read)?;
+            // (A kept stream's header counts three indices a triangle as
+            // this description does, and was read for this flip and vertex
+            // count: the check passed for exactly these.)
+            let held = kept.filter(|k| k.at == g.indices).and_then(|k| match k.decode {
+                Part::Clusters { stream, flip: kept_flip, vertex_count }
+                    if kept_flip == flip && vertex_count == g.vertex_count && u64::from(stream.triangles) * 3 == u64::from(g.index_count) =>
+                {
+                    Some(stream)
+                }
+                _ => None,
+            });
+            let stream = match held {
+                Some(stream) => stream,
+                None => decode::stream_checked(g.indices, g.index_count, g.vertex_count, flip, read)?,
+            };
             Some((g.indices, Part::Clusters { stream, flip, vertex_count: g.vertex_count }))
         }
     };
@@ -684,6 +714,42 @@ pub(crate) struct Alloc {
     pub va: u64,
 }
 
+/// What DXR says a build takes: our structure's bytes, and its scratch
+/// for a build and for an update.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Sizes {
+    pub result: u64,
+    pub scratch: u64,
+    pub update_scratch: u64,
+}
+
+/// What the CPU's check of one geometry's indices left, kept with the
+/// structure built from them so that an update of the same indices need not
+/// read them again ([`Kept`], `VICTORY_RT_UNCHANGED_UPDATES`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct KeptIndices {
+    /// The title address the indices were read from (the geometry's own).
+    pub at: u64,
+    /// The title memory the check read ([`Plan::indices`]): a cluster stream
+    /// whole, or the plain indices.
+    pub range: (u64, u64),
+    /// What the check found of them: a stream's header, or the plain
+    /// indices' shape. It is what the decode pass is told.
+    pub decode: decode::Part,
+    /// The write-watch asking (`crate::watch::writes`) taken just BEFORE the
+    /// read; 0 when the memory could not say.
+    pub asked: u64,
+    /// The frame of the read, for shader writes that landed since.
+    pub frame: u64,
+}
+
+/// The kept checks of a bottom level, a geometry each (None for one with no
+/// indices, or whose positions are decoded: those are always checked).
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub(crate) struct Kept {
+    pub geometries: Vec<Option<KeptIndices>>,
+}
+
 /// A structure of ours, built for the title's structure at its key in
 /// [`StructureMap`].
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -751,6 +817,12 @@ pub(crate) struct Entry {
     /// address ([`StructureMap::take_decoded`]). None for a build the pass
     /// wrote nothing for.
     pub decoded_in: Option<(u64, u64)>,
+    /// What DXR said it takes ([`Sizes`]): kept for an update of it, which
+    /// has the same shape and flags, so the driver is not asked again.
+    pub sizes: Option<Sizes>,
+    /// The CPU's checks of the indices it was built from, kept for an update
+    /// ([`Kept`]).
+    pub checked: Kept,
 }
 
 impl Entry {
@@ -777,6 +849,8 @@ impl Entry {
             retried: false,
             leaves: None,
             decoded_in: None,
+            sizes: None,
+            checked: Kept::default(),
         }
     }
 }
@@ -2009,6 +2083,18 @@ pub(crate) struct Geometry<C> {
     pub indices: Option<C>,
     pub vertices: C,
     pub transform: Option<C>,
+    /// Its indices were not read: the kept check of an earlier build stands
+    /// for them ([`Reuse`]).
+    pub reused: bool,
+}
+
+/// What a bottom level's planning may keep of the checks of the build it
+/// updates: the checks themselves, and the test that says whether the title
+/// memory they read is as it was (given the check and the copy that holds
+/// its range).
+pub(crate) struct Reuse<'a, C> {
+    pub kept: &'a Kept,
+    pub unwritten: &'a mut dyn FnMut(&KeptIndices, &C) -> bool,
 }
 
 /// The geometries of a bottom level planned ([`geometry_plan`], a cluster
@@ -2017,30 +2103,131 @@ pub(crate) struct Geometry<C> {
 /// geometry refused says why, a range no copy holds is
 /// [`Refused::NoCopy`], and a bottom level of no geometry is
 /// [`Refused::Layout`]. Nothing is kept: a refusal leaves nothing behind.
+///
+/// With `reuse`, a geometry whose indices have a kept check at the same
+/// address, with the title memory that check read unwritten since
+/// ([`Reuse::unwritten`]), is planned from the kept finding and its indices
+/// are not read ([`Geometry::reused`]); every other geometry is checked as
+/// without it. A geometry whose positions are decoded is always checked.
 pub(crate) fn planned<C>(
     geometries: &[GeometryDesc],
     mut find: impl FnMut(u64, u64) -> Option<C>,
     mut read: impl FnMut(u64, &mut [u8]) -> bool,
+    mut reuse: Option<Reuse<'_, C>>,
 ) -> Result<Vec<Geometry<C>>, Refused> {
     if geometries.is_empty() {
         return Err(Refused::Layout);
     }
     let mut planned = Vec::with_capacity(geometries.len());
-    for g in geometries {
-        let plan = geometry_plan(g, &mut read)?;
+    for (n, g) in geometries.iter().enumerate() {
+        // The kept check of this geometry, if its memory stands as it was.
+        // (The copy of its range is looked up for that test, and used again
+        // below when the plan's range is the one it was found for.)
+        let mut found: Option<((u64, u64), C)> = None;
+        let mut kept = None;
+        if let Some(r) = reuse.as_mut()
+            && g.vertex_format != decode::QUANTIZED_FORMAT
+            && let Some(k) = r.kept.geometries.get(n).copied().flatten()
+            && k.at == g.indices
+            && k.asked != 0
+            && let Some(copy) = find(k.range.0, k.range.1)
+        {
+            if (r.unwritten)(&k, &copy) {
+                kept = Some(k);
+            }
+            found = Some((k.range, copy));
+        }
+        // (A plan that reads nothing of the indices took the kept finding.)
+        let mut reads = 0u32;
+        let plan = geometry_plan_kept(
+            g,
+            |at, into| {
+                reads += 1;
+                read(at, into)
+            },
+            kept.as_ref(),
+        )?;
+        let reused = kept.is_some() && reads == 0;
         // Each range the plan has, from the copy that holds it.
         let mut copy = |range: Option<(u64, u64)>| -> Result<Option<C>, Refused> {
             match range {
                 None => Ok(None),
-                Some((at, len)) => find(at, len).map(Some).ok_or(Refused::NoCopy),
+                Some((at, len)) => match found.take_if(|(held, _)| *held == (at, len)) {
+                    Some((_, copy)) => Ok(Some(copy)),
+                    None => find(at, len).map(Some).ok_or(Refused::NoCopy),
+                },
             }
         };
         let indices = copy(plan.indices)?;
         let vertices = copy(Some(plan.vertices))?.ok_or(Refused::NoCopy)?;
         let transform = copy(plan.transform)?;
-        planned.push(Geometry { plan, indices, vertices, transform });
+        planned.push(Geometry { plan, indices, vertices, transform, reused });
     }
     Ok(planned)
+}
+
+/// Whether title memory read after an asking `asked` is unwritten as of the
+/// answer `now` with the pages found written, `(page, asking that found it)`
+/// ([`crate::watch::writes`]). `asked` is taken BEFORE the read: a number
+/// `writes` returned is already allocated, so every note of a write made
+/// after the read (by the kernel's answer or by the owner of the memory)
+/// carries a number above it. Every written page has to be found by an
+/// asking no later than `asked` (a page found by it was written before the
+/// read; a later number is a write that may follow the read), and the
+/// answer has to be of a later asking than `asked` (one asking's answer
+/// cannot say what was written after it). Never for memory that could not
+/// say (`asked` 0).
+pub(crate) fn untouched_since(asked: u64, now: u64, written: &[(usize, u64)]) -> bool {
+    asked != 0 && now > asked && written.iter().all(|&(_, found)| found <= asked)
+}
+
+/// Whether the title memory a kept check read is as it was, from the answers
+/// that say so: no shader of a submission not yet copied back is declared to
+/// write it (`pending`), none landed in a frame since (`landed`), and the
+/// journal (`writes`, asked only when the first two are clear) finds nothing
+/// written after the check's asking ([`untouched_since`]).
+pub(crate) fn range_unwritten(asked: u64, pending: bool, landed: bool, writes: impl FnOnce() -> Option<(u64, Vec<(usize, u64)>)>) -> bool {
+    if pending || landed {
+        return false;
+    }
+    writes().is_some_and(|(now, written)| untouched_since(asked, now, &written))
+}
+
+/// The sizes an update of `held` takes without asking DXR: the ones it gave
+/// the structure being updated (same shape and flags, which [`bottom_how`]
+/// held against ours). None for a fresh build, a rebuild, no structure held,
+/// or with the switch off (`keeping`).
+pub(crate) fn sizes_kept(over: Over, held: Option<&Entry>, keeping: bool) -> Option<Sizes> {
+    held.filter(|_| keeping && over == Over::Update).and_then(|e| e.sizes)
+}
+
+/// The kept checks an update of `held` may plan from: those of ours at the
+/// address when this build is an update of it (`over`), and the address has
+/// no verdict cell held for it (`marked`: the pass found a build there wrong
+/// before, and its next build is held back until its own verdict is read,
+/// which must not wait on a check skipped); `allowed` is the switch.
+pub(crate) fn kept_checks(over: Over, held: Option<&Entry>, marked: bool, allowed: bool) -> Option<&Kept> {
+    let held = held.filter(|_| allowed && !marked && over == Over::Update)?;
+    (!held.checked.geometries.is_empty()).then_some(&held.checked)
+}
+
+/// The checks to keep of a bottom level just planned: a reused geometry
+/// keeps the check it took ([`Kept`] of the build before), any other has the
+/// one just read, with the asking of its geometry in `asked` (by geometry
+/// index), taken before the read (see [`untouched_since`]; 0 when it could
+/// not say or none was taken). Only geometries with checked indices, and
+/// none that decodes its positions.
+pub(crate) fn kept_after<C>(planned: &[Geometry<C>], before: Option<&Kept>, frame: u64, asked: &[u64]) -> Kept {
+    let geometries = planned
+        .iter()
+        .enumerate()
+        .map(|(n, g)| match (g.plan.decode_indices, g.plan.indices, g.plan.decode_positions) {
+            (Some((at, decode)), Some(range), None) if g.reused => before.and_then(|b| b.geometries.get(n).copied().flatten()).filter(|k| k.at == at && k.decode == decode && k.range == range),
+            (Some((at, decode)), Some(range), None) => Some(KeptIndices { at, range, decode, asked: asked.get(n).copied().unwrap_or(0), frame }),
+            _ => None,
+        })
+        .collect();
+    Kept { geometries }
 }
 
 /// How a bottom level of ours is built over what of ours stood at its
@@ -3035,6 +3222,7 @@ mod card {
         walk_bound, walks_asked,
     };
     use super::decode::{self, ITEM_WORDS, Part};
+    use super::Sizes;
     use super::{CHECK, CHECK_BYTES, CHECK_PROGRAMS, COUNTS, Check, RtCheck, TopAs, card_verdict, joined, risen};
     use super::records::{self, CELL_WORDS, RECORD_PAGES_MOST, UNREAD_WORD};
     use crate::host::HostList;
@@ -3671,15 +3859,6 @@ mod card {
     }
 
     // -- memory for one build, on the title's threads ---------------------
-
-    /// What DXR says a build takes: our structure's bytes, and its scratch
-    /// for a build and for an update.
-    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-    pub(crate) struct Sizes {
-        pub result: u64,
-        pub scratch: u64,
-        pub update_scratch: u64,
-    }
 
     /// DXR's sizes for `inputs` (a call of the driver's, on the CPU); None
     /// when it gives none.
@@ -4912,9 +5091,9 @@ mod mirror {
     };
     use super::records::UNREAD_UNRECORDED;
     use super::{
-        BottomBuild, Entry, GeometryDesc, HOLD, INSTANCE_BYTES, MIRRORED, Mirror, Over, PERFORM_UPDATE, Patched, RETRIES_A_CALL, Refused, Signature,
+        ALLOW_UPDATE, BottomBuild, Entry, GeometryDesc, HOLD, INSTANCE_BYTES, KeptIndices, MIRRORED, Mirror, Over, PERFORM_UPDATE, Patched, RETRIES_A_CALL, Refused, Reuse, Signature,
         StaticBuild, TOP_FLAGS, Tally, TopAs, TopBuild, TopTally, bottom_how, guides, kept_title_len, mirror, mirrored_said, mode, named_from_after, on, patch_instances,
-        planned, records_in_upload, reusable, top_as, top_asked, topped_said,
+        kept_after, kept_checks, planned, range_unwritten, sizes_kept, records_in_upload, reusable, top_as, top_asked, topped_said, untouched_since,
     };
     use super::decode;
     use super::leaves::{self, Fill, NOT_TRIANGLES, ONCE, leaves_hw, table_free, table_memory};
@@ -5135,8 +5314,68 @@ mod mirror {
         missing_trace::compressed(want.dest, want.title_len, geometries);
         // Planned (a cluster stream's header read through the fault-safe
         // reader) and placed, with the decode pass's part of it.
-        let placed = planned(geometries, crate::shadow::find_any, crate::memory::read_title_memory).and_then(|g| place(g, want.dest, frame));
-        let placement = match placed {
+        // Update or build is decided first, from the descriptions alone
+        // (it reads no title memory): an update of ours of the same shape
+        // has the same indices checked and the same sizes, unless the title
+        // wrote them since.
+        let signature = Signature::of(geometries);
+        let (mut over, mut flags) = bottom_how(held.as_ref(), &signature, want.flags, want.dest, want.source);
+        // `VICTORY_RT_UNCHANGED_UPDATES=1` (read once, off by default): an
+        // update of ours whose indices the title has not written since the
+        // CPU read and checked them is planned from that check, and its
+        // sizes are the ones DXR gave the structure it updates. The card's
+        // decode pass is still recorded and its verdict still read: it is
+        // the backstop for bytes that change after the builder's call.
+        // Measured: nothing yet (the check is 2.36 to 3.69 ms a frame of
+        // the title's threads in the RTX ON log of the plan this is from).
+        let keeping = crate::asked_for!("VICTORY_RT_UNCHANGED_UPDATES");
+        let before = kept_checks(over, held.as_ref(), keeping && decode::marked(want.dest), keeping);
+        // Whether the title memory a kept check read is as it was: no page
+        // of it written since the asking taken after that read (the title's
+        // writes, and what shaders wrote and landed there, both reach the
+        // journal), no shader of a submission not yet copied back declared
+        // to write it, and none landed in a frame since.
+        let mut unwritten = |k: &KeptIndices, copy: &std::sync::Arc<crate::shadow::Shadow>| -> bool {
+            let (from, to) = (k.range.0 as usize, k.range.0.saturating_add(k.range.1) as usize);
+            if from >= to {
+                return false;
+            }
+            range_unwritten(k.asked, copy.writes_pending_in(from, to), crate::watch::landed_lately(from, to - from, frame.saturating_sub(k.frame).saturating_add(1)), || {
+                crate::watch::writes(from, to, true)
+            })
+        };
+        // The askings a geometry read now is kept with, taken BEFORE the
+        // reads: a number `writes` returned is already allocated, so every
+        // later write of those pages is noted above it, and one made between
+        // the read and a later asking can never be mistaken for older. (One
+        // per geometry with indices; a reused geometry keeps its old one.)
+        let askings: Vec<u64> = if keeping && flags & ALLOW_UPDATE != 0 {
+            geometries
+                .iter()
+                .map(|g| match g.indices {
+                    0 => 0,
+                    at => crate::watch::writes(at as usize, (at as usize).saturating_add(1), true).map_or(0, |(now, _)| now),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let reuse = before.map(|kept| Reuse { kept, unwritten: &mut unwritten });
+        let geoms = match planned(geometries, crate::shadow::find_any, crate::memory::read_title_memory, reuse) {
+            Ok(g) => g,
+            Err(why) => return refuse(held, why),
+        };
+        // The checks this build leaves for the next update of it, with the
+        // askings taken before the reads. Only for a structure that can be
+        // updated.
+        let kept_now = if keeping && flags & ALLOW_UPDATE != 0 {
+            let kept = kept_after(&geoms, before, frame, &askings);
+            decode::count(decode::KEPT, geoms.iter().filter(|g| g.reused).count() as u64);
+            kept
+        } else {
+            super::Kept::default()
+        };
+        let placement = match place(geoms, want.dest, frame) {
             Ok(p) => p,
             Err(why) => return refuse(held, why),
         };
@@ -5145,11 +5384,18 @@ mod mirror {
         if want.title_len == 0 {
             return refuse(held, Refused::Unread);
         }
-        let signature = Signature::of(geometries);
-        let (mut over, mut flags) = bottom_how(held.as_ref(), &signature, want.flags, want.dest, want.source);
-        // DXR's sizes of the build (an update's are its structure's).
-        let Some(sizes) = sizes_bottom(&placement.descs, flags & !PERFORM_UPDATE) else {
-            return refuse(held, Refused::NoRoom);
+        // DXR's sizes of the build (an update's are its structure's: the
+        // same shape and flags, which `bottom_how` held against ours, so
+        // the driver is not asked again).
+        let sizes = match sizes_kept(over, held.as_ref(), keeping) {
+            Some(sizes) => {
+                decode::count(decode::KEPT_SIZES, 1);
+                sizes
+            }
+            None => match sizes_bottom(&placement.descs, flags & !PERFORM_UPDATE) {
+                Some(sizes) => sizes,
+                None => return refuse(held, Refused::NoRoom),
+            },
         };
         // The memory: ours that stood there while it holds the build, else
         // new. (An update's always does, its shape being the same; one that
@@ -5261,6 +5507,8 @@ mod mirror {
         entry.named_from = named_from;
         entry.retried = retried;
         entry.leaves = table;
+        entry.sizes = Some(sizes);
+        entry.checked = kept_now;
         // (The build its verdict cell is of, which the verdict names.)
         entry.decoded_in = cell.map(|_| (want.dest, frame));
         Ok((job, entry, over))
@@ -7535,6 +7783,7 @@ mod tests {
                 Some(at)
             },
             zeros,
+            None,
         )
         .unwrap();
         assert_eq!(got.len(), 2);
@@ -7542,12 +7791,12 @@ mod tests {
         assert_eq!((got[1].indices, got[1].transform), (None, Some(0x3_0000_0040)));
         assert_eq!(asked, vec![(0x2_0000_1000, 600), (0x2_0010_0000, 119 * 12 + 12), (0x2_0010_0000, 5 * 12 + 12), (0x3_0000_0040, 48)]);
         // A range no copy holds: none of the level is built.
-        assert_eq!(planned(&geometries, |at, _| (at != 0x3_0000_0040).then_some(at), zeros).err(), Some(Refused::NoCopy));
-        assert_eq!(planned(&geometries, |at, _| (at != 0x2_0010_0000).then_some(at), zeros).err(), Some(Refused::NoCopy));
+        assert_eq!(planned(&geometries, |at, _| (at != 0x3_0000_0040).then_some(at), zeros, None).err(), Some(Refused::NoCopy));
+        assert_eq!(planned(&geometries, |at, _| (at != 0x2_0010_0000).then_some(at), zeros, None).err(), Some(Refused::NoCopy));
         // A geometry refused says its own reason; no geometry is the layout's.
         let boxes = GeometryDesc { kind: 1, ..triangles() };
-        assert_eq!(planned(&[triangles(), boxes], |at, _| Some(at), zeros).err(), Some(Refused::Boxes));
-        assert_eq!(planned(&[], |at, _| Some(at), zeros).err(), Some(Refused::Layout));
+        assert_eq!(planned(&[triangles(), boxes], |at, _| Some(at), zeros, None).err(), Some(Refused::Boxes));
+        assert_eq!(planned(&[], |at, _| Some(at), zeros, None).err(), Some(Refused::Layout));
     }
 
     /// The title's update is ours only over ours of the same flags and
@@ -7596,7 +7845,7 @@ mod tests {
         // The second's vertices have no copy any more: refused for good.
         let gone = 0x2_0011_0000;
         let replanned: Vec<Result<usize, Refused>> =
-            taken.iter().map(|b| planned(&b.geometries, |at, _| (at != gone).then_some(at), zeros).map(|g| g.len())).collect();
+            taken.iter().map(|b| planned(&b.geometries, |at, _| (at != gone).then_some(at), zeros, None).map(|g| g.len())).collect();
         assert_eq!(replanned[0], Ok(1));
         assert_eq!(replanned[1], Err(Refused::NoCopy));
         assert!(replanned[2..].iter().all(|r| *r == Ok(1)));
@@ -8004,5 +8253,304 @@ mod tests {
         assert_eq!(tie.slot, 0);
         assert!(!slots.card_verdict(0, start, true));
         assert!(slots.card_verdict(0, 0x90_0000_0000, true));
+    }
+
+    /// A cluster stream of 100 triangles over 120 vertices at the address
+    /// of `triangles()`'s indices, and its geometry (the stride's flip set).
+    fn stream_geometry() -> (GeometryDesc, Vec<u8>) {
+        let entries: Vec<u16> = (0..120).collect();
+        let tris: Vec<(u32, [u32; 3])> = (0..100).map(|t| (0, [t, t + 1, t + 2])).collect();
+        (GeometryDesc { index_format: 53, vertex_stride: 0x800C, ..triangles() }, decode::tests::stream(&[0], &tris, &entries))
+    }
+
+    /// Plain 16-bit indices for `triangles()`: 300 of them, all inside the
+    /// vertex count.
+    fn plain_indices() -> Vec<u8> {
+        (0..300u16).flat_map(|i| (i % 120).to_le_bytes()).collect()
+    }
+
+    /// The kept checks of `g` as a first build leaves them (an asking of 7,
+    /// taken in frame 3), planned with `bytes` at its indices.
+    fn kept_of(g: &GeometryDesc, bytes: &[u8]) -> Kept {
+        let first = planned(std::slice::from_ref(g), |at, _| Some(at), decode::tests::memory(g.indices, bytes), None).unwrap();
+        assert!(!first[0].reused);
+        kept_after(&first, None, 3, &[7])
+    }
+
+    /// An update whose indices are unwritten reads none of them, for a
+    /// cluster stream and for plain indices, and plans exactly what the
+    /// full check plans; written, or with nothing kept, they are read.
+    #[test]
+    fn an_unchanged_update_reads_no_indices() {
+        let (stream, stream_bytes) = stream_geometry();
+        for (g, bytes) in [(stream, stream_bytes), (triangles(), plain_indices())] {
+            let kept = kept_of(&g, &bytes);
+            assert_eq!(kept.geometries.len(), 1);
+            let held = kept.geometries[0].unwrap();
+            assert_eq!((held.at, held.asked, held.frame), (g.indices, 7, 3));
+            let full = planned(std::slice::from_ref(&g), |at, _| Some(at), decode::tests::memory(g.indices, &bytes), None).unwrap();
+            assert_eq!(held.range, full[0].plan.indices.unwrap());
+            // Unwritten: no read at all, the same plan.
+            let mut reads = 0;
+            let mut asked = Vec::new();
+            let mut unwritten = |k: &KeptIndices, copy: &u64| {
+                asked.push((k.range, *copy));
+                true
+            };
+            let again = planned(
+                std::slice::from_ref(&g),
+                |at, _| Some(at),
+                |_, _| {
+                    reads += 1;
+                    false
+                },
+                Some(Reuse { kept: &kept, unwritten: &mut unwritten }),
+            )
+            .unwrap();
+            assert_eq!(reads, 0);
+            assert!(again[0].reused);
+            assert_eq!(again[0].plan, full[0].plan);
+            assert_eq!(again[0].indices, Some(g.indices));
+            // (The test was asked of the copy of the kept range.)
+            assert_eq!(asked, vec![(held.range, held.range.0)]);
+            // Written: read in full, and not reused.
+            let mut reads = 0;
+            let mut written = |_: &KeptIndices, _: &u64| false;
+            let checked = planned(
+                std::slice::from_ref(&g),
+                |at, _| Some(at),
+                |at, into| {
+                    reads += 1;
+                    decode::tests::memory(g.indices, &bytes)(at, into)
+                },
+                Some(Reuse { kept: &kept, unwritten: &mut written }),
+            )
+            .unwrap();
+            assert!(reads > 0 && !checked[0].reused);
+            assert_eq!(checked[0].plan, full[0].plan);
+            // Nothing kept: read as before.
+            let mut reads = 0;
+            let none = Kept::default();
+            let mut yes = |_: &KeptIndices, _: &u64| true;
+            let fresh = planned(
+                std::slice::from_ref(&g),
+                |at, _| Some(at),
+                |at, into| {
+                    reads += 1;
+                    decode::tests::memory(g.indices, &bytes)(at, into)
+                },
+                Some(Reuse { kept: &none, unwritten: &mut yes }),
+            )
+            .unwrap();
+            assert!(reads > 0 && !fresh[0].reused);
+        }
+    }
+
+    /// A changed address, count, format, flip or vertex count each force the
+    /// full check: the kept finding is held against the description.
+    #[test]
+    fn a_kept_check_is_held_against_the_description() {
+        let (stream, stream_bytes) = stream_geometry();
+        let plain = triangles();
+        let plain_bytes = plain_indices();
+        let kept_stream = kept_of(&stream, &stream_bytes).geometries[0].unwrap();
+        let kept_plain = kept_of(&plain, &plain_bytes).geometries[0].unwrap();
+        // The description's own: nothing is read.
+        let mut reads = 0;
+        let mut count = |_: u64, _: &mut [u8]| {
+            reads += 1;
+            false
+        };
+        assert!(geometry_plan_kept(&stream, &mut count, Some(&kept_stream)).is_ok());
+        assert!(geometry_plan_kept(&plain, &mut count, Some(&kept_plain)).is_ok());
+        assert_eq!(reads, 0);
+        // Each change reads (what is read here is zeros, so some are refused
+        // as the full check refuses them; reading at all is what is asked).
+        let changed = [
+            (GeometryDesc { indices: stream.indices + 0x100, ..stream }, kept_stream),
+            (GeometryDesc { index_count: 297, ..stream }, kept_stream),
+            (GeometryDesc { vertex_stride: 0x000C, ..stream }, kept_stream),
+            (GeometryDesc { vertex_count: 121, ..stream }, kept_stream),
+            (GeometryDesc { indices: plain.indices + 0x100, ..plain }, kept_plain),
+            (GeometryDesc { index_count: 297, ..plain }, kept_plain),
+            (GeometryDesc { index_format: 42, ..plain }, kept_plain),
+            (GeometryDesc { vertex_count: 121, ..plain }, kept_plain),
+            // A stream's finding is not plain indices', nor the other way.
+            (GeometryDesc { index_format: 57, ..stream }, kept_stream),
+            (GeometryDesc { index_format: 53, ..plain }, kept_plain),
+        ];
+        for (n, (g, kept)) in changed.into_iter().enumerate() {
+            let mut reads = 0;
+            let _ = geometry_plan_kept(
+                &g,
+                |_, into| {
+                    reads += 1;
+                    into.fill(0);
+                    true
+                },
+                Some(&kept),
+            );
+            assert!(reads > 0, "change {n} was not checked");
+        }
+    }
+
+    /// Geometry that decodes its positions, or has no indices, keeps no
+    /// check, and a kept one for it is not used.
+    #[test]
+    fn positions_decoded_are_always_checked() {
+        let quantized = GeometryDesc { vertex_format: 16, vertex_stride: 8, ..triangles() };
+        let bytes = plain_indices();
+        let first = planned(std::slice::from_ref(&quantized), |at, _| Some(at), decode::tests::memory(quantized.indices, &bytes), None).unwrap();
+        assert!(first[0].plan.decode_positions.is_some());
+        let kept = kept_after(&first, None, 3, &[7]);
+        assert_eq!(kept.geometries, vec![None]);
+        // (A kept check somebody made up for it is not trusted either.)
+        let made_up = Kept {
+            geometries: vec![Some(KeptIndices { at: quantized.indices, range: first[0].plan.indices.unwrap(), decode: first[0].plan.decode_indices.unwrap().1, asked: 7, frame: 3 })],
+        };
+        let mut reads = 0;
+        let mut yes = |_: &KeptIndices, _: &u64| true;
+        let again = planned(
+            std::slice::from_ref(&quantized),
+            |at, _| Some(at),
+            |at, into| {
+                reads += 1;
+                decode::tests::memory(quantized.indices, &bytes)(at, into)
+            },
+            Some(Reuse { kept: &made_up, unwritten: &mut yes }),
+        )
+        .unwrap();
+        assert!(reads > 0 && !again[0].reused);
+        // No indices: nothing to keep.
+        let bare = GeometryDesc { index_format: 0, indices: 0, index_count: 0, ..triangles() };
+        let no_indices = planned(std::slice::from_ref(&bare), |at, _| Some(at), zeros, None).unwrap();
+        assert_eq!(kept_after(&no_indices, None, 3, &[7]).geometries, vec![None]);
+    }
+
+    /// A reused geometry keeps the check it took, with its own asking and
+    /// frame; one read now takes the asking taken for it before the read.
+    #[test]
+    fn kept_checks_carry_over_and_ask_once_for_what_was_read() {
+        let (stream, stream_bytes) = stream_geometry();
+        let plain = GeometryDesc { indices: 0x2_0004_0000, ..triangles() };
+        let plain_bytes = plain_indices();
+        let both = [stream, plain];
+        let read = |at: u64, into: &mut [u8]| {
+            if at >= plain.indices {
+                decode::tests::memory(plain.indices, &plain_bytes)(at, into)
+            } else {
+                decode::tests::memory(stream.indices, &stream_bytes)(at, into)
+            }
+        };
+        let first = planned(&both, |at, _| Some(at), read, None).unwrap();
+        let kept = kept_after(&first, None, 3, &[7, 7]);
+        // Only the stream is still unwritten.
+        let mut only_stream = |k: &KeptIndices, _: &u64| k.at == stream.indices;
+        let again = planned(&both, |at, _| Some(at), read, Some(Reuse { kept: &kept, unwritten: &mut only_stream })).unwrap();
+        assert_eq!((again[0].reused, again[1].reused), (true, false));
+        let next = kept_after(&again, Some(&kept), 9, &[11, 11]);
+        let (a, b) = (next.geometries[0].unwrap(), next.geometries[1].unwrap());
+        assert_eq!((a.asked, a.frame), (7, 3));
+        assert_eq!((b.asked, b.frame), (11, 9));
+    }
+
+    /// A page found written by an asking after the one taken before the
+    /// read, or an answer that is not of a later asking, or memory that
+    /// cannot say, is not unwritten.
+    #[test]
+    fn a_range_is_unwritten_only_when_the_journal_can_say_so() {
+        // Nothing ever written, answered by a later asking.
+        assert!(untouched_since(7, 8, &[]));
+        // Pages written before the read's asking stay as they were.
+        assert!(untouched_since(7, 9, &[(3, 5), (4, 6)]));
+        // Found by the asking taken before the read: written before the read.
+        assert!(untouched_since(7, 9, &[(3, 7)]));
+        // A write after the read is noted above that asking, whoever notes
+        // it (the kernel's answer to another thread, or the memory's owner).
+        assert!(!untouched_since(7, 9, &[(3, 8)]));
+        assert!(!untouched_since(7, 9, &[(3, 5), (4, 8)]));
+        // The same asking's answer says nothing of what came after it.
+        assert!(!untouched_since(7, 7, &[]));
+        assert!(!untouched_since(7, 6, &[]));
+        // No asking was taken: the memory could not say.
+        assert!(!untouched_since(0, 9, &[]));
+    }
+
+    /// The decision over the journal's answers: a shader pending or landed
+    /// forbids it without asking; a page noted between the asking taken
+    /// before the read and the keep (any later number) is written; only an
+    /// answer that is later and finds nothing newer allows it.
+    #[test]
+    fn the_unwritten_decision_follows_its_answers() {
+        let never = || -> Option<(u64, Vec<(usize, u64)>)> { panic!("the journal was asked") };
+        assert!(!range_unwritten(7, true, false, never));
+        assert!(!range_unwritten(7, false, true, never));
+        assert!(range_unwritten(7, false, false, || Some((9, vec![(3, 5)]))));
+        assert!(!range_unwritten(7, false, false, || Some((9, vec![(3, 8)]))));
+        assert!(!range_unwritten(7, false, false, || Some((7, vec![]))));
+        assert!(!range_unwritten(7, false, false, || None));
+        assert!(!range_unwritten(0, false, false, || Some((9, vec![]))));
+    }
+
+    /// The sizes DXR gave a structure are taken by an update of it and by
+    /// nothing else.
+    #[test]
+    fn only_an_update_takes_the_kept_sizes() {
+        let (stream, _) = stream_geometry();
+        let mut held = Entry::new(0x100, alloc(0x1_0000_1000, 0x1000), Signature::of(&[stream]), ALLOW_UPDATE, 0, false);
+        let sizes = Sizes { result: 0x800, scratch: 0x100, update_scratch: 0x80 };
+        held.sizes = Some(sizes);
+        assert_eq!(sizes_kept(Over::Update, Some(&held), true), Some(sizes));
+        assert_eq!(sizes_kept(Over::Rebuild, Some(&held), true), None);
+        assert_eq!(sizes_kept(Over::Fresh, Some(&held), true), None);
+        assert_eq!(sizes_kept(Over::Update, Some(&held), false), None);
+        assert_eq!(sizes_kept(Over::Update, None, true), None);
+        held.sizes = None;
+        assert_eq!(sizes_kept(Over::Update, Some(&held), true), None);
+    }
+
+    /// Kept checks are offered to an update of ours only: not to a build,
+    /// not to a rebuild, not with the switch off, and not at an address the
+    /// card's verdict marked.
+    #[test]
+    fn kept_checks_go_to_an_update_that_nothing_forbids() {
+        let (stream, bytes) = stream_geometry();
+        let mut held = Entry::new(0x100, alloc(0x1_0000_1000, 0x1000), Signature::of(&[stream]), ALLOW_UPDATE, 0, false);
+        // Nothing kept yet.
+        assert!(kept_checks(Over::Update, Some(&held), false, true).is_none());
+        held.checked = kept_of(&stream, &bytes);
+        assert_eq!(kept_checks(Over::Update, Some(&held), false, true), Some(&held.checked));
+        assert!(kept_checks(Over::Fresh, Some(&held), false, true).is_none());
+        assert!(kept_checks(Over::Rebuild, Some(&held), false, true).is_none());
+        assert!(kept_checks(Over::Update, Some(&held), true, true).is_none());
+        assert!(kept_checks(Over::Update, Some(&held), false, false).is_none());
+        assert!(kept_checks(Over::Update, None, false, true).is_none());
+    }
+
+    /// What an update of ours may keep is of the shape the signature says: a
+    /// changed count, format or flip is another signature, so the title's
+    /// update of it is a rebuild, which keeps nothing; the same geometry is
+    /// an update, with the sizes DXR gave the structure.
+    #[test]
+    fn a_changed_shape_is_a_rebuild_and_keeps_nothing() {
+        let (stream, bytes) = stream_geometry();
+        let mut held = Entry::new(0x100, alloc(0x1_0000_1000, 0x1000), Signature::of(&[stream]), ALLOW_UPDATE, 0, false);
+        held.checked = kept_of(&stream, &bytes);
+        held.sizes = Some(Sizes { result: 0x800, scratch: 0x100, update_scratch: 0x80 });
+        let at = 0x5000;
+        for g in [
+            GeometryDesc { index_count: 297, ..stream },
+            GeometryDesc { index_format: 57, ..stream },
+            GeometryDesc { vertex_stride: 0x000C, ..stream },
+            GeometryDesc { vertex_count: 121, ..stream },
+        ] {
+            let (over, _) = bottom_how(Some(&held), &Signature::of(&[g]), 0x21, at, at);
+            assert_eq!(over, Over::Rebuild);
+            assert!(kept_checks(over, Some(&held), false, true).is_none());
+        }
+        let (over, _) = bottom_how(Some(&held), &Signature::of(&[stream]), 0x21, at, at);
+        assert_eq!(over, Over::Update);
+        assert!(kept_checks(over, Some(&held), false, true).is_some());
+        assert_eq!(sizes_kept(over, Some(&held), true).map(|s| s.result), Some(0x800));
     }
 }

@@ -11215,6 +11215,18 @@ mod view_limit_tests {
             assert!(bad.is_empty(), "unexpected D3D12 heap validation errors: {bad:?}");
         }
     }
+
+    #[test]
+    fn a_slot_never_made_shows_none_and_has_nothing_to_free() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        // The pass over textures picked by index leaves the walk of the
+        // pages out for such a slot on a full card; nothing of it exists to
+        // be freed by `texture_slot_gone` either.
+        assert!(heap.shows_none(0));
+        assert!(!heap.texture_slot_gone(0));
+    }
 }
 
 thread_local! {

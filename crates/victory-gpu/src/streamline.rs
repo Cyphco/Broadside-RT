@@ -39,6 +39,15 @@
 //!   `VICTORY_RR_PRESET`, the specular motion vectors by
 //!   `VICTORY_RR_SPECULAR_MOTION` (docs/dlss.md has the contract and what
 //!   was seen running).
+//! - `VICTORY_DLSS_NR=1` (needs `VICTORY_DLSS=1`; asked without it a warning
+//!   and no change): DLSS Neural Rendering, Streamline feature 1004. Its
+//!   plugin is added to the features handed to Streamline beside Ray
+//!   Reconstruction's, support and the requirements Streamline states (OS and
+//!   driver minimums included) and the buffer tags it says are required are
+//!   logged, and the plugin and the model are looked for in the Streamline
+//!   folder and their signatures checked ([`nr`]). It draws nothing: the
+//!   options header is not public, so no evaluate call is made. Unset, no
+//!   feature is added and nothing else is done.
 //! - `VICTORY_RR_TARGETS=1` (or a list of upscaling numbers): diagnostics
 //!   that log the textures the title's passes write around the upscale
 //!   ([`targets`]).
@@ -122,6 +131,8 @@ pub struct Asked {
     pub reflex: Option<Reflex>,
     /// `VICTORY_DLSS_RR=1`: DLSS Ray Reconstruction's plugin is loaded beside DLSS (it needs `VICTORY_DLSS=1`); it draws in place of Super Resolution wherever the title's G-buffer is found and converted that frame, once the survey has confirmed the reading ([`survey`]), and Super Resolution takes every other upscale.
     pub rr: bool,
+    /// `VICTORY_DLSS_NR=1`: DLSS Neural Rendering's feature (1004) is added to those Streamline loads, asked about and its two files checked ([`nr`]); it needs `VICTORY_DLSS=1` and draws nothing (its options header is not public).
+    pub nr: bool,
     /// `VICTORY_RR_PRESET=default|d|e|f`: the Ray Reconstruction model for
     /// every mode ([`plan::rr_preset`]; unset is the default, 0). `None`: the
     /// name is not one of them, and Ray Reconstruction stays off for the run
@@ -184,6 +195,7 @@ impl Asked {
             present_hook: on("VICTORY_STREAMLINE_PRESENT"),
             reflex,
             rr: on("VICTORY_DLSS_RR"),
+            nr: on("VICTORY_DLSS_NR"),
             // (an unknown model name is no error here: it would take all of
             // DLSS down, where it only concerns Ray Reconstruction)
             rr_preset: var("VICTORY_RR_PRESET").map_or(Some(0), |name| plan::rr_preset(&name)),
@@ -277,6 +289,7 @@ macro_rules! once {
 
 pub(crate) mod fg_rect;
 pub(crate) mod fsr;
+pub(crate) mod nr;
 
 struct Library(windows_sys::Win32::Foundation::HMODULE);
 
@@ -323,6 +336,8 @@ struct Plan {
     reflex: Option<Reflex>,
     /// DLSS Ray Reconstruction: asked for (VICTORY_DLSS_RR), DLSS on, and supported here.
     rr: bool,
+    /// DLSS Neural Rendering: what was found when it was asked for (VICTORY_DLSS_NR) with DLSS on; `None`: not asked.
+    nr: Option<nr::Status>,
 }
 
 static PLAN: OnceLock<Plan> = OnceLock::new();
@@ -356,6 +371,11 @@ static FG_READY: AtomicBool = AtomicBool::new(false);
 /// times. While it is false every call made of Streamline is as without the
 /// switch.
 static REFLEX_READY: AtomicBool = AtomicBool::new(false);
+/// Reflex low latency is on and paces the process: Reflex by itself, or
+/// frame generation's own low-latency mode while it is on ([`set_reflex`]
+/// keeps it current). Read by the card-awake job, which must not count while
+/// Reflex measures the card's queues.
+static REFLEX_ON: AtomicBool = AtomicBool::new(false);
 /// The frames Reflex by itself has markers for, shared by the title's
 /// threads and the presenting one. Held from deciding a frame's markers
 /// until their token is made ([`TOKENS`] is then held), and let go before
@@ -588,6 +608,9 @@ pub fn init(asked: &Asked) -> Available {
             "VICTORY_RR_PRESET={}: not one of default, d, e, f; Ray Reconstruction stays off for this run and Super Resolution takes every upscaling",
             std::env::var("VICTORY_RR_PRESET").unwrap_or_default()
         );
+    }
+    if asked.nr && !asked.dlss {
+        tracing::warn!("VICTORY_DLSS_NR=1: neural rendering is an uplift on the viewport DLSS upscales, so it needs VICTORY_DLSS=1; it stays off");
     }
     let mfg_loaded = mfg_loaded();
     let outcome = if !asked.any() {
@@ -884,11 +907,17 @@ fn load_and_init(asked: &Asked, require_line: bool, mfg_loaded: bool) -> Result<
     // Ray Reconstruction is loaded with DLSS and a model name it knows
     // (an unknown one is warned of where the switches are read)
     let rr_asked = asked.rr && asked.dlss && asked.rr_preset.is_some();
+    // Neural rendering is its own feature on the same viewport, so it too needs DLSS; unset, it
+    // adds nothing to the list.
+    let nr_asked = asked.nr && asked.dlss;
     let mut features = Vec::new();
     if asked.dlss {
         features.push(abi::FEATURE_DLSS);
         if rr_asked {
             features.push(abi::FEATURE_DLSS_RR);
+        }
+        if nr_asked {
+            features.push(abi::FEATURE_DLSS_NR);
         }
     }
     if framegen_asked {
@@ -994,6 +1023,26 @@ fn load_and_init(asked: &Asked, require_line: bool, mfg_loaded: bool) -> Result<
             );
         }
     }
+    // Neural rendering: the plugin and the model are looked for and their signatures checked
+    // before Streamline is asked, so that a file changed after signing is said apart from "not
+    // supported here". Absent or unsigned is a warning and nothing more.
+    let nr = nr_asked.then(|| {
+        let files = nr::inspect(&asked.dir, signature_status);
+        nr::log_files(&asked.dir, &files);
+        let nr_supported = report("DLSS Neural Rendering", abi::FEATURE_DLSS_NR, supported(abi::FEATURE_DLSS_NR), sl).is_ok();
+        if nr_supported {
+            log_required_tags(sl, abi::FEATURE_DLSS_NR, "DLSS Neural Rendering");
+        }
+        nr::Status {
+            dir: asked.dir.display().to_string(),
+            parts: files,
+            supported: nr_supported,
+            requirements: requirements_text(sl, abi::FEATURE_DLSS_NR),
+            tags: required_tag_kinds(sl, abi::FEATURE_DLSS_NR)
+                .ok()
+                .map(|kinds| kinds.iter().map(|&k| abi::buffer_name(k)).collect()),
+        }
+    });
     // Reflex is asked about once: for frame generation, which needs it (above), or
     // for itself (`VICTORY_REFLEX`), here only when frame generation did not ask.
     let reflex_supported = framegen
@@ -1027,16 +1076,18 @@ fn load_and_init(asked: &Asked, require_line: bool, mfg_loaded: bool) -> Result<
     if asked.rr {
         tracing::info!(rr, "Streamline: DLSS Ray Reconstruction is asked for (VICTORY_DLSS_RR); it draws in place of Super Resolution wherever the title's G-buffer is found and converted that frame, once the G-buffer survey confirms the reading, and Super Resolution takes every other upscale");
     }
-    let _ = PLAN.set(Plan { asked: asked.clone(), dlss, framegen, reflex, rr });
+    let _ = PLAN.set(Plan { asked: asked.clone(), dlss, framegen, reflex, rr, nr });
     Ok(InitOutcome { available: Available { dlss, framegen, fsr_framegen: false }, no_dlss, no_dlss_fg })
 }
 
-/// Logs whether a feature is supported, with its requirements; passes through the result.
-fn report(name: &str, feature: u32, supported: Result<(), Option<i32>>, sl: &Sl) -> Result<(), Option<i32>> {
+/// What Streamline states a feature needs, with what it detected here: the OS and driver
+/// versions (the minimums are read from this answer, never written into the code), and
+/// the scheduling and v-sync flags. `None`: it did not answer.
+fn requirements_text(sl: &Sl, feature: u32) -> Option<String> {
     let mut requirements: abi::FeatureRequirements = unsafe_zeroed_requirements();
     // SAFETY: a structure to fill.
     let asked = unsafe { (sl.get_feature_requirements)(feature, &mut requirements) };
-    let needs = (asked == 0).then(|| {
+    (asked == 0).then(|| {
         format!(
             "OS {} (needs {}), driver {} (needs {}){}{}",
             requirements.os_version_detected,
@@ -1046,7 +1097,12 @@ fn report(name: &str, feature: u32, supported: Result<(), Option<i32>>, sl: &Sl)
             if requirements.flags & abi::REQUIRES_HARDWARE_SCHEDULING != 0 { ", hardware GPU scheduling" } else { "" },
             if requirements.flags & abi::REQUIRES_VSYNC_OFF != 0 { ", v-sync off" } else { "" },
         )
-    });
+    })
+}
+
+/// Logs whether a feature is supported, with its requirements; passes through the result.
+fn report(name: &str, feature: u32, supported: Result<(), Option<i32>>, sl: &Sl) -> Result<(), Option<i32>> {
+    let needs = requirements_text(sl, feature);
     match supported {
         Ok(()) => {
             tracing::info!(requirements = needs.as_deref().unwrap_or("?"), "Streamline: {name} is supported on this GPU");
@@ -1066,22 +1122,37 @@ fn report(name: &str, feature: u32, supported: Result<(), Option<i32>>, sl: &Sl)
 /// Logs the buffer tags a feature's plugin says it needs, by name, so the
 /// required set is read from the plugin and not guessed.
 fn log_required_tags(sl: &Sl, feature: u32, name: &str) {
+    let raw = match required_tag_kinds(sl, feature) {
+        Ok(raw) => raw,
+        Err(why) => {
+            tracing::warn!("Streamline: {name}: no requirements to read: {why}");
+            return;
+        }
+    };
+    if raw.is_empty() {
+        tracing::info!("Streamline: {name} names no required buffer tags");
+        return;
+    }
+    let names: Vec<&str> = raw.iter().map(|&kind| abi::buffer_name(kind)).collect();
+    tracing::info!(tags = ?names, kinds = ?raw, "Streamline: {name} says it needs these buffer tags");
+}
+
+/// The buffer kinds a feature's plugin says it needs: empty where it names none (or an
+/// implausible count: more than 64 is not read), an error with Streamline's own result
+/// where it did not answer.
+fn required_tag_kinds(sl: &Sl, feature: u32) -> Result<Vec<u32>, String> {
     let mut requirements = unsafe_zeroed_requirements();
     // SAFETY: a structure to fill.
     let code = unsafe { (sl.get_feature_requirements)(feature, &mut requirements) };
     if code != 0 {
-        tracing::warn!("Streamline: {name}: no requirements to read: {} ({code})", abi::result_name(code));
-        return;
+        return Err(format!("{} ({code})", abi::result_name(code)));
     }
     let count = requirements.num_required_tags as usize;
     if requirements.required_tags.is_null() || !(1..=64).contains(&count) {
-        tracing::info!("Streamline: {name} names no required buffer tags");
-        return;
+        return Ok(Vec::new());
     }
     // SAFETY: the plugin's list, valid for the count it names, read at once.
-    let raw = unsafe { std::slice::from_raw_parts(requirements.required_tags, count) }.to_vec();
-    let names: Vec<&str> = raw.iter().map(|&kind| abi::buffer_name(kind)).collect();
-    tracing::info!(tags = ?names, kinds = ?raw, "Streamline: {name} says it needs these buffer tags");
+    Ok(unsafe { std::slice::from_raw_parts(requirements.required_tags, count) }.to_vec())
 }
 
 fn unsafe_zeroed_requirements() -> abi::FeatureRequirements {
@@ -1350,6 +1421,17 @@ pub fn load_mod(what: &str, path: &Path) -> Result<(), u32> {
 /// The Authenticode signature of `path` (NVIDIA signs its DLLs), checked
 /// without going online.
 pub fn verify_signature(path: &Path) -> Result<(), String> {
+    let code = signature_status(path);
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(format!("{} is not validly signed ({:#x})", path.display(), code as u32))
+    }
+}
+
+/// `WinVerifyTrust`'s answer for `path`: 0 for a valid signature, else the code that says
+/// why not (a digest that no longer matches, no signature, an untrusted chain).
+fn signature_status(path: &Path) -> i32 {
     use windows_sys::Win32::Security::WinTrust::*;
     let file = wide(path);
     let mut info = WINTRUST_FILE_INFO {
@@ -1374,11 +1456,7 @@ pub fn verify_signature(path: &Path) -> Result<(), String> {
     data.dwStateAction = WTD_STATEACTION_CLOSE;
     // SAFETY: as above; closes the state the first call opened.
     unsafe { WinVerifyTrust(std::ptr::null_mut(), &mut action, (&raw mut data).cast()) };
-    if code == 0 {
-        Ok(())
-    } else {
-        Err(format!("{} is not validly signed ({:#x})", path.display(), code as u32))
-    }
+    code
 }
 
 fn load(path: &Path) -> Result<Sl, String> {
@@ -1512,6 +1590,12 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         functions.dlssd_get_state = f!(abi::FEATURE_DLSS_RR, c"slDLSSDGetState", abi::SlDlssdGetState);
         log_version(sl, abi::FEATURE_DLSS_RR, "DLSS Ray Reconstruction");
     }
+    // Neural rendering: only its version is asked, by Streamline's own function. No function of
+    // the plugin is bound: no public header names one (the options header is not public), and a name
+    // that is not in a public header does not go in this code.
+    if plan.nr.as_ref().is_some_and(|n| n.supported) {
+        log_version(sl, abi::FEATURE_DLSS_NR, "DLSS Neural Rendering");
+    }
     let mut queue = None;
     // Whether Reflex's options were set (they are set once).
     let mut reflex_set = false;
@@ -1605,6 +1689,11 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     if reflex_ready {
         REFLEX_READY.store(true, Release);
     }
+    // Reflex's options were set here (frame generation with `VICTORY_REFLEX`) or Reflex by
+    // itself runs. (Frame generation's own low-latency mode is set by `set_reflex`.)
+    if reflex_set || reflex_ready {
+        REFLEX_ON.store(true, Release);
+    }
     queue
 }
 
@@ -1636,6 +1725,7 @@ fn set_reflex(functions: &Functions, on: bool) {
     let options = reflex_options(mode);
     // SAFETY: filled options.
     let code = unsafe { reflex(&options) };
+    REFLEX_ON.store(standalone.is_some() || on, Release);
     tracing::info!(
         on,
         standalone = standalone.map_or("", |m| m.name()),
@@ -1841,6 +1931,12 @@ fn frame_token(sl: &Sl, index: u32) -> Option<Token> {
     // SAFETY: an out pointer and an index.
     let code = unsafe { (sl.get_new_frame_token)(&mut token, &index) };
     (code == 0 && !token.is_null()).then_some(Token { token, _in_use: in_use })
+}
+
+/// Whether Reflex low latency is on and paces the process (see [`REFLEX_ON`]).
+#[inline]
+pub(crate) fn reflex_on() -> bool {
+    REFLEX_ON.load(Acquire)
 }
 
 /// Whether Reflex by itself runs (`VICTORY_REFLEX`, with Streamline loaded
@@ -3052,6 +3148,12 @@ fn record_selected(
         return Err(format!("slDLSSSetOptions: {} ({code})", abi::result_name(code)).into());
     }
     let feature = if rr.is_some() { abi::FEATURE_DLSS_RR } else { abi::FEATURE_DLSS };
+    // Neural rendering is its own feature id on this viewport, not another Ray Reconstruction.
+    // Its evaluate call cannot be made (no public options), so this only says so, once; what
+    // is drawn is unchanged.
+    if let Some(status) = &plan.nr {
+        let _ = nr::evaluate(status);
+    }
     // ray reconstruction's model (only ever evaluated with a known name)
     let rr_preset = plan.asked.rr_preset.unwrap_or(0);
     if rr.is_some() {
@@ -4289,7 +4391,7 @@ fn shut_down() -> Option<String> {
         fsr::drop_swap_chain();
         host.drop_presenter();
     }
-    for ready in [&FG_READY, &DLSS_READY, &SWAP_CHAIN_PROXIED, &HUDLESS_WANTED, &REFLEX_READY, &RR_READY] {
+    for ready in [&FG_READY, &DLSS_READY, &SWAP_CHAIN_PROXIED, &HUDLESS_WANTED, &REFLEX_READY, &REFLEX_ON, &RR_READY] {
         ready.store(false, Release);
     }
     *lock(&SUBMITTED) = None;
@@ -4332,6 +4434,10 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
         asked.dir.display(),
         if available.dlss { "supported" } else { "NOT supported" },
     ));
+    // Neural rendering, where asked for: what Streamline and the two files answered at the start.
+    if let Some(status) = PLAN.get().and_then(|p| p.nr.as_ref()) {
+        lines.extend(nr::check_lines(status));
+    }
     if !device {
         return lines;
     }
@@ -4995,6 +5101,28 @@ mod tests {
         assert!(take_movie_plane(until));
         assert!(!take_movie_plane(until + 1));
         reset_gate();
+    }
+
+    /// Stand-in for `slReflexSetOptions` that accepts any options.
+    unsafe extern "C" fn reflex_ok(_: *const abi::ReflexOptions) -> i32 {
+        0
+    }
+
+    /// `reflex_on()` follows `set_reflex`: on and off with the request (no
+    /// `PLAN` is set in unit tests, so no standalone mode), and a missing
+    /// function leaves the flag as it was.
+    #[test]
+    fn set_reflex_drives_reflex_on() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let f = Functions { reflex_set_options: Some(reflex_ok), ..Default::default() };
+        set_reflex(&f, true);
+        assert!(reflex_on(), "Reflex on after set_reflex(true)");
+        set_reflex(&f, false);
+        assert!(!reflex_on(), "Reflex off after set_reflex(false)");
+        set_reflex(&f, true);
+        set_reflex(&Functions::default(), false);
+        assert!(reflex_on(), "Missing function is an early return and keeps the flag");
+        REFLEX_ON.store(false, Release);
     }
 }
 

@@ -72,6 +72,8 @@ pub const FEATURE_REFLEX: u32 = 3;
 pub const FEATURE_PCL: u32 = 4;
 pub const FEATURE_DLSS_G: u32 = 1000;
 pub const FEATURE_DLSS_RR: u32 = 1001;
+/// `sl::kFeatureDLSS_NR`, neural rendering (public in sl_core_types.h; its options header is not).
+pub const FEATURE_DLSS_NR: u32 = 1004;
 
 // Buffer types (`sl::BufferType`).
 pub const BUFFER_DEPTH: u32 = 0;
@@ -95,6 +97,12 @@ pub const BUFFER_TRANSPARENCY_LAYER: u32 = 51;
 pub const BUFFER_TRANSPARENCY_LAYER_OPACITY: u32 = 52;
 pub const BUFFER_SCREEN_SPACE_SUBSURFACE_SCATTERING_GUIDE: u32 = 58;
 pub const BUFFER_DEPTH_OF_FIELD_GUIDE: u32 = 64;
+// Neural rendering's uplift buffers (public in sl_core_types.h): the colour in, the colour out
+// (it may be the same resource as the input, an uplift in place), and an optional 4-channel
+// control mask.
+pub const BUFFER_UPLIFT_INPUT_COLOR: u32 = 70;
+pub const BUFFER_UPLIFT_OUTPUT_COLOR: u32 = 71;
+pub const BUFFER_UPLIFT_CONTROL_MASK: u32 = 72;
 
 /// The name of an `sl::BufferType`, for the log.
 pub fn buffer_name(kind: u32) -> &'static str {
@@ -120,6 +128,9 @@ pub fn buffer_name(kind: u32) -> &'static str {
         BUFFER_TRANSPARENCY_LAYER_OPACITY => "transparency layer opacity",
         BUFFER_SCREEN_SPACE_SUBSURFACE_SCATTERING_GUIDE => "subsurface scattering guide",
         BUFFER_DEPTH_OF_FIELD_GUIDE => "depth of field guide",
+        BUFFER_UPLIFT_INPUT_COLOR => "uplift input colour",
+        BUFFER_UPLIFT_OUTPUT_COLOR => "uplift output colour",
+        BUFFER_UPLIFT_CONTROL_MASK => "uplift control mask",
         _ => "?",
     }
 }
@@ -997,6 +1008,19 @@ mod tests {
         assert_eq!(buffer_name(BUFFER_ALBEDO), "diffuse albedo");
         assert_eq!(buffer_name(BUFFER_NORMAL_ROUGHNESS), "normals and roughness");
         assert_eq!(buffer_name(9999), "?");
+    }
+
+    /// Neural rendering's public declarations: the constants and their names only (its
+    /// options header is not public, so no structure is laid out).
+    #[test]
+    fn neural_rendering_constants_and_buffer_names() {
+        assert_eq!(FEATURE_DLSS_NR, 1004);
+        assert_eq!([BUFFER_UPLIFT_INPUT_COLOR, BUFFER_UPLIFT_OUTPUT_COLOR, BUFFER_UPLIFT_CONTROL_MASK], [70, 71, 72]);
+        assert_eq!(buffer_name(BUFFER_UPLIFT_INPUT_COLOR), "uplift input colour");
+        assert_eq!(buffer_name(BUFFER_UPLIFT_OUTPUT_COLOR), "uplift output colour");
+        assert_eq!(buffer_name(BUFFER_UPLIFT_CONTROL_MASK), "uplift control mask");
+        // beside Ray Reconstruction's feature id, not on it
+        assert_ne!(FEATURE_DLSS_NR, FEATURE_DLSS_RR);
     }
 
     #[test]

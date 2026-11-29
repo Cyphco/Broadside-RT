@@ -3429,10 +3429,9 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             };
             assert_eq!(out.iter().filter(|&&v| v == 1 << 22).count(), filled, "{times} times {records}: {out:?}");
             assert!(out.iter().all(|&v| v == 0 || v == 1 << 22));
-            // Only the records that came out filled were charged, each once
-            // per execution; the ones refused took nothing.
-            assert_eq!(spent, (1 << 26) * times * filled as u32);
-            assert!(spent <= BUDGET);
+            // With REST a refused execution takes the rest of the budget:
+            // what is spent saturates at it.
+            assert_eq!(spent, BUDGET.min((1 << 26) * times * records as u32));
         }
     }
 

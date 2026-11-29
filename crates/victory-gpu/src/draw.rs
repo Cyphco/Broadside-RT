@@ -276,6 +276,39 @@ fn bake_exact() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_EXACT").is_none_or(|v| v != "0"))
 }
 
+/// Slots of the pass over the textures picked by index that were held back
+/// on a full card without the walk of the pages their placed view covers,
+/// because no host view was ever made for them ([`walk_skipped_when_held`]).
+pub(crate) static HEAP_TEXTURES_HELD_SKIP: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the walk of a placed view's pages is left out for a slot: the
+/// card has no room and the slot shows nothing yet, so it stays held back
+/// whatever the walk finds (`shows_none`: [`crate::descriptor::host::HostHeap::shows_none`]).
+fn walk_skipped_when_held(room: bool, shows_none: bool) -> bool {
+    !room && shows_none
+}
+
+/// Whether the flights in the air are settled before a bake reads title
+/// memory on the CPU (`VICTORY_BAKE_SETTLE=0`: no). Only asked where
+/// placed order or placed reads let a submission skip the wait for them
+/// ([`crate::host::placed_in_flight`]); settling drains every flight under
+/// the submission lock, so it is not done where nothing needs it.
+fn bake_settle() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        bake_settle_wanted(
+            std::env::var_os("VICTORY_BAKE_SETTLE").as_deref(),
+            crate::host::placed_in_flight(),
+        )
+    })
+}
+
+/// [`bake_settle`] over its two inputs: the switch (unset or anything but
+/// "0" is on) and whether placed copies can leave flights in the air.
+fn bake_settle_wanted(var: Option<&std::ffi::OsStr>, placed: bool) -> bool {
+    placed && var.is_none_or(|v| v != "0")
+}
+
 /// Whether a texture found changed with nothing to tell of it is looked at
 /// again in the next frame (`VICTORY_RECHECK_SOON=0`: after four, as
 /// before).
@@ -4064,6 +4097,14 @@ impl State {
             let exact = bake_exact();
             if let (Some(gpu), Some(BakeList(bake_list))) = (gpu, bake_slot.as_ref()) {
                 let mut sync = BakeSync { publish: Vec::new(), keep: Vec::new() };
+                // With placed order or placed reads a submission no longer
+                // waits for the flights in the air, and `bake_sources` reads
+                // the title's constants and records on the CPU, which those
+                // flights may still be writing (colour noise on skin). Settle
+                // them once first. `VICTORY_BAKE_SETTLE=0`: not.
+                if bake_settle() {
+                    crate::host::settle_for_fence();
+                }
                 crate::texture::BAKING.set(exact);
                 self.flush_for_bake(bake_list, host, Some(&mut sync));
                 let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
@@ -4579,34 +4620,58 @@ impl State {
             let mut first_upload = false;
             // The view the slot holds now, read once for the looks below.
             let held = rest(1, || heap.handle(index).and_then(crate::descriptor::view));
+            // The walk of the pages a placed view covers: streamed out (the
+            // slot is let go), mapped in part (only that part goes up), or
+            // all there. Run in place, or, for a slot on a full card that
+            // shows nothing yet, only once the held-back decision below has
+            // let it through.
+            macro_rules! walk_pages {
+                ($address:expr, $len:expr) => {
+                    let (address, len) = ($address, $len);
+                    let mapped = timed(1, || crate::texture::mapped_bytes(address as *const u8, len as usize));
+                    if mapped == 0 {
+                        HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
+                        outcome(slot_outcome::AWAY);
+                        // Streamed out: what the slot showed is let go.
+                        rest(0, || host.texture_slot_gone(index));
+                        tells.tell(index, write, Told::Later(frame, most));
+                        continue;
+                    }
+                    rest(0, || host.texture_slot_here(index));
+                    there = Some(mapped);
+                    if mapped < len {
+                        if mapped <= rest(0, || host.texture_slot_mapped(index)) {
+                            HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
+                            outcome(slot_outcome::NO_MORE);
+                            tells.tell(index, write, Told::Later(frame, most));
+                            continue;
+                        }
+                        if !crate::texture::committed(address as *const u8, 1) {
+                            HEAP_TEXTURES_PARTLY[2].fetch_add(1, Ordering::Relaxed);
+                        }
+                        partly = Some(mapped);
+                    }
+                };
+            }
+            // The pages a held-back candidate has not walked yet: set only for
+            // a slot whose walk waits for the decision below.
+            let mut placed_at = None;
             if let Some(View::Placed(false, resource, desc)) = &held && resource[0] != 1 {
                 is_texture = true;
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 let first = crate::resource::first_mip(desc);
                 let len = crate::resource::placed_bytes_from(resource, first).unwrap_or(1);
                 placed_len = len;
-                let mapped = timed(1, || crate::texture::mapped_bytes(address as *const u8, len as usize));
-                if mapped == 0 {
-                    HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
-                    outcome(slot_outcome::AWAY);
-                    // Streamed out: what the slot showed is let go.
-                    rest(0, || host.texture_slot_gone(index));
-                    tells.tell(index, write, Told::Later(frame, most));
-                    continue;
-                }
-                rest(0, || host.texture_slot_here(index));
-                there = Some(mapped);
-                if mapped < len {
-                    if mapped <= rest(0, || host.texture_slot_mapped(index)) {
-                        HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
-                        outcome(slot_outcome::NO_MORE);
-                        tells.tell(index, write, Told::Later(frame, most));
-                        continue;
-                    }
-                    if !crate::texture::committed(address as *const u8, 1) {
-                        HEAP_TEXTURES_PARTLY[2].fetch_add(1, Ordering::Relaxed);
-                    }
-                    partly = Some(mapped);
+                // On a full card a slot no host view was ever made for is
+                // most often held back below whatever the walk of its pages
+                // finds, and looked at again when there is room: the walk
+                // (VirtualQuery over the biggest textures) waits for it. A
+                // slot made already still walks, so `texture_slot_gone` frees
+                // the memory of one that streamed out.
+                if !room && walk_skipped_when_held(room, rest(0, || host.shows_none(index))) {
+                    placed_at = Some((address, len));
+                } else {
+                    walk_pages!(address, len);
                 }
             } else if let Some(View::Shader(object, _)) = &held
                 && let Some(len) = crate::resource::object_texture_bytes(*object as This)
@@ -4652,16 +4717,29 @@ impl State {
                     // hard 80% ceiling that keeps the target/buffer reserves.
                     let reserve = placed_len;
                     let visible = crate::sampled::sampled_lately(index, 120).unwrap_or(true);
-                    first_upload = visible
-                        && rest(6, || crate::resource::room_for_first_upload(memory, reserve))
-                        // Both checks use the bytes this upload actually
-                        // takes. The old 64 MiB floor let only two small
-                        // faces through per window and could refuse a face
-                        // while hundreds of MiB were still under the hard
-                        // ceiling. The window bounds the total per 5 s.
-                        && first_upload_reserve(reserve, memory, reserve);
+                    let room_ok = visible
+                        && rest(6, || crate::resource::room_for_first_upload(memory, reserve));
+                    // A slot whose walk was left out walks its pages now that
+                    // the room admits it, before it spends the window: one
+                    // whose walk ends it (streamed out, nothing more mapped)
+                    // never takes bytes of the window it will not upload.
+                    if room_ok && let Some((address, len)) = placed_at.take() {
+                        walk_pages!(address, len);
+                    }
+                    // Both checks use the bytes this upload actually
+                    // takes. The old 64 MiB floor let only two small
+                    // faces through per window and could refuse a face
+                    // while hundreds of MiB were still under the hard
+                    // ceiling. The window bounds the total per 5 s.
+                    first_upload = room_ok && first_upload_reserve(reserve, memory, reserve);
                     if !first_upload {
-                        refused += 1;
+                        // Held without a walk: cheap, so it stays out of the
+                        // count that bounds the costly work of one pass.
+                        if placed_at.is_some() {
+                            HEAP_TEXTURES_HELD_SKIP.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            refused += 1;
+                        }
                         outcome(slot_outcome::HELD);
                         if full_card_pass() {
                             // Held back for the frames of about four seconds
@@ -8676,7 +8754,31 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{SharedTables, staging_budget_per_frame};
+    use super::{
+        SharedTables, bake_settle_wanted, staging_budget_per_frame, walk_skipped_when_held,
+    };
+    use std::ffi::OsStr;
+
+    #[test]
+    fn the_walk_is_skipped_only_on_a_full_card_for_a_slot_showing_nothing() {
+        assert!(walk_skipped_when_held(false, true));
+        // A slot already made still walks, so a streamed-out one is freed.
+        assert!(!walk_skipped_when_held(false, false));
+        // With room the walk is the pass's work.
+        assert!(!walk_skipped_when_held(true, true));
+        assert!(!walk_skipped_when_held(true, false));
+    }
+
+    #[test]
+    fn a_bake_settles_only_with_placed_copies_and_the_switch_not_off() {
+        // On by default where placed copies leave flights in the air.
+        assert!(bake_settle_wanted(None, true));
+        assert!(bake_settle_wanted(Some(OsStr::new("1")), true));
+        // The switch turns it off.
+        assert!(!bake_settle_wanted(Some(OsStr::new("0")), true));
+        // Without placed copies nothing is settled, switch or not.
+        assert!(!bake_settle_wanted(None, false));
+    }
 
     #[test]
     fn shared_tables_go_back_with_the_last_list() {

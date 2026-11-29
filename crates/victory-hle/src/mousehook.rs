@@ -1,4 +1,4 @@
-//! Native 1:1 mouse camera aiming hook for Unspecified Xbox Game
+//! Native 1:1 mouse camera aiming hook for the title
 //! (build 1.0.2.1; RVAs from the preferred base `0x140000000`), enabled by
 //! default (`VICTORY_NATIVE_MOUSE=0` disables it).
 //!
@@ -359,7 +359,7 @@ unsafe fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32) -
     false
 }
 
-/// Returns `true` when Unspecified Xbox Game has `hud_quick_select` (Weapon / Equipment / Radio
+/// Returns `true` when the title has `hud_quick_select` (Weapon / Equipment / Radio
 /// radial wheel) visible (and the F1 settings menu, pause menu, or shop menu is closed).
 pub fn is_radial_wheel_active() -> bool {
     if victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed) {
@@ -397,7 +397,7 @@ pub fn is_radial_wheel_active() -> bool {
     false
 }
 
-/// Returns `true` when the F1 settings overlay is open, or when Unspecified Xbox Game is on
+/// Returns `true` when the F1 settings overlay is open, or when the title is on
 /// a pause menu, map, frontend UI, modal UI, or startup screen before a
 /// local player exists.
 pub fn is_menu_or_paused() -> bool {
@@ -447,7 +447,7 @@ pub fn is_menu_or_paused() -> bool {
 
 /// Resolves an entity's ECS component pointer from a `(stride, map, pools)` table.
 ///
-/// Matches Unspecified Xbox Game v1.0.2.1 (`0x144e63d10` / `0x14529f640` / `0x140adfb80` / `0x144fc0920`).
+/// Matches the title v1.0.2.1 (`0x144e63d10` / `0x14529f640` / `0x140adfb80` / `0x144fc0920`).
 unsafe fn ecs_slot_ptr(
     ent_idx: usize,
     stride: usize,

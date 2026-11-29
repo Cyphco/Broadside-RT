@@ -64,7 +64,7 @@ const SOURCE: &str = r#"
 // output's): 0 leaves both planes full-frame exactly as before; below 1 the
 // interface is kept at its console aspect and the world keeps the bars.
 // The rest is the HDR output (VICTORY_HDR). out_kind 0 keeps the original
-// gamma-space blend. 1 blends in linear light and writes PQ/Rec.2020, for the
+// gamma-space blend (3: one plane alone onto a float chain, unclamped). 1 blends in linear light and writes PQ/Rec.2020, for the
 // HDR10 swap chain. 2 blends the same way and writes gamma 2.2/Rec.709: the
 // way down for a title that renders HDR when the swap chain is not HDR10.
 // Spaces: 0 gamma 2.2 / Rec.709, 1 linear scRGB (1.0 = 80 nits), 2 PQ / Rec.2020,
@@ -180,6 +180,12 @@ float3 clean(float3 x) {
 }
 float4 ps(V v) : SV_Target {
     float4 s = plane(scene, scene_source, scene_place, v.uv);
+    // out_kind 3: one plane alone onto a float swap chain (a packed float
+    // scene no chain takes, R11G11B10 or R9G9B9E5), unclamped, as a copy
+    // into a chain of its family would show it; a NaN is no light.
+    if (out_kind == 3) {
+        return float4(isnan(s.rgb) ? float3(0, 0, 0) : s.rgb, 1);
+    }
     // Preserve bright and saturated highlights. The overlay is blended only
     // afterwards, so opaque phone/interface pixels retain their own colour.
     // (Display-space: on the original path only, not on an HDR plane's
@@ -231,12 +237,6 @@ float4 ps(V v) : SV_Target {
         return float4(pow(saturate(sum), 1.0 / 2.2), 1);
     }
     return float4(pq_encode(sum), 1);
-}
-// One plane alone, unclamped: what a copy into a swap chain of its family
-// would show (a float swap chain keeps values above one).
-[RootSignature(RS)]
-float4 ps_single(V v) : SV_Target {
-    return float4(scene.SampleLevel(smooth_, v.uv, 0).rgb, 1);
 }
 "#;
 
@@ -468,6 +468,11 @@ impl Composer {
                     h.paper_nits.to_bits(),
                     h.over_on as u32,
                 ],
+                // One plane alone onto a float back buffer: kept above one
+                // (`out_kind` 3), as upstream's single-plane composer did.
+                None if overlay.is_none() && back.GetDesc().Format == DXGI_FORMAT_R16G16B16A16_FLOAT => {
+                    [fit.to_bits(), 3, 0, 0, 0, 0]
+                }
                 None => [fit.to_bits(), 0, 0, 0, 0, 0],
             };
             constants[PLANE_CONSTANTS as usize..].copy_from_slice(&tail);

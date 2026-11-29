@@ -507,7 +507,7 @@ enum Command {
     #[cfg(windows)]
     GetDlss {
         /// DLSS Ray Reconstruction's two files as well (46 MB more): what
-        /// `play --ray-reconstruction` and RAY RECONSTRUCTION in F1 load.
+        /// `play` loads with DLSS (on unless `--no-ray-reconstruction`).
         #[arg(long)]
         ray_reconstruction: bool,
     },

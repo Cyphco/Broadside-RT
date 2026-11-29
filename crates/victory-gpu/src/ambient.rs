@@ -405,7 +405,7 @@ void place(uint3 at : SV_DispatchThreadID) {
 
 #ifdef GATHER
 [RootSignature(RS)]
-[numthreads(8, 2, 1)]
+[numthreads(16, 2, 1)]
 void gather(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
@@ -671,6 +671,11 @@ const LEAST: usize = 13;
 const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
+
+/// Thread groups of the gather over the 160 by 90 points: groups of 16 by 2
+/// threads (32, a whole wave on the card), so 10 by 45. Kept beside the
+/// `numthreads` of `gather` in [`SOURCE`].
+const GATHER_GROUPS: [u32; 2] = [10, 45];
 
 struct Pass {
     root: ID3D12RootSignature,
@@ -1175,7 +1180,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             Role::Resolve => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 45, 1);
+                    run(&pass.gather, GATHER_GROUPS[0], GATHER_GROUPS[1], 1);
                     GATHERED.store(true, Ordering::Relaxed);
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
@@ -1184,7 +1189,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 // The points afresh, from this frame's depth: the diffuse
                 // stand-in makes them later in the frame.
                 run(&pass.place, 8, 9, 1);
-                run(&pass.gather, 20, 45, 1);
+                run(&pass.gather, GATHER_GROUPS[0], GATHER_GROUPS[1], 1);
                 GATHERED.store(true, Ordering::Relaxed);
                 run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
@@ -1196,6 +1201,24 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The groups of the gather cover every one of the 160 by 90 points
+    /// exactly once with the threads `gather` declares: a group count out of
+    /// step with `numthreads` leaves points unwritten or writes past them.
+    #[test]
+    fn gather_groups_cover_every_point() {
+        assert!(SOURCE.contains("#define PX 160") && SOURCE.contains("#define PY 90"));
+        let head = SOURCE.split("void gather(").next().unwrap_or_default();
+        let gather = head.rsplit("[numthreads(").next().unwrap_or_default();
+        assert!(gather.starts_with("16, 2, 1)]"), "gather declares {gather:?}");
+        assert_eq!(GATHER_GROUPS[0] * 16, 160);
+        assert_eq!(GATHER_GROUPS[1] * 2, 90);
+        // The points' buffer holds three float4 for each of them.
+        assert_eq!(
+            POINT_BYTES,
+            u64::from(GATHER_GROUPS[0] * 16 * GATHER_GROUPS[1] * 2) * 48
+        );
+    }
 
     /// Every pass compiles: one that did not would take the stand-in away
     /// at the first frame (and the one without a depth, itself alone).

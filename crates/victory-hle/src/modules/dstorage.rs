@@ -202,7 +202,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let files = Files::new(file, Io::chosen());
     let path = kept.encode_utf16().collect();
-    let file = File { files, path, name: kept.clone() };
+    let file = File { files, path, name: kept.clone(), told_short: AtomicBool::new(false) };
     let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), file);
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
@@ -405,6 +405,29 @@ struct File {
     name: String,
     /// The path as the title named it, for error records.
     path: Vec<u16>,
+    /// Whether a read past its end was told ([`File::cut_short`]).
+    told_short: AtomicBool,
+}
+
+impl File {
+    /// A read that met the end of the file before `end` (`END_OF_FILE`): the
+    /// title's archive index places data past what is on disk, so the file
+    /// is cut short, an incomplete copy. The title is told only that the
+    /// request failed and goes on without that data. Told once a file, with
+    /// its path and both sizes; whether this was the first time.
+    fn cut_short(&self, end: u64) -> bool {
+        if self.told_short.swap(true, Ordering::Relaxed) {
+            return false;
+        }
+        let on_disk = self.files.first.metadata().map(|m| m.len()).ok();
+        tracing::error!(
+            path = %self.name,
+            on_disk = ?on_disk,
+            read_to = end,
+            "dstorage: a game file is shorter than the title reads: it is cut short, and the game goes on without what is missing; a complete copy of this file is needed"
+        );
+        true
+    }
 }
 
 /// The path of the file `request` reads from; empty for a request whose
@@ -2579,9 +2602,8 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         return Ok(());
     }
     // SAFETY: a file object we created; the title keeps it open.
-    let files = &unsafe { &*request.source.cast::<Instance<File>>() }
-        .state
-        .files;
+    let file = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    let files = &file.files;
     let started = std::time::Instant::now();
     let (mut done, mut tries) = (0, 0);
     let result = loop {
@@ -2589,7 +2611,10 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
             break Ok(());
         }
         let error = match files.read_at(&mut out[done..], request.offset + done as u64) {
-            Ok(0) => break Err(END_OF_FILE),
+            Ok(0) => {
+                file.cut_short(request.offset + out.len() as u64);
+                break Err(END_OF_FILE);
+            }
             Ok(n) => {
                 done += n;
                 continue;
@@ -3123,6 +3148,33 @@ mod tests {
         let none = (count, record.command_type, record.hresult);
         assert_eq!(none, (0, COMMAND_NONE, 0));
         void(queue, 0x40);
+    }
+
+    /// A read past the end of a file tells, once, that the file is cut
+    /// short; a read inside it does not.
+    #[test]
+    fn a_read_past_the_end_tells_once_that_the_file_is_cut_short() {
+        let contents = pattern(4096);
+        let (_dir, file) = file_with(&contents);
+        // SAFETY: the file object `file_with` opened, kept open by `_dir`'s scope.
+        let state = &unsafe { &*file.cast::<Instance<File>>() }.state;
+        assert!(state.name.ends_with("data.bin"));
+        let (queue, array) = (new_queue(0), status_array(2));
+        let mut buffers = [[0u8; 16]; 2];
+        let [inside, past] = buffers.each_mut().map(|b| b.as_mut_ptr().cast());
+
+        enqueue(queue, &request(0, inside, 16, file, 0, 16));
+        enqueue_status(queue, array, 0);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        assert!(!state.told_short.load(Ordering::Relaxed));
+
+        enqueue(queue, &request(0, past, 16, file, 4090, 16));
+        enqueue_status(queue, array, 1);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 1), END_OF_FILE);
+        // Told by that request, so not again.
+        assert!(!state.cut_short(4106));
     }
 
     #[test]

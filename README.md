@@ -46,7 +46,7 @@ Enter starts with the recommended settings, or with your last ones. **C** walks 
 1. **Resolution:** 2560x1440, 1920x1080 upscaled to 1440, 3840x2160, **5120x1440 (32:9)**, **3440x1440 (21:9)**, or any width from 2560 to 7680 at 1440 high. (The game's output can only be patched at 1440 high so far: 16:10 and 2560x1080 are not possible yet.)
 2. **Window:** fullscreen with no border (default) or in a window.
 3. **Console profile:** Series X, the default and the one to use. Series S (1280x720 inside, much softer) is only for weaker cards.
-4. **DLSS:** Quality, Balanced, Performance, DLAA or off. With DLSS on, also **DLSS Ray Reconstruction** on or off (off by default: experimental and untested so far; NVIDIA's two files for it, 46 MB, are downloaded at the first start).
+4. **DLSS:** Quality, Balanced, Performance, DLAA or off. With DLSS on, also **DLSS Ray Reconstruction** on or off (on by default with DLSS; off with the answer, with RAY RECONSTRUCTION in F1, or with `VICTORY_DLSS_RR=0`; NVIDIA's two files for it, 46 MB, are downloaded at the first start, and where they do not arrive Super Resolution draws). Reflections and shadows still need a person's eyes for ghosting and smearing.
 5. **Frame generation:** ready to switch on in F1, **2x to 6x** from the start (3x and up need an RTX 50), or not loaded.
 6. **NVIDIA Reflex:** on + boost (default), on, or off (frame generation turns it on anyway).
 7. **HDR10** on or off (turn Windows HDR on first), and when on its **paper white**: how bright the menus, text and
@@ -628,7 +628,9 @@ speed, in the picture and in simply being able to play it:
   `nvngx_dlssd.dll`, 46 MB) come the same way and only where it is turned on:
   `Get-NVIDIA-DLSS.cmd -RayReconstruction` here, `victory get-dlss
   --ray-reconstruction` for the launcher, or by themselves at the next start
-  with `--ray-reconstruction` or RAY RECONSTRUCTION on in F1.
+  whenever DLSS is on and Ray Reconstruction is not turned off
+  (`--no-ray-reconstruction`, RAY RECONSTRUCTION off in F1, or
+  `VICTORY_DLSS_RR=0`).
 
 **Tested, not assumed**
 

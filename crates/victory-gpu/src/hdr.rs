@@ -867,6 +867,16 @@ mod win {
         }
     }
 
+    /// Whether the two planes of a present came in the wrong order: the
+    /// title, told HDR, has been seen to present its SDR interface first
+    /// (`base`: gamma 2.2 or linear paper white) and its HDR scene second
+    /// (`over`: PQ or scRGB). The scene has to go to the bottom, so the
+    /// caller swaps the planes when this is true.
+    pub(crate) fn scene_second(base: Space, over: Space) -> bool {
+        matches!(over, Space::Pq2020 | Space::Linear709)
+            && matches!(base, Space::Gamma22 | Space::LinearPaper)
+    }
+
     /// A single plane that can be copied untouched into the R10G10B10A2
     /// HDR10 back buffer.
     pub(crate) fn passthrough(space: Space, format: DXGI_FORMAT) -> bool {
@@ -1259,6 +1269,24 @@ mod tests {
         assert_eq!(pick_output(None, &[(1, [10, 10, 20, 20]), (2, [30, 30, 40, 40])]), Some(0));
         assert_eq!(pick_output(Some(5), &[]), None);
         assert_eq!(pick_output(None, &[]), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_hdr_scene_goes_under_an_sdr_interface_presented_first() {
+        use Space::*;
+        // an SDR interface first and an HDR scene second: swapped
+        // (four cases; seven with the three below)
+        for base in [Gamma22, LinearPaper] {
+            for over in [Pq2020, Linear709] {
+                assert!(scene_second(base, over), "{base:?} under {over:?}");
+            }
+        }
+        // the scene first (so the swap cannot repeat), two SDR planes, two HDR planes:
+        // left as they are
+        assert!(!scene_second(Pq2020, Gamma22));
+        assert!(!scene_second(Gamma22, Gamma22));
+        assert!(!scene_second(Pq2020, Pq2020));
     }
 
     #[cfg(windows)]

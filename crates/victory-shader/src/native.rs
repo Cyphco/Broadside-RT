@@ -1872,6 +1872,8 @@ mod tests {
             let sgprs = match root {
                 RootType::Table => 1,
                 RootType::Descriptor => 2,
+                // (As the reader takes them now: their dwords field.)
+                RootType::Constants => u32::from(e[20]),
                 RootType::ImmediateSampler => 0,
                 _ => return Err("an FSPX resource of an unknown root type"),
             };
@@ -1974,14 +1976,16 @@ mod tests {
     }
 
     #[test]
-    fn fspx_program_still_refuses_root_constants_and_unknown_records() {
-        // root constants are an error here whatever the pieces parser takes
+    fn fspx_program_takes_root_constants_by_their_count_and_refuses_unknown_records() {
+        // Root constants take as many SGPRs as their dwords field says
+        // (upstream e6aab8ae, for the loose compute parts); before, this
+        // reader refused them whatever the pieces parser took.
         let consts = record(0x41, 2, 0, [0, 0, 4], [1, 0, 0]);
         let part = fspx_part(false, &consts, 1);
-        assert!(matches!(
-            fspx_program(&part),
-            Err(Malformed("an FSPX resource of an unknown root type"))
-        ));
+        let p = fspx_program(&part).expect("root constants are read");
+        assert_eq!(p.layout.len(), 1);
+        assert!(matches!(p.layout[0].root, RootType::Constants));
+        assert_eq!(p.layout[0].sgprs, 1);
         let odd = record(0x44, 0, 0, [0; 3], [0; 3]);
         let part = fspx_part(false, &odd, 1);
         assert!(matches!(

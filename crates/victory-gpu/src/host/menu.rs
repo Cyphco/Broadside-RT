@@ -289,7 +289,12 @@ const ITEMS: &[Item] = &[
     // DLSS Ray Reconstruction (`streamline`, `VICTORY_DLSS_RR`): draws in place of Super Resolution wherever the title's
     // G-buffer is found and converted, once the run's survey has confirmed how it is read, and Super Resolution takes
     // every other upscale. Needs DLSS on; victory play and PLAY_FRAMEGEN.cmd fetch its two files at the next start.
-    Item { var: "VICTORY_DLSS_RR", label: "RAY RECONSTRUCTION", values: UNSET_ON, live: false },
+    // On with DLSS unless saved off: off is saved as 0, since an empty value is the default, which is on
+    // (in victory play, PLAY.cmd and PLAY_FRAMEGEN.cmd alike).
+    Item { var: "VICTORY_DLSS_RR", label: "RAY RECONSTRUCTION", values: &[("1", "ON"), ("0", "OFF")], live: false },
+    // DLSS Neural Rendering (`streamline::nr`, `VICTORY_DLSS_NR`): the plugin is probed and its files checked, and
+    // nothing is drawn by it, because its options header is not public. Needs DLSS on; applies at the next start.
+    Item { var: "VICTORY_DLSS_NR", label: "NEURAL RENDERING (OPTIONS PRIVATE)", values: UNSET_ON, live: false },
     // Its model (`streamline::plan::rr_preset`, `VICTORY_RR_PRESET`): D, E and F are Ray Reconstruction's own
     // transformer models, F the newest. F needs driver 580 or newer; on an older one NGX falls back by itself.
     Item { var: "VICTORY_RR_PRESET", label: "RAY RECONSTRUCTION MODEL", values: &[("", "DEFAULT"), ("f", "F (NEWEST)"), ("e", "E"), ("d", "D")], live: false },
@@ -351,9 +356,10 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_INDIRECT_BATCH", label: "INDIRECT BATCH", values: STAGES, live: false },
     // Lists' command allocators taken anew when 30 s old, idle pooled lists and spare scratch nobody took let go
     // (`crate::host::allocator_trim`; read once at start): for long sessions and PCs short of memory. Upstream's port of
-    // skornuta's memory stack; the row stands in for Zeitad/VIctory-NVIDIA-MemoryStack's profile switch. The log's
+    // skornuta's memory stack; the row stands in for Zeitad/VIctory-NVIDIA-MemoryStack's profile switch. On by
+    // default, as `victory play` sets it; OFF saves it empty, which takes the launcher's setting back. The log's
     // `memory sample` line shows what it did.
-    Item { var: "VICTORY_ALLOCATOR_TRIM", label: "TRIM LIST MEMORY (LONG PLAY)", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_ALLOCATOR_TRIM", label: "TRIM LIST MEMORY (LONG PLAY)", values: ON_UNSET, live: false },
     // Draws bring their bound targets and depth to their states once per list epoch (`draw::targets_once`).
     Item { var: "VICTORY_TARGETS_ONCE", label: "TARGETS ONCE", values: UNSET_ON, live: false },
     Item { var: "VICTORY_CARD_BUFFERS_MIN_KB", label: "CARD COMPARES FROM (KB)", values: &[("64", "64"), ("1024", "1024")], live: false },
@@ -581,6 +587,72 @@ fn about_item(var: &str) -> [&'static str; 3] {
         MFG => ABOUT_MFG,
         FORCE_MFG => ABOUT_FORCE_MFG,
         "VICTORY_SHADOW_LIFT" => ABOUT_SHADOW_LIFT,
+        // This fork's rows.
+        "VICTORY_UI_LETTERBOX" => [
+            "WITH A 21:9 OR 32:9 PICTURE: THE MENUS AND THE HUD STAY",
+            "16:9 IN THE MIDDLE, OR STRETCH ACROSS THE WHOLE WIDTH.",
+            "",
+        ],
+        "VICTORY_DLSS_RR" => [
+            "DLSS RAY RECONSTRUCTION CLEANS THE RAY TRACED LIGHT WHILE",
+            "IT UPSCALES. NEEDS DLSS ON. ITS TWO FILES ARE FETCHED AT",
+            "THE NEXT START.",
+        ],
+        "VICTORY_RR_PRESET" => [
+            "THE MODEL RAY RECONSTRUCTION RUNS. F IS THE NEWEST AND",
+            "NEEDS DRIVER 580 OR NEWER. DEFAULT: AS NVIDIA PICKS.",
+            "",
+        ],
+        "VICTORY_RT_HW" => [
+            "RAY TRACING ON THE RTX CARD CORES: THE WALKS THE GAME ASKS",
+            "FOR GO TO THE CARD. NEEDS RAY TRACING NATIVE ON. CHECK AND",
+            "BOUND ONLY ARE FOR MEASURING, CHECK IS SLOW.",
+        ],
+        "VICTORY_RT_NATIVE" => [
+            "RAY TRACING BUILT AND WALKED ON THE CARD AS THE GAME ASKS.",
+            "ON: MORE LIGHT AND REFLECTIONS, A LOWER FRAME RATE.",
+            "UNTESTED IN LONG RUNS AND ON WIDE PICTURES.",
+        ],
+        "VICTORY_REFLEX" => [
+            "NVIDIA REFLEX: LESS DELAY BETWEEN YOUR INPUT AND THE",
+            "PICTURE. BOOST KEEPS THE CARD CLOCKED UP. NEEDS DLSS OR",
+            "FRAME GENERATION ON.",
+        ],
+        "VICTORY_BAKE_TEXTURES_MS" => [
+            "BEFORE THE GAME BAKES A PICTURE OF ITS OWN, ON BRINGS",
+            "EVERY TEXTURE UP TO DATE FIRST (RIGHT, WITH HITCHES).",
+            "OFF: ONLY THE TEXTURES THE BAKE READS.",
+        ],
+        "VICTORY_CARD_STEPS_MOST" => [
+            "THE MOST STEPS DONE ON THE CARD FOR ONE SUBMISSION. MORE",
+            "WAITS LESS AND USES MORE CARD MEMORY.",
+            "",
+        ],
+        "VICTORY_PLACED_READS" => [
+            "FILLS BEHIND A COPY AT ITS PLACE ARE DONE ON THE CARD WHEN",
+            "THEY READ ONLY WHAT IT WRITES. UNTESTED: IT ONCE SHOWED",
+            "A CHARACTER AS COLOURED NOISE.",
+        ],
+        "VICTORY_PLACED_ORDER" => [
+            "A COPY AT ITS PLACE HOLDS UP ONLY WHAT COMES AFTER IT, AND",
+            "THE SUBMISSION IS CUT BEHIND ITS LIST. UNTESTED.",
+            "",
+        ],
+        "VICTORY_REFRESH_SPANS" => [
+            "ONE REFRESH PER HOST COPY BETWEEN THE GAME WRITES, OVER ALL",
+            "OF ITS RANGES, IN PLACE OF ONE FOR EACH RANGE.",
+            "",
+        ],
+        "VICTORY_ALLOCATOR_TRIM" => [
+            "LISTS TAKE NEW MEMORY FOR THEIR COMMANDS ONCE THE OLD IS 30",
+            "SECONDS OLD, AND IDLE LISTS AND SPARES ARE LET GO. FOR",
+            "LONG PLAY AND PCS SHORT OF MEMORY.",
+        ],
+        "VICTORY_TARGETS_ONCE" => [
+            "DRAWS BRING THEIR TARGETS AND DEPTH TO THE RIGHT STATE",
+            "ONCE PER LIST, NOT AT EVERY DRAW.",
+            "",
+        ],
         _ => [""; 3],
     }
 }
@@ -2034,6 +2106,11 @@ mod tests {
     use super::*;
     use crate::keybinds::control as bind;
 
+    /// The tests that change where the settings file is
+    /// (`VICTORY_MENU_FILE`, `VICTORY_HOME`) take this first: run side by
+    /// side, one saved into the other's file.
+    static SETTINGS_FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// The restart line's program path: every quote PowerShell knows doubled.
     #[test]
     fn the_program_path_doubles_every_quote() {
@@ -2058,7 +2135,8 @@ mod tests {
                 assert!(c == ' ' || (c.is_ascii() && glyph(c as u8) != glyph(b'#')), "{c:?} in {line}");
             }
         };
-        for item in ITEMS {
+        // (The HDR rows say what this run's output is, `crate::hdr::about`, not a line of their own.)
+        for item in ITEMS.iter().filter(|i| !super::HDR_ROWS.contains(&i.var)) {
             let about = about_item(item.var);
             assert!(!about[0].is_empty(), "{} ({}) says nothing", item.label, item.var);
             about.iter().for_each(|l| fits(l));
@@ -2084,6 +2162,7 @@ mod tests {
                 }
             }
         }
+        let _file = SETTINGS_FILE.lock().unwrap_or_else(|e| e.into_inner());
         let _restore = Restore(["VICTORY_MENU_FILE", "VICTORY_SHADOW_LIFT"].map(|key| (key, std::env::var_os(key))).into());
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("victory-settings.txt");
@@ -2093,7 +2172,8 @@ mod tests {
             std::env::remove_var("VICTORY_SHADOW_LIFT");
         }
         let row = ITEMS.iter().position(|i| i.var == "VICTORY_SHADOW_LIFT").unwrap();
-        let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
+        // The settings, then the keys' rows, as `Menu::new` lays them out.
+        let values: Vec<String> = ITEMS.iter().map(|i| i.var).chain(BINDS.iter().map(|b| b.var)).map(get).collect();
         let mut menu = Menu { started: values.clone(), values, at: row, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, capturing: None };
         assert_eq!(shown_value(&ITEMS[row], ""), "0% (OFF)");
         assert!(live(&ITEMS[row]));
@@ -2199,6 +2279,7 @@ mod tests {
 
     #[test]
     fn a_change_is_saved_at_once_however_the_game_was_started() {
+        let _file = SETTINGS_FILE.lock().unwrap_or_else(|e| e.into_inner());
         let home = std::env::temp_dir().join(format!("victory-menu-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         // SAFETY: no other test in this crate reads these two.
@@ -2312,6 +2393,9 @@ mod tests {
                     if !matches!(ITEMS[at].var, DLSS | FRAMEGEN) {
                         assert_eq!(about, about_item(ITEMS[at].var));
                     }
+                } else if at < ACTS {
+                    // A key's row says nothing more: its name and key are on it.
+                    assert_eq!(about, [""; 3]);
                 } else if at == ACTS {
                     assert_eq!(about, ABOUT_SAVE_RESTART);
                 } else if at == ACTS + 1 {

@@ -243,6 +243,25 @@ fn land_sent() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_MEMORY_LAND_SENT").is_some_and(|v| v == "1"))
 }
 
+/// Whether a page placed in an arena keeps the write-watch stamp it was
+/// taken with (`VICTORY_PLACE_TAKEN`, on unless "0"). Placed with a stamp
+/// of 0 the next [`Memory::bring`] counts it as never taken, sends the
+/// whole page again and overwrites on the card what a structure builder
+/// stored into that page meanwhile. "0" is the way back.
+fn place_taken() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACE_TAKEN").is_none_or(|v| v != "0"))
+}
+
+/// What [`Memory::bring`] makes of a held page: `(stale, never)`. `taken`
+/// is the asking after which the page was last taken (0: never) and `wrote`
+/// the asking that last found it written, if the watch said anything.
+/// Stale pages are read again; never-taken ones go up whole.
+fn look(taken: u64, wrote: Option<u64>) -> (bool, bool) {
+    let never = taken == 0;
+    (never || wrote.is_none_or(|w| w > taken), never)
+}
+
 /// With [`land_sent`]: the copies and whole pages of them stored at
 /// submissions, for the submission to refresh after its steps. Apart from
 /// the mutex: the submitting thread drains it without taking that.
@@ -1315,7 +1334,7 @@ impl Memory {
                 .as_ref()
                 .map(|(_, w)| w.binary_search_by_key(&(page as usize), |w| w.0).map_or(0, |i| w[i].1));
             let now = answer.as_ref().map_or(1, |a| a.0);
-            let stale = held.taken == 0 || wrote.is_none_or(|w| w > held.taken);
+            let (stale, _) = look(held.taken, wrote);
             if !stale {
                 continue;
             }
@@ -1442,7 +1461,24 @@ impl Memory {
             note_landed(&self.directory.1, entry, entry + 8);
             LANDED_BYTES[0].fetch_add(8, std::sync::atomic::Ordering::Relaxed);
         }
+        // The asking is read before the page is, so a write that comes
+        // after it is seen by the next look. The journal answers first;
+        // only its asking number is kept (the page is taken whole below
+        // whatever it says). No answer: the page stays at 0, as before.
+        let stamp = if place_taken() {
+            let range = (page * PAGE) as usize..((page + 1) * PAGE) as usize;
+            crate::watch::asked(range.start, range.end)
+                .or_else(|| crate::watch::writes(range.start, range.end, true))
+                .map(|(now, _)| now)
+        } else {
+            None
+        };
         self.take(page, 0, PAGE as usize, true);
+        if let Some(now) = stamp
+            && let Some(held) = self.pages.get_mut(&page)
+        {
+            held.taken = now.max(1);
+        }
         true
     }
 
@@ -3328,6 +3364,22 @@ mod tests {
     }
 
     use super::*;
+
+    /// A page placed with the asking it was taken under is looked at again
+    /// only when the title wrote it after that asking.
+    #[test]
+    fn a_placed_page_is_not_taken_again_until_the_title_writes() {
+        // Placed without a stamp: never taken, whole, whatever the watch says.
+        assert_eq!(look(0, None), (true, true));
+        assert_eq!(look(0, Some(0)), (true, true));
+        // Placed with the asking: nothing written since, nothing to do.
+        assert_eq!(look(7, Some(0)), (false, false));
+        assert_eq!(look(7, Some(7)), (false, false));
+        // Written after the asking: read again, but not a first take.
+        assert_eq!(look(7, Some(8)), (true, false));
+        // The watch said nothing: the page is read again, as before.
+        assert_eq!(look(7, None), (true, false));
+    }
 
     /// A call is quiet only when its list used every key the long way gives
     /// it: both constant forms (the second only when it builds), the view,

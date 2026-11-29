@@ -905,15 +905,37 @@ fn voice_log(xma: &Xma) {
     }
 }
 
+/// The decoder thread's priority from `VICTORY_XMA_PRIORITY`: a thread
+/// priority level, clamped to -2..=2; not given or not a number is 1 (above
+/// normal).
+fn decoder_priority(value: Option<&str>) -> i32 {
+    value.and_then(|v| v.trim().parse::<i32>().ok()).map_or(1, |p| p.clamp(-2, 2))
+}
+
 /// Starts the decoding thread on the first enabled voice, and has it fill
-/// rings now: a voice just enabled or read from.
+/// rings now: a voice just enabled or read from. The thread runs at
+/// `VICTORY_XMA_PRIORITY=<-2..2>` (not given: above normal). The GPU's
+/// helper and submission threads run above normal too
+/// (`VICTORY_HELPER_PRIORITY`), and on a CPU of few cores their many
+/// threads starved the decoder: a voice's output ring ran dry under a
+/// submission's load and the audio lagged and stuttered. At the helpers'
+/// level it takes its turn again; a user of many cores who rather keeps the
+/// decoder out of the way of everything sets 0.
 fn wake_decoder() {
     static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
     DECODER
         .get_or_init(|| {
+            let priority = decoder_priority(std::env::var("VICTORY_XMA_PRIORITY").ok().as_deref());
+            tracing::info!(priority, "XMA decoder: thread (VICTORY_XMA_PRIORITY)");
             std::thread::Builder::new()
                 .name("victory XMA decoder".into())
-                .spawn(|| {
+                .spawn(move || {
+                    #[cfg(windows)]
+                    if priority != 0 {
+                        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+                        // SAFETY: this thread's own priority.
+                        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+                    }
                     loop {
                         #[cfg(feature = "diagnostics")]
                         voice_log(&xma());
@@ -1200,6 +1222,20 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The decoder's priority: above normal unless given, clamped to the
+    /// range of a normal thread's levels.
+    #[test]
+    fn decoder_priority_parses_and_clamps() {
+        assert_eq!(decoder_priority(None), 1);
+        assert_eq!(decoder_priority(Some("")), 1);
+        assert_eq!(decoder_priority(Some("high")), 1);
+        assert_eq!(decoder_priority(Some("0")), 0);
+        assert_eq!(decoder_priority(Some(" -1 ")), -1);
+        assert_eq!(decoder_priority(Some("2")), 2);
+        assert_eq!(decoder_priority(Some("15")), 2);
+        assert_eq!(decoder_priority(Some("-15")), -2);
+    }
 
     #[test]
     fn the_coprocessor_table_has_room_after_its_last_method() {

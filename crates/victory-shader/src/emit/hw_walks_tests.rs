@@ -254,9 +254,12 @@ fn fnv(bytes: &[u8]) -> u64 {
 /// walks, moves these numbers too: pin them again from a build where the bound is untouched.)
 #[test]
 fn bound_alone_is_the_walk_first_shipped_byte_for_byte() {
-    // (length, FNV-1a) of the ON lowering at 8c1286e
-    const LANE_ON: (usize, u64) = (8664, 0x8dfb_4bc2_27ed_8102);
-    const WAVE_ON: (usize, u64) = (12176, 0xb62c_0b96_86dd_7971);
+    // (length, FNV-1a) of the ON lowering at 8c1286e, pinned again at the
+    // upstream merge of 2026-11-29: upstream's lowering of everything
+    // (barriers, exits, folds) moved every program's bytes, not the walk's
+    // (was (8664, 0x8dfb_4bc2_27ed_8102) and (12176, 0xb62c_0b96_86dd_7971)).
+    const LANE_ON: (usize, u64) = (9008, 0x8ed5_012b_d901_c650);
+    const WAVE_ON: (usize, u64) = (12928, 0x4062_f6f5_7993_30a8);
     for (what, program, pinned) in [("lane", lane_program(LANE), LANE_ON), ("wave", wave_program(), WAVE_ON)] {
         let bound = lowered(&program, RAY_QUERY_BOUND, false);
         assert_eq!(bound.ray_tracing, RayTracing::Hardware { walks: 1, whole: 0 }, "{what}");
@@ -330,9 +333,11 @@ fn on_and_check_guided_end_a_walk_on_the_cards_miss() {
 /// longer the bound's program.
 #[test]
 fn a_walk_that_ends_on_a_miss_declares_its_guide_and_validates() {
-    // (length, FNV-1a) of the CHECK lowering at c0f19a1, before the miss end
-    const LANE_CHECK: (usize, u64) = (9464, 0xb54b_ad5b_4cfc_a4cc);
-    const WAVE_CHECK: (usize, u64) = (13480, 0xa589_044c_6086_2784);
+    // (length, FNV-1a) of the CHECK lowering at c0f19a1, before the miss end,
+    // pinned again at the upstream merge as above (was (9464,
+    // 0xb54b_ad5b_4cfc_a4cc) and (13480, 0xa589_044c_6086_2784)).
+    const LANE_CHECK: (usize, u64) = (9876, 0x9307_93ae_ee39_6f7b);
+    const WAVE_CHECK: (usize, u64) = (14236, 0x3051_1916_df3c_70bf);
     for (what, program, check_pin) in [("lane", lane_program(LANE), LANE_CHECK), ("wave", wave_program(), WAVE_CHECK)] {
         for mode in [RAY_QUERY_ON, RAY_QUERY_CHECK_GUIDED] {
             let l = lowered(&program, mode, false);

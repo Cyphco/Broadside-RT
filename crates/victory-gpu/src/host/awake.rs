@@ -14,6 +14,9 @@
 //! frame, drawn at 600 fps without it, went to 15-45 fps with it on an
 //! RTX 3060 while the window was in front (#771), and a frame of three
 //! submissions has no gaps between them to keep the clocks up through.
+//!
+//! While Reflex low latency is on (frame generation, or `VICTORY_REFLEX`) the job
+//! is left out and its thread does not start; `VICTORY_CARD_AWAKE=always` keeps it.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -107,25 +110,55 @@ enum Mode {
     ByTurns,
 }
 
-fn mode() -> Mode {
-    fn of(value: Option<&str>) -> Mode {
-        match value {
-            Some("1") => Mode::On,
-            Some("turns") => Mode::ByTurns,
-            _ => Mode::Off,
-        }
+/// The mode a `VICTORY_CARD_AWAKE` value names: "1" and "always" keep the card
+/// awake, "turns" does by turns, anything else (or nothing) not at all.
+fn mode_of(value: Option<&str>) -> Mode {
+    match value {
+        Some("1") | Some("always") => Mode::On,
+        Some("turns") => Mode::ByTurns,
+        _ => Mode::Off,
     }
+}
+
+fn mode() -> Mode {
     // `VICTORY_HOT_AB` file: read at each submission (the thread starts at the first one that finds it on).
     if let Some(v) = crate::hot::over("VICTORY_CARD_AWAKE") {
-        return of(Some(&v));
+        return mode_of(Some(&v));
     }
     static MODE: OnceLock<Mode> = OnceLock::new();
-    *MODE.get_or_init(|| of(std::env::var("VICTORY_CARD_AWAKE").ok().as_deref()))
+    *MODE.get_or_init(|| mode_of(std::env::var("VICTORY_CARD_AWAKE").ok().as_deref()))
+}
+
+/// Whether the job stays out while Reflex is on: Reflex measures the GPU time
+/// of each frame from the card's queues and would count this never-ending job
+/// in, take the frame for GPU-bound and sleep the CPU in each present to match,
+/// which can hold a session at 14.0 fps. Only `always` keeps it.
+fn left_out(value: Option<&str>, reflex: bool) -> bool {
+    reflex && value != Some("always")
+}
+
+/// [`left_out`] for this run: `VICTORY_CARD_AWAKE` as set, Reflex as
+/// [`crate::streamline::reflex_on`] says now. Says so once.
+fn left_out_for_reflex() -> bool {
+    static VALUE: OnceLock<Option<String>> = OnceLock::new();
+    let value = VALUE.get_or_init(|| std::env::var("VICTORY_CARD_AWAKE").ok());
+    // The hot-switch file wins over the environment, as in `mode`.
+    let hot = crate::hot::over("VICTORY_CARD_AWAKE");
+    let value = hot.as_deref().or(value.as_deref());
+    if !left_out(value, crate::streamline::reflex_on()) {
+        return false;
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!("the card is not kept awake while Reflex paces frames (VICTORY_CARD_AWAKE=always keeps it)");
+    });
+    true
 }
 
 /// A submission of the title's goes to `device`'s drawing queue.
 pub(super) fn sent(device: &ID3D12Device) {
-    if mode() == Mode::Off {
+    // Before the thread can start: in a Reflex run it never does.
+    if mode() == Mode::Off || left_out_for_reflex() {
         return;
     }
     let now = now_ms();
@@ -261,6 +294,24 @@ fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> w
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The value names the mode; `always` is on like `1`.
+    #[test]
+    fn the_value_names_the_mode() {
+        assert!(mode_of(Some("always")) == Mode::On);
+        assert!(mode_of(Some("1")) == Mode::On);
+        assert!(mode_of(Some("turns")) == Mode::ByTurns);
+        assert!(mode_of(None) == Mode::Off);
+        assert!(mode_of(Some("0")) == Mode::Off);
+    }
+
+    /// Reflex leaves the job out unless `always` asks for it.
+    #[test]
+    fn reflex_leaves_the_job_out_unless_always() {
+        assert!(left_out(Some("1"), true));
+        assert!(!left_out(Some("always"), true));
+        assert!(!left_out(Some("1"), false));
+    }
 
     /// The title's submissions are counted frame by frame: a menu's three a
     /// frame leave the card alone, a frame of the game's thirty keeps it awake.

@@ -864,7 +864,9 @@ pub(crate) fn let_go() -> [u64; 2] {
 /// those of textures no longer sampled were kept for the run (2,246 of
 /// them, 2.1 GB, at the end of run 24). The next list that samples such a
 /// texture makes a staging buffer anew, detiles and uploads once more.
-/// Called before a submission starts, by the thread that submits.
+/// Called by the sweep: on the thread that submits before a submission
+/// starts, or on the victory-sweep thread with `VICTORY_SWEEP_ASYNC`, where
+/// what it lets go of is retired.
 pub(crate) fn let_go_idle() {
     let_go_staging(crate::host::ram_idle_ms(crate::residency::headroom()));
 }
@@ -873,30 +875,52 @@ pub(crate) fn let_go_idle() {
 pub(crate) fn let_go_staging(idle_ms: u64) -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(map) = map.as_mut() else {
+    let (went, bytes) = let_go_from(
+        &STAGING,
+        |s| crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES),
+        |s| s.bytes,
+        crate::host::retire,
+    );
+    if went > 0 {
+        crate::host::trail(|| {
+            format!(
+                "sweep: {went} staging buffers of textures let go ({} KiB), held by no list",
+                bytes >> 10
+            )
+        });
+    }
+    (went, bytes)
+}
+
+/// Takes the idle entries only `table` holds out of it ([`take_idle`]) and
+/// retires them once its lock is let go: the card may still read them when
+/// the sweep runs with flights in the air (`VICTORY_SWEEP_ASYNC`), and the
+/// drop of a large buffer is not done under the lock. A list that recorded
+/// an upload or a check holds the staging until it is reset, so one only the
+/// table holds is named by no list, recorded or running. How many went and
+/// their `size` in bytes.
+fn let_go_from<T>(
+    table: &Mutex<Option<HashMap<usize, Arc<T>>>>,
+    idle: impl Fn(&T) -> bool,
+    size: impl Fn(&T) -> u64,
+    mut retire: impl FnMut(Arc<T>),
+) -> (u64, u64) {
+    let mut guard = table.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = guard.as_mut() else {
         return (0, 0);
     };
     if map.is_empty() {
         return (0, 0);
     }
-    // A list that recorded an upload or a check holds the staging until it
-    // is reset: one only the table holds is named by no list, recorded or
-    // running.
+    let gone = take_idle(map, idle);
+    drop(guard);
     let (mut went, mut bytes) = (0u64, 0u64);
-    map.retain(|_, s| {
-        let keep = Arc::strong_count(s) > 1
-            || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES);
-        if !keep {
-            LET_GO[0].fetch_add(1, Relaxed);
-            LET_GO[1].fetch_add(s.bytes, Relaxed);
-            went += 1;
-            bytes += s.bytes;
-        }
-        keep
-    });
-    if went > 0 {
-        crate::host::trail(|| format!("sweep: {went} staging buffers of textures let go ({} KiB), held by no list", bytes >> 10));
+    for s in gone {
+        LET_GO[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        LET_GO[1].fetch_add(size(&s), std::sync::atomic::Ordering::Relaxed);
+        went += 1;
+        bytes += size(&s);
+        retire(s);
     }
     (went, bytes)
 }
@@ -2166,9 +2190,11 @@ impl Staging {
             to > from && to <= limit && committed(self.memory.wrapping_add(from as usize), (to - from) as usize)
         };
         let mut held = 0u32;
-        for (level, m) in mips.iter().enumerate().take(tail) {
-            let end = if level == 0 { self.layout.slice_size } else { mips[level - 1].offset };
-            if level as u64 >= first && there(m.offset, end) {
+        for level in 0..tail {
+            if level as u64 >= first
+                && let Some((from, to)) = level_range(&self.layout, level as u32, 0)
+                && there(from as u64, to as u64)
+            {
                 held |= 1 << level;
             }
         }
@@ -2791,6 +2817,20 @@ impl Staging {
                 linear.fill(0);
                 continue;
             }
+            // A level whose tiled bytes are all zero (streamed in later, or
+            // not mapped yet) detiles to zeros: the pass over it is skipped.
+            // Only where `detile` would have run: a layout it cannot address
+            // or a buffer it finds too small still fail below as before.
+            if self.layout.desc.dimension != victory_formats::texture::Dimension::Tex3d
+                && self.layout.addressable()
+                && let Some((from, to)) = level_range(&self.layout, mip, slice)
+                && to <= tiled.len()
+                && tiled.len() as u64 >= self.layout.bytes_from(mip)
+                && all_zero(&tiled[from..to])
+            {
+                linear.fill(0);
+                continue;
+            }
             if let Err(e) =
                 self.layout
                     .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
@@ -2838,6 +2878,52 @@ impl Drop for DetileTimed {
     fn drop(&mut self) {
         DETILED[0].fetch_add(self.0.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// The tiled bytes of level `level` of array slice `slice`, as a range of the
+/// texture's memory: `None` for a level in the shared tail, past the layout's
+/// levels or slices, or where the level has no bytes of its own. Smaller
+/// levels lie nearer the start, so a level ends where the next larger one
+/// begins (level 0: at the end of the slice).
+fn level_range(
+    layout: &victory_formats::texture::Layout,
+    level: u32,
+    slice: u32,
+) -> Option<(usize, usize)> {
+    if level >= layout.first_tail_mip || slice >= layout.slices {
+        return None;
+    }
+    let m = layout.mips.get(level as usize)?;
+    let end = if level == 0 {
+        layout.slice_size
+    } else {
+        layout.mips.get(level as usize - 1)?.offset
+    };
+    if m.offset >= end {
+        return None;
+    }
+    let base = u64::from(slice).checked_mul(layout.slice_size)?;
+    let from = usize::try_from(base.checked_add(m.offset)?).ok()?;
+    let to = usize::try_from(base.checked_add(end)?).ok()?;
+    Some((from, to))
+}
+
+/// Whether every byte is zero, 16 at a time.
+fn all_zero(bytes: &[u8]) -> bool {
+    let mut chunks = bytes.chunks_exact(16);
+    chunks.all(|c| c == [0u8; 16]) && chunks.remainder().iter().all(|&b| b == 0)
+}
+
+/// Takes out of `map` the entries only the map holds (no list names them)
+/// that `idle` finds idle. The caller retires them once its lock on the map
+/// is let go.
+fn take_idle<T>(map: &mut HashMap<usize, Arc<T>>, idle: impl Fn(&T) -> bool) -> Vec<Arc<T>> {
+    let keys: Vec<usize> = map
+        .iter()
+        .filter(|(_, s)| Arc::strong_count(s) == 1 && idle(s))
+        .map(|(&k, _)| k)
+        .collect();
+    keys.into_iter().filter_map(|k| map.remove(&k)).collect()
 }
 
 /// Lets go of a title texture's staging buffer (lists that recorded an
@@ -3549,6 +3635,224 @@ mod title_memory_tests {
                 assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
             }
         }
+    }
+
+    fn layout_of(
+        width: u32,
+        height: u32,
+        mips: u32,
+        element_bytes: u32,
+    ) -> victory_formats::texture::Layout {
+        layout_with(
+            width,
+            height,
+            mips,
+            element_bytes,
+            victory_formats::texture::Swizzle::LINEAR,
+        )
+    }
+
+    fn layout_with(
+        width: u32,
+        height: u32,
+        mips: u32,
+        element_bytes: u32,
+        swizzle: victory_formats::texture::Swizzle,
+    ) -> victory_formats::texture::Layout {
+        use victory_formats::texture::{Desc, Dimension, Layout};
+        Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width,
+            height,
+            depth: 1,
+            mips,
+            samples: 1,
+            element_bytes,
+            block: 4,
+            swizzle,
+        })
+        .expect("a layout")
+    }
+
+    /// The levels' tiled ranges lie inside the slice, apart from each other
+    /// and together cover it up to the shared tail; a level past the layout
+    /// or the tail has none.
+    #[test]
+    fn level_ranges_are_disjoint_and_cover_the_slice() {
+        let layout = layout_of(512, 512, 10, 16);
+        let mut ranges: Vec<(usize, usize)> = (0..layout.first_tail_mip)
+            .map(|level| super::level_range(&layout, level, 0).expect("a level of its own"))
+            .collect();
+        assert!(
+            ranges
+                .iter()
+                .all(|&(from, to)| from < to && to <= layout.slice_size as usize)
+        );
+        assert_eq!(
+            ranges[0].1, layout.slice_size as usize,
+            "level 0 ends the slice"
+        );
+        ranges.sort_unstable();
+        for pair in ranges.windows(2) {
+            assert_eq!(
+                pair[0].1, pair[1].0,
+                "each level ends where the next begins"
+            );
+        }
+        assert!(super::level_range(&layout, layout.first_tail_mip, 0).is_none());
+        assert!(super::level_range(&layout, 99, 0).is_none());
+        assert!(super::level_range(&layout, 0, layout.slices).is_none());
+    }
+
+    /// `all_zero` over the lengths around its chunk, with one byte set at
+    /// each end of a chunk and in the remainder.
+    #[test]
+    fn all_zero_finds_every_set_byte() {
+        assert!(super::all_zero(&[]));
+        for len in [1usize, 15, 16, 17, 31, 32, 33, 100] {
+            let mut bytes = vec![0u8; len];
+            assert!(super::all_zero(&bytes), "{len} zeros");
+            for at in [0, len / 2, len - 1] {
+                bytes[at] = 1;
+                assert!(!super::all_zero(&bytes), "{len} bytes, one set at {at}");
+                bytes[at] = 0;
+            }
+        }
+    }
+
+    /// A level the skip takes (all zero) is what `Layout::detile` writes for
+    /// it: zero texels; a level with a set byte is not skipped and detiles
+    /// to a set texel.
+    #[test]
+    fn a_zero_level_detiles_to_what_the_skip_writes() {
+        let layout = layout_of(512, 512, 10, 16);
+        let mut tiled = vec![0u8; layout.size as usize];
+        let rows = |mip: u32| layout.mips[mip as usize].rows as usize;
+        let pitch = |mip: u32| layout.mips[mip as usize].pitch as usize * 16;
+        let detile = |tiled: &[u8], mip: u32| {
+            let mut linear = vec![0xeeu8; pitch(mip) * rows(mip)];
+            layout
+                .detile(
+                    tiled,
+                    mip,
+                    0,
+                    &mut linear,
+                    pitch(mip),
+                    pitch(mip) * rows(mip),
+                )
+                .expect("detiled");
+            linear
+        };
+        for mip in 0..layout.first_tail_mip {
+            let (from, to) = super::level_range(&layout, mip, 0).expect("range");
+            assert!(tiled.len() as u64 >= layout.bytes_from(mip));
+            assert!(super::all_zero(&tiled[from..to]), "level {mip} is zero");
+            let linear = detile(&tiled, mip);
+            let w = layout.mips[mip as usize].width as usize * 16;
+            for row in linear.chunks(pitch(mip)) {
+                assert!(
+                    row[..w].iter().all(|&b| b == 0),
+                    "the texels of level {mip} are zeros"
+                );
+            }
+        }
+        let (from, to) = super::level_range(&layout, 0, 0).expect("range");
+        tiled[from + 7] = 1;
+        assert!(!super::all_zero(&tiled[from..to]));
+        assert!(
+            detile(&tiled, 0).iter().any(|&b| b == 1),
+            "the set byte is a texel"
+        );
+    }
+
+    /// On the tiled layouts (4 KiB and 64 KiB standard, and an XOR mode),
+    /// the bytes `level_range` names are all that a detile of the level
+    /// reads: with every other byte set, a zeroed range still detiles to
+    /// zero texels, so the skip matches `detile` byte for byte.
+    #[test]
+    fn the_level_range_holds_every_byte_a_tiled_detile_reads() {
+        use victory_formats::texture::{PipeConfig, Swizzle};
+        for swizzle in [Swizzle::SW_4KB_S, Swizzle::SW_64KB_S, Swizzle::SW_64KB_R_X] {
+            let mut layout = layout_with(512, 512, 10, 16, swizzle);
+            layout.configure_xor(PipeConfig::Pipes8Packers4);
+            if !layout.addressable() {
+                continue;
+            }
+            for mip in 0..layout.first_tail_mip {
+                let mut tiled = vec![0xffu8; layout.size as usize];
+                let (from, to) = super::level_range(&layout, mip, 0).expect("range");
+                tiled[from..to].fill(0);
+                let m = &layout.mips[mip as usize];
+                let pitch = m.pitch as usize * 16;
+                let mut linear = vec![0xeeu8; pitch * m.rows as usize];
+                layout
+                    .detile(&tiled, mip, 0, &mut linear, pitch, pitch * m.rows as usize)
+                    .expect("detiled");
+                let w = m.width as usize * 16;
+                for (y, row) in linear.chunks(pitch).enumerate() {
+                    assert!(
+                        row[..w].iter().all(|&b| b == 0),
+                        "{swizzle:?} level {mip} row {y} reads outside its range"
+                    );
+                }
+            }
+        }
+    }
+
+    /// What `let_go_from` takes is handed to the retire callback after the
+    /// map's lock is let go; an entry a list holds stays in the map.
+    #[test]
+    fn idle_staging_is_retired_once_the_lock_is_free() {
+        struct Probe(bool);
+        let held = std::sync::Arc::new(Probe(true));
+        let table: std::sync::Mutex<
+            Option<std::collections::HashMap<usize, std::sync::Arc<Probe>>>,
+        > = std::sync::Mutex::new(Some(
+            [(1, std::sync::Arc::new(Probe(true))), (2, held.clone())]
+                .into_iter()
+                .collect(),
+        ));
+        let mut retired = 0;
+        let (went, bytes) = super::let_go_from(
+            &table,
+            |p| p.0,
+            |_| 10,
+            |_| {
+                retired += 1;
+                assert!(table.try_lock().is_ok(), "retired with the table locked");
+            },
+        );
+        assert_eq!((went, bytes, retired), (1, 10, 1));
+        let map = table.lock().unwrap();
+        let map = map.as_ref().unwrap();
+        assert!(!map.contains_key(&1));
+        assert!(map.contains_key(&2), "held by a list");
+    }
+
+    /// Staging only the table holds and that is idle is taken; one a list
+    /// holds (a second reference) or one in use stays.
+    #[test]
+    fn idle_staging_is_taken_and_a_held_one_stays() {
+        struct Probe(bool);
+        let mut map: std::collections::HashMap<usize, std::sync::Arc<Probe>> = [
+            (1, std::sync::Arc::new(Probe(true))),
+            (2, std::sync::Arc::new(Probe(true))),
+            (3, std::sync::Arc::new(Probe(false))),
+        ]
+        .into_iter()
+        .collect();
+        let held_by_a_list = map[&2].clone();
+        let gone = super::take_idle(&mut map, |p| p.0);
+        assert_eq!(gone.len(), 1);
+        assert!(!map.contains_key(&1));
+        assert!(map.contains_key(&2), "held by a list");
+        assert!(map.contains_key(&3), "in use");
+        drop(held_by_a_list);
+        assert_eq!(
+            super::take_idle(&mut map, |p| p.0).len(),
+            1,
+            "idle once the list let go"
+        );
     }
 }
 

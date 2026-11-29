@@ -182,7 +182,7 @@ pub(crate) fn is_dxil(code: &[u8]) -> bool {
 
 /// Whether `source` puts a root signature on function `entry`: an
 /// `[RootSignature` with `entry` named before the next `{`.
-fn declares_root_signature(source: &str, entry: &str) -> bool {
+pub(crate) fn declares_root_signature(source: &str, entry: &str) -> bool {
     source.match_indices("[RootSignature").any(|(at, _)| {
         let head = &source[at..];
         let head = &head[..head.find('{').unwrap_or(head.len())];

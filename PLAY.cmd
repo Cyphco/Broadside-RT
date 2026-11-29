@@ -37,7 +37,7 @@ set "C_CONSOLE=x"
 set "C_RES=1440"
 set "C_WIDE="
 set "C_DLSS=quality"
-set "C_RR=0"
+set "C_RR=1"
 set "C_FG=ready"
 set "C_HDR=0"
 set "C_HDRW=203"
@@ -141,18 +141,19 @@ if "%A%"=="2" set "C_DLSS=balanced"
 if "%A%"=="3" set "C_DLSS=performance"
 if "%A%"=="4" set "C_DLSS=dlaa"
 if "%A%"=="5" set "C_DLSS=off"
-rem Ray Reconstruction takes Super Resolution's place, so it is asked only with DLSS on.
-rem victory.exe fetches NVIDIA's two files for it at the start, into its own folder.
-set "C_RR=0"
+rem Ray Reconstruction takes Super Resolution's place, so it is asked only with DLSS on,
+rem and is on unless the answer is Off. victory.exe fetches NVIDIA's two files for it at
+rem the start, into its own folder; where they do not arrive, Super Resolution draws.
+set "C_RR=1"
 if "%C_DLSS%"=="off" goto :rr_asked
 echo.
 echo   DLSS Ray Reconstruction in place of Super Resolution   (drawn in the world at 16:9 and 32:9;
 echo   NVIDIA's two files for it, 46 MB, are downloaded at the first start)
-echo   1. Off
-echo   2. On
+echo   1. On
+echo   2. Off
 set "A="
 set /p A=Choice [1]:
-if "%A%"=="2" set "C_RR=1"
+if "%A%"=="2" set "C_RR=0"
 :rr_asked
 
 rem ---- 4. frame generation ----
@@ -271,7 +272,10 @@ if not exist "%HOME_V%" mkdir "%HOME_V%" >nul 2>nul
 rem ---- build the command ----
 set "ARGS=--res %C_RES% --dlss %C_DLSS% --fps %C_FPS%"
 if "%C_CONSOLE%"=="s" set "ARGS=!ARGS! --series-s"
-if "%C_RR%"=="1" set "ARGS=!ARGS! --ray-reconstruction"
+rem on is the runner's default with DLSS on, passed all the same so the line says it;
+rem off is passed as the option that wins. With DLSS off the choice is not asked and
+rem not passed, so it stays what it was when DLSS is turned back on.
+if not "%C_DLSS%"=="off" if "%C_RR%"=="1" (set "ARGS=!ARGS! --ray-reconstruction") else (set "ARGS=!ARGS! --no-ray-reconstruction")
 if "%C_FG%"=="none" set "ARGS=!ARGS! --no-framegen-ready"
 if not "%C_FG%"=="ready" if not "%C_FG%"=="none" set "ARGS=!ARGS! --framegen %C_FG%"
 if not "%C_WIDE%"=="" set "ARGS=!ARGS! --set VICTORY_DISPLAY_WIDE=%C_WIDE%"
@@ -395,7 +399,8 @@ if "%C_REFLEX%"=="off" set "S_REFLEX=off (on with frame generation)"
 set "S_HDR=off"
 if "%C_HDR%"=="1" set "S_HDR=on, paper white %C_HDRW% nits"
 set "S_RR=off"
-if "%C_RR%"=="1" set "S_RR=on, experimental"
+if "%C_RR%"=="1" set "S_RR=on"
+if "%C_DLSS%"=="off" set "S_RR=off (DLSS is off)"
 set "S_SPEED=plain"
 if "%C_FAST%"=="1" set "S_SPEED=fast"
 rem RT NATIVE taken over from F1 on a plain start stays plain
@@ -525,9 +530,12 @@ if /i "!F_K!"=="VICTORY_HDR" (
   if "!F_V!"=="1" set "C_HDR=1"
   if "!F_V!"=="" set "C_HDR=0"
 )
+rem Ray Reconstruction is on by default: the row's off is saved as 0, and an empty value
+rem (a line written before the default changed, or by hand) is the default, on
 if /i "!F_K!"=="VICTORY_DLSS_RR" (
   if "!F_V!"=="1" set "C_RR=1"
-  if "!F_V!"=="" set "C_RR=0"
+  if "!F_V!"=="0" set "C_RR=0"
+  if "!F_V!"=="" set "C_RR=1"
 )
 rem the paper white: empty is the default 203, else a number victory.exe takes
 if /i "!F_K!"=="VICTORY_HDR_WHITE" (
@@ -568,9 +576,6 @@ rem Puts right a picture size and a frame cap victory.exe would refuse, so a
 rem start cannot end on them. Typed text is only ever expanded with !...!:
 rem a quote, & or ) in it then cannot break a line of this file.
 set "V_SAID="
-rem Ray Reconstruction takes Super Resolution's place: with DLSS off (F1's
-rem rows can save that pair) it is off, as the DLSS question leaves it
-if /i "!C_DLSS!"=="off" set "C_RR=0"
 rem the RTX cores' mode is passed only with the title's ray tracing on (C_RT=1)
 rem and kept while it is off; a value no build takes is the default, emulated
 if defined C_RTHW (

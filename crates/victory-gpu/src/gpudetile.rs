@@ -158,36 +158,10 @@ unsafe impl Sync for Detiler {}
 
 /// Compiles [`SOURCE`] (`cs_5_1`, the root signature inside it) on `device`.
 pub(crate) fn make(device: &ID3D12Device) -> windows::core::Result<Detiler> {
-    use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-    use windows::Win32::Graphics::Direct3D::ID3DBlob;
-    let mut code: Option<ID3DBlob> = None;
-    let mut errors: Option<ID3DBlob> = None;
-    // SAFETY: the source and names live through the call; the out
-    // pointers are ours.
-    let compiled = unsafe {
-        D3DCompile(
-            SOURCE.as_ptr().cast(),
-            SOURCE.len(),
-            windows::core::s!("texture detile"),
-            None,
-            None,
-            windows::core::s!("main"),
-            windows::core::s!("cs_5_1"),
-            0,
-            0,
-            &mut code,
-            Some(&mut errors),
-        )
-    };
-    if let Err(e) = compiled {
-        if let Some(errors) = errors {
-            // SAFETY: the blob's own bytes.
-            let text = unsafe { std::slice::from_raw_parts(errors.GetBufferPointer().cast::<u8>(), errors.GetBufferSize()) };
-            tracing::warn!("the texture detile shader: {}", String::from_utf8_lossy(text));
-        }
-        return Err(e);
-    }
-    let code = code.ok_or_else(windows::core::Error::empty)?;
+    // The system's compiler, then DXC (`crate::hlsl`), as the other helper
+    // shaders: a direct `D3DCompile` fails under Wine/Proton's builtin
+    // compiler and the GPU detile was never made there.
+    let code = crate::hlsl::blob(&crate::hlsl::compile_for("texture detile", SOURCE, "main", "cs_5_1")?)?;
     // SAFETY: the blob's own bytes; the root signature is inside the shader.
     unsafe {
         let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
@@ -588,6 +562,27 @@ mod tests {
             }
         }
         same
+    }
+
+    /// The source puts its root signature on `main`, which the compile path
+    /// through `crate::hlsl` relies on to give the code one.
+    #[test]
+    fn the_detile_source_declares_its_root_signature() {
+        assert!(crate::hlsl::declares_root_signature(SOURCE, "main"));
+    }
+
+    /// The shader is made on the software adapter through the compile path
+    /// of the other helpers (nothing to run without an adapter).
+    #[test]
+    fn the_detile_shader_is_made_on_the_software_adapter() {
+        let Some(rig) = Rig::new() else {
+            eprintln!("no software adapter: not run");
+            return;
+        };
+        if let Err(e) = make(&rig.device) {
+            // No compiler at all on this machine is not a failure of the port.
+            assert!(crate::hlsl::compile_for("texture detile", SOURCE, "main", "cs_5_1").is_err(), "compiled, yet not made: {e}");
+        }
     }
 
     /// The card detiles every addressable mode as the CPU does, byte for

@@ -238,11 +238,14 @@ if ($Dlss -ne 'off') {
         # Absolute: the title is started from the repository's folder, where a relative path is not found.
         $sl = (Resolve-Path -LiteralPath $sl).ProviderPath
         $settings.VICTORY_DLSS = '1'; $settings.VICTORY_DLSS_MODE = $Dlss; $settings.VICTORY_STREAMLINE_DIR = $sl
-        # DLSS Ray Reconstruction (VICTORY_DLSS_RR=1: F1's RAY RECONSTRUCTION row, or -More, which wins) loads two
+        # DLSS Ray Reconstruction (on with DLSS, as in `victory play` and PLAY.cmd; F1's RAY RECONSTRUCTION row saved
+        # off as 0, or -More VICTORY_DLSS_RR=0, which wins, turns it off; an empty saved value is the default) loads two
         # more of NVIDIA's files. Missing from the repository's folder, they are fetched here once, as `victory play`
         # fetches them into its own; a folder named by VICTORY_STREAMLINE_DIR is yours and is not written to.
         # Without them the layer says which one is missing and Super Resolution does the upscaling.
         $rrAsked = if ($More.ContainsKey('VICTORY_DLSS_RR')) { [string]$More['VICTORY_DLSS_RR'] } else { [string]$menu['VICTORY_DLSS_RR'] }
+        if ([string]::IsNullOrWhiteSpace($rrAsked)) { $rrAsked = '1' }
+        if ($rrAsked.Trim() -ne '0') { $settings.VICTORY_DLSS_RR = '1' }
         $rrMissing = @('sl.dlss_d.dll', 'nvngx_dlssd.dll' | Where-Object { -not (Test-Path (Join-Path $sl $_)) })
         if ($rrAsked.Trim() -eq '1' -and $rrMissing.Count -gt 0 -and -not $env:VICTORY_STREAMLINE_DIR) {
             Write-Host "Getting DLSS Ray Reconstruction's NVIDIA files (about 46 MB, once) ..."
@@ -298,7 +301,7 @@ else { $settings.VICTORY_FRAME_INTERVAL_MS = ([math]::Round(1000 / $fpsWanted, 3
 foreach ($k in $menu.Keys) {
     if ($k -like 'VICTORY_MENU_*') { continue }
     if ($k -eq 'VICTORY_TEXTURE_ROOM_PERCENT') { $settings.Remove('VICTORY_FRAMEGEN_ROOM_RESERVE') }
-    if ($menu[$k]) { $settings[$k] = $menu[$k] } else { $settings.Remove($k) }
+    if ($menu[$k]) { $settings[$k] = $menu[$k] } elseif ($k -ne 'VICTORY_DLSS_RR') { $settings.Remove($k) }
 }
 # -More: a hashtable from a PowerShell window, or NAME=VALUE strings where one cannot be written
 # (Steam's launch options, and anything else that starts this with -File, hand the arguments over

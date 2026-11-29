@@ -8,8 +8,9 @@ Three switches, all off by default:
   list.
 - `VICTORY_FRAMEGEN=1`: DLSS Frame Generation (2x) on our present, from the depth
   and motion vectors of the last upscaling submitted before the present.
-- `VICTORY_DLSS_RR=1` (with `VICTORY_DLSS=1`): DLSS Ray Reconstruction draws in
-  place of Super Resolution wherever the title's G-buffer is found and
+- `VICTORY_DLSS_RR=1` (with `VICTORY_DLSS=1`; `victory play` and `PLAY.cmd` set
+  it whenever DLSS is on, `VICTORY_DLSS_RR=0` turns it off): DLSS Ray
+  Reconstruction draws in place of Super Resolution wherever the title's G-buffer is found and
   converted, once a survey in the run has confirmed how it is read (see "Ray
   Reconstruction"). Drawing in the title since 28 November 2026 ("The first
   runs with Ray Reconstruction drawing").
@@ -34,12 +35,15 @@ own upscaling and our plain present run as before.
    - `sl.dlss_d.dll` and `nvngx_dlssd.dll` (Ray Reconstruction, 46 MB, only
      loaded with `VICTORY_DLSS_RR=1`). The launcher fetches both into its own
      NVIDIA folder (`%LOCALAPPDATA%\victory\nvidia-sdk\Streamline\bin\x64`)
-     at the next start whenever Ray Reconstruction is on: `victory play
-     --ray-reconstruction`, RAY RECONSTRUCTION in F1, the Ray Reconstruction
-     choice of `PLAY.cmd`; `victory get-dlss --ray-reconstruction` fetches
+     at the next start whenever Ray Reconstruction is on, which is every start
+     with DLSS on unless it is turned off (`victory play
+     --no-ray-reconstruction`, RAY RECONSTRUCTION off in F1, the Ray
+     Reconstruction choice of `PLAY.cmd`, `--set VICTORY_DLSS_RR=0`); a
+     download that fails or does not come leaves Super Resolution drawing and
+     the start going on; `victory get-dlss --ray-reconstruction` fetches
      them at once. `PLAY_FRAMEGEN.cmd` (`scripts\play-foxhound.ps1`) does the
      same into the repository's `nvidia-sdk` folder when F1's saved settings
-     (or `-More`) have `VICTORY_DLSS_RR=1`. It writes into no other folder: for a
+     (or `-More`) do not turn it off, as it is on with DLSS there too. It writes into no other folder: for a
      `VICTORY_STREAMLINE_DIR` of your own, `scripts\get-nvidia-sdks.ps1
      -RayReconstruction` (with `-To` for another folder than the repository's
      `nvidia-sdk`) fetches them. Without them the log names the missing file,
@@ -103,8 +107,9 @@ the logs and what to include.
 |---|---|---|---|
 | `VICTORY_DLSS` | `1` | off | DLSS in place of the title's FidelityFX upscaling |
 | `VICTORY_FRAMEGEN` | `1` | off | DLSS Frame Generation on our present; needs `VICTORY_THIN=1` or `VICTORY_ASYNC_SUBMIT=1` (the line of submissions) |
-| `VICTORY_DLSS_RR` | `1` | off | DLSS Ray Reconstruction in place of Super Resolution: its plugin is loaded beside DLSS and checked, and it draws wherever the title's G-buffer is found and converted that frame, once the survey (`VICTORY_RR_SURVEY`) has confirmed the reading; Super Resolution takes every other upscaling (see "Ray Reconstruction"); needs `VICTORY_DLSS=1` (without it a warning and no change); the launcher fetches its two files ("Setup"); F1 item "RAY RECONSTRUCTION", launcher `--ray-reconstruction`, applied at the next start |
+| `VICTORY_DLSS_RR` | `1` | on with DLSS in `victory play` and `PLAY.cmd` (`0` off); the layer alone: off unless `1` | DLSS Ray Reconstruction in place of Super Resolution: its plugin is loaded beside DLSS and checked, and it draws wherever the title's G-buffer is found and converted that frame, once the survey (`VICTORY_RR_SURVEY`) has confirmed the reading; Super Resolution takes every other upscaling (see "Ray Reconstruction"); needs `VICTORY_DLSS=1` (without it a warning and no change); the launcher fetches its two files ("Setup"); F1 item "RAY RECONSTRUCTION" (off is saved as `0`), `victory play --no-ray-reconstruction` (`--ray-reconstruction` is still accepted and changes nothing), applied at the next start |
 | `VICTORY_RR_PRESET` | `default`, `d`, `e`, `f` | `default` (NGX picks F) | the Ray Reconstruction model for every mode: D, E and F are its transformer models, F the newest; any other value leaves Ray Reconstruction off for the run with a warning while the rest of DLSS runs; F1 item "RAY RECONSTRUCTION MODEL", applied at the next start |
+| `VICTORY_DLSS_NR` | `1` | off | DLSS Neural Rendering (Streamline feature 1004): its feature is added to those Streamline loads beside Ray Reconstruction's, support, the requirements Streamline states and the buffer tags it says are required are logged, and the plugin and the model are looked for in the Streamline folder and their signatures checked; nothing is drawn by it, because its options header is not public (see "Neural rendering"); needs `VICTORY_DLSS=1` (without it a warning and no change); F1 item "NEURAL RENDERING (OPTIONS PRIVATE)", applied at the next start |
 | `VICTORY_RR_SPECULAR_MOTION` | `0` | on | `0`: the title's motion vectors are not tagged a second time as Ray Reconstruction's specular motion vectors (by default they are, when they are render-size; see "What Ray Reconstruction is given"); no F1 item |
 | `VICTORY_RR_SURVEY` | `0`, or an upscaling number | `60` | the survey of the G-buffer reading: its first sample is taken at the n-th upscaling with a G-buffer; `0`: no survey, the reading is trusted and Ray Reconstruction draws at once; another value warns and means 60; diagnostics, no F1 item |
 | `VICTORY_RR_NORMALS` | `oct24`, `octahedral`, `xyz` (`view-xyz` and `world-xyz` mean `xyz`) | `oct24` | the layout of the normals target: `oct24` the title's (g, b, a one 24-bit word holding a 12-bit octahedral pair), `octahedral` an 8-bit pair * 0.5 + 0.5 in rg, `xyz` rgb as xyz * 0.5 + 0.5; the normal is passed on in the space it is stored in; read once; needs `VICTORY_DLSS_RR`; no F1 item |
@@ -368,16 +373,26 @@ converted that frame, once a survey in the run has confirmed how the G-buffer
 is read. Super Resolution takes every other upscaling. With the switch unset
 every path is as without it.
 
+**On by default.** `victory play` and `PLAY.cmd` set `VICTORY_DLSS_RR=1`
+whenever DLSS is on, so Ray Reconstruction is on with DLSS. It is off with
+`VICTORY_DLSS_RR=0` (`--set VICTORY_DLSS_RR=0`), with `--no-ray-reconstruction`,
+with RAY RECONSTRUCTION off in F1 (saved as `0`; an empty saved value is the
+default, which is on, in `victory play`, `PLAY.cmd` and `PLAY_FRAMEGEN.cmd` alike) and with the launcher's Ray Reconstruction question
+answered Off; with DLSS off it is never asked for. `--ray-reconstruction` is
+still accepted so that older command lines work, and changes nothing. A run of
+15 minutes drew 22,000 upscalings with it and none failed or fell back to
+Super Resolution, but that says the plumbing holds, not that the picture is
+right: reflections and shadows still need a person's eyes for ghosting and
+smearing before anyone calls it finished.
+
 **From the launcher.** `PLAY.cmd` asks for Ray Reconstruction right after the
 DLSS mode and saves the answer as `C_RR` in
 `%LOCALAPPDATA%\victory\launcher-last.cmd`. A file written by a launcher from
 before Ray Reconstruction has no `C_RR` line, and a start with the last
 choices (Enter on the first screen, or `PLAY.cmd last`) then comes up with Ray
-Reconstruction off, however the rest of it is set, unless F1's saved settings
-have RAY RECONSTRUCTION on (they go over the last choices). The
-`launcher-last.cmd` of the runs of 28 November 2026 is such a file. Pick Ray
-Reconstruction once in `PLAY.cmd`, or RAY RECONSTRUCTION in F1 (at the next
-start): the launcher writes `C_RR` from then on.
+Reconstruction on, the default, unless F1's saved settings have RAY
+RECONSTRUCTION off (they go over the last choices). A saved `C_RR=0` stays
+off. The launcher writes `C_RR` from the next start on.
 
 What has been seen, and where:
 
@@ -823,6 +838,10 @@ Ray Reconstruction drawing").
 
 ## DLSS 5 (3D-guided neural rendering)
 
+The layer has a switch for the feature's plugin since the section "Neural rendering"
+below; it draws nothing with it. The rest of this section is the picture of 28
+November 2026 and is kept as it was.
+
 Not in this layer, and nothing here is labelled DLSS 5. What NVIDIA has
 shipped, what an application like this one can get, and what the layer runs
 instead:
@@ -928,6 +947,83 @@ has no source to build them into. The newest releases on 28 November 2026:
 
 The release's file list (its zip's directory, 511 entries) was read for
 anything of the feature: the only match is the changelog.
+
+## Neural rendering
+
+`VICTORY_DLSS_NR=1` (with `VICTORY_DLSS=1`; without it a warning and the
+switch stays off) takes stock of DLSS Neural Rendering, Streamline feature
+1004. It is off by default, it draws nothing, and with it unset the layer
+does what it did before it existed: no feature is added to the list handed to
+Streamline, no buffer is made, and at most one line is logged.
+
+**What is public.** Streamline's `sl_core_types.h` (release 2.14.16)
+declares the feature and three buffer types for it, which `streamline/abi.rs`
+mirrors and nothing more:
+
+| Declaration | Value | Use |
+| --- | --- | --- |
+| `kFeatureDLSS_NR` | 1004 | the feature id, beside `kFeatureDLSS_RR` (1001) |
+| `kBufferTypeUpliftInputColor` | 70 | the colour in |
+| `kBufferTypeUpliftOutputColor` | 71 | the colour out; it may be the same resource as the input |
+| `kBufferTypeUpliftControlMask` | 72 | an optional 4-channel control mask |
+
+**Whose files.** The plugin (`sl.dlss_nr.dll`) and the model
+(`nvngx_dlssnr.dll`) are NVIDIA's own. They are supplied by the person who
+runs the build, outside this repository, under their own agreement with
+NVIDIA. This project does not carry them, does not redistribute them and does
+not fetch them: `Get-NVIDIA-DLSS.cmd`, `victory get-dlss` and
+`scripts\get-nvidia-sdks.ps1` know neither name. They are looked for in the
+folder Streamline loads every plugin from (`VICTORY_STREAMLINE_DIR`), which is
+also where NVIDIA's other files are. The plugin is never named to Streamline:
+feature 1004 is added to the list handed to `slInit`, and the interposer finds
+the plugin by it.
+
+**What the switch does.**
+
+1. Adds feature 1004 to the features Streamline loads, beside Ray
+   Reconstruction's.
+2. Looks for the two files in that folder and checks the Authenticode
+   signature of each one found, without going online. The log says which are
+   present and whether each signature verifies. A file whose digest no longer
+   matches its signature (`HashMismatch`) was changed after NVIDIA signed it,
+   and NVIDIA's own loader refuses it: that is said apart from "not supported
+   here", which is Streamline's answer about the card and the driver. A file
+   that is absent or not signed is a warning naming the folder and both file
+   names, and the run goes on exactly as though neural rendering had never been
+   mentioned.
+3. Asks Streamline whether the feature is supported (`slIsFeatureSupported`)
+   and what it requires (`slGetFeatureRequirements`), and logs both, with the
+   buffer tags it says are required. The OS and driver minimums are read out
+   of that answer; they are not written in this code or in this document, so
+   they are never out of date.
+4. Logs the feature's version when it is supported.
+
+**What is still private.** The options header, the evaluate parameters, the
+presets and the programming guide of the feature are not public. The layer
+therefore makes no evaluate call, makes no buffer tags for 70, 71 or 72, and
+binds no function of the plugin: no public header names one, and a name that
+is not in a public header does not go in the code. Where the feature for an
+upscale is chosen, one function stands in for the call. It fails with "neural
+rendering's options are not public yet (needs the options header)" and logs once
+what is present and what is missing, so that the log reads as a checklist on
+the day the header is published. Super Resolution, Ray Reconstruction, frame
+generation and Reflex do what they did without the switch.
+
+**The two commands that show the plugin is found** (the title closed; set
+`VICTORY_DLSS_NR=1` in the shell, and `VICTORY_STREAMLINE_DIR` if NVIDIA's
+files are not in the launcher's folder):
+
+- `victory upscaler-check`: the library loads, and for neural rendering the
+  lines say whether Streamline supports it on this GPU, the requirements it
+  states (its OS and driver minimums included), the required buffer tags, and
+  each of the two files with its size and signature result.
+- `victory upscaler-check --device`: the same lines, then the device hand-over
+  and the DLSS rounds as above.
+
+What these two commands could not prove at the time of writing is stated by
+their own output: a plugin found and accepted is not neural rendering drawing,
+and the per-frame line that counts Ray Reconstruction's upscalings must read
+the same with the switch on as with it off.
 
 ## Log lines
 

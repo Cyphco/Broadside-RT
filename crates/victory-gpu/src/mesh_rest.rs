@@ -46,11 +46,9 @@ pub(crate) fn line(frames: f64) {
     }
 }
 
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_POINTLIST, ID3DBlob};
+use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_POINTLIST;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
-use windows::core::s;
 
 /// What [`leave`] does.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -125,24 +123,12 @@ pub(crate) fn rest() -> Option<&'static Rest> {
 }
 
 fn make(device: &ID3D12Device) -> windows::core::Result<Rest> {
-    let mut code: Option<ID3DBlob> = None;
-    // SAFETY: the source and names live through the calls; the blob's bytes
-    // live while it does.
+    // The system's compiler, then DXC (`crate::hlsl`), as the other helper
+    // shaders: a direct `D3DCompile` made this pipeline fail to be created
+    // under Wine/Proton, where the builtin compiler is not enough.
+    let vs = crate::hlsl::blob(&crate::hlsl::compile_for("mesh_rest", SOURCE, "vs", "vs_5_1")?)?;
+    // SAFETY: the blob's bytes live while it does.
     unsafe {
-        D3DCompile(
-            SOURCE.as_ptr().cast(),
-            SOURCE.len(),
-            s!("mesh_rest"),
-            None,
-            None,
-            s!("vs"),
-            s!("vs_5_1"),
-            0,
-            0,
-            &mut code,
-            None,
-        )?;
-        let vs = code.ok_or_else(windows::core::Error::empty)?;
         let bytes = std::slice::from_raw_parts(vs.GetBufferPointer().cast::<u8>(), vs.GetBufferSize());
         let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
         let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
@@ -197,6 +183,13 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The source puts its root signature on `vs`, which the compile path
+    /// through `crate::hlsl` relies on to give the code one.
+    #[test]
+    fn the_rest_source_declares_its_root_signature() {
+        assert!(crate::hlsl::declares_root_signature(SOURCE, "vs"));
+    }
 
     /// The rest pipeline is made, and a list that binds it and draws its
     /// point, then copies, closes and runs with the device still there.

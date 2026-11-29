@@ -26,6 +26,8 @@ mod ambient;
 mod aspect;
 #[cfg(windows)]
 mod mirror;
+#[cfg(windows)]
+mod ours;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]

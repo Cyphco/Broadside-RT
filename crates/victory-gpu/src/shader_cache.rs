@@ -586,6 +586,8 @@ fn encoded_len(s: &HostShader) -> usize {
         + s.root_srvs.len()
         + s.root_uavs.len()
         + 20 * s.root_indexed_views.len()
+        // Where its walks of the title's ray tracing structures run (`encode`'s last two dwords).
+        + 4 * s.ray_tracing.words().len()
 }
 
 /// Little-endian words and length-prefixed lists.
@@ -988,7 +990,13 @@ mod tests {
         // limit, the group barriers, the early depth test, the clean-up
         // passes), and `VICTORY_RDNA_FLOAT` among the host's facts
         // (`host_settings`).
-        const OWN_READER: [&str; 5] = [
+        // From upstream: the node tests' no-hit and the title's builder are
+        // keyed by what `bvh_no_hit` and `bvh_miss` answer, and the
+        // constants port only when it is on.
+        const OWN_READER: [&str; 8] = [
+            "VICTORY_BVH_BUILDER",
+            "VICTORY_BVH_NO_HIT",
+            "VICTORY_PORT_CBV",
             "VICTORY_EARLY_DEPTH",
             "VICTORY_GROUP_SYNC",
             "VICTORY_RDNA_FLOAT",
@@ -997,7 +1005,11 @@ mod tests {
         ];
         // Read where each is used: none of these changes what `translate`
         // gives for a container.
-        const NOT_A_TRANSLATION: [&str; 18] = [
+        const NOT_A_TRANSLATION: [&str; 20] = [
+            // Upstream's: the folded programs written out beside a
+            // translation, and a test that asks for a hardware card.
+            "VICTORY_FOLD_DUMP",
+            "VICTORY_REQUIRE_HW_GPU",
             // Which card the device is made on, and the software one: what
             // the card then tells the translator is keyed (`host_settings`).
             "VICTORY_ADAPTER",
@@ -1073,7 +1085,8 @@ mod tests {
         empty.root_srvs.clear();
         empty.root_uavs.clear();
         empty.root_indexed_views.clear();
-        assert_eq!(encoded_len(&empty), 40);
+        // 40, and this fork's two ray tracing dwords.
+        assert_eq!(encoded_len(&empty), 48);
         assert_eq!(decode(&encode(&empty)), Some(empty));
     }
 
@@ -1198,6 +1211,10 @@ mod tests {
             "VICTORY_SHADER_SOURCE_HASH",
             "VICTORY_SHADER_SWITCHES",
             "VICTORY_REQUIRE_HW_GPU",
+            // This fork's: the pipeline dumps of its tests, and the folder
+            // of saved containers the walk survey test reads.
+            "VICTORY_PIPELINE_DUMP",
+            "VICTORY_WALKS_DIR",
         ];
         let read: Vec<&str> = victory_shader::emit::SWITCHES.split(',').filter(|s| !s.is_empty()).collect();
         assert!(read.contains(&"VICTORY_WAVE_WIDE"), "the translator's switches are listed: {read:?}");

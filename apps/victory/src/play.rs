@@ -23,7 +23,8 @@
 //!
 //! DLSS Ray Reconstruction's two files (`sl.dlss_d.dll`, `nvngx_dlssd.dll`,
 //! 46 MB) are NVIDIA's as well and come the same way, only where it is turned
-//! on (`--ray-reconstruction`, or RAY RECONSTRUCTION in F1): the next start
+//! on (the default with DLSS; `--no-ray-reconstruction`, RAY RECONSTRUCTION off
+//! in F1 or `--set VICTORY_DLSS_RR=0` turn it off): the start
 //! fetches them with no question, into the folder `get-dlss` fills and no
 //! other. Without them DLSS Super Resolution runs in its place.
 //!
@@ -126,6 +127,16 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_LEAVE_OUT", "02384a60fda6f2d0,731a39171b568298"),
     // Pipelines the title makes are written down, for `victory warm`
     ("VICTORY_PIPELINE_BOOK", "1"),
+    // Memory stack (skornuta/victory-memory-stack; Zeitad/VIctory-NVIDIA-MemoryStack; upstream's
+    // port, on by default there since 2026-11-28): old command allocators taken anew and idle lists
+    // and spare scratch let go (F1 TRIM LIST MEMORY), small indirect budgets packed into shared
+    // buffers, idle texture copies let go under card pressure. Our trial (2026-11-27): no failure,
+    // the same draws, list scratch 300 MB against 1074 without the trim. VICTORY_SAMPLED_MARKS
+    // stays off: it is in the translation's key (every cached shader made again), and the
+    // eviction it serves (VICTORY_SAMPLED_EVICT) flickered on foliage upstream.
+    ("VICTORY_SLOT_EVICT", "1"),
+    ("VICTORY_ALLOCATOR_TRIM", "1"),
+    ("VICTORY_BUDGET_PACK", "1"),
 ];
 
 /// Settings a start keeps from its surroundings; every other
@@ -215,11 +226,20 @@ pub(crate) struct Play {
     /// quality on Series S, whose game stops at DLAA's scene size.
     #[arg(long, default_value = DEFAULT_DLSS, value_parser = DLSS_MODES)]
     dlss: String,
-    /// DLSS Ray Reconstruction in place of DLSS Super Resolution (needs DLSS
-    /// on). NVIDIA's two files for it are downloaded at the first start
-    /// (46 MB); where it cannot run, Super Resolution does.
+    /// DLSS Ray Reconstruction in place of DLSS Super Resolution: on whenever
+    /// DLSS is on, so this option changes nothing; it is still accepted so that
+    /// command lines written before it was the default keep working. NVIDIA's
+    /// two files for it are downloaded at the first start (46 MB); where it
+    /// cannot run, Super Resolution does.
     #[arg(long)]
+    #[allow(dead_code)]
     ray_reconstruction: bool,
+    /// DLSS Ray Reconstruction off: Super Resolution draws every upscale, and
+    /// NVIDIA's two files for it are not downloaded. Wins over
+    /// `--ray-reconstruction`; F1's row saved off and
+    /// `--set VICTORY_DLSS_RR=0` do the same.
+    #[arg(long)]
+    no_ray_reconstruction: bool,
     /// DLSS frame generation on from the start: frames shown for each one
     /// rendered, 2 to 6. Without it, it is off (see `--framegen-ready`).
     #[arg(long, value_parser = clap::value_parser!(u32).range(2..=6))]
@@ -530,10 +550,11 @@ fn carried(o: &Play, res: &str, had: &[String]) -> String {
     if o.no_framegen_ready {
         line.push_str(" --no-framegen-ready");
     }
-    // Ray Reconstruction and HDR as options, under the menu's file as at the first start:
-    // their F1 rows saved since (off saved empty) still take them back.
-    if o.ray_reconstruction {
-        line.push_str(" --ray-reconstruction");
+    // Ray Reconstruction (on unless asked off) and HDR as options, under the menu's file as
+    // at the first start: their F1 rows saved since still go over them (RAY RECONSTRUCTION
+    // saved on, "1", over --no-ray-reconstruction; saved off, "0", over the default).
+    if o.no_ray_reconstruction {
+        line.push_str(" --no-ray-reconstruction");
     }
     if o.hdr {
         line.push_str(" --hdr");
@@ -671,11 +692,12 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         set("VICTORY_DLSS_MODE", dlss);
         set("VICTORY_STREAMLINE_DIR", &dir.to_string_lossy());
         // Ray Reconstruction takes Super Resolution's place at the upscale, so it is
-        // asked for only with DLSS on. Set here, before the menu's lines are laid over:
-        // F1's row saved off (an empty value) takes the option back, and `--set` wins.
-        if o.ray_reconstruction {
-            set("VICTORY_DLSS_RR", "1");
-        }
+        // asked for only with DLSS on, and then by default. Set here, before the menu's lines
+        // are laid over: `--no-ray-reconstruction` writes the off value (so F1's row shows
+        // OFF), F1's row saved on ("1") or off ("0") goes over either, an empty value in the
+        // menu's file is the default and changes nothing, and `--set` (VICTORY_DLSS_RR=0
+        // included) wins.
+        set("VICTORY_DLSS_RR", if o.no_ray_reconstruction { "0" } else { "1" });
         if framegen {
             framegen_x = Some(times);
         } else if o.framegen_ready && !o.no_framegen_ready {
@@ -752,7 +774,10 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             s.remove("VICTORY_FRAMEGEN_ROOM_RESERVE");
         }
         if v.is_empty() {
-            s.remove(k);
+            // an empty RAY RECONSTRUCTION value is the default, which is on (as in PLAY.cmd)
+            if k != "VICTORY_DLSS_RR" {
+                s.remove(k);
+            }
         } else {
             s.insert(k.clone(), v.clone());
         }
@@ -891,8 +916,8 @@ fn rr_missing_from(s: &BTreeMap<String, String>) -> Option<PathBuf> {
 }
 
 /// With Ray Reconstruction on and its two files missing from `folder` (the
-/// start's NVIDIA folder): fetched first, with no question (turning it on
-/// was the choice, as with MFG Unlocker), but only into the folder `get-dlss`
+/// start's NVIDIA folder): fetched first, with no question (it is on with DLSS
+/// unless turned off, and `offer_dlss` names the 46 MB), but only into the folder `get-dlss`
 /// fills. A folder `VICTORY_STREAMLINE_DIR` names, or one beside the program,
 /// is someone's own: nothing is put there, and the reason is said.
 fn bring_rr(folder: &Path) {
@@ -936,6 +961,7 @@ fn offer_dlss(picked: bool) {
     }
     println!("NVIDIA's DLSS and frame generation files are not on this PC yet. They are NVIDIA's own,");
     println!("under NVIDIA's licences, and come from github.com/NVIDIA-RTX/Streamline (about 70 MB, once).");
+    println!("DLSS Ray Reconstruction, on with DLSS, then fetches its own two files (46 MB more) at that start, unless it is off.");
     print!("Download them now? [Y/n] ");
     let _ = std::io::stdout().flush();
     let mut answer = String::new();
@@ -1621,7 +1647,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
             s.insert("VICTORY_MNK_BINDINGS".to_owned(), file.to_string_lossy().into_owned());
         }
     }
-    // Ray Reconstruction on (`--ray-reconstruction`, or F1's row in the menu's file) with
+    // Ray Reconstruction on (the default with DLSS, unless turned off) with
     // DLSS: its two NVIDIA files, where the folder this start loads from lacks them.
     if let Some(folder) = rr_missing_from(&s) {
         bring_rr(&folder);
@@ -1861,6 +1887,7 @@ mod tests {
             res: "1440".to_owned(),
             dlss: "quality".to_owned(),
             ray_reconstruction: false,
+            no_ray_reconstruction: false,
             framegen: None,
             framegen_ready: false,
             no_framegen_ready: false,
@@ -2120,29 +2147,41 @@ VICTORY_MENU_S_RES=360
         assert_eq!((get("VICTORY_AMBIENT"), get("VICTORY_NEW")), (Some("0"), Some("2")));
     }
 
-    /// Ray Reconstruction is asked for only with DLSS on and NVIDIA's folder there; what F1
-    /// saved goes over the option either way, and `--set` over both.
+    /// Ray Reconstruction is asked for by default, but only with DLSS on and NVIDIA's folder
+    /// there; `--no-ray-reconstruction` leaves it out, what F1 saved goes over the default
+    /// either way, and `--set` over both.
     #[test]
     fn ray_reconstruction_rides_on_dlss() {
         let dir = Path::new("x");
         let rr = |o: &Play, menu: &str, dir: Option<&Path>| settings(o, &parse_menu(menu), dir).0.get("VICTORY_DLSS_RR").cloned();
         let mut o = options();
-        // not asked for: no switch
-        assert_eq!(rr(&o, "", Some(dir)), None);
+        // on with DLSS by default, with or without the old option
+        assert_eq!(rr(&o, "", Some(dir)).as_deref(), Some("1"));
         o.ray_reconstruction = true;
         assert_eq!(rr(&o, "", Some(dir)).as_deref(), Some("1"));
+        // asked off: no switch, and the old option does not bring it back
+        let mut declined = o.clone();
+        declined.no_ray_reconstruction = true;
+        assert_eq!(rr(&declined, "", Some(dir)).as_deref(), Some("0"));
+        // F1's row saved on goes over the option off
+        assert_eq!(rr(&declined, "VICTORY_DLSS_RR=1\r\n", Some(dir)).as_deref(), Some("1"));
         // no folder with NVIDIA's files, or DLSS off (the option, or F1's choice): none either
         assert_eq!(rr(&o, "", None), None);
         assert_eq!(rr(&o, "VICTORY_MENU_DLSS=off\r\n", Some(dir)), None);
         let mut off = o.clone();
         off.dlss = "off".to_owned();
         assert_eq!(rr(&off, "", Some(dir)), None);
-        // F1's row saved off takes the option back; saved on, it needs no option
-        assert_eq!(rr(&o, "VICTORY_DLSS_RR=\r\n", Some(dir)), None);
+        // F1's row saved off ("0") takes the default back; an empty value is the default, on
+        assert_eq!(rr(&o, "VICTORY_DLSS_RR=0\r\n", Some(dir)).as_deref(), Some("0"));
+        assert_eq!(rr(&o, "VICTORY_DLSS_RR=\r\n", Some(dir)).as_deref(), Some("1"));
+        assert_eq!(rr(&declined, "VICTORY_DLSS_RR=\r\n", Some(dir)).as_deref(), Some("0"));
         assert_eq!(rr(&options(), "VICTORY_DLSS_RR=1\r\n", Some(dir)).as_deref(), Some("1"));
-        // `--set` over what the menu saved
+        // `--set` over what the menu saved, on or off
         o.more = vec!["VICTORY_DLSS_RR=1".to_owned()];
         assert_eq!(rr(&o, "VICTORY_DLSS_RR=\r\n", Some(dir)).as_deref(), Some("1"));
+        o.more = vec!["VICTORY_DLSS_RR=0".to_owned()];
+        assert_eq!(rr(&o, "", Some(dir)).as_deref(), Some("0"));
+        assert_eq!(rr(&o, "VICTORY_DLSS_RR=1\r\n", Some(dir)).as_deref(), Some("0"));
     }
 
     /// The two files are looked for in the folder the start loads NVIDIA's files from, and
@@ -2154,9 +2193,17 @@ VICTORY_MENU_S_RES=360
         let other = dir.join("other");
         std::fs::create_dir_all(&other).unwrap();
         let mut o = options();
-        // off: nothing is missed, whatever the folder holds
+        // asked off: nothing is missed, whatever the folder holds
+        o.no_ray_reconstruction = true;
         assert_eq!(rr_missing_from(&settings(&o, &[], Some(&dir)).0), None);
-        o.ray_reconstruction = true;
+        // `--set VICTORY_DLSS_RR=0` too
+        let mut zero = options();
+        zero.more = vec!["VICTORY_DLSS_RR=0".to_owned()];
+        assert_eq!(rr_missing_from(&settings(&zero, &[], Some(&dir)).0), None);
+        // F1's row saved off ("0") fetches nothing either
+        assert_eq!(rr_missing_from(&settings(&options(), &parse_menu("VICTORY_DLSS_RR=0\r\n"), Some(&dir)).0), None);
+        // on by default with DLSS: missed until both are there
+        o.no_ray_reconstruction = false;
         let (s, _) = settings(&o, &[], Some(&dir));
         assert_eq!(rr_missing_from(&s), Some(dir.clone()));
         // one of the two is not enough
@@ -2302,7 +2349,8 @@ VICTORY_MENU_S_RES=360
         }
         assert!(stale_switch("VICTORY_PRELOAD"));
         assert!(stale_switch("VICTORY_LOG_FILE"));
-        assert!(!stale_switch("PATH") && !stale_switch("victory_preload"));
+        // Windows reads names without case: a lower-case switch is one too (upstream a95981e2).
+        assert!(!stale_switch("PATH") && stale_switch("victory_preload"));
     }
 
     #[test]
@@ -2559,14 +2607,14 @@ VICTORY_MENU_S_RES=360
         // not given: none of the three in the line, and none read back
         let o = options();
         let line = carried(&o, &o.res, &o.menu_had);
-        assert!(!line.contains("--hdr") && !line.contains("--ray-reconstruction"), "{line}");
+        assert!(!line.contains("--hdr") && !line.contains("ray-reconstruction"), "{line}");
         let read = read_back(&o);
-        assert_eq!((read.hdr, read.hdr_white, read.ray_reconstruction), (false, None, false));
+        assert_eq!((read.hdr, read.hdr_white, read.no_ray_reconstruction), (false, None, false));
         // given: each read back as it was, beside the rest
         let mut o = options();
-        (o.res, o.series_s, o.ray_reconstruction, o.hdr, o.hdr_white) = ("ultrawide".to_owned(), true, true, true, Some(400));
+        (o.res, o.series_s, o.no_ray_reconstruction, o.hdr, o.hdr_white) = ("ultrawide".to_owned(), true, true, true, Some(400));
         let read = read_back(&o);
-        assert_eq!((read.hdr, read.hdr_white, read.ray_reconstruction), (true, Some(400), true));
+        assert_eq!((read.hdr, read.hdr_white, read.no_ray_reconstruction), (true, Some(400), true));
         assert!(read.restarted && read.series_s && read.res == "ultrawide");
         assert_eq!((read.dlss.as_str(), read.fps, read.fg_type.as_str()), (DEFAULT_DLSS, DEFAULT_FPS, DEFAULT_FG_TYPE));
         // at the restart, HDR switched off in F1 (saved empty) still wins over `--hdr`

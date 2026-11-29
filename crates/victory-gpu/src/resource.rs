@@ -2919,7 +2919,9 @@ fn soft_keep(filled: u64, soft: u64, kept: (u64, u64)) -> (u64, u64) {
 /// it; a thread that asked for it and has not yet recorded its use (which
 /// makes the list or the slot hold it) is protected by that idle time alone.
 /// Every caller uses it at once, within the title's call.
-/// Called before a submission starts, by the thread that submits.
+/// Called by the sweep: on the thread that submits before a submission
+/// starts, or on the victory-sweep thread with `VICTORY_SWEEP_ASYNC`, where
+/// what it lets go of is retired.
 /// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
 #[cfg(windows)]
 pub(crate) fn let_go_idle() {
@@ -2982,7 +2984,32 @@ pub(crate) fn let_go_idle() {
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
-    let all = textures();
+    // The table of textures is held only while a chunk of it is walked
+    // ([`walk_table`]): under `VICTORY_SWEEP_ASYNC` in chunks of 2048, so the
+    // title's and the submitting thread's texture makes and frees do not wait
+    // behind a table of 100,000; else each pass holds it once, and the
+    // by_age entries are looked up again before they are let go.
+    // What a walk lets go is retired after its chunk's lock is released.
+    // A host copy and the staging buffer let go with it go the same way:
+    // the card may still read both.
+    let retire_with_staging =
+        |(host, staged): (_, Option<std::sync::Arc<crate::texture::Staging>>)| {
+            crate::host::retire(host);
+            if let Some(staged) = staged {
+                crate::host::retire(staged);
+            }
+        };
+    let async_sweep = crate::host::sweep_async();
+    let scan_chunk = if async_sweep {
+        SWEEP_SCAN_CHUNK
+    } else {
+        usize::MAX
+    };
+    let evict_chunk = if async_sweep {
+        SWEEP_EVICT_CHUNK
+    } else {
+        usize::MAX
+    };
     // First, whatever the card's use: copies of placed textures the title
     // streamed out (their first page unmapped) that nothing holds and nothing
     // asked for in `STREAMED_OUT_IDLE_MS`. The title cannot read them, and by
@@ -2993,39 +3020,48 @@ pub(crate) fn let_go_idle() {
     if sweep_unmapped_on() {
         const PART: usize = 8192;
         static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let (mut looked, mut next) = (0, 0);
-        for &at in all.range(FROM.load(Relaxed)..).take(PART) {
-            looked += 1;
-            next = at + 1;
-            // SAFETY: as below.
-            let r = unsafe { &*(at as *const Resource) };
-            let used = r.host.used.load(Relaxed);
-            if !streamed_out_candidate(
-                r.host.placed.load(Relaxed),
-                fills(&r.desc),
-                used,
-                used != 0 && crate::host::long_ago(used, STREAMED_OUT_IDLE_MS, IDLE_FRAMES),
-                crate::texture::host_wrote(at),
-            ) || crate::texture::committed(r.data().cast_const(), 1)
-            {
-                continue;
-            }
-            let gone = {
-                let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-                let free = made.as_ref().is_some_and(|(host, _)| {
-                    crate::host::long_ago(r.host.used.load(Relaxed), STREAMED_OUT_IDLE_MS, IDLE_FRAMES)
-                        && std::sync::Arc::strong_count(host) == 1
-                        && crate::host::references(&host.texture) == 1
-                });
-                if free {
-                    crate::texture::unstage(at as This);
-                    r.host.wanted.store(u32::MAX, Relaxed);
-                    made.take()
-                } else {
-                    None
+        let (_, next) = walk_table(
+            &TEXTURES,
+            FROM.load(Relaxed),
+            PART,
+            scan_chunk,
+            |at| {
+                // SAFETY: a texture leaves the table before it is freed,
+                // under the lock `walk_table` holds for this call
+                // (`Drop for Resource`).
+                let r = unsafe { &*(at as *const Resource) };
+                let used = r.host.used.load(Relaxed);
+                if !streamed_out_candidate(
+                    r.host.placed.load(Relaxed),
+                    fills(&r.desc),
+                    used,
+                    used != 0 && crate::host::long_ago(used, STREAMED_OUT_IDLE_MS, IDLE_FRAMES),
+                    crate::texture::host_wrote(at),
+                ) || crate::texture::committed(r.data().cast_const(), 1)
+                {
+                    return None;
                 }
-            };
-            if let Some((host, _)) = gone {
+                let gone = {
+                    let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                    let free = made.as_ref().is_some_and(|(host, _)| {
+                        crate::host::long_ago(
+                            r.host.used.load(Relaxed),
+                            STREAMED_OUT_IDLE_MS,
+                            IDLE_FRAMES,
+                        ) && std::sync::Arc::strong_count(host) == 1
+                            && crate::host::references(&host.texture) == 1
+                    });
+                    if free {
+                        // Kept, to be retired with the host copy once the
+                        // table is not held.
+                        let staged = crate::texture::unstage(at as This);
+                        r.host.wanted.store(u32::MAX, Relaxed);
+                        made.take().map(|made| (made, staged))
+                    } else {
+                        None
+                    }
+                };
+                let ((host, _), staged) = gone?;
                 r.host.gone.store(true, Relaxed);
                 KINDS[2].fetch_add(1, Relaxed);
                 KINDS[3].fetch_add(host.bytes, Relaxed);
@@ -3036,22 +3072,32 @@ pub(crate) fn let_go_idle() {
                 if first.is_none() {
                     first = Some(at);
                 }
-                crate::host::retire(host);
-            }
-        }
-        FROM.store(if looked == PART { next } else { 0 }, Relaxed);
+                Some((host, staged))
+            },
+            retire_with_staging,
+        );
+        FROM.store(next, Relaxed);
     }
     // With a limit, the longest idle first.
     let mut by_age: Vec<(u64, usize)> = Vec::new();
     if most != u64::MAX {
-        for &at in all.iter() {
-            // SAFETY: as below.
-            let r = unsafe { &*(at as *const Resource) };
-            let used = r.host.used.load(Relaxed);
-            if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
-                by_age.push((used & 0xffff_ffff, at));
-            }
-        }
+        walk_table(
+            &TEXTURES,
+            0,
+            usize::MAX,
+            scan_chunk,
+            |at| {
+                // SAFETY: as above.
+                let r = unsafe { &*(at as *const Resource) };
+                let used = r.host.used.load(Relaxed);
+                if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
+                {
+                    by_age.push((used & 0xffff_ffff, at));
+                }
+                None::<()>
+            },
+            drop,
+        );
         by_age.sort_unstable();
     }
     // Without one, while textures are kept for minutes, a part of them at
@@ -3068,24 +3114,18 @@ pub(crate) fn let_go_idle() {
     } else {
         PART
     };
-    let from = if part == PART { FROM.load(Relaxed) } else { 0 };
-    let mut looked = 0;
     let began = std::time::Instant::now();
-    for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
-        if bytes >= most {
-            break;
-        }
-        looked += 1;
-        if part == PART {
-            FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
-        }
+    // Lets go of one host copy of a texture the title fills, if it may go;
+    // the caller retires it once the table is not held. The table lock is
+    // held by the caller, which also makes sure `at` is still in it.
+    let evict_one = |at: usize, went: &mut u64, bytes: &mut u64, first: &mut Option<usize>| {
         // SAFETY: a texture leaves the table before it is freed, under the
-        // lock held here (`Drop for Resource`).
+        // lock held by the caller (`Drop for Resource`).
         let r = unsafe { &*(at as *const Resource) };
         // (Without its lock first: most were used lately or have none.)
         let used = r.host.used.load(Relaxed);
         if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
-            continue;
+            return None;
         }
         if unmapped_only {
             // All of the placed texture's range, not just its first page:
@@ -3099,12 +3139,14 @@ pub(crate) fn let_go_idle() {
                 });
             if !unmapped {
                 // Mapped, hot: the card's rule still decides when it may go.
-                continue;
+                return None;
             }
         }
         let gone = {
             let mut made = if host_idle.is_some() {
-                let Ok(made) = r.host.made.try_lock() else { continue };
+                let Ok(made) = r.host.made.try_lock() else {
+                    return None;
+                };
                 made
             } else {
                 r.host.made.lock().unwrap_or_else(|e| e.into_inner())
@@ -3116,19 +3158,23 @@ pub(crate) fn let_go_idle() {
             });
             if idle {
                 let pressure_gone = if host_idle.is_some() {
-                    let Backing::Address(address) = r.backing else { continue };
+                    let Backing::Address(address) = r.backing else {
+                        return None;
+                    };
                     if !r.host.placed.load(Relaxed) || crate::texture::host_wrote(at) {
-                        continue;
+                        return None;
                     }
                     let Some(size) = texture_layout(&r.desc)
                         .and_then(|layout| layout_footprint(&r.desc, &layout))
                         .and_then(|footprint| usize::try_from(footprint.size).ok())
                     else {
-                        continue;
+                        return None;
                     };
-                    let Some(reading) = crate::watch::title_memory_reading_now() else { continue };
+                    let Some(reading) = crate::watch::title_memory_reading_now() else {
+                        return None;
+                    };
                     if !crate::texture::wholly_unmapped(address as usize, size, &reading) {
-                        continue;
+                        return None;
                     }
                     // Detach before the remap guard goes away. The guard is
                     // released before taking the staging lock.
@@ -3138,7 +3184,8 @@ pub(crate) fn let_go_idle() {
                 };
                 // Under the lock: the next use must not find the staging
                 // state of the texture let go (it says "uploaded").
-                crate::texture::unstage(at as This);
+                // Kept, to be retired with the host copy (see the caller).
+                let staged = crate::texture::unstage(at as This);
                 r.host.wanted.store(u32::MAX, Relaxed);
                 // Not used since: the looks pass it by (`used == 0`) until
                 // a use makes its copy again. Kept, it stayed idle and every
@@ -3146,25 +3193,69 @@ pub(crate) fn let_go_idle() {
                 // to let go: a look cost 3 ms after a minute and 14 ms after
                 // 30 (issue #12). The next use stamps it under this lock.
                 r.host.used.store(0, Relaxed);
-                pressure_gone.or_else(|| made.take())
+                pressure_gone
+                    .or_else(|| made.take())
+                    .map(|made| (made, staged))
             } else {
                 None
             }
         };
-        if let Some((host, _)) = gone {
-            r.host.gone.store(true, Relaxed);
-            KINDS[2].fetch_add(1, Relaxed);
-            KINDS[3].fetch_add(host.bytes, Relaxed);
-            went += 1;
-            bytes += host.bytes;
-            if first.is_none() {
-                first = Some(at);
+        let ((host, _), staged) = gone?;
+        r.host.gone.store(true, Relaxed);
+        KINDS[2].fetch_add(1, Relaxed);
+        KINDS[3].fetch_add(host.bytes, Relaxed);
+        *went += 1;
+        *bytes += host.bytes;
+        if first.is_none() {
+            *first = Some(at);
+        }
+        if unmapped_only {
+            HOST_PRESSURE[0].fetch_add(1, Relaxed);
+            HOST_PRESSURE[1].fetch_add(host.bytes, Relaxed);
+        }
+        Some((host, staged))
+    };
+    if most != u64::MAX {
+        // The longest idle first, until `most` bytes went. The table is let
+        // go between groups, so each entry is looked up again before use.
+        for group in by_age.chunks(evict_chunk) {
+            if bytes >= most {
+                break;
             }
-            if unmapped_only {
-                HOST_PRESSURE[0].fetch_add(1, Relaxed);
-                HOST_PRESSURE[1].fetch_add(host.bytes, Relaxed);
+            let mut gone = Vec::new();
+            {
+                let all = textures();
+                for &(_, at) in group {
+                    if bytes >= most {
+                        break;
+                    }
+                    if !all.contains(&at) {
+                        continue;
+                    }
+                    if let Some(item) = evict_one(at, &mut went, &mut bytes, &mut first) {
+                        gone.push(item);
+                    }
+                }
             }
-            crate::host::retire(host);
+            for item in gone {
+                retire_with_staging(item);
+            }
+            if async_sweep {
+                std::thread::yield_now();
+            }
+        }
+    } else {
+        let from = if part == PART { FROM.load(Relaxed) } else { 0 };
+        let (_, next) = walk_table(
+            &TEXTURES,
+            from,
+            part,
+            scan_chunk,
+            |at| evict_one(at, &mut went, &mut bytes, &mut first),
+            retire_with_staging,
+        );
+        if part == PART {
+            FROM.store(next, Relaxed);
         }
     }
     // Every 5 s, also reclaim placed render targets / UAVs whose title memory
@@ -3177,51 +3268,58 @@ pub(crate) fn let_go_idle() {
     {
         let mut dead_rts = 0u64;
         let mut dead_bytes = 0u64;
-        for &at in all.iter() {
-            // SAFETY: table lock `all` is held.
-            let r = unsafe { &*(at as *const Resource) };
-            let used = r.host.used.load(Relaxed);
-            if used == 0
-                || fills(&r.desc)
-                || !r.host.placed.load(Relaxed)
-                || !crate::host::long_ago(used, 30_000, 60)
-                || crate::texture::committed(r.data().cast_const(), 1)
-            {
-                continue;
-            }
-            let gone = {
-                let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-                let idle = made.as_ref().is_some_and(|(host, _)| {
-                    crate::host::long_ago(r.host.used.load(Relaxed), 30_000, 60)
-                        && std::sync::Arc::strong_count(host) == 1
-                        && crate::host::references(&host.texture) == 1
-                });
-                if idle {
-                    r.host.used.store(0, Relaxed);
-                    r.host.twin_tried.store(false, Relaxed);
-                    made.take()
-                } else {
-                    None
+        walk_table(
+            &TEXTURES,
+            0,
+            usize::MAX,
+            scan_chunk,
+            |at| {
+                // SAFETY: the table lock is held by `walk_table`.
+                let r = unsafe { &*(at as *const Resource) };
+                let used = r.host.used.load(Relaxed);
+                if used == 0
+                    || fills(&r.desc)
+                    || !r.host.placed.load(Relaxed)
+                    || !crate::host::long_ago(used, 30_000, 60)
+                    || crate::texture::committed(r.data().cast_const(), 1)
+                {
+                    return None;
                 }
-            };
-            if let Some((host, twin)) = gone {
+                let gone = {
+                    let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                    let idle = made.as_ref().is_some_and(|(host, _)| {
+                        crate::host::long_ago(r.host.used.load(Relaxed), 30_000, 60)
+                            && std::sync::Arc::strong_count(host) == 1
+                            && crate::host::references(&host.texture) == 1
+                    });
+                    if idle {
+                        r.host.used.store(0, Relaxed);
+                        r.host.twin_tried.store(false, Relaxed);
+                        made.take()
+                    } else {
+                        None
+                    }
+                };
+                let (host, twin) = gone?;
                 dead_rts += 1;
                 dead_bytes += host.bytes;
+                Some((host, twin))
+            },
+            |(host, twin)| {
                 crate::host::retire(host);
                 if let Some(twin) = twin {
                     crate::host::retire(twin);
                 }
-            }
-        }
+            },
+        );
         if dead_rts > 0 {
             tracing::info!(dead_rts, freed_mb = dead_bytes >> 20, "reclaimed unmapped idle render targets");
         }
     }
-    // The table of textures is let go first: `slot_evict` takes it itself,
-    // and a lock taken twice by one thread waits for ever (upstream's patch
-    // 07: the hang of every run with `VICTORY_SLOT_EVICT=1` as soon as the
-    // card passed its line).
-    drop(all);
+    // (The table is not held from here on: `slot_evict` takes it itself, and
+    // a lock taken twice by one thread waits for ever (upstream's patch 07:
+    // the hang of every run with `VICTORY_SLOT_EVICT=1` as soon as the card
+    // passed its line).)
     if most != u64::MAX {
         SWEEP_LIMITED[0].fetch_add(1, Relaxed);
         SWEEP_LIMITED[1].fetch_add(most, Relaxed);
@@ -3268,6 +3366,65 @@ pub(crate) fn let_go_idle() {
             )
         });
     }
+}
+
+/// Table entries looked at under one hold of the table of textures when the
+/// sweep runs on its own thread (`VICTORY_SWEEP_ASYNC`).
+#[cfg(windows)]
+const SWEEP_SCAN_CHUNK: usize = 2048;
+
+/// Host copies let go under one hold of the table in the same mode.
+#[cfg(windows)]
+const SWEEP_EVICT_CHUNK: usize = 64;
+
+/// Walks `table` from address `from`, at most `limit` entries, holding it for
+/// `chunk` entries at a time (`usize::MAX`: the whole walk in one hold).
+/// `visit` is called with the table held and may hand back what it let go;
+/// that is given to `retire` once the hold of its chunk is over, so nothing
+/// is dropped or queued while the table is locked. Returns how many entries
+/// were looked at and where the next walk starts: 0 when the walk reached
+/// the end of the table.
+#[cfg(windows)]
+fn walk_table<T>(
+    table: &std::sync::Mutex<std::collections::BTreeSet<usize>>,
+    from: usize,
+    limit: usize,
+    chunk: usize,
+    mut visit: impl FnMut(usize) -> Option<T>,
+    mut retire: impl FnMut(T),
+) -> (usize, usize) {
+    let chunk = chunk.max(1);
+    let mut cursor = from;
+    let mut looked = 0usize;
+    while looked < limit {
+        let take = chunk.min(limit - looked);
+        let mut count = 0usize;
+        let mut last = cursor;
+        let mut gone = Vec::new();
+        {
+            let all = table.lock().unwrap_or_else(|e| e.into_inner());
+            for &at in all.range(cursor..).take(take) {
+                count += 1;
+                last = at;
+                if let Some(item) = visit(at) {
+                    gone.push(item);
+                }
+            }
+        }
+        for item in gone {
+            retire(item);
+        }
+        looked += count;
+        if count < take {
+            return (looked, 0);
+        }
+        cursor = last.saturating_add(1);
+        // Between holds of a chunked walk, the title's threads get the table.
+        if chunk != usize::MAX {
+            std::thread::yield_now();
+        }
+    }
+    (looked, cursor)
 }
 
 /// Decides `(idle_ms, most, unmapped_only)` for [`let_go_idle`].
@@ -3353,7 +3510,8 @@ fn slot_evict_text(counts: [u64; 8], state: [u64; 4]) -> Option<String> {
     ))
 }
 
-/// `VICTORY_SLOT_EVICT=1` (off by default): under pressure, idle host
+/// `VICTORY_SLOT_EVICT=1` (off when unset, set by `victory play` and the
+/// launchers): under pressure, idle host
 /// copies of textures the title fills are let go although title slots a
 /// draw reads through a table show them. Two lines: eviction starts above
 /// `VICTORY_SLOT_EVICT_PERCENT` of the card's budget (85, 50 to 97) and
@@ -3574,11 +3732,11 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
                     });
                     if idle {
                         // As the sweep lets a copy go (`let_go_idle`).
-                        crate::texture::unstage(at as This);
+                        let staged = crate::texture::unstage(at as This);
                         r.host.wanted.store(u32::MAX, Relaxed);
                         r.host.used.store(0, Relaxed);
                         r.host.slot_evicted.store(crate::host::moment().max(1), Relaxed);
-                        made.take()
+                        made.take().map(|made| (made, staged))
                     } else {
                         None
                     }
@@ -3590,7 +3748,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
             }
         };
         match outcome {
-            Some(Some((host, _))) => {
+            Some(Some(((host, _), staged))) => {
                 KINDS[2].fetch_add(1, Relaxed);
                 KINDS[3].fetch_add(host.bytes, Relaxed);
                 SLOT_EVICT[0].fetch_add(1, Relaxed);
@@ -3598,6 +3756,9 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
                 n += 1;
                 bytes += host.bytes;
                 crate::host::retire(host);
+                if let Some(staged) = staged {
+                    crate::host::retire(staged);
+                }
             }
             Some(None) => {
                 // Used meanwhile: its slots are made again before the next
@@ -7281,5 +7442,55 @@ float4 lit() : SV_Target { return 1.0; }
             crate::tiles::Tiled::make(&host.device, &reserved, u32::from(LEVELS)).is_some(),
             "the card cuts a reserved texture into tiles; one placed in a block has none"
         );
+    }
+
+    /// The chunked walk of the table looks at and lets go of what the walk in
+    /// one hold does, over more entries than one chunk, and the next start
+    /// is the same.
+    #[cfg(windows)]
+    #[test]
+    fn a_chunked_walk_of_the_table_sees_what_the_whole_one_does() {
+        let table = std::sync::Mutex::new(
+            (1..=5000usize)
+                .map(|n| n * 16)
+                .collect::<std::collections::BTreeSet<_>>(),
+        );
+        let run = |chunk: usize, from: usize, limit: usize| {
+            let mut seen = Vec::new();
+            let mut retired = Vec::new();
+            let end = walk_table(
+                &table,
+                from,
+                limit,
+                chunk,
+                |at| {
+                    seen.push(at);
+                    (at % 3 == 0).then_some(at)
+                },
+                |at| retired.push(at),
+            );
+            (seen, retired, end)
+        };
+        for (from, limit) in [
+            (0, usize::MAX),
+            (0, 3000),
+            (16 * 2048, 8192),
+            (16 * 4000, usize::MAX),
+        ] {
+            let whole = run(usize::MAX, from, limit);
+            let chunked = run(SWEEP_SCAN_CHUNK, from, limit);
+            assert_eq!(whole, chunked, "from {from}, limit {limit}");
+        }
+        let (seen, retired, end) = run(SWEEP_SCAN_CHUNK, 0, usize::MAX);
+        assert_eq!(seen.len(), 5000);
+        assert_eq!(retired.len(), seen.iter().filter(|at| *at % 3 == 0).count());
+        assert_eq!(
+            end,
+            (5000, 0),
+            "the end of the table starts the next walk over"
+        );
+        let (seen, _, end) = run(SWEEP_SCAN_CHUNK, 0, 3000);
+        assert_eq!(seen.len(), 3000);
+        assert_eq!(end, (3000, 16 * 3000 + 1));
     }
 }

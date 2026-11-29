@@ -352,11 +352,36 @@ impl Target {
 
     pub(crate) fn owner(&self) -> usize { self.ticket.owner }
 
+    /// Whether the CPU tiler can address this texture's layout, so a read-back
+    /// of it can land in title memory ([`landable`]).
+    pub(crate) fn can_land(&self) -> bool {
+        landable(&self.layout)
+    }
+
     /// Whether the ticket is still valid: the texture's memory has not been
     /// reused or remapped since it was registered. A stale target is
     /// re-registered so the read-back tracks the memory the texture is in
     /// now, not where it was when it was last written.
     pub(crate) fn fresh(&self) -> bool { self.ticket.valid.load(Ordering::Acquire) }
+}
+
+/// Whether a read-back of a texture of `layout` can land: the tiler addresses
+/// it (`Layout::addressable`). A layout it cannot address (an XOR swizzle
+/// without a pattern, or MSAA) is discarded where it would land, so its
+/// copy is not recorded; the first such layout is logged.
+fn landable(layout: &victory_formats::texture::Layout) -> bool {
+    if layout.addressable() {
+        return true;
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::warn!(
+            swizzle = layout.desc.swizzle.0,
+            samples = layout.desc.samples,
+            "texture read-back skipped: tiling this console layout is unsupported"
+        )
+    });
+    false
 }
 
 type FootprintKey = (u64, u32, u16, u16, i32);
@@ -609,6 +634,31 @@ fn same() -> bool {
 mod tests {
     use super::*;
     use windows::core::Interface;
+
+    /// A layout the tiler addresses lands; one it does not (`SW_4KB_R_X`
+    /// has no pattern, MSAA has no addressing) does not.
+    #[test]
+    fn only_addressable_layouts_land() {
+        use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        let layout = |swizzle: Swizzle, samples: u32| {
+            Layout::new(&Desc {
+                dimension: Dimension::Tex2d,
+                width: 256,
+                height: 256,
+                depth: 1,
+                mips: 1,
+                samples,
+                element_bytes: 4,
+                block: 1,
+                swizzle,
+            })
+            .expect("a layout")
+        };
+        assert!(landable(&layout(Swizzle::LINEAR, 1)));
+        assert!(landable(&layout(Swizzle::SW_4KB_S, 1)));
+        assert!(!landable(&layout(Swizzle::SW_4KB_R_X, 1)));
+        assert!(!landable(&layout(Swizzle::SW_4KB_S, 4)));
+    }
 
     /// Serializes tests that toggle `TEST_POOL_OVERRIDE` or inspect `READBACK_POOL`.
     static POOL_TEST_LOCK: Mutex<()> = Mutex::new(());

@@ -132,7 +132,8 @@ static BOOK: OnceLock<Option<&'static Mutex<Book>>> = OnceLock::new();
 
 fn book() -> Option<&'static Mutex<Book>> {
     *BOOK.get_or_init(|| {
-        let dir = super::library::folder().filter(|_| on())?;
+        // (not in a read-only process: `use_library_read_only` leaves the book closed)
+        let dir = super::library::folder().filter(|_| on() && !super::library::read_only())?;
         let book: &'static Mutex<Book> = Box::leak(Box::new(Mutex::new(Book::new(dir.clone()))));
         let spawned = std::thread::Builder::new().name("victory-known".into()).spawn(move || {
             let (keys, shaders) = read(&dir);
@@ -310,7 +311,42 @@ const PREFIX: usize = 8192;
 /// container made from pieces does not carry as text. The index notes which
 /// programs hold one, so such a pipeline is still named. In every container
 /// of the book that has one, the name lies well inside `PREFIX`.
-pub(super) const NAMES: [&[u8]; 2] = [b"CS_RaytracingResolve", b"CS_ScreenProbes_ActivateRays"];
+const BASE_NAMES: [&[u8]; 2] = [b"CS_RaytracingResolve", b"CS_ScreenProbes_ActivateRays"];
+
+/// How many names the index can note: one bit each of `Known::named`.
+const MAX_NAMES: usize = u64::BITS as usize;
+
+/// `base`, then each name of `extra` that is not in it yet, in order, up to [`MAX_NAMES`]. The flag is true when a name that is not in the list yet did not fit (a duplicate is skipped before the cap is looked at, so it never counts as left out). Pure; `names` calls it once.
+fn merged(
+    base: &[&'static [u8]],
+    extra: impl IntoIterator<Item = &'static [u8]>,
+) -> (Vec<&'static [u8]>, bool) {
+    let mut all: Vec<&'static [u8]> = base.iter().copied().take(MAX_NAMES).collect();
+    let mut left_out = base.len() > MAX_NAMES;
+    for name in extra {
+        if all.contains(&name) {
+            continue;
+        }
+        if all.len() >= MAX_NAMES {
+            left_out = true;
+            break;
+        }
+        all.push(name);
+    }
+    (all, left_out)
+}
+
+/// The names the index notes: `BASE_NAMES`, then the names the registry of our programs recognises by (`crate::ours::names`, none unless `VICTORY_OURS=1`), up to the 64 bits of `Known::named`. Built once, by whichever thread asks first; a name past the 64th is not noted and a warning says so.
+fn names() -> &'static [&'static [u8]] {
+    static NAMES: OnceLock<Vec<&'static [u8]>> = OnceLock::new();
+    NAMES.get_or_init(|| {
+        let (all, left_out) = merged(&BASE_NAMES, crate::ours::names());
+        if left_out {
+            tracing::warn!("more than 64 program names to note in the index of the book, the rest are left out");
+        }
+        all
+    })
+}
 
 /// What the index knows of one program of the title's own containers.
 #[derive(Default)]
@@ -318,8 +354,10 @@ struct Known {
     /// The logged hashes (first 16 hex digits of the blake3) of the containers that hold it.
     /// Several containers can hold one program (variants of it share the hash), hence the list.
     stock: Vec<String>,
-    /// Bit n is set when a container of it carries `NAMES[n]`.
-    named: u8,
+    /// Bit n is set when a container of it carries `names()[n]`.
+    named: u64,
+    /// Bit n is set when the rule of registry entry n (`crate::ours::rule_bits`) accepted a container of it.
+    ruled: u64,
 }
 
 /// The title's own program hash of each kept container, with what is known
@@ -328,6 +366,15 @@ struct Known {
 /// name bits. The second number is how many containers gave no program (no
 /// HASH part inside the prefix), which would otherwise be a silent hole.
 fn index(dir: &Path) -> (HashMap<victory_shader::pieces::ProgramHash, Known>, usize) {
+    index_with(dir, names(), &crate::ours::rule_bits)
+}
+
+/// `index` with the names to note and the rules' verdict (`ours::rule_bits`) given.
+fn index_with(
+    dir: &Path,
+    names: &[&[u8]],
+    rule_bits: &dyn Fn(&[u8]) -> u64,
+) -> (HashMap<victory_shader::pieces::ProgramHash, Known>, usize) {
     use std::os::windows::fs::FileExt;
     let mut places = Vec::new();
     walk_shaders(dir, |_, hash, at, len| places.push((hash, at, len)));
@@ -346,11 +393,12 @@ fn index(dir: &Path) -> (HashMap<victory_shader::pieces::ProgramHash, Known>, us
         };
         let known = map.entry(program).or_default();
         known.stock.push(blake3::Hash::from_bytes(hash).to_hex()[..16].to_owned());
-        for (bit, name) in NAMES.iter().enumerate() {
-            if buf[..n].windows(name.len()).any(|w| w == *name) {
+        for (bit, name) in names.iter().enumerate().take(MAX_NAMES) {
+            if !name.is_empty() && buf[..n].windows(name.len()).any(|w| w == *name) {
                 known.named |= 1 << bit;
             }
         }
+        known.ruled |= rule_bits(&buf[..n]);
     }
     (map, skipped)
 }
@@ -406,10 +454,24 @@ pub(super) fn stock_hashes(program: &victory_shader::pieces::ProgramHash) -> Vec
 }
 
 /// Whether a title container of `program` carries the name `name` (one of
-/// `NAMES`).
+/// `names()`).
 pub(super) fn program_named(program: &victory_shader::pieces::ProgramHash, name: &[u8]) -> bool {
-    let Some(bit) = NAMES.iter().position(|n| *n == name) else { return false };
-    programs_waited().get(program).is_some_and(|k| k.named >> bit & 1 != 0)
+    programs_waited().get(program).is_some_and(|k| has_name(k, names(), name))
+}
+
+/// Whether `known` noted the name `name`, one of `names` (a name that is not in the list is never noted).
+fn has_name(known: &Known, names: &[&[u8]], name: &[u8]) -> bool {
+    let Some(bit) = names.iter().position(|n| *n == name).filter(|b| *b < MAX_NAMES) else { return false };
+    known.named >> bit & 1 != 0
+}
+
+/// Whether a title container of `program` was accepted by the rule of registry entry `entry` (`ours::Recognise::Rule`), as the index noted it. False for an entry past the 64 the index has bits for.
+pub(super) fn program_ruled(program: &victory_shader::pieces::ProgramHash, entry: u8) -> bool {
+    programs_waited().get(program).is_some_and(|k| has_rule(k, entry))
+}
+
+fn has_rule(known: &Known, entry: u8) -> bool {
+    (entry as usize) < MAX_NAMES && known.ruled >> entry & 1 != 0
 }
 
 /// Calls `f` with each pipeline's number and entry; where the last whole one
@@ -463,6 +525,32 @@ pub fn keys(dir: &Path) -> Vec<String> {
     if walk_pipelines(dir, |_, e| {
         all.push(e.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect());
     }).is_err() { all.clear() }
+    all
+}
+
+/// Whether a pipeline entry of the file is a compute pipeline: one container, of
+/// the compute stage, and no graphics state (the entry's layout is `Book::note`'s:
+/// the key, the container count, each container's stage and hash, a graphics byte).
+fn is_compute(entry: &[u8]) -> bool {
+    let compute = STAGES.iter().position(|&x| x == "compute").unwrap_or(usize::MAX);
+    // 16 key bytes, 1 count, 33 for the one container, 1 graphics flag
+    entry.len() == 51 && entry[16] == 1 && usize::from(entry[17]) == compute && entry[50] == 0
+}
+
+/// The keys (as [`keys`] writes them) of the compute pipelines known in `dir`:
+/// `victory warm`'s library step stores those besides the ones runs drew with
+/// (`VICTORY_WARM_LIBRARY=1`).
+pub fn compute_keys(dir: &Path) -> HashSet<String> {
+    let mut all = HashSet::new();
+    if walk_pipelines(dir, |_, e| {
+        if is_compute(e) {
+            all.insert(e[..16].iter().map(|b| format!("{b:02x}")).collect());
+        }
+    })
+    .is_err()
+    {
+        all.clear();
+    }
     all
 }
 
@@ -543,6 +631,29 @@ pub fn use_library(shaders: PathBuf) {
     crate::shader_cache::use_shader_cache(shaders);
 }
 
+/// As [`use_library`], for a child of `victory warm` (`VICTORY_WARM_LIBRARY=1`): the
+/// library is only loaded from (see `library::use_read_only`), so what is already
+/// in it comes back in milliseconds and what is not is compiled as ever. The
+/// translations are used as [`use_translations`] has them.
+pub fn use_library_read_only(shaders: PathBuf) {
+    super::library::use_read_only(shaders.with_file_name("pipelines"));
+    crate::shader_cache::use_shader_cache(shaders);
+}
+
+/// How many host pipelines this process loaded from the library and how many it
+/// made (compiled), since the start: a caller that looks at both before and
+/// after one [`make`] step knows whether the library had it.
+pub fn library_counts() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (super::library::LOADED.load(Relaxed), super::library::MADE.load(Relaxed))
+}
+
+/// The commit the PC can still promise, in bytes (`None` when Windows does not
+/// say): what `victory warm` sizes its processes by.
+pub fn free_commit() -> Option<u64> {
+    crate::memguard::figures_now().map(|f| f.free_commit)
+}
+
 /// Writes the library [`use_library`] filled.
 pub fn keep_library() {
     super::library::save(true);
@@ -550,11 +661,45 @@ pub fn keep_library() {
 
 /// Makes the host pipelines of those of `which` (numbers in the file) and
 /// lets each go again: the driver's cache on disk keeps them. `each` is told
-/// the number before, and what came of it after: milliseconds and whether
-/// there is one. Told the number before, it says whether to go on: `false`
+/// the number before, and what came of it after: milliseconds, and why there
+/// is no host pipeline when there is none ([`why_none`]). Told the number before, it says whether to go on: `false`
 /// ends the call there, with that pipeline not begun (a stop); what it says
 /// after a pipeline is not looked at.
-pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>) -> bool) {
+pub fn make(dir: &Path, which: &[usize], each: impl FnMut(usize, Option<(f64, Option<String>)>) -> bool) {
+    let mut at = 0;
+    make_from(
+        dir,
+        which,
+        || {
+            let n = which.get(at).copied();
+            at += 1;
+            n
+        },
+        each,
+    );
+}
+
+/// As [`make`], but the numbers are pulled one at a time off `next` (an index
+/// into `which`, shared by the threads that call this), so that threads take
+/// pipelines from one list as they come free, with the book's index read once
+/// a thread and not once a chunk.
+pub fn make_pulled(
+    dir: &Path,
+    which: &[usize],
+    next: &std::sync::atomic::AtomicUsize,
+    each: impl FnMut(usize, Option<(f64, Option<String>)>) -> bool,
+) {
+    make_from(dir, which, || which.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).copied(), each);
+}
+
+/// The work of [`make`]: `pull` gives the next number of `which` to make, or
+/// `None` at the end.
+fn make_from(
+    dir: &Path,
+    which: &[usize],
+    mut pull: impl FnMut() -> Option<usize>,
+    mut each: impl FnMut(usize, Option<(f64, Option<String>)>) -> bool,
+) {
     let mut places = HashMap::new();
     walk_shaders(dir, |stage, hash, at, len| {
         places.insert(hash, (stage, at, len));
@@ -574,18 +719,41 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         file.read_exact(&mut bytes).ok()?;
         Some(bytes)
     };
-    for n in which {
-        let Some(entry) = entries.get(n) else { continue };
+    while let Some(n) = pull() {
+        let Some(entry) = entries.get(&n) else { continue };
         // a stop is taken between pipelines, never inside the compiler
-        if !each(*n, None) {
+        if !each(n, None) {
             return;
         }
         let began = std::time::Instant::now();
-        let made = parse(entry, &mut read)
-            .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
+        let parsed = parse(entry, &mut read);
+        let made = parsed
+            .as_ref()
+            .and_then(|(shaders, g)| HostPipeline::new(shaders, g.as_deref()))
             .is_some();
+        let ms = began.elapsed().as_secs_f64() * 1e3;
+        let why = (!made).then(|| match &parsed {
+            Some((shaders, _)) => why_none(shaders),
+            None => "its entry or one of its shaders could not be read".to_owned(),
+        });
         // (what it says here is not asked: the pipeline is made)
-        let _ = each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
+        let _ = each(n, Some((ms, why)));
+    }
+}
+
+/// Why `shaders` got no host pipeline, in short: each of them that does not
+/// translate, with the translator's reason; else "refused" (a stage, or mesh
+/// shaders, the host has no form for, or a root signature or pipeline the
+/// driver did not make: a run's log says which).
+fn why_none(shaders: &[Arc<Shader>]) -> String {
+    let failed: Vec<String> = shaders
+        .iter()
+        .filter_map(|s| Some(format!("{s:?} does not translate: {}", s.refusal()?)))
+        .collect();
+    if failed.is_empty() {
+        format!("refused {shaders:?}")
+    } else {
+        failed.join("; ")
     }
 }
 
@@ -882,11 +1050,76 @@ mod tests {
         assert_eq!(map[&e].stock, [logged(&two)]);
         assert_eq!(map[&d].named, 0);
         assert!(index(&dir.join("missing")).0.is_empty());
-        // a container that carries a name from `NAMES` marks its program with that name only
+        // a container that carries a name from `names()` marks its program with that name only
         let named = stock_with([0x33; 16], b"..CS_ScreenProbes_ActivateRays\0");
         std::fs::write(dir.join(SHADERS), record(5, &named)).unwrap();
         let (map, _) = index(&dir);
         assert_eq!(map[&[0x33; 16]].named, 0b10);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A name list of `n` distinct names, leaked (test only).
+    fn many(n: usize) -> Vec<&'static [u8]> {
+        (0..n).map(|i| &*Box::leak(format!("CS_Many_{i:03}_").into_bytes().into_boxed_slice())).collect()
+    }
+
+    #[test]
+    fn names_merge_with_the_base_first_without_duplicates_and_capped_at_64() {
+        let extra = [&b"CS_One"[..], b"CS_RaytracingResolve", b"CS_Two", b"CS_One"];
+        let (all, left_out) = merged(&BASE_NAMES, extra);
+        // the base keeps bits 0 and 1; the rest follow in order, a name already there is skipped
+        assert_eq!(all, [&b"CS_RaytracingResolve"[..], b"CS_ScreenProbes_ActivateRays", b"CS_One", b"CS_Two"]);
+        assert!(!left_out);
+        assert_eq!(merged(&BASE_NAMES, []).0, BASE_NAMES);
+        // exactly full: nothing is left out
+        let fit = many(MAX_NAMES - BASE_NAMES.len());
+        let (all, left_out) = merged(&BASE_NAMES, fit.clone());
+        assert_eq!(all.len(), MAX_NAMES);
+        assert!(!left_out);
+        // a duplicate that arrives at 64 is not a name left out
+        let (_, left_out) = merged(&all, [all[5], all[63]]);
+        assert!(!left_out);
+        let mut again = fit.clone();
+        again.push(BASE_NAMES[0]);
+        assert!(!merged(&BASE_NAMES, again).1);
+        // a new name past the 64th is left out, with the 64 before it kept in order
+        let mut over = fit.clone();
+        over.push(b"CS_TooMany");
+        let (all, left_out) = merged(&BASE_NAMES, over);
+        assert!(left_out);
+        assert_eq!(all.len(), MAX_NAMES);
+        assert!(!all.contains(&&b"CS_TooMany"[..]));
+        assert_eq!(&all[..2], BASE_NAMES);
+    }
+
+    #[test]
+    fn a_name_bit_above_7_is_set_by_the_index_and_read_back() {
+        let dir = std::env::temp_dir().join(format!("victory-programs-wide-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (all, _) = merged(&BASE_NAMES, many(20));
+        let digest = [0x44u8; 16];
+        let container = stock_with(digest, [&b".."[..], all[17], b"\0"].concat().as_slice());
+        std::fs::write(dir.join(SHADERS), record(5, &container)).unwrap();
+        // the rule of the (test) entry 3 accepts any container that carries "RULED"; the others never do
+        let rule = |c: &[u8]| if c.windows(5).any(|w| w == b"RULED") { 1u64 << 3 } else { 0 };
+        let (map, _) = index_with(&dir, &all, &rule);
+        let known = &map[&digest];
+        assert_eq!(known.named, 1 << 17);
+        assert_eq!(known.ruled, 0);
+        assert!(has_name(known, &all, all[17]));
+        assert!(!has_name(known, &all, all[16]));
+        assert!(!has_name(known, &all, b"not in the list"));
+        // a rule's verdict: the program whose container passes it has the bit, its sibling does not
+        let ruled = stock_with([0x55; 16], b"..RULED..");
+        let sibling = stock_with([0x66; 16], b"..RULE_D..");
+        let mut book = record(5, &ruled);
+        book.extend(record(5, &sibling));
+        std::fs::write(dir.join(SHADERS), book).unwrap();
+        let (map, _) = index_with(&dir, &all, &rule);
+        assert!(has_rule(&map[&[0x55; 16]], 3));
+        assert!(!has_rule(&map[&[0x55; 16]], 2));
+        assert!(!has_rule(&map[&[0x66; 16]], 3));
+        assert!(!has_rule(&map[&[0x55; 16]], u8::MAX));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1026,5 +1259,63 @@ mod tests {
         assert_eq!(keys(&dir)[1], "09".repeat(16));
         assert_eq!(walk_shaders(&dir, |_, _, _, _| ()), 37 + 12);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Only an entry of one compute container with no graphics state is a compute
+    /// pipeline; a pair of containers, a pixel one or one with a state is not,
+    /// and `compute_keys` names exactly those of a file.
+    #[test]
+    fn compute_entries_are_told_apart() {
+        let dir = scratch("compute-keys");
+        let mut book = Book::new(dir.clone());
+        book.read(HashSet::new(), HashSet::new());
+        let compute = super::super::shader("compute", b"known test compute");
+        let pixel = super::super::shader("pixel", b"known test pixel");
+        book.note([1; 16], std::slice::from_ref(&compute), None);
+        book.note([2; 16], std::slice::from_ref(&pixel), None);
+        book.note([3; 16], &[compute.clone(), pixel.clone()], None);
+        book.note([4; 16], std::slice::from_ref(&compute), Some(&[0u8; 4]));
+        flush(&Mutex::new(book));
+        assert_eq!(count(&dir), 4);
+        assert_eq!(compute_keys(&dir), HashSet::from(["01".repeat(16)]));
+        // a folder with no file, and entries too short to be read as one
+        assert!(compute_keys(&dir.join("nothing")).is_empty());
+        assert!(!is_compute(&[]));
+        assert!(!is_compute(&[1; 50]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A pipeline without a host pipeline is told with each of its shaders
+    /// that does not translate and the translator's reason, else as refused.
+    #[test]
+    fn why_a_pipeline_has_none_names_the_shader_and_the_reason() {
+        let shader = |stage: &'static str, hash: &str, translated: OnceLock<Result<crate::pipeline::Translated, String>>| {
+            Arc::new(Shader {
+                stage,
+                hash: hash.to_owned(),
+                key: 1,
+                program: None,
+                stock: OnceLock::new(),
+                container: Vec::new(),
+                ambient: None,
+                mirror: None,
+                ours: None,
+                ours_pieces: OnceLock::new(),
+                translated,
+                masked: false,
+                masked_twin: OnceLock::new(),
+            })
+        };
+        let wave = "a program of this form is not supported";
+        let cs = shader("compute", "660814153af43185", OnceLock::from(Err(wave.to_owned())));
+        assert_eq!(why_none(&[cs]), format!("compute 660814153af43185 does not translate: {wave}"));
+        // Shaders that translate, or were not tried: the pipeline was refused.
+        let vs = shader("vertex", "1122334455667788", OnceLock::new());
+        let ps = shader("pixel", "99aabbccddeeff00", OnceLock::new());
+        assert_eq!(why_none(&[vs.clone(), ps]), "refused [vertex 1122334455667788, pixel 99aabbccddeeff00]");
+        // Of two, the one that does not translate.
+        let data = "a descriptor read only as data is not supported";
+        let ps = shader("pixel", "0123456789abcdef", OnceLock::from(Err(data.to_owned())));
+        assert_eq!(why_none(&[vs, ps]), format!("pixel 0123456789abcdef does not translate: {data}"));
     }
 }

@@ -1175,6 +1175,8 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
             }
             submit(&host);
+            // Aliased textures that took over pages are discarded after the batch.
+            list.record_discards();
         } else {
             // Every other batch goes through one list, short ones too: with
             // the second wave, a stack array for short batches made foliage
@@ -1189,6 +1191,8 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
             }
             submit(&host);
+            // Aliased textures that took over pages are discarded after the batch.
+            list.record_discards();
         }
     }
     0
@@ -1204,6 +1208,8 @@ pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: 
         // SAFETY: an open list and a live texture.
         unsafe { crate::barstat::rb(&list.list, &[barrier]) };
     }
+    // An aliased texture that took over pages is discarded in its new state.
+    list.record_discards();
 }
 
 #[cfg(windows)]
@@ -1920,6 +1926,7 @@ extern "system" fn clear_rtv(
                     State(RENDER_TARGET as i32),
                 )]);
             }
+            list.record_discards();
             list.list.ClearRenderTargetView(rtv, color, rects);
         }
     }

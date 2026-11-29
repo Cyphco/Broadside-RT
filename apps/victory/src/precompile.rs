@@ -917,7 +917,7 @@ fn pipelines(every: bool, computes: &HashSet<String>) -> Result<Ended> {
     if made.stopped {
         return Ok(Ended::Stopped);
     }
-    let (stored, asked) = warm::into_library(None)?;
+    let (stored, asked) = warm::into_library(None, computes)?;
     println!("Library: {} of {} stored.", grouped(stored as u64), grouped(asked as u64));
     // what `--every-pipeline` would add
     let more = made.known.saturating_sub(made.asked);

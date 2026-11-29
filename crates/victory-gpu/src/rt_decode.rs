@@ -646,8 +646,10 @@ pub(crate) fn pass_reference(items: &[[u32; ITEM_WORDS]], title: &[u8], decoded:
 /// bottom levels held back until their verdict is read, at an address the
 /// pass found wrong before ([`Marks`]); and the bytes of indices the CPU
 /// read to check them at the builder's call, with the time that took
-/// ([`stream_checked`], [`plain_checked`], on the title's threads).
-static COUNTED: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// ([`stream_checked`], [`plain_checked`], on the title's threads); and the
+/// geometries whose check an update kept instead ([`KEPT`]) and the updates
+/// whose size answer it kept ([`KEPT_SIZES`]), `VICTORY_RT_UNCHANGED_UPDATES`.
+static COUNTED: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 pub(crate) const CLUSTERS: usize = 0;
 pub(crate) const PLAIN: usize = 1;
 pub(crate) const POSITIONS: usize = 2;
@@ -657,6 +659,8 @@ pub(crate) const NO_ROOM: usize = 5;
 pub(crate) const HELD: usize = 6;
 pub(crate) const CHECKED: usize = 7;
 pub(crate) const CHECK_NANOS: usize = 8;
+pub(crate) const KEPT: usize = 9;
+pub(crate) const KEPT_SIZES: usize = 10;
 
 /// `n` more of count `what`.
 pub(crate) fn count(what: usize, n: u64) {
@@ -671,10 +675,10 @@ pub(crate) fn count(what: usize, n: u64) {
 /// and the counts back to zero.
 pub(crate) fn said(frames: f64) -> String {
     let frames = frames.max(1.0);
-    let [clusters, plain, positions, bytes, flagged, room, held, checked, nanos] = std::array::from_fn(|n| COUNTED[n].swap(0, Relaxed) as f64 / frames);
+    let [clusters, plain, positions, bytes, flagged, room, held, checked, nanos, kept, kept_sizes] = std::array::from_fn(|n| COUNTED[n].swap(0, Relaxed) as f64 / frames);
     format!(
         "decoded a frame: streams {clusters:.1}, plain indices {plain:.1}, positions {positions:.1} ({:.2} MiB), checked on the CPU {:.2} MiB in {:.2} ms, \
-         let go by the card's verdict {flagged:.1}, held for it {held:.1}, no room {room:.1}",
+         let go by the card's verdict {flagged:.1}, held for it {held:.1}, no room {room:.1}, kept checks {kept:.1}, kept size answers {kept_sizes:.1}",
         bytes / f64::from(1u32 << 20),
         checked / f64::from(1u32 << 20),
         nanos / 1e6,
@@ -1136,6 +1140,15 @@ void main(uint3 group : SV_GroupID, uint gi : SV_GroupIndex) {
         }
     }
 
+    /// Whether the pass found a build at the title's `dest` wrong and no
+    /// later clean verdict has taken the mark away: the next build there
+    /// gets a verdict cell that is held ([`Cell::held`]). Read ahead of
+    /// planning, by what keeps a check of the indices rather than read them
+    /// again: an address under suspicion is always checked.
+    pub(crate) fn marked(dest: u64) -> bool {
+        MARKS.lock().unwrap_or_else(|e| e.into_inner()).held(dest)
+    }
+
     /// A verdict cell for the bottom level of ours at the title's `dest`
     /// whose build is in `frame` (the builder call's, read once for the
     /// whole build, so the cell's frame is the one its structure is noted
@@ -1290,6 +1303,25 @@ void main(uint3 group : SV_GroupID, uint gi : SV_GroupIndex) {
 
     /// (The items' size, as the shader reads them.)
     const _: () = assert!(ITEM_WORDS * 4 == 48);
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// `marked` reads the marks the verdicts told: a bad verdict marks
+        /// the address (what makes a kept check give way to the full one),
+        /// a later clean one takes it away. (An address of this test's own:
+        /// the marks are shared with the pass.)
+        #[test]
+        fn a_marked_address_is_asked_for_by_marked() {
+            let dest = 0x7E57_0000_0000_1000u64;
+            assert!(!marked(dest));
+            MARKS.lock().unwrap_or_else(|e| e.into_inner()).told(dest, 40, true);
+            assert!(marked(dest));
+            MARKS.lock().unwrap_or_else(|e| e.into_inner()).told(dest, 41, false);
+            assert!(!marked(dest));
+        }
+    }
 }
 
 #[cfg(test)]

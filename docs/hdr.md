@@ -79,6 +79,20 @@ format 0 whatever is asked, as before. An HDR mode of the title's own
 is worth more than any inverse tone mapping of its SDR picture, so none is
 done: told SDR, its picture is placed at paper white as it is.
 
+## The order of the two planes
+
+When told HDR the title has been seen (upstream PR #1727) to present its SDR
+interface as the first plane and its HDR10 scene as the second. The composer
+puts the second plane over the first, so the scene would cover the interface.
+At the entry of `Host::present_planes_at` (reached from `present_planes_with`),
+once both planes' spaces are known, `hdr::scene_second(base, over)` is true
+when the second plane is PQ or scRGB and the first is gamma 2.2 or linear paper
+white; the call then starts over once with the planes, their places and their
+colour-space words swapped. The swapped order does not match again. The swap
+chain takes the scene plane's size, so the interface is resampled to it.
+Test: `the_hdr_scene_goes_under_an_sdr_interface_presented_first`. This order
+has not been seen in one of our runs yet.
+
 ## How a plane's colour space is read
 
 The title states a colour space for each plane in its present call (a
@@ -212,6 +226,8 @@ At the start, once each:
   unreadable), formats F and G", then "HDR: read as A and B (the title was
   told HDR | SDR)": the first eight distinct layouts. These two say what the
   title stated and how it was shown.
+- "HDR: the title presents its SDR interface first and its HDR scene second;
+  the scene goes to the bottom": once, when the planes are swapped.
 - "display output: ..." once per path: "converting one plane to HDR10",
   "compositing two planes (overlay active)", "converting the title's HDR
   picture to SDR (the output is not HDR10)", "the title's HDR10 plane is

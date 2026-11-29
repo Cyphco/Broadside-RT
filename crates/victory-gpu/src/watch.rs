@@ -59,7 +59,7 @@ impl Journal {
     /// Page `page` was found written by asking `now`: the parts in `parts`
     /// (a bit each). The asking that found it written before (0: none).
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
-        let before = self.written.insert(page, now).unwrap_or(0);
+        let before = self.written.note(page, now);
         if self.sync_epochs {
             WRITTEN_EPOCHS.set(page, now);
         }
@@ -89,6 +89,11 @@ impl Journal {
 /// the asking it took the page at): the parts to take again, a bit for each
 /// 4 KiB, in the same order.
 pub(crate) fn parts_written(pages: &[(usize, u64)]) -> Vec<u16> {
+    // (Most refreshes take pages they never took before: none to look at, and
+    // no lock for the look.)
+    if pages.is_empty() {
+        return Vec::new();
+    }
     let j = journal();
     pages.iter().map(|&(page, taken)| j.parts_since(page, taken)).collect()
 }
@@ -203,9 +208,72 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
     })
 }
 
+/// The askings that last found each page written: page number → the asking
+/// (0: never, as far as we know), in fixed pieces of [`Written::PAGES`] pages
+/// made when first needed.
+///
+/// This was a `BTreeMap` of every page ever written, which nothing prunes: it
+/// holds some 100,000 of them by the end of an hour, so every question about
+/// a range walked four to six nodes, a cache miss each. A piece is one array
+/// read, and the pages of a copy are in one piece.
+struct Written {
+    pieces: std::collections::HashMap<usize, Box<[u64]>, std::hash::BuildHasherDefault<PageHash>>,
+}
+
+impl Written {
+    /// The pages of a piece: 32 MiB of title memory, a 4 KiB array.
+    const PAGES: usize = 512;
+
+    const fn new() -> Written {
+        Written {
+            pieces: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+        }
+    }
+
+    /// The asking that last found `page` written (0: none known).
+    #[cfg(test)]
+    fn get(&self, page: usize) -> u64 {
+        self.pieces.get(&(page / Self::PAGES)).map_or(0, |piece| piece[page % Self::PAGES])
+    }
+
+    /// `page` was found written by asking `now`: the asking that found it
+    /// written before (0: none).
+    fn note(&mut self, page: usize, now: u64) -> u64 {
+        let (piece, at) = (page / Self::PAGES, page % Self::PAGES);
+        let words = self
+            .pieces
+            .entry(piece)
+            .or_insert_with(|| vec![0u64; Self::PAGES].into_boxed_slice());
+        std::mem::replace(&mut words[at], now)
+    }
+
+    /// The pages of `[first, last)` written at some time, in page order, into
+    /// `out` (cleared first): as `range(first..last)` of the map this was. A
+    /// piece is looked up once, whatever the range's length.
+    fn range_into(&self, first: usize, last: usize, out: &mut Vec<(usize, u64)>) {
+        out.clear();
+        if first >= last {
+            return;
+        }
+        for piece in first / Self::PAGES..=(last - 1) / Self::PAGES {
+            let Some(words) = self.pieces.get(&piece) else {
+                continue;
+            };
+            let base = piece * Self::PAGES;
+            let lo = first.max(base) - base;
+            let hi = last.min(base + Self::PAGES) - base;
+            for (at, &write) in words[lo..hi].iter().enumerate() {
+                if write != 0 {
+                    out.push((base + lo + at, write));
+                }
+            }
+        }
+    }
+}
+
 struct Journal {
     /// Page number → the asking that last found it written.
-    written: BTreeMap<usize, u64>,
+    written: Written,
     /// The same for each of a page's sixteen parts ([`KERNEL_PAGE`]), where
     /// the parts are known ([`parts_on`]); a page that is not here was
     /// written whole, as far as anyone knows.
@@ -367,7 +435,7 @@ static WRITTEN_EPOCHS: PageEpochs = PageEpochs::new();
 /// the submitting thread, and one in six of those at the six threads beside
 /// it, found it waiting for that lock (run pooloff1).
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
-    written: BTreeMap::new(),
+    written: Written::new(),
     parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
     ahead: Vec::new(),
     ahead_asked: 0,
@@ -1298,7 +1366,11 @@ fn ahead_add(ahead: &mut Vec<(usize, usize)>, first: usize, last: usize) {
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
-    let of = |j: &Journal| j.written.range(first..last).map(|(&p, &w)| (p, w)).collect();
+    let of = |j: &Journal| {
+        let mut pages = Vec::new();
+        j.written.range_into(first, last, &mut pages);
+        pages
+    };
     if ahead_holds(&j.ahead, first, last) {
         return Some((j.ahead_asked, of(&j)));
     }
@@ -1330,7 +1402,11 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         materialize(start, end.saturating_sub(start));
     }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let of = |j: &Journal| -> Vec<(usize, u64)> { j.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
+    let of = |j: &Journal| -> Vec<(usize, u64)> {
+        let mut pages = Vec::new();
+        j.written.range_into(first, last, &mut pages);
+        pages
+    };
     // Asked ahead with the submission's other ranges: the journal has it.
     let ahead = |j: &Journal| ahead_holds(&j.ahead, first, last).then(|| (j.ahead_asked, of(j)));
     if let Some(known) = ahead(&journal()) {
@@ -4274,11 +4350,46 @@ pub(crate) fn install() {
     });
 }
 
+/// The protection of the one kernel page at `at`, from a working-set query
+/// (`QueryWorkingSetEx`, one entry: no walk of the run of pages that share
+/// a protection, which is what `VirtualQuery` does). `None` when the switch
+/// `VICTORY_PAGE_ASK=0` is off, the call fails, or the page is not in the
+/// working set (the protection is only valid for pages that are): the
+/// caller then asks the region as before.
+fn page_protection(at: usize) -> Option<u32> {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if !crate::toggled!("VICTORY_PAGE_ASK") {
+        return None;
+    }
+    // SAFETY: plain data.
+    let mut info: PSAPI_WORKING_SET_EX_INFORMATION = unsafe { std::mem::zeroed() };
+    info.VirtualAddress = (at & !0xfff) as *mut _;
+    // SAFETY: one entry of the size given; our own process.
+    let asked = unsafe {
+        K32QueryWorkingSetEx(
+            GetCurrentProcess(),
+            (&raw mut info).cast(),
+            size_of::<PSAPI_WORKING_SET_EX_INFORMATION>() as u32,
+        )
+    } != 0;
+    // SAFETY: plain data the query filled in.
+    let flags = unsafe { info.VirtualAttributes.Flags };
+    // Bit 0: in the working set. Bits 4..15: the Win32 protection.
+    (asked && flags & 1 != 0).then_some(((flags >> 4) & 0x7ff) as u32)
+}
+
 /// Whether `at` is committed read-write memory now.
 fn writable(at: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery,
     };
+    // One page asked about, not the whole run like it.
+    if let Some(protection) = page_protection(at) {
+        return protection == PAGE_READWRITE;
+    }
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
@@ -4335,7 +4446,7 @@ mod parts_tests {
     #[test]
     fn the_parts_of_a_page_written_since_it_was_taken() {
         let mut j = Journal {
-            written: BTreeMap::new(),
+            written: Written::new(),
             parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
             ahead: Vec::new(),
             ahead_asked: 0,
@@ -4388,12 +4499,148 @@ mod parts_tests {
 }
 
 #[cfg(test)]
+mod written_tests {
+    use std::collections::BTreeMap;
+
+    use super::Written;
+
+    /// A number spread over the pages, deterministic: the same sequence every
+    /// run, so a failure says where.
+    fn spread(seed: &mut u64, n: usize) -> usize {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        (*seed as usize) % n
+    }
+
+    /// The pieces of [`Written`] answer as the tree they replaced did, for
+    /// a page's asking and for a range's pages, and a page noted again says
+    /// the asking it had.
+    #[test]
+    fn the_pieces_hold_what_the_tree_held() {
+        let mut written = Written::new();
+        let mut model: BTreeMap<usize, u64> = BTreeMap::new();
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut got = Vec::new();
+        assert_eq!(written.get(5), 0);
+        for turn in 1..4_000u64 {
+            // (Pages over some 40 pieces, so they are grown and hit out of
+            // order; 20,000 pages in all.)
+            let page = spread(&mut seed, 20_000);
+            assert_eq!(written.note(page, turn), model.insert(page, turn).unwrap_or(0));
+            assert_eq!(written.get(page), turn);
+            let first = spread(&mut seed, 20_000);
+            // Short ranges, as a refresh's, and now and then one across
+            // several pieces, as a texture's.
+            let long = spread(&mut seed, 8) == 0;
+            let last = first + 1 + spread(&mut seed, if long { 1_200 } else { 8 });
+            written.range_into(first, last, &mut got);
+            let want: Vec<(usize, u64)> =
+                model.range(first..last).map(|(&page, &write)| (page, write)).collect();
+            assert_eq!(got, want, "{first}..{last}");
+        }
+        // An empty or backwards range gives nothing, and clears `out`.
+        written.range_into(10, 10, &mut got);
+        assert!(got.is_empty());
+        written.range_into(10, 3, &mut got);
+        assert!(got.is_empty());
+    }
+
+    /// Not run with the suite: `cargo test --release -p victory-gpu --lib --
+    /// --ignored a_look_at_a_page_costs`. What an asking about one page costs,
+    /// the tree the journal held against the pieces it holds now, at the size
+    /// the journal reaches late in a long run (100,000 pages written).
+    #[test]
+    #[ignore]
+    fn a_look_at_a_page_costs_less_in_pieces_than_in_a_tree() {
+        use std::time::Instant;
+        const PAGES: usize = 100_000;
+        const LOOKS: usize = 100_000;
+        let mut written = Written::new();
+        let mut tree: BTreeMap<usize, u64> = BTreeMap::new();
+        for page in 0..PAGES {
+            written.note(page, page as u64 + 1);
+            tree.insert(page, page as u64 + 1);
+        }
+        // Pages spread over the whole map, a page a look.
+        let looks: Vec<usize> = (0..LOOKS).map(|i| (i * 7_919) % PAGES).collect();
+        let mut sink = 0u64;
+        let mut pages = Vec::new();
+        let began = Instant::now();
+        for &page in &looks {
+            sink += tree.range(page..page + 1).map(|(_, &write)| write).sum::<u64>();
+        }
+        let tree_ns = began.elapsed().as_nanos() as f64 / LOOKS as f64;
+        let began = Instant::now();
+        for &page in &looks {
+            written.range_into(page, page + 1, &mut pages);
+            sink += pages.iter().map(|&(_, write)| write).sum::<u64>();
+        }
+        let pieces_ns = began.elapsed().as_nanos() as f64 / LOOKS as f64;
+        println!("a page's asking: {tree_ns:.0} ns in a tree of {PAGES},");
+        println!("  {pieces_ns:.0} ns in its piece ({sink})");
+        assert!(pieces_ns * 2.0 < tree_ns, "{tree_ns:.0} ns against {pieces_ns:.0} ns");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    /// The working-set answer for a page is the protection the region query
+    /// reports for it, whenever it gives one.
+    #[test]
+    fn page_protection_agrees_with_the_region_query() {
+        // With the switch off the query is disabled on purpose: nothing to check.
+        if !crate::toggled!("VICTORY_PAGE_ASK") {
+            eprintln!("VICTORY_PAGE_ASK=0: working-set query disabled, test skipped");
+            return;
+        }
+        use windows_sys::Win32::System::Memory::{
+            MEMORY_BASIC_INFORMATION, PAGE_READONLY, VirtualProtect, VirtualQuery,
+        };
+        // SAFETY: a private allocation of two kernel pages, released below.
+        let base = unsafe {
+            VirtualAlloc(std::ptr::null(), 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        };
+        assert!(!base.is_null());
+        let at = base as usize;
+        // Touched, so that both pages are in the working set.
+        // SAFETY: inside the allocation.
+        unsafe {
+            (base as *mut u8).write_volatile(1);
+            (base as *mut u8).add(4096).write_volatile(1);
+        }
+        let mut old = 0;
+        // SAFETY: the second page of the allocation.
+        let protected =
+            unsafe { VirtualProtect((at + 4096) as *const _, 4096, PAGE_READONLY, &mut old) };
+        assert_ne!(protected, 0);
+        for (page, wanted) in [(at, PAGE_READWRITE), (at + 4096, PAGE_READONLY)] {
+            // SAFETY: plain data filled in by the query.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: a valid out pointer of the right size.
+            unsafe { VirtualQuery(page as *const _, &mut info, size_of_val(&info)) };
+            assert_eq!(info.Protect, wanted);
+            // Any byte of the page answers for the page. The read-write page
+            // was just written, so the working set must hold it and answer;
+            // the read-only page was only protected, so it may give no answer.
+            let asked = page_protection(page + 17);
+            if page == at {
+                assert_eq!(asked, Some(PAGE_READWRITE));
+            } else if let Some(asked) = asked {
+                assert_eq!(asked, info.Protect);
+            }
+        }
+        assert_eq!(writable(at), true);
+        assert_eq!(writable(at + 4096), false);
+        // SAFETY: the allocation made above.
+        unsafe { VirtualFree(base, 0, MEM_RELEASE) };
+    }
 
     // no views are registered in these tests, so `elsewhere` adds nothing and
     // only the widened range of the write itself is left.
@@ -4807,9 +5054,9 @@ mod tests {
         // SAFETY: committed pages of ours.
         unsafe { ((p + PAGE) as *mut u8).write_volatile(1) };
         ask_rest(&ranges);
-        let last = journal().written.get(&(p / PAGE + 1)).copied();
+        let last = journal().written.get(p / PAGE + 1);
         ask_once_end();
-        assert!(last.is_some_and(|last| last > copied), "{last:?} is not after {copied}");
+        assert!(last > copied, "{last:?} is not after {copied}");
         // SAFETY: our allocation.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
     }
@@ -5072,11 +5319,17 @@ mod tests {
         // SAFETY: committed pages of ours.
         unsafe { ((p + PAGE) as *mut u8).write_volatile(1) };
         ask_first(vec![(p, p + 4 * PAGE)]).wait();
-        assert!(journal().written.contains_key(&(p / PAGE + 1)), "the first asking did not note the page written");
+        assert!(
+            journal().written.get(p / PAGE + 1) != 0,
+            "the first asking did not note the page written"
+        );
         // SAFETY: committed pages of ours.
         unsafe { ((q + 2 * PAGE) as *mut u8).write_volatile(1) };
         assert!(ask_more(&[(p, p + 4 * PAGE), (q, q + 4 * PAGE)]), "a range nobody held was not asked about");
-        assert!(journal().written.contains_key(&(q / PAGE + 2)), "the asking for more did not note the page written");
+        assert!(
+            journal().written.get(q / PAGE + 2) != 0,
+            "the asking for more did not note the page written"
+        );
         ask_once_end();
         // An empty asking is waited for like any other.
         ask_first(Vec::new()).wait();

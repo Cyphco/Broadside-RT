@@ -222,7 +222,7 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     }
     // By doubles, so that the next of about this size finds it: what
     // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
+    let size = allocation_size(size, kept());
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
     let (buffer, data) = match mapped {
         Some(made) => made,
@@ -239,14 +239,38 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     })
 }
 
+/// The size of a new block for a send of `request` bytes: rounded up to a
+/// power of two (at least 8 MiB) only when that block could be kept within
+/// `budget`. A larger rounded size would be released at once by
+/// [`give_back`], so the headroom would never be used.
+fn allocation_size(request: u64, budget: u64) -> u64 {
+    request
+        .max(8 << 20)
+        .checked_next_power_of_two()
+        .filter(|&rounded| rounded <= budget)
+        .unwrap_or(request)
+}
+
 /// The submission has run.
 pub(super) fn give_back(memory: Memory) {
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    spare.push(memory);
-    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
-        spare.remove(0);
+    let budget = kept();
+    // A block over the budget is never reused: release it without taking
+    // the pool's lock.
+    if memory.size > budget {
+        return;
     }
+    let mut evicted = Vec::new();
+    {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.push(memory);
+        // Largest first: `trim` takes from the front, too.
+        spare.sort_by_key(|m| std::cmp::Reverse(m.size));
+        while spare.iter().map(|m| m.size).sum::<u64>() > budget {
+            evicted.push(spare.remove(0));
+        }
+    }
+    // The driver frees the resources outside the pool's lock.
+    drop(evicted);
 }
 
 /// Since the last frame-rate line: bytes copied, runs copied, words stored,
@@ -557,6 +581,25 @@ impl Own {
 
 #[cfg(test)]
 mod tests {
+    /// Memory is rounded up only to sizes the pool could keep.
+    #[test]
+    fn round_only_to_retainable_sizes() {
+        const M: u64 = 1 << 20;
+        for (request, expected) in [
+            (1, 8 * M),
+            (257 * M, 512 * M),
+            (512 * M, 512 * M),
+            (512 * M + 1, 512 * M + 1),
+            (513 * M, 513 * M),
+            (768 * M, 768 * M),
+            (768 * M + 1, 768 * M + 1),
+            (u64::MAX, u64::MAX),
+        ] {
+            assert_eq!(super::allocation_size(request, 768 * M), expected);
+        }
+        assert_eq!(super::allocation_size(129 * M, 256 * M), 256 * M);
+    }
+
     use super::{COPY_TASK_BYTES, pack_copy_tasks};
 
     #[test]

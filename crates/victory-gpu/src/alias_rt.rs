@@ -46,7 +46,13 @@ const ST_FALLBACK: usize = 4;
 /// `VICTORY_ALIAS_TARGETS=1` enables).
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_TARGETS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| switch_value_on(std::env::var_os("VICTORY_ALIAS_TARGETS").as_deref()))
+}
+
+/// Whether `VICTORY_ALIAS_TARGETS` holding `value` (None: unset) turns
+/// aliasing on: only "1" does.
+fn switch_value_on(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
 }
 
 /// Physical local VRAM bytes currently held by aliased RT heap chunks.
@@ -126,16 +132,25 @@ pub(crate) struct OwnerTable {
 }
 
 impl OwnerTable {
-    /// Whether writing `serial` over `fp` overlaps any page currently owned by
-    /// a different aliased resource.
+    /// Whether writing `serial` over `fp` overlaps any page whose owner is
+    /// unknown (never written, so the first use of a fresh aliased resource
+    /// is covered) or is a different aliased resource.
     pub(crate) fn needs_barrier(&self, fp: &AliasFootprint, serial: u64) -> bool {
-        let Some(owners) = self.sections.get(&fp.section) else {
-            return false;
-        };
+        let owners = self.sections.get(&fp.section);
         for &(start, count) in &fp.ranges {
+            if count == 0 {
+                continue;
+            }
+            let Some(owners) = owners else {
+                return true;
+            };
             let lo = start as usize;
-            let hi = lo.saturating_add(count as usize).min(owners.len());
-            if lo < hi && owners[lo..hi].iter().any(|&o| o != 0 && o != serial) {
+            let hi = lo.saturating_add(count as usize);
+            // Pages past the end of the table have never been written.
+            if hi > owners.len() {
+                return true;
+            }
+            if owners[lo..hi].iter().any(|&o| o != serial) {
                 return true;
             }
         }
@@ -184,6 +199,8 @@ struct FirstWrite<T> {
     serial: u64,
     footprint: AliasFootprint,
     handle: T,
+    /// The state of the list's first write to the resource.
+    state: u32,
 }
 
 struct FinalWrite {
@@ -276,18 +293,21 @@ impl<T: Clone> ListAliasTracker<T> {
                 serial,
                 footprint: fp.clone(),
                 handle: handle.clone(),
+                state: wanted_state,
             });
         }
         false
     }
 
     /// Resolves which `prelude_candidates` need a prelude aliasing barrier against
-    /// `owners`, then updates `owners` with every write recorded in this list.
-    pub(crate) fn resolve_prelude(&self, owners: &mut OwnerTable) -> Vec<T> {
+    /// `owners` (each with the state of its first write in the list, for the
+    /// discard that follows the barrier), then updates `owners` with every
+    /// write recorded in this list.
+    pub(crate) fn resolve_prelude(&self, owners: &mut OwnerTable) -> Vec<(T, u32)> {
         let mut need = Vec::new();
         for cand in &self.prelude_candidates {
             if owners.needs_barrier(&cand.footprint, cand.serial) {
-                need.push(cand.handle.clone());
+                need.push((cand.handle.clone(), cand.state));
             }
         }
         for w in &self.writes {
@@ -359,12 +379,70 @@ pub(crate) fn aliasing_barrier(texture: &ID3D12Resource) -> D3D12_RESOURCE_BARRI
     }
 }
 
+/// The state a texture with resource `flags` must be in while it is
+/// discarded after an aliasing barrier, for a first write in state `wanted`:
+/// chosen by the flags (a direct list wants a render target in render
+/// target, a depth stencil in depth write, an unordered access only
+/// resource in unordered access), whatever `wanted` is; the caller moves the
+/// texture there and back if that differs from `wanted`. `None` if the
+/// flags allow none of them, or `wanted` is no write.
+pub(crate) fn discard_state(flags: u32, wanted: u32) -> Option<u32> {
+    const RENDER_TARGET: u32 = 0x4;
+    const UNORDERED_ACCESS: u32 = 0x8;
+    const DEPTH_WRITE: u32 = 0x10;
+    // Resource flags: allow render target, depth stencil, unordered access.
+    const ALLOW_RENDER_TARGET: u32 = 0x1;
+    const ALLOW_DEPTH_STENCIL: u32 = 0x2;
+    const ALLOW_UNORDERED_ACCESS: u32 = 0x4;
+    if wanted & WRITE_STATES == 0 {
+        return None;
+    }
+    [
+        (ALLOW_RENDER_TARGET, RENDER_TARGET),
+        (ALLOW_DEPTH_STENCIL, DEPTH_WRITE),
+        (ALLOW_UNORDERED_ACCESS, UNORDERED_ACCESS),
+    ]
+    .into_iter()
+    .find_map(|(flag, state)| (flags & flag != 0).then_some(state))
+}
+
+/// Records `DiscardResource` on aliased `texture`, which is in state `wanted`
+/// (a first write after an aliasing barrier), so the card drops what the
+/// pages' previous owner left in its compression metadata. A copy or resolve
+/// destination is moved to a state the discard accepts and back.
+///
+/// # Safety
+/// `list` must be open and `texture` live.
+pub(crate) unsafe fn record_discard(
+    list: &ID3D12GraphicsCommandList,
+    texture: &ID3D12Resource,
+    flags: u32,
+    wanted: u32,
+) {
+    let Some(via) = discard_state(flags, wanted) else {
+        return;
+    };
+    let state = |s: u32| D3D12_RESOURCE_STATES(s as i32);
+    if via != wanted {
+        // SAFETY: an open list and a live texture.
+        let barrier = crate::host::transition(texture, state(wanted), state(via));
+        unsafe { list.ResourceBarrier(&[barrier]) };
+    }
+    // SAFETY: as above; no region means the whole resource.
+    unsafe { list.DiscardResource(texture, None) };
+    if via != wanted {
+        // SAFETY: as above.
+        let barrier = crate::host::transition(texture, state(via), state(wanted));
+        unsafe { list.ResourceBarrier(&[barrier]) };
+    }
+}
+
 /// Resolves prelude aliasing barriers for a submitted command list and updates
 /// global physical-page write ownership. Takes no lock when the list recorded
 /// no writes to aliased textures.
 pub(crate) fn resolve_prelude(
     tracker: &ListAliasTracker,
-) -> Vec<std::sync::Arc<crate::resource::HostTexture>> {
+) -> Vec<(std::sync::Arc<crate::resource::HostTexture>, u32)> {
     if !tracker.has_writes() {
         return Vec::new();
     }
@@ -780,7 +858,8 @@ mod tests {
         // List 1 writes resource A.
         let mut list1 = ListAliasTracker::<u64>::default();
         assert!(!list1.record_touch(10, &10, &fp, RTV));
-        assert!(list1.resolve_prelude(&mut owners).is_empty());
+        // The pages have no owner yet: the first use of a fresh resource is covered.
+        assert_eq!(list1.resolve_prelude(&mut owners), vec![(10, RTV)]);
 
         // List 2 only reads resource A (SRV / COPY_SOURCE): must emit zero
         // intra-list or prelude aliasing barriers so A's data/metadata stay intact.
@@ -801,7 +880,7 @@ mod tests {
         assert!(!list1.record_touch(10, &10, &fp, RTV));
         assert!(!list1.record_touch(10, &10, &fp, SRV));
         assert!(!list1.record_touch(10, &10, &fp, RTV));
-        assert!(list1.resolve_prelude(&mut owners).is_empty());
+        assert_eq!(list1.resolve_prelude(&mut owners), vec![(10, RTV)]);
 
         // Cross-list second write to the same resource A with no other alias in between.
         let mut list2 = ListAliasTracker::<u64>::default();
@@ -818,24 +897,25 @@ mod tests {
 
         let mut list1 = ListAliasTracker::<u64>::default();
         assert!(!list1.record_touch(1, &1, &fp_a, RTV));
-        assert!(list1.resolve_prelude(&mut owners).is_empty());
+        assert_eq!(list1.resolve_prelude(&mut owners), vec![(1, RTV)]);
 
-        // B overlaps pages 2..4 of A -> prelude barrier required for B; C is disjoint -> none.
+        // B overlaps pages 2..4 of A -> prelude barrier required for B; C is
+        // disjoint but has no owner yet -> barrier too (first use).
         let mut list2 = ListAliasTracker::<u64>::default();
         assert!(!list2.record_touch(2, &2, &fp_b, UAV));
         assert!(!list2.record_touch(3, &3, &fp_c, RTV));
-        assert_eq!(list2.resolve_prelude(&mut owners), vec![2]);
+        assert_eq!(list2.resolve_prelude(&mut owners), vec![(2, UAV), (3, RTV)]);
 
         // Now B owns 2..6 while A still owns 0..2; re-writing A overlaps 2..4 -> barrier for A.
         let mut list3 = ListAliasTracker::<u64>::default();
         assert!(!list3.record_touch(1, &1, &fp_a, RTV));
-        assert_eq!(list3.resolve_prelude(&mut owners), vec![1]);
+        assert_eq!(list3.resolve_prelude(&mut owners), vec![(1, RTV)]);
 
         // Freeing the section clears ownership.
         owners.section_gone(1);
         let mut list4 = ListAliasTracker::<u64>::default();
         assert!(!list4.record_touch(2, &2, &fp_b, RTV));
-        assert!(list4.resolve_prelude(&mut owners).is_empty());
+        assert_eq!(list4.resolve_prelude(&mut owners), vec![(2, RTV)]);
     }
 
     #[test]
@@ -846,7 +926,7 @@ mod tests {
         // List 1 writes A.
         let mut list1 = ListAliasTracker::<u64>::default();
         assert!(!list1.record_touch(100, &100, &fp, RTV));
-        assert!(list1.resolve_prelude(&mut owners).is_empty());
+        assert_eq!(list1.resolve_prelude(&mut owners), vec![(100, RTV)]);
 
         // List 2 first reads A, then writes B on the same pages, then writes B again.
         // B must get an intra-list aliasing barrier AFTER A's read (not in prelude,
@@ -861,12 +941,103 @@ mod tests {
         // Subsequent List 3 writing A sees B as global owner -> prelude barrier for A.
         let mut list3 = ListAliasTracker::<u64>::default();
         assert!(!list3.record_touch(100, &100, &fp, RTV));
-        assert_eq!(list3.resolve_prelude(&mut owners), vec![100]);
+        assert_eq!(list3.resolve_prelude(&mut owners), vec![(100, RTV)]);
 
         // Reset clears per-list state cleanly.
         list2.clear();
         assert!(!list2.has_writes());
         assert!(!list2.record_touch(200, &200, &fp, SRV));
+    }
+
+    #[test]
+    fn a_new_owners_write_on_overlapping_pages_asks_for_a_discard() {
+        let mut owners = OwnerTable::default();
+        let fp = AliasFootprint::new(3, &[0, 1]);
+        owners.set_owner(&fp, 1);
+
+        // Another resource's first write over the pages: barrier, so discard.
+        let mut list = ListAliasTracker::<u64>::default();
+        assert!(!list.record_touch(2, &2, &fp, RTV));
+        assert_eq!(list.resolve_prelude(&mut owners), vec![(2, RTV)]);
+
+        // Intra-list: the other one touched the pages earlier in the same list.
+        let mut list = ListAliasTracker::<u64>::default();
+        assert!(!list.record_touch(2, &2, &fp, SRV));
+        assert!(list.record_touch(1, &1, &fp, UAV));
+    }
+
+    #[test]
+    fn a_read_never_asks_for_a_discard() {
+        let mut owners = OwnerTable::default();
+        let fp = AliasFootprint::new(3, &[0, 1]);
+        owners.set_owner(&fp, 1);
+        let mut list = ListAliasTracker::<u64>::default();
+        assert!(!list.record_touch(2, &2, &fp, SRV));
+        assert!(!list.record_touch(2, &2, &fp, COPY_SRC));
+        assert!(list.resolve_prelude(&mut owners).is_empty());
+    }
+
+    #[test]
+    fn a_repeated_write_by_the_same_serial_asks_for_none() {
+        let mut owners = OwnerTable::default();
+        let fp = AliasFootprint::new(3, &[0, 1]);
+        owners.set_owner(&fp, 5);
+        let mut list = ListAliasTracker::<u64>::default();
+        assert!(!list.record_touch(5, &5, &fp, RTV));
+        assert!(!list.record_touch(5, &5, &fp, UAV));
+        assert!(list.resolve_prelude(&mut owners).is_empty());
+    }
+
+    #[test]
+    fn a_copy_dest_first_write_asks_for_the_detour() {
+        const COPY_DEST: u32 = 0x400;
+        const RESOLVE_DEST: u32 = 0x1000;
+        const DEPTH_WRITE: u32 = 0x10;
+        let mut owners = OwnerTable::default();
+        let fp = AliasFootprint::new(3, &[0, 1]);
+        owners.set_owner(&fp, 1);
+        let mut list = ListAliasTracker::<u64>::default();
+        assert!(!list.record_touch(2, &2, &fp, COPY_DEST));
+        assert_eq!(list.resolve_prelude(&mut owners), vec![(2, COPY_DEST)]);
+
+        // Render target / depth / unordered access states discard as they are.
+        assert_eq!(discard_state(0x1, RTV), Some(RTV));
+        assert_eq!(discard_state(0x2, DEPTH_WRITE), Some(DEPTH_WRITE));
+        assert_eq!(discard_state(0x4, UAV), Some(UAV));
+        // A colour target that also allows unordered access discards as a
+        // render target even when its first write is unordered access.
+        assert_eq!(discard_state(0x5, UAV), Some(RTV));
+        // Copy and resolve destinations detour through what the flags allow.
+        assert_eq!(discard_state(0x1, COPY_DEST), Some(RTV));
+        assert_eq!(discard_state(0x2, RESOLVE_DEST), Some(DEPTH_WRITE));
+        assert_eq!(discard_state(0x4, COPY_DEST), Some(UAV));
+        // No allowing flag, or no write: no discard.
+        assert_eq!(discard_state(0, COPY_DEST), None);
+        assert_eq!(discard_state(0x1, SRV), None);
+    }
+
+    #[test]
+    fn unknown_owner_needs_a_barrier_and_empty_footprint_does_not() {
+        let mut owners = OwnerTable::default();
+        let fp = AliasFootprint::new(9, &[0, 1, 2]);
+        assert!(owners.needs_barrier(&fp, 1));
+        owners.set_owner(&AliasFootprint::new(9, &[0, 1]), 1);
+        // Page 2 is past the table: never written.
+        assert!(owners.needs_barrier(&fp, 1));
+        owners.set_owner(&fp, 1);
+        assert!(!owners.needs_barrier(&fp, 1));
+        assert!(owners.needs_barrier(&fp, 2));
+        assert!(!owners.needs_barrier(&AliasFootprint::new(9, &[]), 2));
+    }
+
+    #[test]
+    fn the_switch_is_off_unset_and_on_only_for_one() {
+        use std::ffi::OsStr;
+        assert!(!switch_value_on(None));
+        assert!(switch_value_on(Some(OsStr::new("1"))));
+        assert!(!switch_value_on(Some(OsStr::new("0"))));
+        assert!(!switch_value_on(Some(OsStr::new("true"))));
+        assert!(!switch_value_on(Some(OsStr::new(""))));
     }
 
     #[test]
@@ -1086,7 +1257,7 @@ mod tests {
             let mut t1 = ListAliasTracker::<usize>::default();
             assert!(!t1.record_touch(1, &0, &fp, RTV));
             assert!(!t1.record_touch(1, &0, &fp, COPY_SRC));
-            assert!(t1.resolve_prelude(&mut owners).is_empty());
+            assert_eq!(t1.resolve_prelude(&mut owners), vec![(0, RTV)]);
             run(&|cmd| {
                 cmd.ClearRenderTargetView(rtv_a, &[0.25, 0.5, 0.75, 1.0], None);
                 let b = trans(&rt_a, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -1104,9 +1275,17 @@ mod tests {
             let mut t3 = ListAliasTracker::<usize>::default();
             assert!(!t3.record_touch(2, &1, &fp, RTV));
             assert!(!t3.record_touch(2, &1, &fp, COPY_SRC));
-            assert_eq!(t3.resolve_prelude(&mut owners), vec![1]);
+            assert_eq!(t3.resolve_prelude(&mut owners), vec![(1, RTV)]);
             run(&|cmd| {
                 cmd.ResourceBarrier(&[aliasing_barrier(&rt_b)]);
+                record_discard(cmd, &rt_b, 0x1, RTV);
+                // The detour: a copy destination is moved to a render
+                // target, discarded and moved back.
+                let to_dest = trans(&rt_b, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST);
+                cmd.ResourceBarrier(&[to_dest]);
+                record_discard(cmd, &rt_b, 0x1, 0x400);
+                let to_rt = trans(&rt_b, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                cmd.ResourceBarrier(&[to_rt]);
                 cmd.ClearRenderTargetView(rtv_b, &[0.75, 0.25, 0.5, 1.0], None);
                 let b = trans(&rt_b, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
                 cmd.ResourceBarrier(&[b]);

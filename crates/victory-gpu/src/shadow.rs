@@ -2729,12 +2729,115 @@ fn wide(jobs: Vec<Job>) {
     let _wide = crate::timeline::span("work spread over threads");
     // Split in two for [`WIDE`]: what this thread did itself, and what it
     // stood for after that.
-    let mut beside = Beside(Some(queued(jobs, 1)));
+    let mut beside = Beside(Some(spread(jobs, 1)));
     if let Some((worked, waited)) = beside.finish() {
         WIDE[0].fetch_add(1, Ordering::Relaxed);
         WIDE[1].fetch_add(worked.as_nanos() as u64, Ordering::Relaxed);
         WIDE[2].fetch_add(waited.as_nanos() as u64, Ordering::Relaxed);
     }
+}
+
+/// Whether a caller of [`wide`] (or the owner of a [`Beside`]) runs only its
+/// own jobs while it waits for them (`VICTORY_WIDE_OWN=0`: any job in the
+/// kept threads' queue, as before).
+///
+/// The queue is shared: the submitting thread (and with
+/// `VICTORY_SEND_THREAD` the sending one) took the next job whoever had put
+/// it there (the landing's compares of 1 MiB, the copy-back's merges) and
+/// the title's frame waited for work that was not its own. The kept threads
+/// still take any caller's jobs.
+fn wide_own() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_OWN").is_none_or(|v| v != "0"))
+}
+
+/// One call's jobs, with [`wide_own`]: they stay in a batch of their own
+/// and the kept threads' queue holds tickets that run what is left of it.
+struct WideBatch {
+    /// The jobs nobody has taken yet.
+    jobs: Mutex<std::collections::VecDeque<Job>>,
+    /// Jobs not done yet (taken or not).
+    left: Mutex<usize>,
+    /// The same count read without the lock the helpers take when they are
+    /// done, for [`wait_spin`].
+    undone: AtomicUsize,
+    /// Signalled when `left` reaches 0.
+    done: std::sync::Condvar,
+}
+
+impl WideBatch {
+    /// Runs the next job of the batch; false if none was left to take (a
+    /// ticket that comes after the batch is done does nothing).
+    fn run_one(&self) -> bool {
+        let Some(job) = self.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front() else {
+            return false;
+        };
+        job();
+        self.undone.fetch_sub(1, Ordering::Release);
+        let mut n = self.left.lock().unwrap_or_else(|e| e.into_inner());
+        *n = n.saturating_sub(1);
+        if *n == 0 {
+            self.done.notify_all();
+        }
+        true
+    }
+
+    /// Takes the batch's jobs until none is left, then waits for the rest:
+    /// how long this thread worked, and how long it waited after that.
+    fn finish(&self) -> (std::time::Duration, std::time::Duration) {
+        let began = std::time::Instant::now();
+        while self.run_one() {}
+        let worked = began.elapsed();
+        spin_for(wait_spin(), || self.undone.load(Ordering::Acquire) == 0);
+        spin(|| self.left.try_lock().is_ok_and(|n| *n == 0));
+        let mut n = self.left.lock().unwrap_or_else(|e| e.into_inner());
+        while *n > 0 {
+            n = self.done.wait(n).unwrap_or_else(|e| e.into_inner());
+        }
+        drop(n);
+        (worked, began.elapsed().saturating_sub(worked))
+    }
+}
+
+/// What a [`Beside`] waits for.
+enum Pending {
+    /// Jobs in the kept threads' queue, any thread taking any of them.
+    Shared(Left),
+    /// A batch of its own ([`wide_own`]).
+    Own(Arc<WideBatch>),
+}
+
+/// Puts `jobs` where the kept threads find them, `here` of them left for
+/// this thread to take first: in the shared queue, or with [`wide_own`] in a
+/// batch of their own with one ticket on the queue for each helper woken.
+fn spread(jobs: Vec<Job>, here: usize) -> Pending {
+    if !wide_own() {
+        return Pending::Shared(queued(jobs, here));
+    }
+    let workers = workers();
+    // One ticket for each job beyond those this thread takes first, at most
+    // one for each kept thread.
+    let tickets = jobs.len().saturating_sub(here).min(wide_threads());
+    let batch = Arc::new(WideBatch {
+        left: Mutex::new(jobs.len()),
+        undone: AtomicUsize::new(jobs.len()),
+        jobs: Mutex::new(jobs.into()),
+        done: std::sync::Condvar::new(),
+    });
+    {
+        let mut q = workers.queue.lock().unwrap_or_else(|e| e.into_inner());
+        for _ in 0..tickets {
+            let batch = batch.clone();
+            workers.there.fetch_add(1, Ordering::AcqRel);
+            q.jobs.push_back(Box::new(move || while batch.run_one() {}));
+        }
+    }
+    if tickets >= wide_threads() {
+        workers.more.notify_all();
+    } else {
+        (0..tickets).for_each(|_| workers.more.notify_one());
+    }
+    Pending::Own(batch)
 }
 
 /// Jobs left of those [`queued`] put on the kept threads' queue: under the
@@ -2781,19 +2884,24 @@ fn queued(jobs: Vec<Job>, here: usize) -> Left {
 }
 
 /// Copies going on on the kept threads while this one does other work.
-/// Dropping it waits for them, this thread taking jobs off the queue
-/// meanwhile.
-pub(crate) struct Beside(Option<Left>);
+/// Dropping it waits for them: with [`wide_own`] this thread runs what is
+/// left of its own batch meanwhile, with `VICTORY_WIDE_OWN=0` it takes any
+/// job off the kept threads' queue.
+pub(crate) struct Beside(Option<Pending>);
 
 impl Beside {
     /// Waits for the copies.
     pub(crate) fn join(self) {}
 
-    /// Takes jobs off the queue until none is left, then waits for the
-    /// rest: how long this thread worked, and how long it waited after that
+    /// Runs jobs until none is left (with [`wide_own`] those of its own
+    /// batch, with `VICTORY_WIDE_OWN=0` any job off the kept threads'
+    /// queue), then waits for the rest: how long this thread worked, and how long it waited after that
     /// (`None`: nothing was begun, or it was waited for already).
     fn finish(&mut self) -> Option<(std::time::Duration, std::time::Duration)> {
-        let (left, undone) = self.0.take()?;
+        let (left, undone) = match self.0.take()? {
+            Pending::Shared(left) => left,
+            Pending::Own(batch) => return Some(batch.finish()),
+        };
         let began = std::time::Instant::now();
         let workers = workers();
         loop {
@@ -2830,7 +2938,7 @@ pub(crate) fn copy_beside(copies: Vec<(usize, usize, usize)>) -> Beside {
     if copies.is_empty() {
         return Beside(None);
     }
-    Beside(Some(queued(copy_jobs(copies, false), 0)))
+    Beside(Some(spread(copy_jobs(copies, false), 0)))
 }
 
 /// [`wide`], for the host's own work on host copies (a submission's
@@ -5108,6 +5216,195 @@ fn by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u1
     out
 }
 
+/// What a refresh of `[from, to)` has to copy, from the page stamps `copied`
+/// (page `base` first), the pages `written` (last writes by page, in page
+/// order) and `ranged` (the asking of an earlier range that covered all of
+/// `[from, to)` whole, or 0); `start..end` is the buffer. Gives the runs
+/// (from, to, whether the copy held them before), the pages taken before and
+/// written since (page and the asking that took it), and the indices into
+/// `copied` of the whole pages to stamp once the bytes have landed.
+///
+/// With `ranged` set every page of the range counts as taken at `ranged` at
+/// least, so none is never-taken and only a page in `written` can be stale:
+/// only that list is walked, not every page of a buffer of hundreds of MB.
+#[allow(clippy::too_many_arguments)]
+fn stale_runs(
+    start: usize,
+    end: usize,
+    base: usize,
+    copied: &[AtomicU64],
+    from: usize,
+    to: usize,
+    ranged: u64,
+    written: &[(usize, u64)],
+) -> (Vec<(usize, usize, bool)>, Vec<(usize, u64)>, Vec<usize>) {
+    let (mut runs, mut again_at, mut stamp) = (Vec::new(), Vec::new(), Vec::new());
+    if from >= to || copied.is_empty() {
+        return (runs, again_at, stamp);
+    }
+    let first = from / PAGE;
+    let last = (to - 1) / PAGE;
+    // Whether a stale page is taken whole by this range: a page only partly
+    // in the range is copied in part and stays stale for the rest.
+    let whole = |page: usize| (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to;
+    if ranged > 0 {
+        // Pages (first, one past the last) of the run being built.
+        let mut run: Option<(usize, usize)> = None;
+        for &(page, write) in written {
+            if page < first || page < base {
+                continue;
+            }
+            if page > last {
+                break;
+            }
+            let Some(cur) = copied.get(page - base).map(|c| c.load(Ordering::Relaxed)) else {
+                break;
+            };
+            let taken = cur.max(ranged);
+            if write <= taken {
+                continue;
+            }
+            if whole(page) {
+                stamp.push(page - base);
+            }
+            again_at.push((page, taken));
+            match &mut run {
+                Some((_, stop)) if *stop == page => *stop = page + 1,
+                Some((from_page, stop)) => {
+                    runs.push(((*from_page * PAGE).max(from), (*stop * PAGE).min(to), true));
+                    run = Some((page, page + 1));
+                }
+                None => run = Some((page, page + 1)),
+            }
+        }
+        if let Some((from_page, stop)) = run {
+            runs.push(((from_page * PAGE).max(from), (stop * PAGE).min(to), true));
+        }
+        return (runs, again_at, stamp);
+    }
+    // Every page of the range, with the writes in step.
+    let mut writes = written.iter().peekable();
+    while writes.next_if(|&&(p, _)| p < first).is_some() {}
+    let mut run = None::<(usize, bool)>;
+    for page in first..=last {
+        let write = match writes.peek() {
+            Some(&&(p, w)) if p == page => {
+                writes.next();
+                w
+            }
+            _ => 0,
+        };
+        let Some(taken) = page.checked_sub(base).and_then(|i| copied.get(i)).map(|c| c.load(Ordering::Relaxed)) else {
+            // Outside the copy: nothing to take here.
+            if let Some((first_page, known)) = run.take() {
+                runs.push(((first_page * PAGE).max(from), (page * PAGE).min(to), known));
+            }
+            continue;
+        };
+        if taken == 0 || write > taken {
+            if whole(page) {
+                stamp.push(page - base);
+            }
+            // Cut where pages taken before meet pages never taken.
+            let again = taken != 0;
+            if again {
+                again_at.push((page, taken));
+            }
+            if let Some((first_page, known)) = run
+                && known != again
+            {
+                runs.push(((first_page * PAGE).max(from), (page * PAGE).min(to), known));
+                run = None;
+            }
+            run.get_or_insert((page, again));
+        } else if let Some((first_page, known)) = run.take() {
+            runs.push(((first_page * PAGE).max(from), (page * PAGE).min(to), known));
+        }
+    }
+    // Cut to the range: next to it shaders may be writing the copy.
+    if let Some((first_page, known)) = run {
+        runs.push(((first_page * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
+    }
+    (runs, again_at, stamp)
+}
+
+#[cfg(test)]
+mod wide_batch_tests {
+    use super::*;
+
+    /// A batch of `n` jobs that each add 1 to `count`.
+    fn batch_of(n: usize, count: &Arc<AtomicUsize>) -> Arc<WideBatch> {
+        let jobs: Vec<Job> = (0..n)
+            .map(|_| {
+                let count = count.clone();
+                Box::new(move || {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }) as Job
+            })
+            .collect();
+        Arc::new(WideBatch {
+            left: Mutex::new(jobs.len()),
+            undone: AtomicUsize::new(jobs.len()),
+            jobs: Mutex::new(jobs.into()),
+            done: std::sync::Condvar::new(),
+        })
+    }
+
+    #[test]
+    fn two_callers_never_run_each_others_jobs() {
+        use std::thread::ThreadId;
+        // Jobs that note the thread that ran them.
+        fn noting(n: usize, ran: &Arc<Mutex<Vec<ThreadId>>>) -> Vec<Job> {
+            (0..n)
+                .map(|_| {
+                    let ran = ran.clone();
+                    Box::new(move || {
+                        ran.lock().unwrap().push(std::thread::current().id());
+                    }) as Job
+                })
+                .collect()
+        }
+        if !wide_own() {
+            return;
+        }
+        let (ran_a, ran_b) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
+        // Nothing is left for this thread to take first, so the jobs wait for
+        // the kept threads' tickets or for their own caller.
+        let mut a = Beside(Some(spread(noting(3, &ran_a), 0)));
+        let mut b = Beside(Some(spread(noting(5, &ran_b), 0)));
+        assert!(matches!(a.0, Some(Pending::Own(_))));
+        let _ = a.finish();
+        let here = std::thread::current().id();
+        // A is done, and this thread never ran one of B's jobs for it.
+        assert_eq!(ran_a.lock().unwrap().len(), 3);
+        assert!(!ran_b.lock().unwrap().contains(&here));
+        let _ = b.finish();
+        assert_eq!((ran_a.lock().unwrap().len(), ran_b.lock().unwrap().len()), (3, 5));
+    }
+
+    #[test]
+    fn a_batch_that_outlives_its_tickets_returns_with_nothing_left() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let batch = batch_of(4, &count);
+        // Tickets that run on other threads, some of them late.
+        let tickets: Vec<_> = (0..3)
+            .map(|_| {
+                let batch = batch.clone();
+                std::thread::spawn(move || while batch.run_one() {})
+            })
+            .collect();
+        let _ = batch.finish();
+        assert_eq!(*batch.left.lock().unwrap(), 0);
+        assert_eq!(count.load(Ordering::SeqCst), 4);
+        for t in tickets {
+            t.join().unwrap();
+        }
+        // A ticket after the batch is done is a no-op.
+        assert!(!batch.run_one());
+        assert_eq!((count.load(Ordering::SeqCst), *batch.left.lock().unwrap()), (4, 0));
+    }
+}
+
 #[cfg(test)]
 mod merge_piece_tests {
     use super::{KERNEL_PAGE, PAGE, changed_runs, compare_piece, part_ranges, word_runs};
@@ -5280,6 +5577,53 @@ mod stale_tests {
         let sparse = [(0x0f0, 9), (0x0ff, 9), (0x100, 4), (0x103, 9), (0x105, 7), (0x110, 9)];
         assert_eq!(stale_pages_in(base, &copied6, at(0x100), at(0x106), &sparse), [0x102, 0x103, 0x105]);
     }
+
+    /// A copy of `v` as page stamps.
+    fn stamps(v: &[u64]) -> Vec<AtomicU64> {
+        v.iter().map(|&x| AtomicU64::new(x)).collect()
+    }
+
+    #[test]
+    fn the_sparse_walk_equals_the_dense_one_over_pre_maxed_stamps() {
+        let base = 100usize;
+        let pages = 32usize;
+        let start = base * PAGE + 256;
+        let end = (base + pages) * PAGE - 128;
+        let from = base * PAGE + 512;
+        let to = (base + pages - 1) * PAGE + 1024;
+        let ranged = 10u64;
+        let init: Vec<u64> = (0..pages).map(|i| [0, 5, 10, 25, 0][i % 5]).collect();
+        let written = [
+            (base - 1, 99),
+            (base, 12),
+            (base + 1, 15),
+            (base + 3, 20),
+            (base + 5, 10),
+            (base + 8, 30),
+            (base + 9, 11),
+            (base + 10, 11),
+            (base + pages - 1, 40),
+            (base + pages + 2, 99),
+        ];
+        let sparse = stale_runs(start, end, base, &stamps(&init), from, to, ranged, &written);
+        let maxed: Vec<u64> = init.iter().map(|&v| v.max(ranged)).collect();
+        let dense = stale_runs(start, end, base, &stamps(&maxed), from, to, 0, &written);
+        assert_eq!(sparse, dense);
+        assert!(!sparse.0.is_empty());
+        // Partial end pages are copied in part and not stamped.
+        assert!(!sparse.2.contains(&0));
+        assert!(!sparse.2.contains(&(pages - 1)));
+        assert!(sparse.2.contains(&1));
+        assert!(sparse.2.contains(&8));
+    }
+
+    #[test]
+    fn nothing_written_gives_three_empty_vectors() {
+        let base = 100usize;
+        let (start, end) = (base * PAGE, (base + 8) * PAGE);
+        let cells = stamps(&[0; 8]);
+        assert_eq!(stale_runs(start, end, base, &cells, start, end, 7, &[]), (vec![], vec![], vec![]));
+    }
 }
 
 /// Copies of windows outside buffers let go since the start, and their
@@ -5397,7 +5741,9 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// - nothing asked for it for `IDLE_MS` and `IDLE_FRAMES` frames.
 ///
 /// The next read of that memory makes a new copy and copies the window
-/// again. Called before a submission starts, by the thread that submits.
+/// again. Called from the sweep, by the thread that runs it (the one that
+/// submits, unless the sweep is moved off it); a submission may be in the air,
+/// which is why what goes is retired, not dropped.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
     trim_exact_pool(crate::residency::pressured());
@@ -5436,8 +5782,8 @@ pub(crate) fn let_go_idle() {
     for shadow in gone {
         LET_GO[0].fetch_add(1, Ordering::Relaxed);
         LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
-        // Nothing runs now and nothing names it: freed at once unless a
-        // submission is running after all.
+        // Nothing names it: freed at once if no submission is in the air,
+        // else when every one running now has finished.
         crate::host::retire(shadow);
     }
 }
@@ -7009,65 +7355,26 @@ impl Shadow {
     fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
         let base = self.start as usize / PAGE;
         let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut writes = written.iter().peekable();
         // Pages the range holds in part are never noted in `copied`, and
         // were copied again at every refresh of the range, written or not:
         // of the heap's buffer views alone two ends for each of 4,400
         // copies, every frame. A range that was taken whole, and not written
         // since, is as it was.
         let ranged = if crate::watch::light() { self.ranged(from, to) } else { 0 };
-        let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
-        // Pages taken before and written since: in the order of their runs.
-        let mut again_at: Vec<(usize, u64)> = Vec::new();
-        // Whole pages whose copied epoch becomes `now` once `take_all` finishes:
+        // `stamp`: whole pages whose copied epoch becomes `now` once `take_all` finishes:
         // lock-free `nothing_new_with` / `nothing_new_single` readers load `copied`
         // without `copy_lock`, so stamps must be published only after their bytes land.
-        let mut stamp: Vec<usize> = Vec::new();
-        let last = (to - 1) / PAGE;
-        for page in from / PAGE..=last {
-            let write = match writes.peek() {
-                Some(&&(p, w)) if p == page => {
-                    writes.next();
-                    w
-                }
-                _ => 0,
-            };
-            let cur = self.copied[page - base].load(Ordering::Relaxed);
-            let taken = cur.max(ranged);
-            if taken == 0 || write > taken {
-                // A page only partly in the range is copied in part: it
-                // stays stale for the rest.
-                let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-                if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
-                    stamp.push(page - base);
-                }
-                // Cut where pages taken before meet pages never taken.
-                let again = taken != 0;
-                if again {
-                    again_at.push((page, taken));
-                }
-                if let Some((first, known)) = run
-                    && known != again
-                {
-                    runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
-                    run = None;
-                }
-                run.get_or_insert((page, again));
-            } else if let Some((first, known)) = run.take() {
-                runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
-            }
-        }
-        // Cut to the range: next to it shaders may be writing the copy.
-        if let Some((first, known)) = run {
-            runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
-        }
-        let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
+        // `again_at`: pages taken before and written since, in the order of their runs.
+        let (runs, again_at, stamp) =
+            stale_runs(self.start as usize, (self.start + self.len) as usize, base, &self.copied, from, to, ranged, written);
+        // Only pages taken before can be cut to the parts written since.
+        let runs = if again_at.is_empty() { runs } else { by_parts(runs, &again_at, &crate::watch::parts_written(&again_at)) };
         if refresh_split() {
             for &(a, b, known) in &runs {
                 REFRESH_SPLIT[if known { 3 } else { 2 }].fetch_add((b - a) as u64, Ordering::Relaxed);
             }
         }
-        let bytes = self.take_all(runs);
+        let bytes = if runs.is_empty() { 0 } else { self.take_all(runs) };
         for i in stamp {
             self.copied[i].store(now, Ordering::Release);
         }

@@ -122,15 +122,25 @@ each commit naming its source. In short:
 The memory sample, on by default. `VICTORY_MEMORY_SAMPLE_S` (60 by default; 0 off; 1 to
 3600) sets how often every build logs a `memory sample` line (search the log for those
 words): the process's committed and physical MB, the card's MB and budget, lists and
-preludes, and what each switch below has done since the start. The memory switches, all
-off by default: `VICTORY_ALLOCATOR_TRIM=1`, or the F1 row
+preludes, and what each switch below has done since the start. The memory switches, off
+when unset and set by `victory play` and the launchers since the upstream merge of
+2026-11-29 (upstream turned them on the day before; `VICTORY_SAMPLED_MARKS` stays off, as
+it is in the translation's key): `VICTORY_ALLOCATOR_TRIM=1`, or the F1 row
 TRIM LIST MEMORY (LONG PLAY), gives lists and preludes new allocators when theirs are
 `VICTORY_ALLOCATOR_TRIM_S` old (30; 5 to 3600), destroys idle pooled lists after that time
 (`VICTORY_LIST_POOL_IDLE_S` sets it alone) and frees spare scratch: the switch for item 5
 of "What is next" (lists' allocators). `VICTORY_BUDGET_PACK=1` (indirect budgets in slots
 of shared buffers) and `VICTORY_SLOT_EVICT=1` (idle texture copies let go under card
-pressure) are reached by `--set` only. To compare: two runs of the same place, with and
-without the switch, and the committed MB and the fps lines read at the same marks.
+pressure) have no F1 row; `--set VICTORY_BUDGET_PACK=` (empty) turns one off. To compare:
+two runs of the same place, with and without the switch, and the committed MB and the fps
+lines read at the same marks.
+
+Spares under memory pressure (upstream #1520, after the MemoryStack fork's spare trim): the
+once-a-second check no longer wipes the spare scratch chunks and pooled copy sources whole.
+With 8 GiB or more of the PC's memory free they are kept down to 128 MB (the pressure is
+then the commit limit's); with memory short down to a 16 MB floor; all of them go only when
+commit is critical (`spare_trim_to` in `crate::host`). On a 16 GB PC the pressure never
+clears, and wiping them at 1 Hz made each second's first copies wait for new buffers.
 
 Trial on 2026-11-27 (release build, windowed, 1440 with DLSS quality, samples every 10 s,
 about 180 s in the world; a short run on a PC with a lot of memory, so it shows that the
