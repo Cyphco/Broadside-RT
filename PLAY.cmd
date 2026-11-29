@@ -45,9 +45,10 @@ set "C_FPS=1000"
 set "C_FAST=1"
 set "C_RT=0"
 rem the RTX cores in front of the title's walks (VICTORY_RT_HW), passed only with C_RT=1:
-rem 1 guided walks (the default), bound the bound alone, empty emulated (F1's OFF);
-rem check and check-guided come from F1
-set "C_RTHW=1"
+rem empty emulated (the default, F1's OFF), 1 guided walks, bound the bound alone;
+rem check and check-guided come from F1. The RTX modes are opt-in: guided is still
+rem slower than the emulated walks in the world
+set "C_RTHW="
 set "C_UI=band"
 set "C_WIN=full"
 set "C_REFLEX=boost"
@@ -230,14 +231,16 @@ cls
 echo 10/10  Speed settings
 echo   1. Fast: pipelines from pieces, parallel submitting thread   (recommended)
 echo   2. Plain: only the sampler tables, none of the fast switches
-echo   3. Fast + the game's own ray tracing on the RTX cores   (EXPERIMENTAL)
-echo   4. Fast + ray tracing on the RTX cores, bound only   (EXPERIMENTAL, the older RTX mode, to compare with 3)
+echo   3. Fast + the game's own ray tracing, emulated   (EXPERIMENTAL)
+echo   4. Fast + ray tracing on the RTX cores, guided   (EXPERIMENTAL, slower than 3 for now)
+echo   5. Fast + ray tracing on the RTX cores, bound only   (EXPERIMENTAL, the older RTX mode, to compare with 4)
 set "A="
 set /p A=Choice [1]:
-set "C_FAST=1" & set "C_RT=0" & set "C_RTHW=1"
+set "C_FAST=1" & set "C_RT=0" & set "C_RTHW="
 if "%A%"=="2" set "C_FAST=0"
 if "%A%"=="3" set "C_RT=1"
-if "%A%"=="4" (set "C_RT=1" & set "C_RTHW=bound")
+if "%A%"=="4" (set "C_RT=1" & set "C_RTHW=1")
+if "%A%"=="5" (set "C_RT=1" & set "C_RTHW=bound")
 
 rem a typed width or cap is checked before it is saved or started
 call :valid
@@ -569,9 +572,9 @@ rem Ray Reconstruction takes Super Resolution's place: with DLSS off (F1's
 rem rows can save that pair) it is off, as the DLSS question leaves it
 if /i "!C_DLSS!"=="off" set "C_RR=0"
 rem the RTX cores' mode is passed only with the title's ray tracing on (C_RT=1)
-rem and kept while it is off; a value no build takes is the default, guided
+rem and kept while it is off; a value no build takes is the default, emulated
 if defined C_RTHW (
-  set "V_HW=1"
+  set "V_HW="
   for %%H in (1 bound check check-guided) do if /i "!C_RTHW!"=="%%H" set "V_HW=%%H"
   set "C_RTHW=!V_HW!"
   set "V_HW="
