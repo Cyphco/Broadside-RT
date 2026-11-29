@@ -655,7 +655,14 @@ fn driven_card_scene(fault: Fault) {
             // (the table of places with every node at its own place: nothing moves)
             (RAY_QUERY_CHECK_NATIVE, true, true),
         ],
-        Fault::Order | Fault::HighHalf => &[(RAY_QUERY_CHECK_NATIVE, true, false), (RAY_QUERY_CHECK_NATIVE, true, true)],
+        // (plain native and native-card with the places: the card hands node 1's pointer and
+        // answers as the scene without a fault does)
+        Fault::Order | Fault::HighHalf => &[
+            (RAY_QUERY_CHECK_NATIVE, true, false),
+            (RAY_QUERY_CHECK_NATIVE, true, true),
+            (RAY_QUERY_NATIVE, true, true),
+            (RAY_QUERY_NATIVE_CARD, true, true),
+        ],
         _ => &[(RAY_QUERY_CHECK_NATIVE, true, false)],
     };
     for &(mode, whole, places) in modes {

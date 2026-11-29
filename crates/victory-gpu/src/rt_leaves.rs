@@ -56,7 +56,9 @@
 //! on the card a table of places is made after the title's own build: dword
 //! `q` of slot `s`'s table ([`PLACES_AT`], [`PLACES_COUNT`] dwords a slot) is the
 //! place `j` of the instance node whose dword 28 holds `q` in its low 16 bits,
-//! [`NO_LEAF`] for no node. The same pass fills it (every dword [`NO_LEAF`], then
+//! [`NO_LEAF`] for no node, [`PLACE_CONFLICT`] where two different nodes carry
+//! the same low 16 bits (the resolve then leaves the lane to the title's own
+//! walk). The same pass fills it (every dword [`NO_LEAF`], then
 //! one scatter item a page of the top level, [`Places`]): a fill item with its
 //! word 5 set, a scatter item with its word 6 set. Our instance `r` is still the
 //! title's record `r`; only where its node is read changes.
@@ -101,6 +103,11 @@ const _: () = assert!(
         && NO_LEAF == victory_shader::bvh::NONE
         && NO_LEAVES as u64 * STRUCTURE_ALIGN >= LEAF_TABLE_BYTES
 );
+/// A table of places' entry for an instance number that two different
+/// instance nodes carry in the low 16 bits of dword 28: never below an
+/// instance count, so the resolve takes it for no place and the lane is left
+/// to the title's own walk.
+pub(crate) const PLACE_CONFLICT: u32 = u32::MAX - 1;
 /// Instances one slot's table of places holds: a top level's most.
 pub(crate) const PLACES_COUNT: u32 = TOP_CAPACITY;
 /// Bytes of one slot's table of places.
@@ -516,9 +523,9 @@ pub(crate) fn pass_reference(layout: &Layout, structure: &[u8]) -> Vec<u32> {
 /// place `j` of the node whose dword 28 holds `q` in its low 16 bits, [`NO_LEAF`]
 /// for none. The header's dword 3 is the instances' count and dword 13 where
 /// they begin (a multiple of 64); a node is 128 bytes, its second half the
-/// last 64. Where two nodes name one `q` the later one in the scatter's order
-/// stands on the card: the reference takes the last place. The reference is
-/// what the shader is written after, and what the tests check.
+/// last 64. Where two different nodes name one `q` the entry is
+/// [`PLACE_CONFLICT`], whatever the order of the scatter's writes. The
+/// reference is what the shader is written after, and what the tests check.
 #[cfg(test)]
 pub(crate) fn places_reference(structure: &[u8]) -> Vec<u32> {
     let word = |at: usize| structure.get(at..at + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
@@ -538,7 +545,8 @@ pub(crate) fn places_reference(structure: &[u8]) -> Vec<u32> {
         }
         let q = word(rel as usize + 48) & 0xFFFF;
         if q < PLACES_COUNT {
-            table[q as usize] = inside / 128;
+            let entry = &mut table[q as usize];
+            *entry = if *entry == NO_LEAF { inside / 128 } else { PLACE_CONFLICT };
         }
     }
     table
@@ -552,13 +560,16 @@ pub(crate) fn places_reference(structure: &[u8]) -> Vec<u32> {
 /// (the header in no copy), not had for room (no table memory, or no room
 /// for the job list), bottom levels that can have none (not triangles,
 /// or too many of them), and those given none for a geometry that asks its
-/// any-hit code once ([`asks_once`]).
-static COUNTED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// any-hit code once ([`asks_once`]), and tables of places left unfilled
+/// (a page of the top level in no copy, no room for them, or no room for the
+/// job list).
+static COUNTED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 pub(crate) const BUILT: usize = 0;
 pub(crate) const UNREAD: usize = 1;
 pub(crate) const NO_ROOM: usize = 2;
 pub(crate) const NOT_TRIANGLES: usize = 3;
 pub(crate) const ONCE: usize = 4;
+pub(crate) const PLACES_UNREAD: usize = 5;
 
 /// `n` more of count `what`.
 pub(crate) fn count(what: usize, n: u64) {
@@ -573,8 +584,8 @@ pub(crate) fn count(what: usize, n: u64) {
 /// and the counts back to zero.
 pub(crate) fn said(frames: f64) -> String {
     let frames = frames.max(1.0);
-    let [built, unread, room, not, once] = std::array::from_fn(|n| COUNTED[n].swap(0, Relaxed) as f64 / frames);
-    format!("leaves a frame: built {built:.1}, unread {unread:.1}, no room {room:.1}, not triangles {not:.1}, any-hit once {once:.1}")
+    let [built, unread, room, not, once, places] = std::array::from_fn(|n| COUNTED[n].swap(0, Relaxed) as f64 / frames);
+    format!("leaves a frame: built {built:.1}, unread {unread:.1}, no room {room:.1}, not triangles {not:.1}, any-hit once {once:.1}, places unread {places:.1}")
 }
 
 /// The length of the tables' buffer made with `extra` bytes after the
@@ -633,7 +644,7 @@ mod card {
 
     use super::super::card::{committed, job_space, uav_barrier};
     use super::super::{Alloc, Suballocator};
-    use super::{BUILT, FILL_CHUNK, Fill, GEOMETRIES_MOST, ITEM_WORDS, LEAF_TABLE_BYTES, NO_LEAF, NO_ROOM, PAIR, Planned, UNREAD, count};
+    use super::{BUILT, FILL_CHUNK, Fill, GEOMETRIES_MOST, ITEM_WORDS, LEAF_TABLE_BYTES, NO_LEAF, NO_ROOM, PAIR, PLACE_CONFLICT, PLACES_UNREAD, Planned, UNREAD, count};
     use crate::host::HostList;
     use crate::host::call_stamps::{CALL_STAMP_HW_BOTTOM, stamp_done, stamp_here_keyed};
     use crate::shadow::Shadow;
@@ -642,11 +653,12 @@ mod card {
     /// job list's planning and the tables' readers.
     pub(crate) fn source() -> String {
         format!(
-            "static const uint ITEM_BYTES = {}u;\nstatic const uint CHUNK = {}u;\nstatic const uint NO_LEAF = {:#x}u;\n\
+            "static const uint ITEM_BYTES = {}u;\nstatic const uint CHUNK = {}u;\nstatic const uint NO_LEAF = {:#x}u;\nstatic const uint PLACE_CONFLICT = {:#x}u;\n\
              static const uint GEOMETRIES_MOST = {}u;\n// A triangle node's dword 12: a pair.\nstatic const uint PAIR = {:#x}u;\n{BODY}",
             ITEM_WORDS * 4,
             FILL_CHUNK,
             NO_LEAF,
+            PLACE_CONFLICT,
             GEOMETRIES_MOST,
             PAIR,
         )
@@ -733,7 +745,15 @@ void main(uint3 group : SV_GroupID, uint gi : SV_GroupIndex) {
             }
             uint q = leaves.Load(a.w + k * 64 + 48) & 0xFFFF;
             if (q < words) {
-                tables.Store((table + q) * 4, j);
+                // The first node to name q takes the entry; a second, different
+                // node makes it the conflict value whatever the order of the
+                // writes, so a name two nodes share is never answered.
+                uint was;
+                tables.InterlockedCompareExchange((table + q) * 4, NO_LEAF, j, was);
+                if (was != NO_LEAF && was != j) {
+                    uint ignored;
+                    tables.InterlockedExchange((table + q) * 4, PLACE_CONFLICT, ignored);
+                }
             }
         }
         return;
@@ -925,6 +945,9 @@ void main(uint3 group : SV_GroupID, uint gi : SV_GroupIndex) {
         // (the places lie after the tables and the seal: the buffer holds them
         // only when it was made with them)
         let room = t.bytes >= super::PLACES_AT + super::PLACES_BYTES;
+        if !room {
+            count(PLACES_UNREAD, places.len() as u64);
+        }
         let places: &[super::Places] = if room { places } else { &[] };
         if fills.is_empty() && places.is_empty() {
             return false;
@@ -938,6 +961,7 @@ void main(uint3 group : SV_GroupID, uint gi : SV_GroupIndex) {
         );
         let Some(space) = job_space(planned.bytes()) else {
             count(NO_ROOM, fills.len() as u64);
+            count(PLACES_UNREAD, places.len() as u64);
             unfilled(fills.iter().map(|f| (f.dest, f.table)));
             return false;
         };
@@ -967,6 +991,7 @@ void main(uint3 group : SV_GroupID, uint gi : SV_GroupIndex) {
             stamp_done(host, stamp);
         }
         count(UNREAD, planned.unread);
+        count(PLACES_UNREAD, planned.places_unread);
         count(BUILT, fills.len() as u64 - planned.unread);
         true
     }
@@ -1414,6 +1439,14 @@ mod tests {
         let table = places_reference(&top_structure(&[PLACES_COUNT, 0xFFFF_0000 | 5], 9));
         assert_eq!(table.iter().filter(|&&p| p != NO_LEAF).count(), 1);
         assert_eq!(table[5], 1);
+        // Two nodes under the count naming one q: the entry is the conflict
+        // value, whichever comes later (a third naming it keeps it so), and the
+        // names that are alone are as before.
+        let table = places_reference(&top_structure(&[3, 7, 3, 3, 9], 5));
+        assert_eq!((table[3], table[7], table[9]), (PLACE_CONFLICT, 1, 4));
+        // A node past the count does not make a conflict.
+        let table = places_reference(&top_structure(&[3, 3], 1));
+        assert_eq!(table[3], 0);
         // Elements that do not begin on a node: nothing.
         let mut bytes = top_structure(&[0, 1], 2);
         bytes[52..56].copy_from_slice(&100u32.to_le_bytes());
@@ -1542,9 +1575,10 @@ mod tests {
         let l = layout(&[geometry(0, 9), geometry(0, 6)]).unwrap();
         let leaves = [(0x000, 2, 0), (0x100 | PAIR | 1, 0, 1), (0x000, 0, 7), (0x200, 0, 0), (0x000, 3, 0), (0x000, 1, 0)];
         let bytes = structure(&leaves, 5);
-        // A top level (its instance nodes naming 2, 0 and 0x1_0001, a fourth past
-        // the header's count): its table of places is filled in the same pass.
-        let top = top_structure(&[2, 0, 0x0001_0001, 0], 3);
+        // A top level (its instance nodes naming 2, 0, 0x1_0001 and 2 again, so
+        // that two nodes name instance 2): its table of places is filled in the
+        // same pass.
+        let top = top_structure(&[2, 0, 0x0001_0001, 2], 4);
         // Pages of 512 bytes; the structure at 0x1100 lies over the page at
         // 0x1000 (in copy 1 at 0x400) and the one at 0x1200 (copy 2, 0x200); the
         // top level at 0x1400 over the pages at 0x1400 (copy 1, 0x800) and 0x1600
@@ -1663,6 +1697,9 @@ mod tests {
         assert_eq!(&words[at..at + l.words as usize], &pass_reference(&l, &bytes)[..]);
         // The top level's table of places, word for word the reference's.
         assert_eq!(table_of_places, places_reference(&top));
+        // (node 1 alone names 0, node 2 alone names 1; the two that name 2 left
+        // it the conflict value, whichever the card wrote last)
+        assert_eq!(&table_of_places[..3], &[1, 2, PLACE_CONFLICT]);
         // And nothing else of the tables' memory written.
         assert_eq!(&tables[..0x100], &before[..0x100]);
         assert_eq!(&tables[0x100 + l.bytes() as usize..], &before[0x100 + l.bytes() as usize..]);

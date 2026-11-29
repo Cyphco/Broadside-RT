@@ -392,18 +392,22 @@ pub mod rt_count {
     /// instance node at the candidate's place does not hold the candidate's
     /// index in all 32 bits of its dword 28, but its low 16 bits do. Exclusive
     /// with the two after it; together with them and [`OWN_UNMAPPED`] they add
-    /// up to what [`OWN_UNMAPPED`] counted before the split.
+    /// up to what [`OWN_UNMAPPED`] counted before the split. With places it is
+    /// always 0 (the place proves the low 16 bits).
     pub const OWN_NAMED_LOW: u32 = 42;
     /// As [`OWN_NAMED_LOW`], the low 16 bits of dword 28 differ from the index
     /// and are below the header's instance count (dword 3): the node holds
-    /// another instance's number.
+    /// another instance's number. With places: the table's place holds a node
+    /// naming another instance (a stale or unfilled table).
     pub const OWN_NAMED_OTHER: u32 = 43;
     /// As [`OWN_NAMED_LOW`], neither of the above: the low 16 bits are past the
-    /// instance count, or no node names the index (with places).
+    /// instance count, or no node names the index (with places: the table's
+    /// entry is none, never filled, or the conflict value of two nodes that
+    /// name one number).
     pub const OWN_NAMED_NONE: u32 = 44;
-    /// With places (`VICTORY_RT_HW_PLACES`): lanes resolved to a leaf whose
-    /// instance node is not at the place of its own index. Not exclusive with
-    /// any other count: it is of the walks entered.
+    /// With places (`VICTORY_RT_HW_PLACES`): instances offered to the title's
+    /// walk (a part of entered + declined) whose instance node is not at the
+    /// place of the candidate's own index. Not exclusive with any other count.
     pub const PLACE_MOVED: u32 = 45;
 }
 const _: () = assert!(rt_count::PLACE_MOVED + 1 == RT_COUNTS);

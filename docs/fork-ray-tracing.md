@@ -1195,7 +1195,12 @@ holds a 16-bit name). With the switch, in the native modes alone, the host
 makes a table of places for each top level built on the card, after the
 title's own build of it and before any walk: dword `q` of slot `s`'s table is
 the place `j` of the instance node whose dword 28 holds `q` in its low 16 bits,
-`NO_LEAF` for none (`rt_leaves.rs`, `Places`, `places_reference`). The resolve
+`NO_LEAF` for none, or a conflict value (0xFFFFFFFE) where two different nodes
+carry the same low 16 bits, which no place is below, so those lanes go to the
+title's own walk whatever the order the card wrote in (`rt_leaves.rs`, `Places`,
+`places_reference`). The leaves line prints `places unread`: top levels whose table
+was never filled (a page of them in no copy, no room for the table or the job
+list). The resolve
 then reads the node at `elements + 128 * places[slot][index]`, requires the
 place to be below the header's count and the node's dword 28 to name the index
 in its low 16 bits, and hands the title that node's pointer. Our top level and
@@ -1553,7 +1558,7 @@ guided modes, with `NOT_WHOLE` added. The same fields are on `RtCheck`
 `native_lost`, and the eleven below), filled by `RtCheck::of`.
 
 The count `NAT_OWN` says how many lane walks were left to the title's own walk,
-not why. Counts 31-44 split it, each lane walk in exactly one (so they add up
+not why. Counts 31-40 and 42-44 split it, each lane walk in exactly one (so they add up
 to `NAT_OWN`): `OWN_STRAY` (sent to a node it was not sent to), `OWN_LATER`
 (an anomaly at a step after the first), and at the first step, the first
 link of the title's structure that failed, in the order `hw_resolve` checks
@@ -1576,8 +1581,9 @@ another record than the card's, or a page is missing) and `OWN_OTHER_LEAF`
 (the node there holds another geometry or primitive). `LOST_ON_MISS` (41) is
 the part of `NATIVE_LOST` in walks no step of which found a candidate: hits the
 title's structure has and the card's has not. `PLACE_MOVED` (45, with
-`VICTORY_RT_HW_PLACES=1` only, not one of the causes): resolved lanes whose
-instance node is not at the place of their own index; its share of `entered`
+`VICTORY_RT_HW_PLACES=1` only, not one of the causes): instances offered whose
+instance node is not at the place of their own index; counted at the
+instances offered (a part of `entered` + `declined`), so its share of those
 says the places are what made the resolve hold (high: the title's nodes are out
 of the records' order; 0: they were in order and only dword 28's high half was
 set). `LEAF_TESTED`, `T_OFF`, `UV_OFF`

@@ -619,9 +619,10 @@ impl<'a> Lower<'a> {
                 let is = self.nat_and(s, first, is);
                 counts.push((count, is));
             }
-            // (with places: the resolved lanes whose node is not at their own index)
+            // (with places: the instances offered whose node is not at their own
+            // index, a part of entered + declined)
             if let Some(moved) = moved {
-                let moved = self.nat_and(s, found, moved);
+                let moved = self.nat_and(s, give_instance, moved);
                 counts.push((rt_count::PLACE_MOVED, moved));
             }
             self.hw_count(check, &counts);
@@ -807,7 +808,8 @@ impl<'a> Lower<'a> {
                 .set_phi(reason, vec![(none, step), (procedural, cand), (code, e)]);
             reason
         });
-        let moved = moved.map(|moved| {
+        // (only the check program reads it)
+        let moved = moved.filter(|_| w.check.is_some()).map(|moved| {
             let (i1, never) = (self.s.t.i1, self.s.m.bool(false));
             let phi = self.s.m.phi(out, i1);
             self.s.m.set_phi(phi, vec![(never, step), (never, cand), (moved, e)]);
