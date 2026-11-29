@@ -344,9 +344,13 @@ pub(crate) struct Places {
 ///
 /// `unread` counts the tables whose header was in no copy (filled, but no
 /// leaf of theirs is read), `places_unread` the same for the places.
-/// `uncopied` counts the pages of a structure past its header's that hold
-/// nodes of it and are in no copy (or past [`PAGES_MOST`]): their nodes are
-/// never scanned, so their leaves (or places) stay [`NO_LEAF`].
+/// `uncopied` counts the pages of a structure's span past its header's that
+/// are in no copy or that the page reader left out (past [`PAGES_MOST`]):
+/// their nodes are never scanned, so their leaves (or places) stay
+/// [`NO_LEAF`]. For a bottom level the title builds itself the span is the
+/// length asked, an upper bound of where its nodes lie (the structure need not
+/// fill it), so a page past its last node counts too; a rehydrated static's
+/// span is exact.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Planned<C> {
     pub fills: Vec<[u32; ITEM_WORDS]>,
@@ -460,8 +464,10 @@ pub(crate) fn planned_with<C: Clone>(
             unread(&mut planned);
             continue;
         };
-        // (the pages past the most are never scanned: counted with the ones in no copy)
-        planned.uncopied += held.len().saturating_sub(PAGES_MOST) as u64;
+        // (the pages of the span the reader did not return, as `card_pages` does past its cap, and the
+        // ones past the most are never scanned: counted with the ones in no copy)
+        let span = (end - 1) / page_bytes - page0 / page_bytes + 1;
+        planned.uncopied += span.saturating_sub(held.len().min(PAGES_MOST) as u64);
         for (n, page) in held.into_iter().enumerate().take(PAGES_MOST) {
             let start = page0 + n as u64 * page_bytes;
             // The structure's nodes in this page.
@@ -581,8 +587,10 @@ pub(crate) const NO_ROOM: usize = 2;
 pub(crate) const NOT_TRIANGLES: usize = 3;
 pub(crate) const ONCE: usize = 4;
 pub(crate) const PLACES_UNREAD: usize = 5;
-/// Pages of a structure after its header's that hold its nodes and were in no
-/// copy at the pass (or past [`PAGES_MOST`]), bottom levels and places alike.
+/// Pages of a structure's span after its header's that were in no copy at the
+/// pass or past [`PAGES_MOST`], bottom levels and places alike. An upper bound
+/// of the pages that lost nodes for a structure the title builds itself (its
+/// span is the length asked).
 pub(crate) const PAGES_UNCOPIED: usize = 6;
 
 /// `n` more of count `what`.
@@ -1519,6 +1527,21 @@ mod tests {
         assert_eq!(both.fills.len(), 1 + chunks);
         assert_eq!(both.fills[0], [0x40, 5, 1, ((1 + chunks) * ITEM_WORDS) as u32, 0, 0, 0, 0]);
         assert_eq!((both.unread, both.places_unread), (1, 1));
+    }
+
+    /// Pages of a structure's span that the page reader left out of its list
+    /// (it stops at a cap) are counted with the ones in no copy.
+    #[test]
+    fn pages_the_reader_did_not_return_are_counted_as_uncopied() {
+        const PAGE: u64 = 1 << 16;
+        let small = Fill { table: table_at(0x100, 0x40), dest: 0x5_0000_0000, title_len: 3 * PAGE, layout: layout(&[geometry(0, 6)]).unwrap() };
+        // The reader returns the first page alone (a cap on the list, as `card_pages` has): the
+        // two pages it left out are counted, none of them by the loop.
+        let got = planned_with(&[&small], &[], PAGE, |_, _| vec![Some((7u32, 0x3_0000u64))], |&c| u64::from(c));
+        assert_eq!((got.unread, got.uncopied), (0, 2));
+        // Every page returned, one of them in no copy: that one alone.
+        let got = planned_with(&[&small], &[], PAGE, |_, _| vec![Some((7u32, 0x3_0000u64)), None, Some((7, 0x4_0000))], |&c| u64::from(c));
+        assert_eq!(got.uncopied, 1);
     }
 
     /// The job list: chunks of each table's words, every prefix after them,

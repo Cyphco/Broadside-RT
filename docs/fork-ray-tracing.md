@@ -1206,7 +1206,10 @@ carry the same low 16 bits, which no place is below, so those lanes go to the
 title's own walk whatever the order the card wrote in (`rt_leaves.rs`, `Places`,
 `places_reference`). The leaves line prints `places unread`: top levels whose table
 was never filled (a page of them in no copy, no room for the table or the job
-list). The resolve
+list), and `pages with no copy`: pages of a structure's span after its header's, in no copy at the
+pass or past `PAGES_MOST` (a bottom level the title builds is spanned by the length asked, an upper bound
+of where its nodes lie, so the count is an upper bound of the pages that lost nodes there; a static's span
+is exact). The resolve
 then reads the node at `elements + 128 * places[slot][index]`, requires the
 place to be below the header's count and the node's dword 28 to name the index
 in its low 16 bits, and hands the title that node's pointer. Our top level and
@@ -1625,7 +1628,7 @@ bottom level's header carries the rehydrated mark (bit 17 of its dword 0, from t
 (origin or direction, any component) is further from the card's (`CandidateObjectRayOrigin`, `Direction`) than
 the distance slack allows (not counted where the bottom level's header has the sign bit of its dword 15
 set: the title's instance encoder folds a frame into its ray there, which the card's ray never has; in the
-200947 run `RAY_OFF` equalled `LEAF_TESTED_STATIC` for that reason), `T_OFF_RAY_SAME` (66) the part of `T_OFF` with the rays alike, `FACING_ONLY` (67) the
+200947 run `RAY_OFF` equalled `LEAF_TESTED_STATIC` for that reason), `T_OFF_RAY_SAME` (66) the part of `T_OFF` in unframed bottom levels with the rays alike (a framed one's rays are never compared, so its `T_OFF` is in neither `RAY_OFF` nor this count), `FACING_ONLY` (67) the
 face off with the distance right, `ID_OFF` (68) the instances offered whose node's id (dword 12, low 24 bits)
 is not the candidate's `InstanceID`, `OWN_NO_ENTRY_STATIC` (69) the part of `OWN_NO_ENTRY` in a static.
 `NATIVE_LOST_WALKS` (70) and `LOST_ON_MISS_WALKS` (71) count `NATIVE_LOST` and `LOST_ON_MISS` once a walk
@@ -1639,7 +1642,7 @@ recognised mask would have hidden, with the mask on only (as `MASK_WRONG`); the 
 `mask wrong not counted` without it. The per-walk variables are `walk_nat_after`, `walk_nat_lost`, `walk_nat_static` and
 `walk_nat_offer`, declared in check-native only. `walk_nat_offer` keeps the flags of the
 last candidate that resolved (bit 0 the node is not at the candidate's own index, bit 1
-its id is not the candidate's): an instance is handed at the step that found it or, when the title was not at the top
+its id is not the candidate's, bit 2 its bottom level is framed, header dword 15 negative): an instance is handed at the step that found it or, when the title was not at the top
 root then, at a later one, and `ID_OFF` and `PLACE_MOVED` count at both from it.
 
 What to read in a check-native run, per program, once one exists:
@@ -1678,7 +1681,7 @@ The native check line is `native_said` in `bvh_builder.rs`, printed after
     nearer commits after the end N; mask wrong M (or "not counted");
     own walk by cause: stray .., later .. (by cause: procedural .., no copy .., ..), procedural .., no copy ..,
     names itself in 16 bits .., names another .., names none .., place empty .. (past ..), place conflict ..,
-    not at root .., no table .., outside table .., no entry .., not an element .., other leaf ..;
+    not at root .., no table .., outside table .., no entry .. (statics ..), not an element .., other leaf ..;
     places moved ..; the card's triangle: statics S (t off s), title missed X, ray off R
     (t off with the ray the same Q), facing only F; instances offered with another id I;
     declines the mask hides H (or "not counted")

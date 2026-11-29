@@ -3112,7 +3112,7 @@ pub struct RtCheck {
     /// Check native, the triangle the card presented: tests in a static's
     /// leaves and of those the distance off, the distance off with the title's
     /// test a miss, the rays at the leaf off the card's, the distance off with
-    /// the rays alike, the face off alone, and the instances offered whose
+    /// the rays compared and alike (not counted for a framed bottom level), the face off alone, and the instances offered whose
     /// node holds another id than the candidate's.
     pub leaf_tested_static: u64,
     pub t_off_static: u64,

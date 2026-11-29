@@ -346,7 +346,7 @@ fn a_recognised_mask_is_the_traces_only_when_asked_for_and_never_in_check_native
 /// literal mask test, and its program is the one it was before `MASK_WRONG`: that count is made
 /// only when the mask is asked for, so plain check-native has no extra wave reduction. The bare
 /// lane walk's program is pinned (length and FNV-1a), as the older modes' are above; check native's was
-/// pinned again when it began to tell the causes of a walk left to the title's own apart, and again when it told apart what an instance node that does not name itself holds, and again when it counted the empty and conflicting places, the later causes and the triangle's disagreements apart, and again when it kept the flags of an offered instance for its counts, and again when it counted the ray off apart for a framed bottom level.
+/// pinned again when it began to tell the causes of a walk left to the title's own apart, and again when it told apart what an instance node that does not name itself holds, and again when it counted the empty and conflicting places, the later causes and the triangle's disagreements apart, and again when it kept the flags of an offered instance for its counts, and again when it counted the ray off apart for a framed bottom level, and again when it left the framed ones out of the t off with the rays alike.
 #[test]
 fn plain_check_native_makes_no_mask_count() {
     let literal = masked_lane(&[], &[&and_literal(0x3C00_0000, 13)]);
@@ -355,7 +355,7 @@ fn plain_check_native_makes_no_mask_count() {
     let bare = lowered(&lane_program(LANE), RAY_QUERY_CHECK_NATIVE, false);
     assert_eq!(
         (bare.dxil.len(), fnv(&bare.dxil)),
-        (21668, 0x7cb5_9446_bffc_3cec)
+        (21692, 0x12ce_df27_4cd3_75fc)
     );
 }
 
@@ -1135,7 +1135,8 @@ fn driven_card_scene(fault: Fault) {
                 // (the title's test of the presented triangle a miss)
                 (rt_count::T_MISS, if fault == Fault::Missed { handed } else { 0 }),
                 (rt_count::RAY_OFF, if fault == Fault::Transform { handed } else { 0 }),
-                (rt_count::T_OFF_RAY_SAME, if matches!(fault, Fault::Shifted | Fault::TransformFramed | Fault::StaticShifted | Fault::Missed) { handed } else { 0 }),
+                // (a framed bottom level's rays are never compared: its t off is not counted as with the rays alike)
+                (rt_count::T_OFF_RAY_SAME, if matches!(fault, Fault::Shifted | Fault::StaticShifted | Fault::Missed) { handed } else { 0 }),
                 (rt_count::FACING_ONLY, if fault == Fault::Flipped { handed } else { 0 }),
                 // (`Offered`: the second instance's node alone holds another id, and it is offered
                 // where a lane declined its leaf, at the top level's root a round after the step

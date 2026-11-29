@@ -447,7 +447,9 @@ pub mod rt_count {
     /// negative): the title's instance encoder folds a frame into the ray there,
     /// so the two rays differ whatever the walk does.
     pub const RAY_OFF: u32 = 65;
-    /// Of [`T_OFF`], those where the rays agree ([`RAY_OFF`] false).
+    /// Of [`T_OFF`], those where the rays were compared and agree
+    /// ([`RAY_OFF`] false): not counted where the bottom level is framed,
+    /// whose rays are never compared.
     pub const T_OFF_RAY_SAME: u32 = 66;
     /// Of [`LEAF_TESTED`], a disagreement on the face alone ([`FACING_OFF`]
     /// and not [`T_OFF`]).

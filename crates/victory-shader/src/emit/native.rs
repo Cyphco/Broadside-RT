@@ -771,8 +771,9 @@ impl<'a> Lower<'a> {
     /// an element, 13 another leaf (the codes after 1 are [`OWN_COUNTS`] less
     /// one). `past` is [`Resolved::past`]. A candidate that resolved also leaves
     /// its bottom level's rehydrated mark in `walk_nat_static` and, in
-    /// `check-native`, the flags of its offer (the node found at a place other
-    /// than its own index, its id not the candidate's) in `walk_nat_offer`.
+    /// `check-native`, the flags of its offer (bit 0: the node found at a place other
+    /// than its own index, bit 1: its id not the candidate's, bit 2: its bottom
+    /// level is framed, header dword 15 negative) in `walk_nat_offer`.
     pub(super) fn nat_advance(&mut self, w: Native, site: Site) -> Advance {
         let q = w.n.query;
         let (step, cand, tri, resolve, out) = (
@@ -1145,6 +1146,17 @@ impl<'a> Lower<'a> {
             let t_miss = self.nat_and(c, t_off, t_miss);
             let same_ray = self.nat_not(c, ray_off);
             let same_ray = self.nat_and(c, t_off, same_ray);
+            // (a framed bottom level's rays were never compared: not "alike" either)
+            let same_ray = match w.n.offer {
+                Some(var) => {
+                    let (flags, four, zero) = (self.s.m.load(c, var), self.s.m.i32(4), self.s.m.i32(0));
+                    let framed = self.s.m.bin(c, Bin::And, flags, four);
+                    let framed = self.s.m.cmp(c, pred::NE, framed, zero);
+                    let plain = self.nat_not(c, framed);
+                    self.nat_and(c, same_ray, plain)
+                }
+                None => same_ray,
+            };
             let on_time = self.nat_not(c, t_off);
             let facing_only = self.nat_and(c, facing_off, on_time);
             counts.push((rt_count::T_MISS, t_miss));
