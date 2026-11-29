@@ -23,10 +23,6 @@
 //! submission's wiring) is `ring.rs`, `source.rs`, `probe.rs`, `landing.rs`
 //! and `submit.rs`, each with its own module doc.
 
-// until host::image is wired (frame-build P8): nothing outside this directory
-// calls what is declared here, and the crate is held to no dead code.
-#![allow(dead_code)]
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -46,6 +42,10 @@ pub(super) mod queue;
 mod ring;
 mod source;
 pub(super) mod submit;
+
+// What `Host::submit` and the relay call, as the build spec names them
+// (`image::plan`, `image::take`, ...).
+pub(super) use submit::{Done, Take, census, done, land, plan, record, take, wait_issued};
 
 /// One copy's share of a stream: `pairs` (offset, value) pairs of 8 bytes
 /// each, starting `base` bytes into the stream buffer. The shadow is kept so
@@ -160,6 +160,67 @@ pub(super) static STATS: [AtomicU64; stat::COUNT] = [const { AtomicU64::new(0) }
 pub(super) fn on() -> bool {
     crate::shadow::image_mode() == crate::shadow::ImageMode::On
         && crate::shadow::IMAGE_READY.load(Ordering::Acquire)
+}
+
+/// The periodic line of the image, beside `crate::port::log` in the frame-rate
+/// block: the figures of [`STATS`] and of the copies' counters per frame, since
+/// the last line (the counters that only grow, like parts opened and copies
+/// refused twins, are printed as they stand). With `VICTORY_IMAGE=1` the image's
+/// own line; with `VICTORY_IMAGE=check` the census of what it would take; with
+/// the switch unset nothing. `frames` is the number of frames since the last
+/// line; a figure of 0 or less prints nothing.
+pub(super) fn log(frames: f64) {
+    use crate::shadow::{IMAGE_COPIES, IMAGE_STRAYS, ImageMode, image_mode};
+    if frames.is_nan() || frames <= 0.0 {
+        return;
+    }
+    match image_mode() {
+        ImageMode::Off => {}
+        ImageMode::Check => submit::census_line(frames),
+        ImageMode::On => {
+            // Per frame, and cleared: what the counter did since the last line.
+            let n = |i: usize| STATS[i].swap(0, Ordering::Relaxed) as f64 / frames;
+            let mb = |i: usize| n(i) / (1 << 20) as f64;
+            let ms = |i: usize| n(i) / 1000.0;
+            // As they stand, since the start of the run.
+            let total = |i: usize| STATS[i].load(Ordering::Relaxed);
+            let gauge = |i: usize| IMAGE_COPIES[i].load(Ordering::Relaxed);
+            tracing::info!(
+                "title memory imaged on the card per frame (VICTORY_IMAGE): {:.1} captures of {:.1} runs, {:.2} MB from opened parts and {:.2} MB by memcpy ({:.1} runs beside an opened part), {:.2} MB merged by dword; {:.1} applies of {:.0} pairs; {:.1} gathers gave {:.0} pairs, {:.0} dwords put into title memory, {:.0} not there, {:.2} second gathers; the submitting thread: {:.2} ms planning, {:.2} ms taking, {:.2} ms recording, {:.2} ms at the gate, {:.1} waits before title writes; the relay: {:.2} ms fetching, {:.2} ms landing; {} imaged copies of {:.1} MB, twins {:.1} MB made in {:.2} ms a frame, {} carded copies made before the image was ready, {} windows promoted late; {} MB of our view opened in {} parts, {} refused; refreshes that reached an imaged copy {} (must be 0), copies refused twins {} (must be 0)",
+                n(stat::CAPTURES),
+                n(stat::RUNS),
+                mb(stat::BYTES_CARD),
+                mb(stat::BYTES_MEMCPY),
+                n(stat::RUNS_BESIDE_PART),
+                mb(stat::BYTES_WORDS),
+                n(stat::APPLIES),
+                n(stat::PAIRS_APPLIED),
+                n(stat::GATHERS),
+                n(stat::PAIRS),
+                n(stat::DWORDS_PUT),
+                n(stat::PAIRS_NOT_THERE),
+                n(stat::OVERFLOWS),
+                ms(stat::US_PLAN),
+                ms(stat::US_TAKE),
+                ms(stat::US_RECORD),
+                ms(stat::US_GATE),
+                n(stat::WAITS_TITLE_WRITES),
+                ms(stat::US_FETCH),
+                ms(stat::US_LAND),
+                gauge(0),
+                gauge(1) as f64 / (1 << 20) as f64,
+                gauge(2) as f64 / (1 << 20) as f64,
+                ms(stat::TWINS_US),
+                gauge(3),
+                gauge(4),
+                total(stat::MB_OPEN),
+                total(stat::PARTS_OPEN),
+                total(stat::PARTS_REFUSED),
+                IMAGE_STRAYS.load(Ordering::Relaxed),
+                total(stat::NO_TWINS),
+            );
+        }
+    }
 }
 
 /// Starts the image (frame-build 4.12): called once at the end of

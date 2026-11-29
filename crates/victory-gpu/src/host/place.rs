@@ -241,6 +241,14 @@ pub(super) struct Placed {
 }
 
 impl Placed {
+    /// Whether the destination's host copy is imaged (`VICTORY_IMAGE`,
+    /// `crate::host::image`): the card holds it alone, so the copy is not put
+    /// into title memory at submission. The bytes come back through the
+    /// submission's gather and its landing (the build spec, 4.9).
+    pub(super) fn to_image(&self) -> bool {
+        self.shadow.imaged()
+    }
+
     /// Whether flights that write `written` are waited for.
     pub(super) fn waits(&self, written: &[(usize, usize)]) -> Waits {
         let source = touches(written, self.src, self.src + self.len);
@@ -827,9 +835,30 @@ impl HostList {
     }
 }
 
+/// For tests of the submit path that need a placed copy, whose `from` is
+/// private to this module: one that takes its source's bytes from the host
+/// copy (`from` none).
+#[cfg(test)]
+impl Placed {
+    pub(super) fn constructed(dst: usize, src: usize, len: usize, shadow: std::sync::Arc<Shadow>) -> Placed {
+        Placed { dst, src, len, shadow, from: None }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Forward, Standing};
+
+    /// A placed copy is "to the image" exactly when its destination's host
+    /// copy is imaged.
+    #[test]
+    fn a_placed_copy_goes_to_the_image_when_its_destination_is_imaged() {
+        use super::{Placed, Shadow};
+        let imaged = Shadow::unbacked_imaged(0x10_0000, 0x1000);
+        let old = Shadow::unbacked(0x20_0000, std::ptr::null_mut(), 0x1000, true);
+        assert!(Placed::constructed(0x10_0000, 0x30_0000, 64, imaged).to_image());
+        assert!(!Placed::constructed(0x20_0000, 0x30_0000, 64, old).to_image());
+    }
 
     #[test]
     fn a_size_copy_goes_behind_its_list_only_when_each_condition_holds() {

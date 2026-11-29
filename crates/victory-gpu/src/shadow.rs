@@ -346,8 +346,6 @@ pub(crate) static IMAGE_READY: std::sync::atomic::AtomicBool = std::sync::atomic
 /// One stale stretch of an imaged copy: byte offset in the copy and bytes,
 /// both multiples of 4. `words`: a declared shader write not done with lies
 /// over it, so it is merged by dword and not whole.
-// until host::image is wired (frame-build P8)
-#[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct ImageRun {
     pub at: usize,
@@ -356,8 +354,6 @@ pub(crate) struct ImageRun {
 }
 
 /// The names of [`Shadow::image_why`]'s values, for the census line.
-// until host::image is wired (frame-build P8)
-#[allow(dead_code)]
 pub(crate) const IMAGE_WHYS: [&str; 6] =
     ["imaged", "not in the card's memory", "an arena", "in place", "mapped by the CPU", "not on 4 bytes"];
 
@@ -8154,8 +8150,6 @@ fn image_counted(len: u64) {
 impl Shadow {
     /// Whether this is an imaged copy: the card's buffer alone, no CPU side
     /// and no hashes, never in a dirty list and with no snapshot.
-    // until host::image is wired (frame-build P8)
-    #[allow(dead_code)]
     pub(crate) fn imaged(&self) -> bool {
         self.imaged
     }
@@ -8166,8 +8160,6 @@ impl Shadow {
     /// address, 5 its first byte or its length is not on 4 bytes. The tests
     /// are those of the image's rule for which copies are imaged, from the copy's own fields; the switch and
     /// the image being ready are not part of it ([`image_wanted`]).
-    // until host::image is wired (frame-build P8)
-    #[allow(dead_code)]
     pub(crate) fn image_why(&self) -> u8 {
         // Copies in place and mapped by the CPU never have a card side, so they
         // are told apart before the card test or they would all count as 1.
@@ -8210,8 +8202,6 @@ impl Shadow {
     ///
     /// `words` of a run: a declared shader write not done with lies over it, so
     /// it is to be merged by dword and not whole.
-    // until host::image is wired (frame-build P8)
-    #[allow(dead_code)]
     pub(crate) fn image_stale(&self, address: usize, len: usize) -> Vec<ImageRun> {
         if !self.imaged {
             return Vec::new();
@@ -8270,8 +8260,6 @@ impl Shadow {
     /// `image_stale` hands the stretches out again. Pages only partly in the
     /// runs go up whole next time, which is the safe side. The submitting
     /// thread, under the submission lock; takes `copy_lock` itself.
-    // until host::image is wired (frame-build P8)
-    #[allow(dead_code)]
     pub(crate) fn image_untaken(&self, runs: &[ImageRun]) {
         if !self.imaged || runs.is_empty() {
             return;
@@ -8306,8 +8294,6 @@ impl Shadow {
     /// The tail of `copy_stale` for [`Shadow::image_stale`]: all of `[from, to)` is
     /// in the copy as of the asking `now`, noted in the two ranges of `ranged`.
     /// The caller holds `copy_lock`.
-    // until host::image is wired (frame-build P8)
-    #[allow(dead_code)]
     fn image_ranged(&self, from: usize, to: usize, now: u64) {
         if !crate::watch::light() {
             return;
@@ -8332,8 +8318,6 @@ impl Shadow {
     /// ([`Shadow::image_make_twins`]). Each is `self.len` bytes: anything
     /// copying LIVE into them copies `self.len` bytes, never the width of
     /// `buffer`. Lock-free.
-    // until host::image is wired (frame-build P8)
-    #[allow(dead_code)]
     pub(crate) fn image_twins(&self) -> Option<(&ID3D12Resource, &ID3D12Resource)> {
         self.card.as_ref()?.twins.get().map(|(seen, gathered)| (seen, gathered))
     }
@@ -8346,8 +8330,6 @@ impl Shadow {
     /// copy's title length, not the 64 KiB-rounded width of `buffer`), so the
     /// copy of LIVE into them is `self.len` bytes. The submitting thread, under
     /// the submission lock: the twins are made once, there.
-    // until host::image is wired (frame-build P8)
-    #[allow(dead_code)]
     pub(crate) fn image_make_twins(&self, make: impl Fn(u64) -> Option<ID3D12Resource>) -> Option<bool> {
         if !self.imaged {
             return None;
@@ -8423,6 +8405,32 @@ impl Shadow {
         // SAFETY: an interface pointer nothing calls.
         let none = || unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
         let mut shadow = Shadow::new(none(), std::ptr::null_mut(), 0, start, len);
+        shadow.imaged = true;
+        shadow.card = Some(Card {
+            staging: CardCpu::Absent,
+            before: std::sync::OnceLock::new(),
+            before_lock: Mutex::new(()),
+            dirty: Mutex::default(),
+            sent: Mutex::default(),
+            touched: Default::default(),
+            me: std::sync::OnceLock::new(),
+            size: len.next_multiple_of(PIECE as u64),
+            arena: Arena::No,
+            twins: std::sync::OnceLock::new(),
+        });
+        let shadow = Arc::new(shadow);
+        std::mem::forget(shadow.clone());
+        shadow
+    }
+
+    /// As [`Shadow::unbacked_imaged`] with `buffer`, a real buffer of at
+    /// least `len` bytes in the card's memory, as the copy's LIVE, for the
+    /// tests of the image's submit path on a device (`host::image::submit`).
+    /// Never dropped, so it is not counted in [`IMAGE_COPIES`] either.
+    pub(crate) fn imaged_on(buffer: ID3D12Resource, start: u64, len: u64) -> Arc<Shadow> {
+        // SAFETY: a plain query on a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
         shadow.imaged = true;
         shadow.card = Some(Card {
             staging: CardCpu::Absent,

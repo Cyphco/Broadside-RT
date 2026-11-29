@@ -806,7 +806,6 @@ unsafe fn put(at: usize, value: u32, plain: bool) -> Option<bool> {
 /// # Safety
 /// `start` is the title address of a copy whose pairs these are, and `copy`
 /// is that copy or null; title memory is as [`piece`]'s.
-#[allow(dead_code)] // until host::image is wired (frame-build P8)
 pub(crate) unsafe fn words(start: usize, pairs: &[[u32; 2]], notes: &mut Notes, copy: *const crate::shadow::Shadow) -> (u64, u64) {
     if pairs.is_empty() {
         return (0, 0);

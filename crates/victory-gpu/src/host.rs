@@ -4932,6 +4932,9 @@ struct Sent {
     writes: Vec<(usize, crate::queue::Written, usize)>,
     /// Published ([`split_send`]): what the thread that sends it does.
     handoff: Option<Box<Handoff>>,
+    /// With `VICTORY_IMAGE=1`: what the image holds until the submission has
+    /// landed (not published: the prelude is recorded and executed already).
+    image: Option<image::Done>,
 }
 
 /// Whether the descriptor slots a published submission's steps on the card
@@ -5077,6 +5080,10 @@ struct Handoff {
     heaps: crate::descriptor::SyncedHeaps,
     /// The slots its steps on the card fill ([`off_line`]).
     slots: Option<card_steps::Slots>,
+    /// With `VICTORY_IMAGE=1`: what the image took for it under the
+    /// submission lock (the capture is enqueued); the sender records the
+    /// prelude and the gather ([`image::record`]).
+    image: Option<image::Take>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; a handoff is touched by the
@@ -5183,6 +5190,9 @@ struct Flight {
     /// The list of ours that ran ahead of them ([`card_steps`]).
     own: Option<card_steps::Taken>,
     texture_back_ranges: Vec<(usize, usize)>,
+    /// With `VICTORY_IMAGE=1`: what the image holds until the flight lands
+    /// ([`image::land`], [`image::done`]).
+    image: Option<image::Done>,
 }
 
 /// One thing in the line of what waits for the card, in order.
@@ -5786,6 +5796,25 @@ fn cut_waiting(runs: &[&HostList], parts: &[usize]) -> Option<usize> {
 fn cut_waiting_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_CUT_WAITING"))
+}
+
+/// With the image: whether a step of `runs` writes title memory on the CPU at
+/// submission: a copy done there, work that may write anywhere, or a placed
+/// copy into a host copy that is not imaged (into an imaged one the card makes
+/// the bytes and the landing writes them, [`place::Placed::to_image`]). Such
+/// a submission waits for the last capture to have read title memory first
+/// ([`image::wait_issued`]).
+fn writes_title_memory(runs: &[&HostList]) -> bool {
+    runs.iter().any(|l| steps_write_title_memory(&l.deferred().copies))
+}
+
+/// [`writes_title_memory`] for one list's steps.
+fn steps_write_title_memory(steps: &[Step]) -> bool {
+    steps.iter().any(|s| match s {
+        Step::Copy(..) | Step::Run(_) => true,
+        Step::Placed(p) => !p.to_image(),
+        _ => false,
+    })
 }
 
 /// Whether the part `next` can be prepared together with `ahead`, which goes
@@ -6880,6 +6909,7 @@ fn late_line(frames: f64) {
     card_steps::log(frames);
     crate::barstat::log(frames);
     crate::port::log(frames);
+    image::log(frames);
     crate::port_cbv::log(frames);
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
@@ -8593,6 +8623,16 @@ impl Host {
                     },
                     trace.then_some(&mut fetch_fence_time),
                 );
+                // With the image: the pairs the flights' gathers found are
+                // fetched and written into title memory, flights in the line's
+                // order, before any range is done with or anything is told.
+                {
+                    let mut dones: Vec<&mut image::Done> = flights.iter_mut().filter_map(|f| f.image.as_mut()).collect();
+                    if !dones.is_empty() {
+                        stage.next("landing: copies the image holds");
+                        image::land(self, &mut dones);
+                    }
+                }
                 stage.next("landing: copies in the PC's memory");
                 hand_back.merge();
                 stage.next("landing: ranges done with");
@@ -8625,6 +8665,9 @@ impl Host {
                     }
                     if let Some(card) = flight.card {
                         self.card_done(card);
+                    }
+                    if let Some(done) = flight.image {
+                        image::done(done);
                     }
                     if let Some(own) = flight.own {
                         own.landed();
@@ -9001,6 +9044,7 @@ impl Host {
                 back: sent.back,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
+                image: sent.image,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
             *flying >= late_most()
@@ -9059,6 +9103,7 @@ impl Host {
                 back: sent.back,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
+                image: sent.image,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
         }
@@ -9106,6 +9151,24 @@ impl Host {
             }) {
                 Some(flight) => flight.card = Some(card),
                 None => fail(format_args!("a published submission is not in the line (VICTORY_SUBMIT_SPLIT)")),
+            }
+        }
+        // With the image: the prelude is recorded and executed here, behind the
+        // list `card_record` sent and ahead of the submission's lists, and the
+        // gather goes behind the compare. What it holds goes with the flight the
+        // same way, before the card can reach the lists.
+        if let Some(take) = h.image.take() {
+            let (done, gather) = image::record(self, take);
+            h.lists.extend(gather.map(Some));
+            if let Some(done) = done {
+                let mut line = line();
+                match line.line.iter_mut().find_map(|l| match l {
+                    Late::Run(f) if f.number == h.number => Some(f),
+                    _ => None,
+                }) {
+                    Some(flight) => flight.image = Some(done),
+                    None => fail(format_args!("a published submission is not in the line (VICTORY_IMAGE)")),
+                }
             }
         }
         split.part(4);
@@ -9650,8 +9713,21 @@ impl Host {
             settled += settling.elapsed();
         }
         split.part(1);
+        // The image reads `Batch::spans` for its plan below, which only the
+        // asking above and `refresh_front` made: made here if neither did.
+        if image::on() && batch.spans.is_empty() && !runs.is_empty() {
+            batch.copy_spans(runs);
+        }
         // What flights in the air may write.
         let air = line().written.clone();
+        // With the image: before a step writes title memory itself (a copy done
+        // on the CPU, a step that may write anywhere, a placed copy into a copy
+        // that is not imaged) the last capture on the copy queue must have read
+        // title memory, or it could read what the step writes. One or two such
+        // steps a frame; a copy the card takes waits too, not worth telling apart.
+        if image::on() && writes_title_memory(runs) {
+            image::wait_issued();
+        }
         next("submit: refreshes ahead of writes");
         if refresh_front() {
             batch.refresh_front(runs, &parts);
@@ -9675,6 +9751,11 @@ impl Host {
         batch.fill();
         next("submit: the last refreshes");
         batch.flush(lean::Cause::End);
+        // With the image: what the title wrote of the imaged copies this
+        // submission reads, as runs (the pages are stamped as taken; the capture
+        // follows below, once the declared ranges are known). Inside the
+        // submission's asking, as the refreshes above were.
+        let image_plan = if image::on() { image::plan(&batch.spans) } else { Vec::new() };
         // What by-address memory stored into its arenas and directory at
         // this submission's steps, after the refresh in front of them, goes
         // into the CPU side now, before the sends take it from there
@@ -9743,14 +9824,26 @@ impl Host {
             shadow.writing(*at, *len);
         }
         let declared = declared_writes(runs);
+        // With the image the ranges of imaged copies go to its gather, and the
+        // old path (hashes, compare, fetched pieces) gets the others: an imaged
+        // copy has no hashes to compare. The flight's `back` keeps all of them.
+        let image_declared: Vec<Declared> =
+            if image::on() { declared.iter().filter(|(shadow, _)| shadow.imaged()).cloned().collect() } else { Vec::new() };
+        let card_declared: Option<Vec<Declared>> =
+            (!image_declared.is_empty()).then(|| declared.iter().filter(|(shadow, _)| !shadow.imaged()).cloned().collect());
+        let for_card: &[Declared] = card_declared.as_deref().unwrap_or(&declared);
         // Published: what goes up is taken here, before the next
         // submission's steps and refreshes write the CPU sides ([`send`]);
         // the list that sends it is recorded by the thread that sends.
         let (card, take) = if publish {
-            (None, self.card_take(&declared, &picked, Some(&mut *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()))))
+            (None, self.card_take(for_card, &picked, Some(&mut *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()))))
         } else {
-            (self.card_before(&declared, &picked, flown), None)
+            (self.card_before(for_card, &picked, flown), None)
         };
+        // With the image: twins, and the capture of the plan enqueued under the
+        // gate (or the streams alone), under the submission lock, in
+        // submission order.
+        let image_take = if image::on() { image::take(self, image_plan, image_declared) } else { None };
         // (Before anything writes the copies again.)
         snapped(&mut snapping);
         if let Some(probe) = probe {
@@ -9766,6 +9859,21 @@ impl Host {
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
+        // With the image: published, the sender records the prelude and the
+        // gather ([`Host::send_published`]); else here: the prelude is
+        // executed now, ahead of the lists, and the gather goes behind the
+        // compare.
+        let (image_take, image_done) = if publish {
+            (image_take, None)
+        } else {
+            match image_take.map(|take| image::record(self, take)) {
+                Some((done, gather)) => {
+                    lists.extend(gather.map(Some));
+                    (None, done)
+                }
+                None => (None, None),
+            }
+        };
         split.part(4);
         if publish {
             // Its fence value now, under the lock: what is sent later, by
@@ -9791,6 +9899,7 @@ impl Host {
                 flown,
                 heaps: heaps_synced,
                 slots: own.as_mut().and_then(card_steps::Taken::slots),
+                image: image_take,
             };
             let sent = Sent {
                 number: this_submission,
@@ -9800,6 +9909,7 @@ impl Host {
                 texture_back_ranges,
                 writes,
                 handoff: Some(Box::new(handoff)),
+                image: None,
             };
             batch.give_back();
             working(was_working);
@@ -9898,6 +10008,7 @@ impl Host {
                 texture_back_ranges,
                 writes,
                 handoff: None,
+                image: image_done,
             };
             batch.give_back();
             working(was_working);
@@ -10013,10 +10124,19 @@ impl Host {
         if let Some(card) = &card {
             self.card_back(card, &mut submitted, &mut std::collections::HashSet::new());
         }
+        // With the image: the pairs its gather found go into title memory
+        // before the ranges are done with ([`hand_back`]) and the title is told.
+        let mut image_done = image_done;
+        if let Some(done) = image_done.as_mut() {
+            image::land(self, &mut [done]);
+        }
         let back = crate::picked::with(declared, &picked.written);
         hand_back(&back);
         if let Some(card) = card {
             self.card_done(card);
+        }
+        if let Some(done) = image_done {
+            image::done(done);
         }
         #[cfg(feature = "diagnostics")]
         if !back.is_empty() {
@@ -12356,7 +12476,9 @@ impl HostList {
                     if crate::heap_marks::on() && crate::descriptor::in_shader_heap(p.dst, p.len) {
                         crate::heap_marks::prep_wrote();
                     }
-                    let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
+                    // Into an imaged copy nothing is written to title memory here: the
+                    // card makes the bytes and the gather brings them back.
+                    let free = !p.to_image() && !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
                     batch.fill();
                     if free {
                         let over = lean::title_write_range().then(|| crate::watch::written_ranges(p.dst, p.len));
@@ -13432,10 +13554,17 @@ impl Batch {
     /// [`Batch::copy_spans`]: the copies shaders may be writing now, in the
     /// order they first come, with the span of all their refreshes.
     fn stale_under_flights(&self) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
-        stale_of(self.spans.iter().filter(|s| s.0.writes_pending()).cloned().collect())
+        // (An imaged copy's title bytes under flights' writes are merged by
+        // dword in its capture's prelude, not put in on the CPU.)
+        stale_of(self.spans.iter().filter(|s| s.0.writes_pending() && !s.0.imaged()).cloned().collect())
     }
 
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
+        // An imaged copy is brought up to date by the image's capture, from the
+        // plan over `spans` ([`image::plan`]): no old refresh reaches it.
+        if shadow.imaged() {
+            return;
+        }
         let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
         if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
@@ -13545,6 +13674,10 @@ impl Batch {
         let started = std::time::Instant::now();
         let _one = crate::timeline::span("a copy's refresh");
         let copied = shadow.update(from, to - from);
+        // `VICTORY_IMAGE=check`: what the image would take of these bytes.
+        if crate::shadow::image_mode() == crate::shadow::ImageMode::Check {
+            image::census(shadow, from, to, copied);
+        }
         let us = started.elapsed().as_micros() as u64;
         #[cfg(feature = "diagnostics")]
         crate::copystat::range(from, to - from, us, 0);
@@ -13672,9 +13805,11 @@ impl Batch {
             let found = front_spans(self.touches.drain(..));
             (due, found)
         };
+        // (An imaged copy is left out: the image captures it, [`image::plan`].)
         let spans: Vec<_> = found
             .into_iter()
             .filter_map(|(key, from, to)| Some((self.spans.get(*self.spans_at.get(&key)?)?.0.clone(), from, to)))
+            .filter(|(shadow, ..)| !shadow.imaged())
             .collect();
         self.front = true;
         for (shadow, from, to) in &spans {
@@ -13769,6 +13904,8 @@ impl Batch {
             written_spans(touches.into_iter())
                 .into_iter()
                 .filter_map(|(key, from, to)| Some((copies.get(&key)?.clone(), from, to)))
+                // (An imaged copy is left out: the image captures it, [`image::plan`].)
+                .filter(|(shadow, ..)| !shadow.imaged())
                 .collect()
         };
         for (shadow, from, to) in &due {
@@ -19474,3 +19611,51 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     }
 }
 
+/// The image's hooks in the submit path (frame-build P8), on constructed
+/// copies and lists. With `VICTORY_IMAGE` unset no copy is imaged, which is
+/// what keeps these hooks out of the way of today's path.
+#[cfg(test)]
+mod image_wiring_tests {
+    use super::{Batch, Step, place, steps_write_title_memory, writes_title_memory};
+    use crate::shadow::Shadow;
+
+    /// An imaged copy is never refreshed by the old path: `Batch::add` leaves
+    /// it out and takes the others.
+    #[test]
+    fn the_old_refresh_leaves_an_imaged_copy_alone() {
+        let imaged = Shadow::unbacked_imaged(0x10_0000, 0x1000);
+        let old = Shadow::unbacked(0x20_0000, std::ptr::null_mut(), 0x1000, true);
+        let mut batch = Batch::default();
+        batch.add(&imaged, 0x10_0000, 64);
+        assert!(batch.refreshes.is_empty());
+        batch.add(&old, 0x20_0000, 64);
+        batch.add(&imaged, 0x10_0040, 64);
+        assert_eq!(batch.refreshes.len(), 1);
+        assert!(std::sync::Arc::ptr_eq(&batch.refreshes[0].0, &old));
+    }
+
+    /// The test before a submission's steps that write title memory: a copy
+    /// done on the CPU or work that may write anywhere is a title write;
+    /// refreshes and fills are not; a placed copy is one unless it goes into an
+    /// imaged copy. On steps alone, with no list (and no device).
+    #[test]
+    fn a_submission_that_writes_title_memory_waits_for_the_capture() {
+        let imaged = Shadow::unbacked_imaged(0x10_0000, 0x1000);
+        let old = Shadow::unbacked(0x20_0000, std::ptr::null_mut(), 0x1000, true);
+        let placed = |dst: usize, shadow: &std::sync::Arc<Shadow>| Step::Placed(place::Placed::constructed(dst, 0x30_0000, 64, shadow.clone()));
+        // Refreshes and fills only: nothing is written to title memory.
+        let mut steps = vec![Step::Refresh(old.clone(), 0x20_0000, 64), Step::Fill(0x1000, 0x20_0000, 64, None)];
+        assert!(!steps_write_title_memory(&steps));
+        // A placed copy into an imaged copy writes nothing there either.
+        steps.push(placed(0x10_0000, &imaged));
+        assert!(!steps_write_title_memory(&steps));
+        // Into a copy that is not imaged it does.
+        steps.push(placed(0x20_0000, &old));
+        assert!(steps_write_title_memory(&steps));
+        // A copy on the CPU, and work that may write anywhere.
+        assert!(steps_write_title_memory(&[Step::Copy(0x40_0000, 0x50_0000, 16)]));
+        assert!(steps_write_title_memory(&[Step::Run(Box::new(|| {}))]));
+        assert!(!steps_write_title_memory(&[]));
+        assert!(!writes_title_memory(&[]));
+    }
+}
