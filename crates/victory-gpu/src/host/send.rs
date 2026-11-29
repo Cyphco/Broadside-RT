@@ -192,8 +192,10 @@ pub(super) fn trim() {
 /// nothing overlaps, then cross no bus. In a captured frame they took 5.4 ms of
 /// the card's 30 (342 copies), and take 0.4 this way; but filling it takes the
 /// submitting thread 8-9 ms a frame instead of 3 (73-93 MB, run card-3 against
-/// card-1), so it is a loss while the card waits for that thread: off by
-/// default.
+/// card-1), so it is a loss while the card waits for that thread. Unset, it
+/// is on where the shared GPU budget is small
+/// (`crate::residency::shared_is_small`: there the send buffers' shared memory
+/// is what runs out) and off otherwise.
 fn on_card() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     // Unset: on when the shared budget is small.

@@ -23,9 +23,11 @@
 //!    wait and every landing goes by completion, so no "sent" flag is kept.
 //! 3. Everything that puts lists on the host queue from the submitting
 //!    thread afterwards must come after this thread's jobs: `Host::card_before`
-//!    calls [`wait_idle`] immediately before it executes its sync list. The
-//!    other paths settle first, and a settle waits for the fences, which
-//!    only this thread signals.
+//!    calls [`wait_idle`] immediately before it executes its sync list, and
+//!    upstream's split sender (`VICTORY_SUBMIT_SPLIT`, `send_published`, on
+//!    its thread `victory-send-split`) before it executes a published
+//!    submission's lists. The other paths settle first, and a settle waits
+//!    for the fences, which only this thread signals.
 //! 4. The thread always signals: every job's fence value is signalled,
 //!    whatever happened before it (an empty list, a panic, an error), so
 //!    nothing that waits for a flight can wait for good.

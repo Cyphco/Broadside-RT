@@ -403,13 +403,13 @@ after it was given them as an unordered access view.
 | `VICTORY_BVH_SIZES_WAIT=1` | submissions that ask for structures' sizes are waited for (off: no help, slow) |
 | `VICTORY_BVH_BOUNDS=0` | the builder's accesses are not bounded |
 | `VICTORY_BVH_TRACE=1` | logs what sizes are asked, when they came, and the copies (diagnostics); every 600 frames a line "bvh trace summary" counts, for the whole run, the copies made while the size's place held another value and the copies that land on another |
-| `VICTORY_BVH_TRACE=1` | logs what sizes are asked, when they came, and the copies (diagnostics) |
 | `VICTORY_BVH_SIZE_ANSWER=0` | leaves compacted-size slots to the builder's own late store (on by default) |
 | `VICTORY_BVH_QUARANTINE=1` | nothing it stores comes back to title memory |
-| `VICTORY_RT_FAULT_MB` | the budget for pages taken by faults (1024 MiB) |
+| `VICTORY_RT_FAULT_MB` | the budget for pages taken by faults (1024 MiB); over it, the oldest that no packed structure owns and no shader looked at in the last frames go back |
 | `VICTORY_RT_FAULT_KEEP=0` | keep the old, once-only count of 2048 faulted pages |
+| `VICTORY_MEMORY_FAULT_PAGES` | the same budget in pages, over both of the above (PLAY.cmd's fast set: 40000) |
 | `VICTORY_MEMORY_CARD_MB` | the most of it on the card (4096) |
-| `VICTORY_MEMORY_OWNED=0` | the kernel is asked what was written in the arenas and the directory, as before (on: `memory.rs` tells its own writes) |
+| `VICTORY_MEMORY_OWNED=0` | tests only: the build always asks the kernel what was written in the arenas and the directory, since `memory.rs` does not tell all its own writes |
 | `VICTORY_MEMORY_DUMP=<folder>` | a file `go` there writes the arenas out (diagnostics) |
 | `VICTORY_UPLOAD_LOW=0`, `VICTORY_LENT_HEAP=0` | lists' upload memory above 2^40, no view heap for lists without one, as before |
 

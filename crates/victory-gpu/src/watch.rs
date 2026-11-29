@@ -1482,8 +1482,9 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     Some(answer)
 }
 
-/// Zero-allocation single-range lock-free [`nothing_new_with`]: skips [`JOURNAL`]
-/// entirely when `published(start, end)` is true, otherwise borrows `j.ahead`
+/// Whether nothing in `[start, end)` was written since its pages were copied
+/// (`copied_at`, from page `base` on), lock-free and without allocating: skips
+/// [`JOURNAL`] entirely when `published(start, end)` is true, otherwise borrows `j.ahead`
 /// without cloning.
 pub(crate) fn nothing_new_single(
     start: usize,
@@ -1859,8 +1860,10 @@ static OPENED: Mutex<Vec<Opened>> = Mutex::new(Vec::new());
 static TO_SETTLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Whether a write fault opens a guarded block without the guards' lock
-/// (`VICTORY_FAULT_UNLOCKED=0` turns it off; on by default, or flipped while
-/// the title runs by `VICTORY_AB`).
+/// (`VICTORY_FAULT_UNLOCKED=1`; off unless asked for, or flipped while the
+/// title runs by `VICTORY_AB`). Upstream turned it on by default (f5bde6b5);
+/// ours stays off until a run of our refresh and write-watch path wins with
+/// it (docs/upstream-pull-requests.md, #516).
 ///
 /// Under the lock the title's threads waited for it more than they did
 /// anything else in a fault: of 281 ms in the handler in 14 frames of play
@@ -1879,7 +1882,7 @@ fn unlocked() -> bool {
     if UNLOCKED_IN_TEST.get() {
         return true;
     }
-    crate::toggled!("VICTORY_FAULT_UNLOCKED")
+    crate::asked_for!("VICTORY_FAULT_UNLOCKED")
 }
 
 #[cfg(test)]

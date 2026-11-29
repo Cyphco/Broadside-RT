@@ -66,12 +66,18 @@
 //! decommits the memory under it ([`title_memory_freed`]), at the next
 //! frame's first look.
 //!
+//! Pages taken by a fault are kept under a budget (`VICTORY_RT_FAULT_MB`,
+//! or `VICTORY_MEMORY_FAULT_PAGES` in pages): the oldest that no structure
+//! owns and no shader has looked at lately go back first, so later faults
+//! can still be mapped. `VICTORY_RT_FAULT_KEEP=0` keeps the old, once-only
+//! budget.
+//!
 //! shortcut: a page held for anything else is kept until then, for as long
 //! as the title keeps its memory.
 //! shortcut: pages a list does not name are looked at again in turn, over
 //! [`SWEEP`] frames.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use victory_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY};
@@ -107,21 +113,64 @@ const VIEW: u64 = 256 << 10;
 const BUILT: u64 = 4 << 20;
 /// The biggest title buffer whose builder results come back.
 const BACK: u64 = 256 << 10;
-/// Pages taken from the faults in one frame, at most: a ray in a structure
-/// that is not right goes anywhere.
+/// Pages taken from the faults in one frame, at most: a ray in a
+/// structure that is not right goes anywhere, and 2,048 a frame took all the
+/// pages there are in the first seconds (run light-4).
 const FAULTS: usize = 128;
-/// The once-only budget, when recycling is switched off.
+/// The once-only budget of faulted pages for a run, with recycling switched
+/// off (`VICTORY_RT_FAULT_KEEP=0`).
 const FAULTS_ALL: usize = 2048;
-/// The budget of pages given a place from the faults in a run:
-/// [`FAULTS_ALL`], or what `VICTORY_MEMORY_FAULT_PAGES` says (to learn
+/// The faulted pages' budget in MiB when none is given (`VICTORY_RT_FAULT_MB`).
+const FAULT_MB: u64 = 1024;
+
+/// The faulted pages held at most.
+///
+/// `VICTORY_MEMORY_FAULT_PAGES`, when set, names it in pages (to learn
 /// whether the pages shaders go on finding empty once it is spent are data
 /// they need: run rt-8 had some 250 a frame of them at title addresses
-/// outside every structure the builder's calls named).
+/// outside every structure the builder's calls named; PLAY.cmd's fast set
+/// asks 40,000). Otherwise: recycled ([`fault_recycle`]), the pages in
+/// `VICTORY_RT_FAULT_MB`; once-only, [`FAULTS_ALL`].
+///
+/// Recycled, held pages over it go back oldest first
+/// ([`Memory::retire_faults`]). Once-only, only pages given back with their
+/// structure or with the title's memory lower the count, so a run that spent
+/// it maps no other faulted page (upstream #688).
 fn faults_all() -> usize {
     static ALL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *ALL.get_or_init(|| {
-        std::env::var("VICTORY_MEMORY_FAULT_PAGES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(FAULTS_ALL)
+        let pages = std::env::var("VICTORY_MEMORY_FAULT_PAGES").ok().and_then(|v| v.trim().parse().ok());
+        fault_budget(pages, fault_recycle(), std::env::var("VICTORY_RT_FAULT_MB").ok().as_deref())
     })
+}
+
+/// [`faults_all`] of its inputs: the pages asked, whether pages are
+/// recycled, and `VICTORY_RT_FAULT_MB`.
+fn fault_budget(pages: Option<usize>, recycled: bool, mb: Option<&str>) -> usize {
+    match pages {
+        Some(pages) => pages,
+        None if recycled => fault_pages(mb),
+        None => FAULTS_ALL,
+    }
+}
+
+/// The number of pages `VICTORY_RT_FAULT_MB` asks for (1024 MiB when it is
+/// unset, zero or not a number).
+fn fault_pages(value: Option<&str>) -> usize {
+    let mb = value.and_then(|v| v.trim().parse::<u64>().ok()).filter(|&n| n > 0).unwrap_or(FAULT_MB);
+    usize::try_from(mb.saturating_mul(1 << 20) / PAGE).unwrap_or(usize::MAX)
+}
+
+/// Whether faulted pages are recycled under the budget (on unless
+/// `VICTORY_RT_FAULT_KEEP=0`, which keeps the old, once-only budget).
+fn recycle_faults(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
+}
+
+/// [`recycle_faults`] of `VICTORY_RT_FAULT_KEEP`, read once.
+fn fault_recycle() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| recycle_faults(std::env::var("VICTORY_RT_FAULT_KEEP").ok().as_deref()))
 }
 
 /// `VICTORY_MEMORY_DIRTY=1` (off): a list's submission asks the write watch
@@ -636,6 +685,66 @@ struct Held {
     theirs: bool,
 }
 
+/// Pages taken from faults and still held (upstream 43ae63fd, #688).
+///
+/// The order is only a hint: a page given back with its packed structure or
+/// with the title's memory leaves a stale entry there (skipped), and one that
+/// is protected goes to the back for the next pass.
+#[derive(Default)]
+struct Faults {
+    live: HashSet<u64>,
+    order: VecDeque<u64>,
+}
+
+impl Faults {
+    /// `page` was taken from a fault (counted once, however often it faults).
+    fn add(&mut self, page: u64) {
+        if self.live.insert(page) {
+            self.order.push_back(page);
+        }
+    }
+
+    /// `page` was given back by other means: it no longer counts.
+    fn forgot(&mut self, page: u64) {
+        self.live.remove(&page);
+    }
+
+    /// Faulted pages still held.
+    fn len(&self) -> usize {
+        self.live.len()
+    }
+
+    /// The oldest pages to let go while over `limit`, leaving the protected
+    /// ones in the ring. Each page is looked at at most once per call.
+    fn retire(&mut self, limit: usize, mut protected: impl FnMut(u64) -> bool) -> Vec<u64> {
+        let mut gone = Vec::new();
+        for _ in 0..self.order.len() {
+            if self.live.len() <= limit {
+                break;
+            }
+            let Some(page) = self.order.pop_front() else { break };
+            // Stale: given back since.
+            if !self.live.contains(&page) {
+                continue;
+            }
+            if protected(page) {
+                self.order.push_back(page);
+                continue;
+            }
+            self.live.remove(&page);
+            gone.push(page);
+        }
+        // Stale entries are dropped as they come up; a ring far longer than
+        // what is live (pages given back with their structures while under
+        // the budget, when nothing is retired) is compacted.
+        if self.order.len() > 2 * self.live.len() + 64 {
+            let live = &self.live;
+            self.order.retain(|page| live.contains(page));
+        }
+        gone
+    }
+}
+
 /// A packed structure the builder came to.
 struct Packed {
     /// The frame it last did.
@@ -725,8 +834,8 @@ struct Memory {
     free: Vec<(usize, usize)>,
     /// Copies of title buffers the builder may store in.
     open: std::collections::HashSet<usize>,
-    /// Pages taken from faults.
-    faulted: usize,
+    /// Pages taken from faults and still held ([`faults_all`] at most).
+    fault_held: Faults,
     /// The frame the faults were last read in.
     frame: u64,
     /// Pages asked for this frame that are not the title's memory.
@@ -867,7 +976,7 @@ impl Memory {
             packed_sweep: 0,
             free: Vec::new(),
             open: Default::default(),
-            faulted: 0,
+            fault_held: Faults::default(),
             frame: u64::MAX,
             refused: Default::default(),
             no_arena_before: 0,
@@ -1169,6 +1278,8 @@ impl Memory {
     /// Held page `page` is let go: its place in the arena is free again and
     /// the directory says the page has no copy.
     fn give_back(&mut self, page: u64) {
+        // A faulted page given back no longer counts against the budget.
+        self.fault_held.forgot(page);
         let Some(held) = self.pages.remove(&page) else { return };
         self.free.push((held.copy, held.at));
         // SAFETY: an entry of the directory, under the mutex.
@@ -1181,6 +1292,28 @@ impl Memory {
             let entry = self.entry(page) as usize;
             crate::watch::wrote(entry, 8);
             note_landed(&self.directory.1, entry, entry + 8);
+        }
+    }
+
+    /// Faulted pages the builder may still store to stay: those of a packed
+    /// structure, and ones taken or looked at in the last [`YOUNG`] frames.
+    /// The rest go back oldest first until the budget is met. Once-only
+    /// (`VICTORY_RT_FAULT_KEEP=0`) none goes back, and only stale entries of
+    /// the ring are dropped.
+    fn retire_faults(&mut self) {
+        let limit = if fault_recycle() { faults_all() } else { usize::MAX };
+        let frame = self.frame;
+        let pages = &self.pages;
+        let gone = self.fault_held.retire(limit, |page| {
+            pages.get(&page).is_some_and(|held| {
+                held.owners != 0
+                    || held.theirs
+                    || held.born.saturating_add(YOUNG) >= frame
+                    || held.looked.saturating_add(YOUNG) >= frame
+            })
+        });
+        for page in gone {
+            self.give_back(page);
         }
     }
 
@@ -1566,6 +1699,12 @@ impl Memory {
                 continue;
             }
             if self.copy_of(page).is_some() {
+                // A held page may be faulted again before what it holds is on
+                // the card: what the title wrote since it was taken goes up
+                // (once a frame, by `bring`'s own rule).
+                if self.pages.contains_key(&page) {
+                    self.bring(page, page + 1);
+                }
                 continue;
             }
             // A structure the builder was told to build or copy there: the
@@ -1602,13 +1741,16 @@ impl Memory {
                 }
                 continue;
             }
-            if self.faulted >= faults_all() {
+            if self.fault_held.len() >= faults_all() {
                 self.stats.fault_kinds[3] += 1;
             } else if made >= FAULTS {
                 self.stats.fault_kinds[4] += 1;
             } else if self.map(page) {
                 made += 1;
-                self.faulted += 1;
+                // Only a page placed in an arena holds one of its pages.
+                if self.pages.contains_key(&page) {
+                    self.fault_held.add(page);
+                }
                 self.stats.fault_kinds[2] += 1;
                 self.bring(page, page + 1);
             } else {
@@ -1616,6 +1758,8 @@ impl Memory {
                 self.stats.refusals[self.why.min(WHYS - 1)] += 1;
             }
         }
+        // Over the budget, the oldest faulted pages nothing uses go back.
+        self.retire_faults();
         self.stats.faults += pages.len() as u64;
         // Each is an access that read 0 or was dropped.
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1791,9 +1935,9 @@ impl Memory {
             "title memory by address: {} pages ({} MB) in {} arenas ({} MB on the card of at most {}, {} MB in shared memory), {} copies in all; per frame {:.0} dispatches that read, {:.0} that build, \
              {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
              {:.1} packed structures ({} there), {:.2} ms ({:.2} ms asking the write watch), {:.1} looks put off (VICTORY_MEMORY_NO_WAIT); {} windows; since the last line {} KB of packed structures came and {} of them went, \
-             and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}; of the pages that had no copy, \
+             and pages for constants {}, views written {}, others {}, upload memory {}, faulted pages held {}; of the pages that had no copy, \
              per frame: {:.1} below 4 GiB (an offset on a base that read 0), {:.1} in structures the builder's calls named (given a place, all of each), \
-             {:.1} others given a place from the budgets, {:.1} left without one with the run's budget spent (VICTORY_MEMORY_FAULT_PAGES), \
+             {:.1} others given a place from the budgets, {:.1} left without one with the budget spent (VICTORY_MEMORY_FAULT_PAGES, VICTORY_RT_FAULT_MB), \
              {:.1} with the frame's spent, {:.1} that are not the title's memory; {} pages given back since the last line, their memory freed by the title",
             self.pages.len(),
             (self.pages.len() as u64 * PAGE) >> 20,
@@ -1821,7 +1965,7 @@ impl Memory {
             s.came[1],
             s.came[2],
             s.came[3],
-            self.faulted,
+            self.fault_held.len(),
             s.fault_kinds[0] as f64 / frames,
             s.fault_kinds[1] as f64 / frames,
             s.fault_kinds[2] as f64 / frames,
@@ -3637,5 +3781,57 @@ mod tests {
         let mut word = 7u64;
         assert!(!structure_size_early(&raw mut word as u64, 4096));
         assert_eq!(word, 7);
+    }
+
+    /// Upstream 43ae63fd's defaults: 1024 MiB of 64 KiB pages unless a size
+    /// is given, recycled unless `VICTORY_RT_FAULT_KEEP=0`; a page count
+    /// (`VICTORY_MEMORY_FAULT_PAGES`) goes over both.
+    #[test]
+    fn fault_budget_and_switch_have_sane_defaults() {
+        assert_eq!(fault_pages(None), 16 << 10);
+        assert_eq!(fault_pages(Some(" 2 ")), 32);
+        assert_eq!(fault_pages(Some("0")), 16 << 10);
+        assert_eq!(fault_pages(Some("nope")), 16 << 10);
+        assert!(recycle_faults(None));
+        assert!(recycle_faults(Some("1")));
+        assert!(!recycle_faults(Some(" 0 ")));
+        assert_eq!(fault_budget(None, true, None), 16 << 10);
+        assert_eq!(fault_budget(None, false, Some("2")), FAULTS_ALL);
+        assert_eq!(fault_budget(Some(40_000), true, Some("2")), 40_000);
+        assert_eq!(fault_budget(Some(40_000), false, None), 40_000);
+    }
+
+    #[test]
+    fn the_oldest_idle_fault_pages_go_back_first() {
+        let mut held = Faults::default();
+        for page in 1..=4 {
+            held.add(page);
+        }
+        let gone = held.retire(2, |page| page == 2);
+        assert_eq!(gone, [1, 3]);
+        assert_eq!(held.len(), 2);
+        assert!(held.live.contains(&2) && held.live.contains(&4));
+
+        // A page given back with its packed structure is not counted twice.
+        held.forgot(4);
+        held.add(5);
+        let gone = held.retire(1, |page| page == 5);
+        assert_eq!(gone, [2]);
+        assert_eq!(held.len(), 1);
+        assert!(held.live.contains(&5));
+    }
+
+    /// Pages given back by their structures while under the budget leave
+    /// stale entries; the ring does not grow past what is live for them.
+    #[test]
+    fn stale_fault_entries_do_not_pile_up() {
+        let mut held = Faults::default();
+        for page in 0..1000 {
+            held.add(page);
+            held.forgot(page);
+        }
+        assert!(held.retire(usize::MAX, |_| false).is_empty());
+        assert_eq!(held.len(), 0);
+        assert!(held.order.len() <= 64);
     }
 }

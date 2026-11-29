@@ -3365,10 +3365,13 @@ fn spare_evict() -> bool {
 }
 
 /// Whether [`HostList::fill_scratch`] uses shared memory so [`card_steps`]
-/// can fill root constant buffers on the card (`VICTORY_SCRATCH_SHARED=0`:
-/// upload memory, as before).
+/// can fill root constant buffers on the card (`VICTORY_SCRATCH_SHARED=1`;
+/// off unless asked for: upload memory, our scratch path). On by default
+/// upstream; off here, since it rewrites our scratch under the launcher's
+/// `VICTORY_CARD_STEPS=2` and its own end-to-end check
+/// (`shared_scratch_eliminates_flight_settle_end_to_end`) fails, upstream too.
 fn scratch_shared() -> bool {
-    crate::toggled!("VICTORY_SCRATCH_SHARED")
+    crate::asked_for!("VICTORY_SCRATCH_SHARED")
 }
 
 /// Scratch chunks no list holds: upload memory, then shared memory.
@@ -5093,7 +5096,8 @@ static SEND_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomi
 fn publish(handoff: Box<Handoff>) {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        if let Err(e) = std::thread::Builder::new().name("victory-send".into()).spawn(sender) {
+        // (Not "victory-send": that is our send thread's, `send_thread`.)
+        if let Err(e) = std::thread::Builder::new().name("victory-send-split".into()).spawn(sender) {
             fail(format_args!("no thread to send prepared submissions (VICTORY_SUBMIT_SPLIT): {e}"));
         }
         tracing::info!("submissions are sent by a thread of their own, the next one prepared meanwhile (VICTORY_SUBMIT_SPLIT)");
@@ -5135,7 +5139,7 @@ fn sender() {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
     // SAFETY: this thread's own priority.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
-    crate::cores::keep_on_fast_cores("victory-send");
+    crate::cores::keep_on_fast_cores("victory-send-split");
     // It does work the line of the title's submissions waits for.
     crate::queue::no_drain_here();
     let Some(host) = host() else {
@@ -9075,7 +9079,9 @@ impl Host {
         // sends the published ones in that order, and one sent under the
         // lock (the present's copy, a submission from before the split was
         // switched on) was on the queue before the lock was let go, which is
-        // before this one was published. Those hold plans too: left out,
+        // before this one was published (or, with `VICTORY_SEND_THREAD=1`,
+        // handed to our send thread before it, which the sends below wait
+        // for). Those hold plans too: left out,
         // their plans stayed out and the results never started again.
         if h.flown && self.card_results_low() {
             let waiting = std::time::Instant::now();
@@ -9132,6 +9138,16 @@ impl Host {
             h.firsts.iter_mut().for_each(|first| *first += 1);
         }
         let cuts: Vec<usize> = h.parts.iter().filter_map(|&n| h.firsts.get(n).copied()).collect();
+        // A submission not published (the present's copy through
+        // `execute_own`, say) that took a lower fence value under the
+        // submission lock may still be with our send thread
+        // (`VICTORY_SEND_THREAD=1`), which hands over its job before that
+        // lock is let go: its lists go on the queue first, so the fence
+        // values complete in the order they were given. That thread takes
+        // none of the host's locks, so waiting for it here cannot close a
+        // circle. (Without the switch nothing is outstanding and this
+        // returns at once.)
+        send_thread::wait_idle();
         // SAFETY: closed lists; the fence is ours, and its value was given
         // under the submission lock, in the order of this thread's sends.
         let signalled = unsafe {

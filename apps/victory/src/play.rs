@@ -241,16 +241,18 @@ pub(crate) struct Play {
     #[arg(long)]
     no_ray_reconstruction: bool,
     /// DLSS frame generation on from the start: frames shown for each one
-    /// rendered, 2 to 6. Without it, it is off (see `--framegen-ready`).
+    /// rendered, 2 to 6. Without it, it is ready and the F1 menu switches it.
     #[arg(long, value_parser = clap::value_parser!(u32).range(2..=6))]
     framegen: Option<u32>,
     /// Frame generation made ready but off at the start, so that the F1 menu
-    /// switches it while playing. Not by default: ready but off, frames go
-    /// through Streamline's swap chain, which held an RTX 5070 Ti's first
-    /// playable part at 14 a second (20 without).
+    /// switches it while playing. (The default; still taken, and handed on
+    /// to a restart.)
     #[arg(long)]
     framegen_ready: bool,
-    /// (The default now; still taken.)
+    /// Frame generation not made ready at the start. Ready but off, frames
+    /// go through Streamline's swap chain, which held an RTX 5070 Ti's first
+    /// playable part at 14 a second (20 without); the first start of a new
+    /// victory.exe preloads every shader for that reason.
     #[arg(long)]
     no_framegen_ready: bool,
     /// Which frame generation: auto (DLSS frame generation where the card has
@@ -547,6 +549,11 @@ fn carried(o: &Play, res: &str, had: &[String]) -> String {
     if let Some(times) = o.framegen {
         line.push_str(&format!(" --framegen {times}"));
     }
+    // Both handed on as given: `--framegen-ready` is the default and changes nothing,
+    // and `--no-framegen-ready` wins over it in `settings`.
+    if o.framegen_ready {
+        line.push_str(" --framegen-ready");
+    }
     if o.no_framegen_ready {
         line.push_str(" --no-framegen-ready");
     }
@@ -700,7 +707,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         set("VICTORY_DLSS_RR", if o.no_ray_reconstruction { "0" } else { "1" });
         if framegen {
             framegen_x = Some(times);
-        } else if o.framegen_ready && !o.no_framegen_ready {
+        } else if !o.no_framegen_ready {
             framegen_x = Some(0); // ready, off
         }
         if let Some(x) = framegen_x {
@@ -720,7 +727,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     // without DLSS's upscaling, and made ready without it (the
     // title's FidelityFX then left with AMD's files) the title stopped during the boot screens
     // (0x80000003 at +0x2219650, or exit code 3; #331, #459: --no-framegen-ready avoided it).
-    let wants_fg = framegen || o.framegen_ready && !o.no_framegen_ready;
+    let wants_fg = framegen || !o.no_framegen_ready;
     if (pc_fsr || dlss_on && dlss != "dlaa" && fg_type != "dlss") && wants_fg {
         set("VICTORY_FSR_FRAMEGEN", if pc_fsr { "4" } else { "1" });
         if matches!(fg_type, "fsr" | "fsr4") {
@@ -756,6 +763,11 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             let k = k.trim();
             if o.restarted && picture_changed && k == "VICTORY_DISPLAY_WIDE" {
                 continue;
+            }
+            // A texture room given by hand is not frame generation's reserve, as with the
+            // menu's line below.
+            if k == "VICTORY_TEXTURE_ROOM_PERCENT" {
+                s.remove("VICTORY_FRAMEGEN_ROOM_RESERVE");
             }
             s.insert(k.to_owned(), v.trim().to_owned());
         }
@@ -807,6 +819,8 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     set("VICTORY_MENU_FPS", &fps.to_string());
     if !dlss_on {
         let mut off = Vec::new();
+        // Said only where frame generation was asked for (on, or `--framegen-ready`): ready
+        // by default, it would be said at every start without NVIDIA's files.
         if !pc_fsr && fg_type != "dlss" && (framegen || o.framegen_ready && !o.no_framegen_ready) {
             off.push("FRAME GEN OFF: DLSS IS OFF (FSR 3 NEEDS DLSS'S UPSCALING)");
         }
@@ -1952,20 +1966,21 @@ mod tests {
         assert_eq!(get("VICTORY_NATIVE_1440P"), Some("1"));
         assert_eq!((get("VICTORY_DLSS"), get("VICTORY_DLSS_MODE")), (Some("1"), Some("quality")));
         assert_eq!(get("VICTORY_STREAMLINE_DIR"), Some(r"C:\nvidia"));
-        // frame generation off and not made ready: no swap chain of Streamline's, no memory held back
-        assert!(!s.contains_key("VICTORY_FRAMEGEN") && !s.contains_key("VICTORY_FRAMEGEN_X"));
-        assert!(!s.contains_key("VICTORY_FSR_FRAMEGEN") && !s.contains_key("VICTORY_TEXTURE_ROOM_PERCENT"));
-        // ready, off, with a little memory held back for it, when asked
-        let mut o = options();
-        o.framegen_ready = true;
-        let (s, _) = settings(&o, &[], Some(dir));
-        let get = |k: &str| s.get(k).map(String::as_str);
+        // frame generation ready, off, with a little memory held back for it (FSR 3's too,
+        // for a card without DLSS frame generation)
         assert_eq!((get("VICTORY_FRAMEGEN"), get("VICTORY_FRAMEGEN_X")), (Some("1"), Some("0")));
+        assert_eq!(get("VICTORY_FSR_FRAMEGEN"), Some("1"));
         assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("86"));
         assert_eq!(get("VICTORY_FRAMEGEN_ROOM_RESERVE"), Some("1"));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("1000"));
         assert_eq!((get("VICTORY_MENU_DLSS"), get("VICTORY_MENU_FRAMEGEN")), (Some("quality"), Some("0")));
         assert_eq!((get("VICTORY_MENU_CONSOLE"), get("VICTORY_MENU_FPS")), (Some("series-x"), Some("1000")));
+        // `--no-framegen-ready`: not made ready, no swap chain of Streamline's, no memory held back
+        let mut o = options();
+        o.no_framegen_ready = true;
+        let (s, _) = settings(&o, &[], Some(dir));
+        assert!(!s.contains_key("VICTORY_FRAMEGEN") && !s.contains_key("VICTORY_FRAMEGEN_X"));
+        assert!(!s.contains_key("VICTORY_FSR_FRAMEGEN") && !s.contains_key("VICTORY_TEXTURE_ROOM_PERCENT"));
     }
 
     #[test]
@@ -1974,7 +1989,7 @@ mod tests {
         let get = |k: &str| s.get(k).map(String::as_str);
         assert!(!s.contains_key("VICTORY_DLSS") && !s.contains_key("VICTORY_FRAMEGEN"));
         assert_eq!(get("VICTORY_MENU_DLSS"), Some("off"));
-        // nor FSR 3 frame generation, off and not made ready
+        // nor FSR 3 frame generation: not made ready without DLSS
         assert!(!s.contains_key("VICTORY_FSR_FRAMEGEN") && !s.contains_key("VICTORY_FRAMEGEN_X"));
         assert!(!s.contains_key("VICTORY_TEXTURE_ROOM_PERCENT"));
         assert_eq!(get("VICTORY_MENU_FG_TYPE"), Some("auto"));
@@ -2311,7 +2326,8 @@ VICTORY_MENU_S_RES=360
         let on = parse_menu("VICTORY_MFG_UNLOCKER=1\r\n");
         let loaded = |o: &Play, menu: &[(String, String)]| mfg_loaded(&settings(o, menu, Some(dir)).0);
         let mut o = options();
-        // frame generation off and not made ready, the default
+        // frame generation off and not made ready
+        o.no_framegen_ready = true;
         assert!(!loaded(&o, &on));
         o.framegen = Some(2);
         assert!(loaded(&o, &on));
@@ -2319,8 +2335,10 @@ VICTORY_MENU_S_RES=360
         // the option off: never asked, or turned off in the menu
         assert!(!loaded(&o, &[]));
         assert!(!loaded(&o, &parse_menu("VICTORY_MFG_UNLOCKER=1\r\nVICTORY_MFG_UNLOCKER=\r\n")));
-        // ready but off: the F1 menu switches it on while playing, so the mod is there for it
-        o.framegen = None;
+        // ready but off, the default: the F1 menu switches it on while playing, so the mod is
+        // there for it (`--framegen-ready` asks the same)
+        (o.framegen, o.no_framegen_ready) = (None, false);
+        assert!(loaded(&o, &on));
         o.framegen_ready = true;
         assert!(loaded(&o, &on));
         // without NVIDIA's files there is no DLSS, nor its frame generation
@@ -2473,16 +2491,17 @@ VICTORY_MENU_S_RES=360
         let read = read_back(&o);
         assert_eq!((read.res, read.dlss, read.framegen), (o.res.clone(), o.dlss.clone(), o.framegen));
         assert_eq!((read.fps, read.fg_type), (o.fps, o.fg_type.clone()));
-        assert!(read.restarted && !read.series_s && !read.no_framegen_ready && !read.preload);
+        assert!(read.restarted && !read.series_s && !read.framegen_ready && !read.no_framegen_ready && !read.preload);
         assert_eq!(read.more, ["VICTORY_HDR=1", "VICTORY_LEAVE_OUT=a,b", "VICTORY_X=it's", "VICTORY_WARMUP_RESTART=0"]);
         assert!(read.menu_had.is_empty());
         // every entry left behind has its reason, which `prepare` prints
         assert_eq!(o.more.iter().filter(|m| left_behind(m).is_some()).count(), o.more.len() - read.more.len());
         // the two options without a value, and a restart of a restart
-        (o.series_s, o.no_framegen_ready, o.framegen, o.restarted) = (true, true, None, true);
+        (o.series_s, o.framegen_ready, o.no_framegen_ready, o.framegen, o.restarted) = (true, true, true, None, true);
         o.more.clear();
         let read = read_back(&o);
-        assert!(read.restarted && read.series_s && read.no_framegen_ready && read.framegen.is_none() && read.more.is_empty());
+        assert!(read.restarted && read.series_s && read.framegen_ready && read.no_framegen_ready);
+        assert!(read.framegen.is_none() && read.more.is_empty());
         // the menu's lines `--set` went over, an empty value among them, by the same rules
         o.menu_had = ["VICTORY_HDR=", "VICTORY_X=it's", "VICTORY_FOLDER=C:\\a b\\"].map(str::to_owned).to_vec();
         assert_eq!(read_back(&o).menu_had, ["VICTORY_HDR=", "VICTORY_X=it's"]);

@@ -131,3 +131,28 @@ names the pull request and its author.
 - **The menu test** that did not compile at the base (a `Menu` made without
   `capturing`) is fixed in 14d9751; it came with upstream's merge, not with a pull
   request.
+
+## Upstream main merged on 2026-11-29: defaults that changed
+
+The merge (0d3c73aa) kept our pipeline and carried upstream's fixes onto it.
+These are the defaults it changed or brought in, and what was decided for each.
+Every switch keeps its name; "off" means it is there but off unless asked for.
+
+| Switch or behaviour | Decision | Why |
+|---|---|---|
+| Frame generation at a plain start (`victory play` with no `--framegen`) | **ours**: ready but off, as before; `--framegen-ready` taken as a no-op and handed on to restarts, `--no-framegen-ready` still turns it off | upstream made it off by default; PLAY.cmd's recommended "Ready, off" passes no flag and lost F1's frame generation |
+| First start of a new victory.exe | **accepted**: every shader is preloaded before the game (upstream), instead of our 30 s warm-up restart; `--set VICTORY_WARMUP_RESTART=<s>` still gives the restart | only with frame generation ready or on, which the default above is again, so a launcher start gets it |
+| Faulted ray tracing pages (`VICTORY_RT_FAULT_MB`, `VICTORY_RT_FAULT_KEEP`) | **ported** from 43ae63fd (#688): held under 1024 MiB, the oldest idle ones go back; `VICTORY_MEMORY_FAULT_PAGES` still sets the budget in pages | our once-only count stopped every later fault for good |
+| `VICTORY_FAULT_UNLOCKED` | **ours**: off | changes the concurrency of our write watch on every run; see #516 above |
+| `VICTORY_SCRATCH_SHARED` | **off** | rewrites our scratch under the launcher's `VICTORY_CARD_STEPS=2`; its own end-to-end check fails, upstream too |
+| `VICTORY_SUBMIT_SPLIT` with our `VICTORY_SEND_THREAD=1` | **fixed**: the split sender waits for our send thread before it sends, and its thread is `victory-send-split` | nothing ordered the two on the queue |
+| `VICTORY_PIPELINE_SLOW` unset with a warm library | accepted: no limit while a warm library serves the run | slow pipelines load from it as fast as any |
+| `VICTORY_LIBRARY_STATIC_SAMPLERS` unset | accepted: pipelines whose static samplers were primed in a fixed order are kept in the library | the fix our own note asked for (the places are in the name) |
+| `VICTORY_LAND_BEFORE_REMAP` | accepted | flights that write remapped pages land first; waits only where one does |
+| `VICTORY_CARD_BATCH`, `VICTORY_SCRATCH_ANY_SIZE`, `VICTORY_UAV_POOL`, `VICTORY_GPU_RO_SKIP`, `VICTORY_ROOT_CACHE`, `VICTORY_LIBRARY_STORE_LATER`, `VICTORY_PIPELINE_PREFETCH`, `VICTORY_PIPELINE_COMPUTE_WAIT`, `VICTORY_PLACED_CONSTANTS` | accepted | upstream's defaults; reuse and batching that leave our send, landing and descriptor design as it is |
+| `VICTORY_GONE_NEUTRAL`, `VICTORY_SAMPLE_MASK` | accepted | correctness: streamed-out slots read a neutral texture, not black; the sample mask is kept |
+| `VICTORY_HDR_CLAMP` | accepted | holds pixel float outputs to the half-float range, so no infinity reaches our HDR path |
+| `VICTORY_WAVE_FOLDED`, `VICTORY_WAVE_PAIR`, `VICTORY_QUAD_DIVERGENT`, `VICTORY_MEMORY_NEAR` | accepted | translator correctness, in the shader cache's key |
+| `VICTORY_SEND_BAR`, `VICTORY_WINDOWS_BAR_MB` unset | accepted: on only with a small shared GPU budget (or, for the windows, a small host) | out-of-memory faults on 16 GB PCs (#1520); bigger machines keep them off |
+| `VICTORY_LEVELS_ON_DEMAND` unset on cards with 8 GB or less | accepted | the launcher sets it to 0 anyway |
+| Upstream's per-frame timing module (5dcb1829) | dropped | log only |

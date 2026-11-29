@@ -44,7 +44,8 @@ pub(crate) struct Shadow {
     copy_lock: Mutex<()>,
     /// Per page of title memory from `start`'s on: the write-watch asking
     /// after which it was last copied (0: never). Written under `copy_lock`,
-    /// read lock-free by [`Shadow::nothing_new_with`].
+    /// read lock-free by [`Shadow::nothing_new`] (through
+    /// [`crate::watch::nothing_new_single`]).
     copied: Box<[AtomicU64]>,
     /// Two ranges of title memory taken whole, the last one and the longest,
     /// and the asking after which each was ([`Shadow::copy_stale`]). A page
@@ -7185,7 +7186,7 @@ impl Shadow {
         same
     }
 
-    /// Lock-free SeqLock read of `ranged` for [`Shadow::nothing_new_with`].
+    /// Lock-free SeqLock read of `ranged` for [`crate::watch::nothing_new_single`].
     fn ranged_lockfree(&self, from: usize, to: usize) -> u64 {
         loop {
             let s1 = self.ranged_seq.load(Ordering::Acquire);
@@ -7362,7 +7363,7 @@ impl Shadow {
         // since, is as it was.
         let ranged = if crate::watch::light() { self.ranged(from, to) } else { 0 };
         // `stamp`: whole pages whose copied epoch becomes `now` once `take_all` finishes:
-        // lock-free `nothing_new_with` / `nothing_new_single` readers load `copied`
+        // lock-free `nothing_new_single` readers load `copied`
         // without `copy_lock`, so stamps must be published only after their bytes land.
         // `again_at`: pages taken before and written since, in the order of their runs.
         let (runs, again_at, stamp) =
