@@ -498,7 +498,8 @@ enum Command {
     /// translated into the shader cache and the pipelines earlier runs made
     /// built, without starting the title. It takes every option of `play`
     /// (and the title's folder in place of its executable), so that the
-    /// settings are the ones the game then starts with; at idle priority.
+    /// settings are the ones the game then starts with; at normal priority
+    /// (`VICTORY_PRECOMPILE_IDLE=1`: at idle priority, the PC stays usable).
     /// Stopped, it goes on where it was the next time.
     #[cfg(windows)]
     Precompile(play::Precompile),

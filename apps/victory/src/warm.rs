@@ -904,7 +904,8 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, Option<String>, bool)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .creation_flags(IDLE_PRIORITY_CLASS)
+            // Normal priority unless idle was asked for (`precompile::idle_asked`).
+            .creation_flags(if precompile::idle_asked() { IDLE_PRIORITY_CLASS } else { 0 })
             .spawn()
     });
     // A process that could not be started made none: it is a failed start,

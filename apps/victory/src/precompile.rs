@@ -37,11 +37,26 @@ const SHADER_WINDOW: f64 = 10.0;
 /// The ETA is shown once the rate has been measured over this long.
 const SETTLED: f64 = 2.0;
 
-/// This process at idle priority, as `warm`'s children are: a precompile
-/// takes every core and the PC stays usable. The processes it starts
-/// inherit the class.
+/// Whether the precompile and `warm`'s children were asked to run at idle
+/// priority: `VICTORY_PRECOMPILE_IDLE=1` (a `--set`, or a line of the saved
+/// settings: `prepare` clears what the shell had), read once. Off by default: at idle
+/// priority anything else that is busy on the PC starves the precompile, which
+/// then looks slow or frozen.
+pub(crate) fn idle_asked() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| std::env::var_os("VICTORY_PRECOMPILE_IDLE").is_some_and(|v| v == "1"))
+}
+
+/// This process at idle priority, as `warm`'s children then are, when
+/// `VICTORY_PRECOMPILE_IDLE=1` asks for it: a precompile takes every core, and
+/// at idle priority the PC stays usable for other work. Without the switch it
+/// keeps the priority it was started with (normal). The processes an idle
+/// process starts inherit the class.
 #[cfg(windows)]
 pub(crate) fn low_priority() {
+    if !idle_asked() {
+        return;
+    }
     // (kernel32 itself: windows-sys is no dependency of this program, and one
     // more would change Cargo.lock, which is in every shader cache key.)
     #[link(name = "kernel32")]
@@ -1180,8 +1195,8 @@ pub(crate) enum Ended {
 
 /// The shaders under `roots`, then (unless `shaders_only`) the pipelines
 /// earlier runs drew with (`every`: all they created) and the library the
-/// runs start with: `victory precompile` and `victory preload`. At idle
-/// priority, Ctrl+C a stop. How far it came.
+/// runs start with: `victory precompile` and `victory preload`. At normal
+/// priority (idle with `VICTORY_PRECOMPILE_IDLE=1`), Ctrl+C a stop. How far it came.
 #[cfg(windows)]
 pub(crate) fn steps(roots: Vec<PathBuf>, jobs: Option<usize>, deep: bool, every: bool, shaders_only: bool) -> Result<Ended> {
     let began = Instant::now();

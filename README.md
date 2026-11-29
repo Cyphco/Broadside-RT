@@ -90,7 +90,8 @@ make, so HDR10 is what is sent. How HDR works here, its switches and log lines: 
 
 `PRECOMPILE.cmd` translates the game's shaders and makes its pipelines before you play, with your `PLAY.cmd`
 choices, so the first launch stutters far less and leaves far less undrawn. The game is not started. It takes every
-core at idle priority (the PC stays usable), shows done / total, percent, shaders a second, elapsed and an ETA, and
+core at normal priority (the line `VICTORY_PRECOMPILE_IDLE=1` in `victory-settings.txt` gives idle priority, which keeps
+the PC usable but lets anything else that is busy starve it), shows done / total, percent, shaders a second, elapsed and an ETA, and
 ends with what it translated, what was already cached, what could not be translated and how long it took. Choice 1
 makes the pipelines your earlier runs drew with; choice 2 (or `PRECOMPILE.cmd all`) makes every pipeline the game
 ever created on this PC, which takes much longer.
