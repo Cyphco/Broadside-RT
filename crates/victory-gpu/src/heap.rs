@@ -1,5 +1,5 @@
-//! The process's global allocator: the system heap, or mimalloc when
-//! `VICTORY_HEAP=mi` is set.
+//! The process's global allocator: the system heap, or, in a build with the
+//! `mimalloc` feature, mimalloc when `VICTORY_HEAP=mi` is set.
 //!
 //! The translator makes about 37 small allocations per console instruction,
 //! all on the Windows process heap, and at 32 threads the shader phase of a
@@ -8,11 +8,17 @@
 //! made once, at the first allocation of the process, and never changes: a
 //! block must be freed by the heap that made it.
 //!
-//! Off by default (`VICTORY_HEAP` unset or anything but `mi`): the layer then
-//! allocates exactly as before, straight from the system heap. Whether the
-//! title's image still gets its preferred base and how peak commit moves
-//! with mimalloc has to be checked in a play session before the default
-//! changes, which is why this is a switch and not a decision.
+//! Without the `mimalloc` feature (the shipped build) the library is not
+//! linked and `VICTORY_HEAP` is not read: every block comes from the system
+//! heap, exactly as before. The library cannot be left linked and dormant:
+//! on Windows it hooks process start-up and thread exit, reserves address
+//! space for its page map and reads its own `MIMALLOC_*` variables before
+//! `main`, whatever the switch says. With the feature, `VICTORY_HEAP` unset
+//! or anything but `mi` still allocates from the system heap, but with those
+//! start-up hooks in place. Whether the title's image still gets its
+//! preferred base and how peak commit moves has to be checked in a play
+//! session (a build with the feature, and one without) before the default
+//! changes.
 //!
 //! The allocator cannot allocate, so the variable is read with
 //! `GetEnvironmentVariableW` into a stack buffer, not through `std::env`
@@ -20,6 +26,7 @@
 //! a map).
 
 use std::alloc::{GlobalAlloc, Layout, System};
+#[cfg(feature = "mimalloc")]
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 /// The heaps a block can live in.
@@ -27,19 +34,23 @@ use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 pub(crate) enum Heap {
     /// The operating system's heap (`std::alloc::System`).
     System,
-    /// mimalloc, linked in statically.
+    /// mimalloc, linked in statically (the `mimalloc` feature).
+    #[cfg(feature = "mimalloc")]
     Mimalloc,
 }
 
 /// The choice, as a byte: 0 not made yet, 1 system heap, 2 mimalloc.
+#[cfg(feature = "mimalloc")]
 static CHOICE: AtomicU8 = AtomicU8::new(0);
 
 /// The value that selects mimalloc, as UTF-16 (`mi`).
+#[cfg(feature = "mimalloc")]
 const MI: [u16; 2] = [b'm' as u16, b'i' as u16];
 
 /// The heap for a value of `VICTORY_HEAP` (`None`: the variable is unset).
 /// Only exactly `mi` selects mimalloc, so a stray value cannot switch the
 /// whole process to a different heap by accident.
+#[cfg(feature = "mimalloc")]
 pub(crate) fn heap_for(value: Option<&[u16]>) -> Heap {
     match value {
         Some(v) if v == MI => Heap::Mimalloc,
@@ -48,7 +59,7 @@ pub(crate) fn heap_for(value: Option<&[u16]>) -> Heap {
 }
 
 /// Reads `VICTORY_HEAP` without allocating and picks the heap.
-#[cfg(windows)]
+#[cfg(all(feature = "mimalloc", windows))]
 fn read_choice() -> Heap {
     use windows_sys::Win32::System::Environment::GetEnvironmentVariableW;
 
@@ -78,14 +89,23 @@ fn read_choice() -> Heap {
     heap_for(Some(&buf[..got]))
 }
 
-#[cfg(not(windows))]
+#[cfg(all(feature = "mimalloc", not(windows)))]
 fn read_choice() -> Heap {
+    Heap::System
+}
+
+/// The heap this process uses. Without the `mimalloc` feature it is always
+/// the system heap and nothing is read.
+#[cfg(not(feature = "mimalloc"))]
+#[inline]
+pub(crate) fn chosen() -> Heap {
     Heap::System
 }
 
 /// The heap this process uses, decided on the first call. Two threads that
 /// race on the first call read the same environment, so they agree, and the
 /// compare-exchange keeps the first writer's value anyway.
+#[cfg(feature = "mimalloc")]
 #[inline]
 pub(crate) fn chosen() -> Heap {
     match CHOICE.load(Relaxed) {
@@ -104,6 +124,7 @@ pub(crate) fn chosen() -> Heap {
 }
 
 /// The global allocator: forwards every call to the heap [`chosen`] picked.
+#[cfg(not(feature = "diagnostics"))]
 pub(crate) struct Switched;
 
 /// `alloc` on a given heap.
@@ -116,6 +137,7 @@ pub(crate) unsafe fn alloc_in(heap: Heap, layout: Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
         Heap::System => unsafe { System.alloc(layout) },
         // SAFETY: the caller's contract, passed on.
+        #[cfg(feature = "mimalloc")]
         Heap::Mimalloc => unsafe { mimalloc::MiMalloc.alloc(layout) },
     }
 }
@@ -130,6 +152,7 @@ pub(crate) unsafe fn alloc_zeroed_in(heap: Heap, layout: Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
         Heap::System => unsafe { System.alloc_zeroed(layout) },
         // SAFETY: the caller's contract, passed on.
+        #[cfg(feature = "mimalloc")]
         Heap::Mimalloc => unsafe { mimalloc::MiMalloc.alloc_zeroed(layout) },
     }
 }
@@ -144,6 +167,7 @@ pub(crate) unsafe fn dealloc_in(heap: Heap, at: *mut u8, layout: Layout) {
         // SAFETY: the caller's contract, passed on.
         Heap::System => unsafe { System.dealloc(at, layout) },
         // SAFETY: the caller's contract, passed on.
+        #[cfg(feature = "mimalloc")]
         Heap::Mimalloc => unsafe { mimalloc::MiMalloc.dealloc(at, layout) },
     }
 }
@@ -158,10 +182,12 @@ pub(crate) unsafe fn realloc_in(heap: Heap, at: *mut u8, layout: Layout, size: u
         // SAFETY: the caller's contract, passed on.
         Heap::System => unsafe { System.realloc(at, layout, size) },
         // SAFETY: the caller's contract, passed on.
+        #[cfg(feature = "mimalloc")]
         Heap::Mimalloc => unsafe { mimalloc::MiMalloc.realloc(at, layout, size) },
     }
 }
 
+#[cfg(not(feature = "diagnostics"))]
 // SAFETY: every call goes to one of two allocators that satisfy the
 // contract, and the choice between them is fixed for the life of the
 // process, so a block is always freed by the heap that made it.
@@ -203,6 +229,7 @@ mod tests {
         text.encode_utf16().collect()
     }
 
+    #[cfg(feature = "mimalloc")]
     #[test]
     fn only_exactly_mi_selects_mimalloc() {
         assert_eq!(heap_for(None), Heap::System);
@@ -286,14 +313,49 @@ mod tests {
         }
     }
 
+    /// The heaps this build has.
+    fn heaps() -> Vec<Heap> {
+        let mut all = vec![Heap::System];
+        #[cfg(feature = "mimalloc")]
+        all.push(Heap::Mimalloc);
+        all
+    }
+
     #[test]
-    fn both_heaps_alloc_realloc_and_free_at_every_alignment() {
-        for heap in [Heap::System, Heap::Mimalloc] {
+    fn every_heap_alloc_realloc_and_free_at_every_alignment() {
+        for heap in heaps() {
             for shift in 0..=12 {
                 let align = 1usize << shift;
                 exercise(heap, align);
                 exercise_zeroed(heap, align);
             }
+        }
+    }
+
+    /// `read_choice` itself, against the real environment: the buffer length
+    /// and the return handling of `GetEnvironmentVariableW`. Nothing else in
+    /// the crate reads `VICTORY_HEAP`, so this does not race other tests.
+    #[cfg(all(feature = "mimalloc", windows))]
+    #[test]
+    fn read_choice_reads_the_environment() {
+        // SAFETY: the variable is read only by `read_choice`, which only this
+        // test calls directly; `chosen` has fixed its value long before any
+        // test body runs (the global allocator uses it from the first block).
+        unsafe {
+            for (value, want) in [
+                ("mi", Heap::Mimalloc),
+                ("m", Heap::System),
+                ("mim", Heap::System),
+                // Four units: the call returns 5 for the buffer of 4.
+                ("mi12", Heap::System),
+                ("MI", Heap::System),
+                ("", Heap::System),
+            ] {
+                std::env::set_var("VICTORY_HEAP", value);
+                assert_eq!(read_choice(), want, "VICTORY_HEAP={value:?}");
+            }
+            std::env::remove_var("VICTORY_HEAP");
+            assert_eq!(read_choice(), Heap::System, "VICTORY_HEAP unset");
         }
     }
 

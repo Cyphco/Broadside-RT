@@ -43,7 +43,7 @@ walkdir = "2.5.1"
 tempfile = "3.27.0"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
-# The allocator `VICTORY_HEAP=mi` selects (MIT, C library built by cc; no `override` feature, so only our
+# The allocator `VICTORY_HEAP=mi` selects in builds with victory-gpu's `mimalloc` feature (MIT, C library built by cc; no `override` feature, so only our
 # global allocator uses it).
 mimalloc = { version = "0.1.52", default-features = false }
 

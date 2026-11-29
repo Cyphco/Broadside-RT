@@ -13,7 +13,7 @@ zlib-rs.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
 tempfile.workspace = true
-mimalloc.workspace = true
+mimalloc = { workspace = true, optional = true }
 victory-formats.workspace = true
 victory-pipeline.workspace = true
 victory-shader = { workspace = true, features = ["host"] }
@@ -26,6 +26,10 @@ blake3.workspace = true
 diagnostics = []
 # The A/B switches (`VICTORY_AB`, crate::ab) without the rest of diagnostics.
 ab = []
+# Links mimalloc and honours `VICTORY_HEAP=mi` (heap.rs). Off in the shipped build: the
+# library hooks the process at start-up even when unused, so it stays out until a play
+# session has cleared it.
+mimalloc = ["dep:mimalloc"]
 
 [lints]
 workspace = true

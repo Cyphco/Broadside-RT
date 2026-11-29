@@ -415,11 +415,14 @@ pub(crate) fn range(src: usize, len: usize, us: u64, kind: u32) {
 /// Our own allocations alive now, by size of block (under 4 KiB, to 64 KiB,
 /// to 1 MiB, larger): bytes, then blocks. "Our own" is the Rust code of
 /// every crate in the process: in diagnostics builds [`Counting`] stands in
-/// front of the system's heap. The memory map's "process heap segments"
-/// hold the blocks under about half a megabyte of ours, of the graphics
-/// runtime and of the driver alike (3.5 GB in run 60's gameplay, growing by
-/// some 2 MB a frame, and nothing said whose): this says which part is
-/// ours. Bigger blocks are allocations of their own in the map.
+/// front of the process's chosen heap (heap.rs: the system heap, or
+/// mimalloc with `VICTORY_HEAP=mi`). On the system heap, the memory map's
+/// "process heap segments" hold the blocks under about half a megabyte of
+/// ours, of the graphics runtime and of the driver alike (3.5 GB in run 60's
+/// gameplay, growing by some 2 MB a frame, and nothing said whose): this
+/// says which part is ours. Under `VICTORY_HEAP=mi` our blocks sit in
+/// mimalloc's own segments instead, not in the process heap segments the
+/// map reports. Bigger blocks are allocations of their own in the map.
 static OWN: [Bank<8>; BANKS] = [const { Bank([const { AtomicU64::new(0) }; 8]) }; BANKS];
 
 /// Count `i` of [`OWN`], all sets together (a block made by one thread and

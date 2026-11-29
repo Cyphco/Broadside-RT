@@ -43,6 +43,8 @@ diagnostics = [
 ]
 # The A/B switches (`VICTORY_AB`) in a build without the rest of diagnostics.
 ab = ["victory-hle/ab"]
+# mimalloc and `VICTORY_HEAP=mi` (victory-gpu's `mimalloc`); not in the shipped build.
+mimalloc = ["victory-hle/mimalloc"]
 
 [lints]
 workspace = true
