@@ -1321,10 +1321,11 @@ const ASKED: &str = "precompile-asked.txt";
 #[cfg(windows)]
 const WORTH_OFFERING: i32 = 10;
 
-/// A mark of what a precompile's shaders hang on that needs no device: this
-/// program's bytes (a build, as play's warm-up mark names one: the
-/// translator's source is in them) and `name=value` for every switch the
-/// translator reads (`values`, unset as empty), as 16 hex digits.
+/// A mark of what a precompile's shaders hang on that needs no device: the
+/// translator (`program`: [`mark`] gives its fingerprint, not the whole
+/// executable, so a rebuild that leaves the translator alone asks for no
+/// precompile, as it keeps its translations) and `name=value` for every
+/// switch the translator reads (`values`, unset as empty), as 16 hex digits.
 #[cfg(windows)]
 fn mark_of(program: &[u8], values: &[(&str, Option<String>)]) -> String {
     let mut hasher = blake3::Hasher::new();
@@ -1343,14 +1344,20 @@ fn mark_of(program: &[u8], values: &[(&str, Option<String>)]) -> String {
     hasher.finalize().to_hex().as_str()[..16].to_owned()
 }
 
-/// [`mark_of`] for this program and the environment as it is now (after
-/// `play::settle`). Not warm's fingerprint: that one holds the whole list of
-/// static samplers, which grows as runs meet new ones, and needs a device.
-/// `None`: this program's own file could not be read.
+/// [`mark_of`] for this program's translator and the environment as it is
+/// now (after `play::settle`). Not warm's fingerprint: that one holds the
+/// whole list of static samplers, which grows as runs meet new ones, and
+/// needs a device.
+///
+/// The translator is named by what the shader cache keys on
+/// (`translation_fingerprint`: its source's hash and its switches), read
+/// here before any device is made, at the offer and at a precompile's start
+/// alike, so the host facts in it are the same unset ones both times. The
+/// whole executable was hashed before, and every rebuild then offered a
+/// precompile although each translation was still in the cache.
 #[cfg(windows)]
 fn mark() -> Option<String> {
-    let program = std::env::current_exe().ok()?;
-    let bytes = std::fs::read(&program).ok()?;
+    let bytes = victory_shader::emit::translation_fingerprint();
     // every switch of the translator, with the value a start would have
     let values: Vec<(&str, Option<String>)> = victory_shader::emit::switches()
         .map(|name| (name, std::env::var_os(name).map(|v| v.to_string_lossy().into_owned())))
