@@ -490,10 +490,20 @@ pub(crate) enum Miss {
     Size,
     /// A root constant the title did not set.
     Constant,
+    /// The twin is not made yet (its code or its pipeline state is still on the worker).
+    TwinNotReady,
+    /// The twin was not made and will not be this run.
+    TwinRefused,
+    /// The entry's group is not in place (another member's switch is off, or the group is held out).
+    Group,
+    /// The entry's own group counts cannot be made from this dispatch's (an indirect dispatch, or counts its conversion refuses).
+    Groups,
+    /// Indirect executions are joined (`VICTORY_INDIRECT_MERGE=1`): a joined or held execution is recorded under the state of an earlier call, so ours is not put in place of an indirect dispatch then.
+    Merged,
 }
 
 impl Miss {
-    const ALL: [Miss; 7] = [
+    const ALL: [Miss; 12] = [
         Miss::Unresolved,
         Miss::NoView,
         Miss::Kind,
@@ -501,7 +511,20 @@ impl Miss {
         Miss::Format,
         Miss::Size,
         Miss::Constant,
+        Miss::TwinNotReady,
+        Miss::TwinRefused,
+        Miss::Group,
+        Miss::Groups,
+        Miss::Merged,
     ];
+
+    /// Whether this miss is about the contract (a view, a size, a variant, a count), which holds the entry's group out for a while, and not about the twin or the group itself, which say nothing of the contract.
+    pub(crate) fn contract(self) -> bool {
+        !matches!(
+            self,
+            Miss::TwinNotReady | Miss::TwinRefused | Miss::Group | Miss::Merged
+        )
+    }
 
     pub(crate) fn text(self) -> &'static str {
         match self {
@@ -512,6 +535,11 @@ impl Miss {
             Miss::Format => "another format",
             Miss::Size => "another size",
             Miss::Constant => "constant not set",
+            Miss::TwinNotReady => "twin not ready",
+            Miss::TwinRefused => "twin not made",
+            Miss::Group => "group not in place",
+            Miss::Groups => "groups not convertible",
+            Miss::Merged => "indirect executions joined",
         }
     }
 }

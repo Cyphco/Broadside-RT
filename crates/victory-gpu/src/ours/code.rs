@@ -28,8 +28,8 @@
 
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use victory_pipeline::{Cache, CacheKey, Converter};
 
@@ -414,6 +414,8 @@ pub(crate) enum State {
 #[derive(Default)]
 struct Book {
     states: Mutex<HashMap<&'static str, State>>,
+    /// Signalled by every [`Book::settle`], for the twin worker that waits for a program's code ([`wait`]).
+    settled: Condvar,
 }
 
 impl Book {
@@ -433,6 +435,25 @@ impl Book {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(name, state);
+        self.settled.notify_all();
+    }
+
+    /// `name`'s state once it is no longer compiling, waiting at most `within` for that; the state it has then (still [`State::Compiling`] when the time ran out). A name never submitted is [`State::Absent`] at once.
+    fn settled(&self, name: &str, within: Duration) -> State {
+        let deadline = Instant::now() + within;
+        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let state = states.get(name).cloned().unwrap_or(State::Absent);
+            let left = deadline.saturating_duration_since(Instant::now());
+            if state != State::Compiling || left.is_zero() {
+                return state;
+            }
+            states = self
+                .settled
+                .wait_timeout(states, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
     }
 
     fn state(&self, name: &str) -> State {
@@ -487,6 +508,19 @@ pub(crate) fn submit(program: &'static Program) {
 /// Where `program`'s code stands; any thread, one short lock.
 pub(crate) fn state(program: &Program) -> State {
     book().state(program.name)
+}
+
+/// Where `program`'s code stands once the worker is done with it, waiting at most `within`. For the thread that makes the twin pipeline (`ours::twin`), which has nothing else to do until the code is there; never for a thread that records.
+pub(crate) fn wait(program: &Program, within: Duration) -> State {
+    book().settled(program.name, within)
+}
+
+/// `program` compiled now, on the calling thread, by the compiler found here, for the tests of the twin, which have no worker and no master switch; the error in a sentence when there is no compiler.
+#[cfg(test)]
+pub(crate) fn compile_for_test(program: &Program) -> Result<Vec<u8>, String> {
+    let info = crate::hlsl::dxc_info().map_err(|e| format!("{e}"))?;
+    let request = Request::of(program, &info.version)?;
+    compile(program.name, &request)
 }
 
 /// The sealed DXIL of `program` when it is ready.
@@ -1049,5 +1083,51 @@ void main() {
                 made.err()
             );
         }
+    }
+
+    /// A name nobody submitted is absent at once; one that is compiling and settled by another thread wakes the waiter with the state it was settled to.
+    #[test]
+    fn a_waiter_wakes_when_another_thread_settles_a_compiling_name() {
+        let book = Arc::new(Book::default());
+        assert_eq!(
+            book.settled("nobody", Duration::from_secs(30)),
+            State::Absent
+        );
+        assert!(book.begin("program"));
+        let settler = {
+            let book = book.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                book.settle("program", State::Failed("no compiler".to_owned()));
+            })
+        };
+        // far longer than the settle takes: the wake, not the timeout, ends the wait
+        let began = Instant::now();
+        let state = book.settled("program", Duration::from_secs(60));
+        settler.join().unwrap();
+        assert_eq!(state, State::Failed("no compiler".to_owned()));
+        assert!(began.elapsed() < Duration::from_secs(30));
+        // settled already: returned at once
+        assert_eq!(
+            book.settled("program", Duration::ZERO),
+            State::Failed("no compiler".to_owned())
+        );
+    }
+
+    /// A name that stays compiling is reported as compiling when the time runs out, and the wait does not outlast it by much.
+    #[test]
+    fn a_wait_for_a_name_that_never_settles_times_out_compiling() {
+        let book = Book::default();
+        assert!(book.begin("slow"));
+        let began = Instant::now();
+        assert_eq!(
+            book.settled("slow", Duration::from_millis(60)),
+            State::Compiling
+        );
+        let took = began.elapsed();
+        assert!(took >= Duration::from_millis(50), "{took:?}");
+        assert!(took < Duration::from_secs(30), "{took:?}");
+        // no time at all: the state as it is, without waiting
+        assert_eq!(book.settled("slow", Duration::ZERO), State::Compiling);
     }
 }

@@ -16,12 +16,19 @@
 //!
 //! Recognition is by names and rules only, never by a container hash: the
 //! tree does not hold hashes of the title's programs (AGENTS.md).
+//!
+//! The twin and the seam ([`twin`]): a recognised, resolved compute program
+//! gets a second pipeline state, made from our code on a worker with the
+//! title's own root signature plus one parameter of ours (the places), and the
+//! dispatch records it in place of the title's program when the entry's switch
+//! says so and its contract holds. Anything else runs the title's program.
 
 // until the first real entry and the dispatch seam exist, the variants, `pick` and `Pick` are used only by the tests
 #![cfg_attr(not(test), allow(dead_code))]
 
 mod code;
 pub(crate) mod places;
+pub(crate) mod twin;
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -46,6 +53,25 @@ pub(crate) struct Entry {
     pub(crate) by: Recognise,
     /// The views and constants its code needs, and where the title's program finds them ([`places`]). Empty for an entry that needs none.
     pub(crate) slots: &'static [places::Slot],
+    /// Our code for it ([`code::Program`]); None for an entry that runs none (a [`Part::Dropped`] member), which gets no twin.
+    pub(crate) program: Option<&'static code::Program>,
+    /// Whether ours replaces the program alone or as part of a group.
+    pub(crate) part: Part,
+    /// How ours is grouped when it is not as the title's program is: the group counts of a direct dispatch of the title's, to ours (None: this dispatch is left to the title's). None here, the title's own counts and the indirect arguments pass through untouched.
+    pub(crate) regroup: Option<fn([u32; 3]) -> Option<[u32; 3]>>,
+    /// The role of `crate::ambient`'s stand-in that ours replaces: while ours runs in place, that role's pass after the dispatch does not run too.
+    pub(crate) supersedes: Option<crate::ambient::Role>,
+}
+
+/// What an entry is to its program: one for one, or a member of a group of programs that is in place all together or not at all (leaving one program of a chain out alone gave stale probes and a magenta cast, `make.rs` `left_out`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Part {
+    /// Ours runs in place of the title's program, whenever its own switch and contract allow.
+    Instead,
+    /// The title's program is skipped before it is bound while the group is in place ([`group_stands`]). Runs no code of ours. A dropped member must be recorded after its anchor within a frame: it is skipped only once the anchor has run ours in that same frame, so a member recorded before the anchor runs as the title's for that frame.
+    Dropped(u8),
+    /// Ours runs in place of the title's program and writes everything a program outside the group reads, while every member's switch is on and the group is not held out ([`group_runs`]).
+    Anchor(u8),
 }
 
 impl Entry {
@@ -68,6 +94,10 @@ const ENTRIES: &[Entry] = &[
             rule: test_entry_rule,
         },
         slots: &TEST_SLOTS,
+        program: None,
+        part: Part::Instead,
+        regroup: None,
+        supersedes: None,
     },
 ];
 
@@ -279,12 +309,21 @@ pub(crate) struct Pick {
 }
 
 impl Pick {
-    /// Whether ours runs in place of the title's at frame `frame`. `check` runs the title's (the check itself is a later step's), `off` never.
+    /// Whether ours runs in place of the title's at frame `frame`, as far as the mode goes. `check` runs the title's (the check itself is a later step's), `off` never.
     pub(crate) fn instead(&self, frame: u64) -> bool {
         match self.mode {
             Mode::On => true,
             Mode::Turns => turns_in_place(frame),
             Mode::Off | Mode::Check => false,
+        }
+    }
+
+    /// Whether the entry's group lets it run at frame `frame`: always for an entry on its own, while [`group_runs`] says so for an anchor, never for a dropped member (which has no code).
+    pub(crate) fn grouped(&self, frame: u64) -> bool {
+        match self.entry.part {
+            Part::Instead => true,
+            Part::Anchor(group) => group_runs(group, frame),
+            Part::Dropped(_) => false,
         }
     }
 }
@@ -301,6 +340,146 @@ pub(crate) fn pick(recognised: Option<u8>) -> Option<Pick> {
 fn pick_in(entries: &'static [Entry], index: u8, mode: Mode) -> Option<Pick> {
     let entry = entries.get(index as usize)?;
     (mode != Mode::Off).then_some(Pick { entry, mode })
+}
+
+/// Groups of programs an entry may name ([`Part::Dropped`], [`Part::Anchor`]).
+pub(crate) const GROUPS: usize = 8;
+
+/// Frames a group stays out after a dispatch of one of its members was left to the title's because its contract did not hold (a view of another format, a size, a variant that resolved to nothing). Out, every member runs as the title's, so a flickering contract does not leave the dropped programs skipped one frame and run the next.
+pub(crate) const HOLD: u64 = 256;
+
+/// The frame until which each group is held out ([`dispatch_settled`]).
+static HELD_UNTIL: [AtomicU64; GROUPS] = [const { AtomicU64::new(0) }; GROUPS];
+
+/// The frame (plus one, so that zero says never) in which each entry's last dispatch ran ours in place ([`dispatch_settled`]); zero until one has and after a dispatch that was left to the title's. Compared with the frame being recorded, so a dispatch of an earlier frame, or one from before a switch flip, does not stand a group up.
+static RAN: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
+
+/// What [`RAN`] holds for a run of ours at `frame`.
+fn ran_mark(frame: u64) -> u64 {
+    frame.saturating_add(1)
+}
+
+/// Whether `entry` runs ours at frame `frame` as far as its own switch says (`1`, or `turns` in its half): a dropped member has no code and follows its switch the same way.
+fn switched_on(index: usize, frame: u64) -> bool {
+    match mode_of(index) {
+        Mode::On => true,
+        Mode::Turns => turns_in_place(frame),
+        Mode::Off | Mode::Check => false,
+    }
+}
+
+/// The members of `group` among `entries`, with their indices.
+fn members(entries: &[Entry], group: u8) -> impl Iterator<Item = (usize, &Entry)> {
+    entries
+        .iter()
+        .enumerate()
+        .filter(move |(_, e)| matches!(e.part, Part::Dropped(g) | Part::Anchor(g) if g == group))
+}
+
+/// Whether the anchor of `group` may run ours: the group has an anchor, every member's switch is on (`on`), and it is not held out (`held_until` is the frame it is held to). One member switched off while the others are on runs none, since a program left out alone is what gave stale probes.
+fn group_runs_in(
+    entries: &[Entry],
+    group: u8,
+    held_until: u64,
+    frame: u64,
+    on: &dyn Fn(usize) -> bool,
+) -> bool {
+    held_until <= frame
+        && members(entries, group).any(|(_, e)| matches!(e.part, Part::Anchor(_)))
+        && members(entries, group).all(|(i, _)| on(i))
+}
+
+/// Whether the dropped members of `group` are skipped: as [`group_runs_in`], and every anchor has run ours in this very frame (`ran`), so that what the skipped programs would have written is written by ours.
+fn group_stands_in(
+    entries: &[Entry],
+    group: u8,
+    held_until: u64,
+    frame: u64,
+    on: &dyn Fn(usize) -> bool,
+    ran: &dyn Fn(usize) -> bool,
+) -> bool {
+    group_runs_in(entries, group, held_until, frame, on)
+        && members(entries, group)
+            .filter(|(_, e)| matches!(e.part, Part::Anchor(_)))
+            .all(|(i, _)| ran(i))
+}
+
+/// [`group_runs_in`] for the registry now. Any thread that records a dispatch.
+pub(crate) fn group_runs(group: u8, frame: u64) -> bool {
+    let Some(held) = HELD_UNTIL.get(usize::from(group)) else {
+        return false;
+    };
+    group_runs_in(ENTRIES, group, held.load(Relaxed), frame, &|i| {
+        switched_on(i, frame)
+    })
+}
+
+/// [`group_stands_in`] for the registry now. Any thread that records a dispatch.
+pub(crate) fn group_stands(group: u8, frame: u64) -> bool {
+    let Some(held) = HELD_UNTIL.get(usize::from(group)) else {
+        return false;
+    };
+    group_stands_in(
+        ENTRIES,
+        group,
+        held.load(Relaxed),
+        frame,
+        &|i| switched_on(i, frame),
+        &|i| {
+            RAN.get(i)
+                .is_some_and(|r| r.load(Relaxed) == ran_mark(frame))
+        },
+    )
+}
+
+/// Whether the dispatch of a program recognised as `recognised` is skipped before it is bound, as a dropped member of a group that stands. With the master unset, or for a program that is no member, one load and false. Any thread that records a dispatch.
+pub(crate) fn dropped(recognised: Option<u8>, frame: u64) -> bool {
+    let Some(index) = recognised else {
+        return false;
+    };
+    if !enabled() {
+        return false;
+    }
+    match ENTRIES.get(usize::from(index)).map(|e| e.part) {
+        Some(Part::Dropped(group)) => group_stands(group, frame),
+        _ => false,
+    }
+}
+
+/// What a dispatch of entry `index` came to, for the groups: `ran` ours in place (kept as the frame, [`RAN`]); `contract_missed` the title's program ran because a view, a size or a variant was not what the contract says (not because the twin is not made yet, which says nothing of the contract). A missed contract holds the entry's group out for [`HOLD`] frames. Dropped members have no dispatch of their own to report.
+pub(crate) fn dispatch_settled(index: u8, ran: bool, contract_missed: bool, frame: u64) {
+    settled_in(
+        ENTRIES,
+        &RAN,
+        &HELD_UNTIL,
+        index,
+        ran,
+        contract_missed,
+        frame,
+    );
+}
+
+fn settled_in(
+    entries: &[Entry],
+    ran_frames: &[AtomicU64],
+    held_until: &[AtomicU64],
+    index: u8,
+    ran: bool,
+    contract_missed: bool,
+    frame: u64,
+) {
+    let (Some(entry), Some(flag)) = (
+        entries.get(usize::from(index)),
+        ran_frames.get(usize::from(index)),
+    ) else {
+        return;
+    };
+    flag.store(if ran { ran_mark(frame) } else { 0 }, Relaxed);
+    if let (true, Part::Anchor(group) | Part::Dropped(group)) = (contract_missed, entry.part)
+        && let Some(held) = held_until.get(usize::from(group))
+    {
+        held.store(frame.saturating_add(HOLD), Relaxed);
+    }
 }
 
 /// What the line last said (the text of every entry's mode and count), so a quiet run does not repeat it. None before the first.
@@ -325,7 +504,11 @@ pub(crate) fn line() {
         .enumerate()
         .map(|(i, e)| {
             let count = RECOGNISED.get(i).map_or(0, |c| c.load(Relaxed));
-            let contract = places::summary(i);
+            let contract = [places::summary(i), twin::summary(i)]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ");
             let contract = if contract.is_empty() {
                 String::new()
             } else {
@@ -364,18 +547,30 @@ mod tests {
                 stage: "compute",
                 by: Recognise::Name(b"CS_OursNamedA"),
                 slots: &[],
+                program: None,
+                part: Part::Instead,
+                regroup: None,
+                supersedes: None,
             },
             Entry {
                 switch: "VICTORY_OURS_B",
                 stage: "pixel",
                 by: Recognise::Name(b"PS_OursNamedB"),
                 slots: &[],
+                program: None,
+                part: Part::Instead,
+                regroup: None,
+                supersedes: None,
             },
             Entry {
                 switch: "VICTORY_OURS_EMPTY",
                 stage: "compute",
                 by: Recognise::Name(b""),
                 slots: &[],
+                program: None,
+                part: Part::Instead,
+                regroup: None,
+                supersedes: None,
             },
         ]
     }
@@ -587,6 +782,161 @@ mod tests {
         assert_eq!(mode_of(0), Mode::Off);
         assert_eq!(mode_of(1), Mode::Off);
         assert_eq!(mode_of(usize::MAX), Mode::Off);
+    }
+
+    const fn member(switch: &'static str, part: Part) -> Entry {
+        Entry {
+            switch,
+            stage: "compute",
+            by: Recognise::Name(b"CS_OursGroupMember"),
+            slots: &[],
+            program: None,
+            part,
+            regroup: None,
+            supersedes: None,
+        }
+    }
+
+    /// A made-up group: entry 0 is its anchor, entry 1 and 2 its dropped members, entry 3 is one on its own, entry 4 belongs to another group.
+    const GROUP: &[Entry] = &[
+        member("VICTORY_OURS_G_ANCHOR", Part::Anchor(0)),
+        member("VICTORY_OURS_G_ONE", Part::Dropped(0)),
+        member("VICTORY_OURS_G_TWO", Part::Dropped(0)),
+        member("VICTORY_OURS_G_ALONE", Part::Instead),
+        member("VICTORY_OURS_G_OTHER", Part::Dropped(1)),
+    ];
+
+    #[test]
+    fn a_group_runs_only_while_every_member_is_on_and_it_is_not_held_out() {
+        let e = GROUP;
+        let all = |_: usize| true;
+        assert!(group_runs_in(e, 0, 0, 10, &all));
+        // one member off: none runs, since a program left out alone is what gave stale probes
+        for off in [0usize, 1, 2] {
+            assert!(
+                !group_runs_in(e, 0, 0, 10, &|i| i != off),
+                "member {off} off"
+            );
+        }
+        // an entry on its own, or in another group, does not matter to this group
+        assert!(group_runs_in(e, 0, 0, 10, &|i| i < 3));
+        // held out until frame 100: out before it, back at it
+        assert!(!group_runs_in(e, 0, 100, 99, &all));
+        assert!(group_runs_in(e, 0, 100, 100, &all));
+        // a group with no anchor (group 1 has only a dropped member), or no member, never runs
+        assert!(!group_runs_in(e, 1, 0, 10, &all));
+        assert!(!group_runs_in(e, 7, 0, 10, &all));
+        assert!(!group_runs_in(&[], 0, 0, 10, &all));
+    }
+
+    #[test]
+    fn the_dropped_members_are_skipped_only_when_the_anchor_ran_in_place() {
+        let e = GROUP;
+        let all = |_: usize| true;
+        let ran = |anchor: bool| move |i: usize| i == 0 && anchor;
+        assert!(group_stands_in(e, 0, 0, 10, &all, &ran(true)));
+        // the anchor has not run yet, or its last dispatch went to the title's: nothing is skipped
+        assert!(!group_stands_in(e, 0, 0, 10, &all, &ran(false)));
+        // a member switched off, or the group held out: nothing is skipped either
+        assert!(!group_stands_in(e, 0, 0, 10, &|i| i != 2, &ran(true)));
+        assert!(!group_stands_in(e, 0, 50, 10, &all, &ran(true)));
+        assert!(!group_stands_in(e, 1, 0, 10, &all, &|_| true));
+    }
+
+    #[test]
+    fn a_missed_contract_holds_the_group_out_and_a_ran_dispatch_stands_it_up() {
+        let e = GROUP;
+        let ran: Vec<AtomicU64> = (0..e.len()).map(|_| AtomicU64::new(0)).collect();
+        let held: Vec<AtomicU64> = (0..GROUPS).map(|_| AtomicU64::new(0)).collect();
+        // the anchor ran ours: its flag is set, no hold
+        settled_in(e, &ran, &held, 0, true, false, 1000);
+        assert_eq!(ran[0].load(Relaxed), ran_mark(1000));
+        assert_eq!(held[0].load(Relaxed), 0);
+        // left to the title's for a view of another format: held out for HOLD frames, in its group only
+        settled_in(e, &ran, &held, 0, false, true, 1000);
+        assert_eq!(ran[0].load(Relaxed), 0);
+        assert_eq!(held[0].load(Relaxed), 1000 + HOLD);
+        assert_eq!(held[1].load(Relaxed), 0);
+        // left to the title's because the twin is not made yet: no hold
+        held[0].store(0, Relaxed);
+        settled_in(e, &ran, &held, 0, false, false, 2000);
+        assert_eq!(held[0].load(Relaxed), 0);
+        // an entry on its own is never held out, whatever it missed
+        settled_in(e, &ran, &held, 3, false, true, 3000);
+        assert!(held.iter().all(|h| h.load(Relaxed) == 0));
+        // an unknown entry changes nothing, and the largest frame does not overflow
+        settled_in(e, &ran, &held, 200, true, true, 1);
+        settled_in(e, &ran, &held, 0, false, true, u64::MAX);
+        assert_eq!(held[0].load(Relaxed), u64::MAX);
+    }
+
+    /// An anchor variant that has no seam (its slots did not resolve, or its root signature had no room) is settled by the dispatch as a missed contract: it clears what said it ran and holds the group out, so the dropped members run as the title's with it.
+    #[test]
+    fn an_anchor_variant_without_a_seam_holds_the_group_and_clears_its_run() {
+        let e = GROUP;
+        let ran: Vec<AtomicU64> = (0..e.len()).map(|_| AtomicU64::new(0)).collect();
+        let held: Vec<AtomicU64> = (0..GROUPS).map(|_| AtomicU64::new(0)).collect();
+        let all = |_: usize| true;
+        let stands = |frame: u64| {
+            group_stands_in(e, 0, held[0].load(Relaxed), frame, &all, &|i| {
+                ran[i].load(Relaxed) == ran_mark(frame)
+            })
+        };
+        // a resolved variant ran ours: the members stand
+        settled_in(e, &ran, &held, 0, true, false, 500);
+        assert!(stands(500));
+        // the next dispatch of the anchor is a variant with no seam: what the seam does for it
+        settled_in(e, &ran, &held, 0, false, true, 501);
+        assert_eq!(ran[0].load(Relaxed), 0);
+        assert_eq!(held[0].load(Relaxed), 501 + HOLD);
+        assert!(!stands(501));
+        assert!(!stands(501 + HOLD - 1));
+    }
+
+    /// The members are skipped only in the frame the anchor ran ours in: a run of an earlier frame (or of the off half of `turns`, which settles nothing) does not stand them up, so a member recorded before the anchor in a frame runs as the title's then.
+    #[test]
+    fn the_members_stand_only_in_the_frame_the_anchor_ran() {
+        let e = GROUP;
+        let ran: Vec<AtomicU64> = (0..e.len()).map(|_| AtomicU64::new(0)).collect();
+        let held: Vec<AtomicU64> = (0..GROUPS).map(|_| AtomicU64::new(0)).collect();
+        let all = |_: usize| true;
+        let stands = |frame: u64| {
+            group_stands_in(e, 0, 0, frame, &all, &|i| {
+                ran[i].load(Relaxed) == ran_mark(frame)
+            })
+        };
+        // nothing has run: not even at frame 0
+        assert!(!stands(0));
+        settled_in(e, &ran, &held, 0, true, false, 0);
+        assert!(stands(0));
+        // the next frame, before the anchor is recorded: the member runs as the title's
+        assert!(!stands(1));
+        settled_in(e, &ran, &held, 0, true, false, 1);
+        assert!(stands(1));
+        assert!(!stands(2));
+    }
+
+    #[test]
+    fn a_pick_of_a_grouped_entry_follows_its_group() {
+        // the registry's one entry stands alone: always allowed by its group
+        let pick = pick_in(ENTRIES, 0, Mode::On).unwrap();
+        assert!(pick.grouped(0));
+        // a dropped member has no code of its own to run
+        let dropped = Pick {
+            entry: &GROUP[1],
+            mode: Mode::On,
+        };
+        assert!(!dropped.grouped(0));
+    }
+
+    #[test]
+    fn with_the_master_unset_nothing_is_dropped() {
+        if enabled() {
+            return;
+        }
+        assert!(!dropped(Some(0), 0));
+        assert!(!dropped(None, 0));
+        assert!(!dropped(Some(200), u64::MAX));
     }
 
     #[test]

@@ -6928,6 +6928,7 @@ pub use menu::{settings_pad_capture, settings_pad_key};
 mod panel;
 pub(crate) mod place;
 mod pacing;
+mod present_watch;
 pub(crate) mod stage_times;
 mod recycle;
 
@@ -14632,6 +14633,9 @@ impl SwapChainRetry {
     }
 }
 
+/// Chains made again for the title's window (`VICTORY_PRESENT_REBIND=1`) this run.
+static REBINDS: AtomicU32 = AtomicU32::new(0);
+
 struct Presenter {
     swap_chain: IDXGISwapChain3,
     width: u32,
@@ -14667,6 +14671,8 @@ struct Presenter {
     presents_tearing: bool,
     /// A refused present was logged.
     present_refused: bool,
+    /// What the present watch keeps for this chain (`present_watch`).
+    watch: present_watch::Watch,
 }
 
 /// Whether the swap chain lets a frame be shown as soon as it is presented, not at the screen's
@@ -15852,6 +15858,32 @@ impl Host {
         let (width, height) = (desc.Width as u32, desc.Height);
         let mut presentation = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         let Presentation { presenter, retry } = &mut *presentation;
+        // `VICTORY_PRESENT_REBIND=1` (off by default, read once): a chain that stands on a window
+        // that is not the title's, while the title's is shown, at two looks of the present watch
+        // one second apart, is let go and made again for the title's window by the code below
+        // (at most twice a run, never a FidelityFX chain). A second chain through Streamline's
+        // proxy in one run has not been run in this fork: if the proxy refuses it, frame
+        // generation is off for the rest of the run, as at a first chain it refuses.
+        // Presents sent ahead hold back buffers, and frame generation is off as before ResizeBuffers.
+        let mut rebinding = None;
+        if crate::asked_for!("VICTORY_PRESENT_REBIND")
+            && REBINDS.load(Ordering::Relaxed) < 2
+            && presenter.as_mut().is_some_and(|p| p.watch.rebind_due())
+        {
+            settle_now(WHY_SYNC);
+            crate::streamline::resizing();
+            crate::streamline::fsr::resizing();
+            if let Some(old) = presenter.take() {
+                let (hwnd, class, ours) = old.watch.chain_window();
+                rebinding = Some((hwnd, class));
+                drop(old);
+                // the window the layer made for itself has nothing to show any more
+                if ours {
+                    // SAFETY: a plain call on a window handle; it answers for one that is gone.
+                    let _ = unsafe { ShowWindowAsync(HWND(hwnd as *mut _), SW_HIDE) };
+                }
+            }
+        }
         if presenter.is_none() {
             *presenter = match retry.attempt(Instant::now(), || self.presenter(width, height, format, want_hdr10))? {
                 Ok(p) => Some(p),
@@ -15860,6 +15892,13 @@ impl Host {
                     return None;
                 }
             };
+            if let (Some((old, class)), Some(p)) = (rebinding, presenter.as_ref()) {
+                let n = REBINDS.fetch_add(1, Ordering::Relaxed) + 1;
+                tracing::info!(
+                    "present watch: the swap chain is made again for the title's window {new:#x}, was on {old:#x} class={class} (VICTORY_PRESENT_REBIND=1), {n} of 2",
+                    new = p.hwnd.0 as usize
+                );
+            }
             // The swap chain has the last word. When the new chain refused
             // HDR10 (latched for the run, so this happens once), the frame is
             // decided again from its answer and goes down the SDR way: PQ is
@@ -15941,6 +15980,7 @@ impl Host {
                         p.composer = None;
                     }
                     (p.width, p.height, p.format) = (width, height, format);
+                    p.watch.resized();
                     // a format change may reset the colour space on some drivers (a guess); setting it again is cheap.
                     // into HDR10 only after the buffers are 10-bit, as on the way out it is before they are 8-bit
                     let hdr10 = want_hdr10 && crate::hdr::set_swap_chain(&p.swap_chain, true);
@@ -16314,10 +16354,15 @@ impl Host {
             };
             #[cfg(test)]
             present_seen::read(&self.device, list, &back);
+            // The picture check (`present_watch`) reads its grid of pixels before our panel,
+            // notice, advisor and menu go in: their opaque boxes would hide the title's frame.
+            p.watch.sample_grid(self, copy, &back, (width, height), format, frame);
             p.panel.draw(self, copy, &back, (width, height), format);
             p.notice.draw(self, copy, &back, (width, height), format);
             p.advisor.draw(self, copy, &back, (width, height), format, p.notice.showing());
-            p.menu.draw(self, copy, &back, (width, height), format);
+            let counter = p.menu.draw(self, copy, &back, (width, height), format);
+            // The counter's row of the same check, after the menu drew it.
+            p.watch.sample_row(copy, &back, (width, height), format, counter);
             // After the menu: it says how high the frame-rate line in the corner is.
             p.stages.draw(self, copy, &back, (width, height), format);
             #[cfg(not(feature = "diagnostics"))]
@@ -16388,6 +16433,7 @@ impl Host {
             }
             #[cfg(not(feature = "diagnostics"))]
             let _ = flown;
+            p.watch.sent(flown);
             // The list was run and waited for (`read_now`): the rows are there.
             if let Some((path, buffer, footprint)) = shot {
                 crate::screenshot::save(path, &buffer, &footprint);
@@ -16466,7 +16512,10 @@ impl Host {
             crate::streamline::present_ends(presenting);
             crate::streamline::fsr::presented(&p.swap_chain, frame);
             showing.next("the frame meter");
-            p.panel.frame(p.meter.line_due());
+            let second = p.meter.line_due();
+            p.panel.frame(second);
+            p.watch.presented(shown.0, retry, frame);
+            p.watch.frame(&p.swap_chain, frame, second);
             p.advisor.frame();
             p.menu.frame();
             // Pull this frame's card batch into the totals first (presenting thread, as the
@@ -16567,9 +16616,9 @@ impl Host {
         format: DXGI_FORMAT,
         hdr10: bool,
     ) -> windows::core::Result<Presenter> {
-        let hwnd = match title_window() {
-            Some(hwnd) => hwnd,
-            None => window(width, height)?,
+        let (hwnd, picked) = match title_window() {
+            Some((hwnd, how)) => (hwnd, Some(how)),
+            None => (window(width, height)?, None),
         };
         self.log_video_memory("right before the swap chain is made");
         // SAFETY: plain object creation for our window.
@@ -16603,6 +16652,14 @@ impl Host {
             });
             // (whether the chain below is Streamline's proxy, which takes Alt+Enter off itself)
             let streamline_chain = matches!(proxied, Some(Ok(_)));
+            // (what the watch calls the chain)
+            let chain_kind = if fsr.is_some() {
+                "FidelityFX"
+            } else if streamline_chain {
+                "Streamline proxy"
+            } else {
+                "plain"
+            };
             let swap_chain = if let Some(swap_chain) = fsr { swap_chain } else { match proxied {
                 Some(Ok(swap_chain)) => {
                     crate::streamline::swap_chain_made(true, None);
@@ -16653,6 +16710,7 @@ impl Host {
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
             self.log_video_memory("right after the swap chain is made");
+            let watch = present_watch::Watch::new(&swap_chain, hwnd, picked, chain_kind);
             Ok(Presenter {
                 swap_chain,
                 width,
@@ -16673,6 +16731,7 @@ impl Host {
                 tearing,
                 presents_tearing: tearing,
                 present_refused: false,
+                watch,
             })
         }
     }
@@ -16703,45 +16762,80 @@ fn no_alt_enter(swap_chain: &IDXGISwapChain3, hwnd: HWND) {
 /// windows the title makes (`TITLE_PROC` in `victory_hle::modules::lifecycle`).
 const TITLE_HOOK: PCWSTR = w!("victory.wndproc");
 
-/// A visible top-level window of this process, as [`title_window`] finds it.
+/// A top-level window of this process, as [`title_window`] finds it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Candidate {
     hwnd: usize,
     /// Carries [`TITLE_HOOK`]: a window the title made.
     hooked: bool,
+    visible: bool,
     /// Its client area is not empty.
     sized: bool,
+    /// Its client area is at least 320 by 200, the size lifecycle's `fit` takes for the title's own window.
+    main: bool,
+    /// A console's window (`PseudoConsoleWindow`, `ConsoleWindowClass`) or lifecycle's backdrop
+    /// (`VictoryBackdrop`): never a window to present to. Their names are repeated in
+    /// [`FOREIGN_CLASSES`] as `TITLE_HOOK` repeats `TITLE_PROC` (victory-gpu cannot name victory-hle).
+    foreign: bool,
 }
 
-/// Which of `candidates` (in z-order, topmost first) is the title's: the
-/// one our hook marked, else the first with a client area. Pure, for testing.
-fn pick_title_window(candidates: &[Candidate]) -> Option<usize> {
-    candidates
-        .iter()
-        .find(|c| c.hooked)
-        .or_else(|| candidates.iter().find(|c| c.sized))
-        .map(|c| c.hwnd)
+/// How [`pick_title_window`] came to its window, for the log.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Picked {
+    /// A window the title made, shown.
+    Titles,
+    /// A window the title made that is not shown yet (the hook marks it inside its creation, a
+    /// moment before the title shows it: a present in that gap must not take another window).
+    TitlesNotShown,
+    /// No window of the title's: the first visible one with a client area that is no console's or backdrop.
+    FirstSized,
 }
 
-/// A visible top-level window of this process: the one the title made, if
-/// it made one. Not simply the first visible one: started under a
-/// pseudoconsole (from Windows Terminal, or by a process that has one), this
-/// process also owns a visible `PseudoConsoleWindow` of 0x0 pixels. When
-/// that one was above the title's window in z-order, the swap chain was made
-/// for it, and the title's window stayed white with no frame ever shown.
-fn title_window() -> Option<HWND> {
+/// Which of `candidates` (in z-order, topmost first) is the title's: the one our hook marked and
+/// that is shown, else one marked that is large enough to be the title's own and not shown yet,
+/// else the first visible one with a client area that no console or backdrop owns. Pure, for testing.
+fn pick_title_window(candidates: &[Candidate]) -> Option<(usize, Picked)> {
+    let first = |want: &dyn Fn(&Candidate) -> bool| candidates.iter().find(|c| want(c)).map(|c| c.hwnd);
+    first(&|c| c.hooked && c.visible)
+        .map(|h| (h, Picked::Titles))
+        .or_else(|| first(&|c| c.hooked && c.main).map(|h| (h, Picked::TitlesNotShown)))
+        .or_else(|| first(&|c| c.visible && c.sized && !c.foreign).map(|h| (h, Picked::FirstSized)))
+}
+
+/// The class names of the windows that are never the title's ([`Candidate::foreign`]).
+const FOREIGN_CLASSES: [&str; 3] = ["PseudoConsoleWindow", "ConsoleWindowClass", "VictoryBackdrop"];
+
+/// A top-level window of this process: the one the title made, if it made one. Not simply the
+/// first visible one: started under a pseudoconsole (from Windows Terminal, or by a process that
+/// has one), this process also owns a visible `PseudoConsoleWindow` of 0x0 pixels. When that one
+/// was above the title's window in z-order, the swap chain was made for it, and the title's
+/// window stayed white with no frame ever shown. Visibility is no part of being the title's: the
+/// hook marks the window inside its creation, before the title shows it.
+fn title_window() -> Option<(HWND, Picked)> {
     extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
         let mut process = 0;
         // SAFETY: a window handle from the enumeration; `found` is ours.
         unsafe {
             GetWindowThreadProcessId(hwnd, Some(&mut process));
-            if process == windows::Win32::System::Threading::GetCurrentProcessId()
-                && IsWindowVisible(hwnd).as_bool()
-            {
+            if process == windows::Win32::System::Threading::GetCurrentProcessId() {
                 let mut area = RECT::default();
-                let sized = GetClientRect(hwnd, &mut area).is_ok() && area.right > area.left && area.bottom > area.top;
+                let (width, height) = if GetClientRect(hwnd, &mut area).is_ok() {
+                    (area.right - area.left, area.bottom - area.top)
+                } else {
+                    (0, 0)
+                };
                 let hooked = !GetPropW(hwnd, TITLE_HOOK).0.is_null();
-                (*(found.0 as *mut Vec<Candidate>)).push(Candidate { hwnd: hwnd.0 as usize, hooked, sized });
+                let mut class = [0u16; 64];
+                let length = GetClassNameW(hwnd, &mut class).max(0) as usize;
+                let class = String::from_utf16_lossy(&class[..length.min(class.len())]);
+                (*(found.0 as *mut Vec<Candidate>)).push(Candidate {
+                    hwnd: hwnd.0 as usize,
+                    hooked,
+                    visible: IsWindowVisible(hwnd).as_bool(),
+                    sized: width > 0 && height > 0,
+                    main: width >= 320 && height >= 200,
+                    foreign: FOREIGN_CLASSES.contains(&class.as_str()),
+                });
             }
         }
         true.into()
@@ -16756,7 +16850,7 @@ fn title_window() -> Option<HWND> {
             "no window of the title's among ours: presenting to the first with a client area, if any"
         );
     }
-    picked.map(|hwnd| HWND(hwnd as *mut _))
+    picked.map(|(hwnd, how)| (HWND(hwnd as *mut _), how))
 }
 
 /// Tests: what a present put into the back buffer, read back before the
@@ -17030,35 +17124,84 @@ mod packed_present_tests {
 
 #[cfg(test)]
 mod title_window_tests {
-    use super::{Candidate, pick_title_window};
+    use super::{Candidate, Picked, pick_title_window};
 
+    /// A shown window of ours: `hooked` is the title's, `sized` has a client area (a large one).
     fn window(hwnd: usize, hooked: bool, sized: bool) -> Candidate {
-        Candidate { hwnd, hooked, sized }
+        Candidate { hwnd, hooked, visible: true, sized, main: sized, foreign: false }
+    }
+
+    /// A window of the title's that is made but not shown yet.
+    fn hidden(hwnd: usize, main: bool) -> Candidate {
+        Candidate { hwnd, hooked: true, visible: false, sized: main, main, foreign: false }
+    }
+
+    /// A console's window or the backdrop: shown, never a window to present to.
+    fn foreign(hwnd: usize, sized: bool) -> Candidate {
+        Candidate { hwnd, hooked: false, visible: true, sized, main: sized, foreign: true }
+    }
+
+    fn pick(found: &[Candidate]) -> Option<usize> {
+        pick_title_window(found).map(|(hwnd, _)| hwnd)
     }
 
     /// A pseudoconsole's 0x0 window above the title's in z-order.
     #[test]
     fn the_titles_window_wins_over_a_pseudo_console_above_it() {
         let found = [window(1, false, false), window(2, true, true)];
-        assert_eq!(pick_title_window(&found), Some(2));
+        assert_eq!(pick_title_window(&found), Some((2, Picked::Titles)));
     }
 
     #[test]
     fn the_titles_window_counts_even_while_its_client_area_is_empty() {
         let found = [window(1, false, true), window(2, true, false)];
-        assert_eq!(pick_title_window(&found), Some(2));
+        assert_eq!(pick(&found), Some(2));
     }
 
     #[test]
     fn without_one_of_the_titles_the_first_with_a_client_area() {
         let found = [window(1, false, false), window(2, false, true), window(3, false, true)];
-        assert_eq!(pick_title_window(&found), Some(2));
+        assert_eq!(pick_title_window(&found), Some((2, Picked::FirstSized)));
     }
 
     #[test]
     fn a_pseudo_console_alone_is_no_window_to_present_to() {
-        assert_eq!(pick_title_window(&[window(1, false, false)]), None);
-        assert_eq!(pick_title_window(&[]), None);
+        assert_eq!(pick(&[window(1, false, false)]), None);
+        assert_eq!(pick(&[]), None);
+    }
+
+    /// The hook marks the window inside its creation, a moment before the title shows it.
+    #[test]
+    fn a_marked_window_not_shown_yet_wins_over_a_visible_backdrop() {
+        let found = [foreign(1, true), hidden(2, true)];
+        assert_eq!(pick_title_window(&found), Some((2, Picked::TitlesNotShown)));
+        // and over any other window of ours with a client area
+        let found = [window(1, false, true), hidden(2, true)];
+        assert_eq!(pick_title_window(&found), Some((2, Picked::TitlesNotShown)));
+    }
+
+    #[test]
+    fn a_marked_window_not_shown_and_empty_does_not_win() {
+        assert_eq!(pick(&[hidden(1, false)]), None);
+        // the fallback then takes a real window of ours, not the console's
+        let found = [hidden(1, false), foreign(2, false), window(3, false, true)];
+        assert_eq!(pick_title_window(&found), Some((3, Picked::FirstSized)));
+    }
+
+    #[test]
+    fn a_console_window_and_a_backdrop_are_never_the_fallback() {
+        assert_eq!(pick(&[foreign(1, true)]), None);
+        assert_eq!(pick(&[foreign(1, true), foreign(2, true)]), None);
+        let found = [foreign(1, true), window(2, false, true)];
+        assert_eq!(pick(&found), Some(2));
+    }
+
+    /// A pseudoconsole above the title's window loses whether the title's is shown or not.
+    #[test]
+    fn a_pseudo_console_above_the_titles_window_loses_shown_or_hidden() {
+        let console = foreign(1, false);
+        assert_eq!(pick_title_window(&[console, window(2, true, true)]), Some((2, Picked::Titles)));
+        assert_eq!(pick_title_window(&[console, hidden(2, true)]), Some((2, Picked::TitlesNotShown)));
     }
 }
 

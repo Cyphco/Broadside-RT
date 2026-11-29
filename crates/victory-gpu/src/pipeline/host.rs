@@ -771,6 +771,11 @@ pub(crate) struct HostPipeline {
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) state: String,
+    /// What the twin of a program of ours needs (`crate::ours::twin`): set
+    /// only for a compute pipeline of a recognised program whose slots
+    /// resolved, with `VICTORY_OURS=1`. Its root signature then has the
+    /// places parameter after every parameter the translation defines.
+    pub(crate) ours: Option<crate::ours::twin::Seam>,
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -784,7 +789,72 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
     None
 }
 
+/// The registry index of the entry `cs` would get a twin for: `ours_seam` without the places. Not counted or logged, so it can be asked again.
+fn ours_candidate(cs: &Arc<Shader>) -> Option<u8> {
+    if !crate::ours::enabled() {
+        return None;
+    }
+    let index = cs.ours_entry()?;
+    // only an entry that runs code of its own, alone or as a group's anchor, has a twin
+    let entry = crate::ours::entry(index)?;
+    if entry.program.is_none() || !matches!(entry.part, crate::ours::Part::Instead | crate::ours::Part::Anchor(_)) {
+        return None;
+    }
+    let translated = cs.translated()?;
+    cs.ours_outcome(index, translated).resolved.as_ref().ok()?;
+    Some(index)
+}
+
+/// Whether compute shader `cs` gets a twin of ours (`crate::ours::twin`), and where its places parameter goes: appends the parameter to `params` and gives the registry index of its entry and the parameter's index. None, with `params` untouched, where [`ours_candidate`] is none and for a root signature with no room for the 16 dwords (that one is counted and logged by [`HostPipeline::queue_twin`]). On the thread that makes the pipeline: the resolve is a few comparisons over the used list, once per container.
+fn ours_seam(cs: &Arc<Shader>, params: &mut Vec<D3D12_ROOT_PARAMETER1>) -> Option<(u8, u32)> {
+    let index = ours_candidate(cs)?;
+    // a signature with no room is counted and logged by `queue_twin`, once, where the pipeline is kept
+    crate::ours::twin::with_places(params).map(|param| (index, param))
+}
+
+/// The compute pipeline state of our code `dxil` over `root`, the root signature of a title pipeline with the places parameter (`root_blob` its bytes), for the worker that makes twins (`crate::ours::twin`): the same library calls as the title's pipelines make, under a name of its own (kind and code are in it), so it is loaded from the library on a later run. `static_samplers`: the root signature has static samplers, so the pipeline skips the library as the title's does. `label` names the title's pipeline for the report of a lost device. Never on a thread that records.
+pub(crate) fn twin_pipeline(
+    root: &ID3D12RootSignature,
+    root_blob: &[u8],
+    static_samplers: bool,
+    dxil: &[u8],
+    label: &str,
+) -> windows::core::Result<ID3D12PipelineState> {
+    let host = host().ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+    super::library::label(format!("ours twin of {label}"));
+    let _samplers = super::library::with_static_samplers(static_samplers, None);
+    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        // SAFETY: a borrowed pointer the description never releases.
+        pRootSignature: unsafe { std::mem::transmute_copy(root) },
+        CS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: dxil.as_ptr().cast(),
+            BytecodeLength: dxil.len(),
+        },
+        ..Default::default()
+    };
+    let name = super::library::name("compute ours", root_blob, &[dxil], "");
+    let pso = super::library::pipeline(
+        &name,
+        // SAFETY: the description points at live data.
+        |library, name| unsafe { library.LoadComputePipeline(name, &desc) },
+        // SAFETY: as above.
+        || unsafe { host.device.CreateComputePipelineState(&desc) },
+    )?;
+    crate::host::name(&pso, || format!("ours twin of {label}"));
+    Ok(pso)
+}
+
 impl HostPipeline {
+    /// Hands the twin of this pipeline, if it has one, to the worker that makes it (`crate::ours::twin`): called by the maker after the title's own pipeline is made, so the twin never delays it. Returns at once. Nothing with `VICTORY_OURS` unset (no seam).
+    pub(crate) fn queue_twin(&self) {
+        if let Some(seam) = &self.ours {
+            seam.queue(&self.root, &self.name);
+        } else if let Some(index) = self.stages.first().and_then(|s| ours_candidate(&s.shader)) {
+            // a variant that is a candidate and has no seam had no room in its root signature for the places: counted and logged here, where the maker keeps the pipeline once, and not in `new`, which the priming path runs for pipelines it then drops
+            crate::ours::twin::note_no_room(index, &self.name);
+        }
+    }
+
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
@@ -1000,6 +1070,12 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
+        // A program of ours (`VICTORY_OURS=1`: with it unset `ours_seam` is one
+        // load and None, and the parameters are as they always were): the
+        // places block of its twin is one more parameter, last, so that no
+        // index the layer already uses moves. A signature with no room for
+        // it has no twin, and keeps the layout the translation gave it.
+        let ours_seam = compute.and_then(|cs| ours_seam(cs, &mut params));
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
@@ -1065,6 +1141,9 @@ impl HostPipeline {
                 rects: false,
                 over: false,
                 state: String::new(),
+                ours: ours_seam.map(|(entry, param)| {
+                    crate::ours::twin::Seam::new(entry, param, root_blob.clone(), !samplers.is_empty())
+                }),
             });
         }
         let Some(g) = g else {
@@ -1150,6 +1229,7 @@ impl HostPipeline {
                 rects: false,
                 over: false,
                 state: String::new(),
+                ours: None,
             });
         }
 
@@ -1268,6 +1348,7 @@ impl HostPipeline {
             name: format!("{shaders:?}"),
             slots: g.slots(),
             inputs: g.elements(),
+            ours: None,
             rects: rect_gs.is_some(),
             over: g.targets.NumRenderTargets == 1 && {
                 let b = &g.blend.RenderTarget[0];
@@ -2408,6 +2489,41 @@ mod tests {
             ours_pieces: std::sync::OnceLock::new(),
             ours_slots: std::sync::OnceLock::new(),
         })
+    }
+
+    /// With `VICTORY_OURS` unset (the tests run without it, and it is read once per process) a compute shader's root parameters are left exactly as the translation defines them: no places parameter, no seam, no twin to queue. The root signature of every pipeline is then today's. Nothing here needs a device.
+    #[test]
+    fn with_the_master_unset_a_compute_shader_gets_no_places_parameter() {
+        use victory_shader::emit::UserData;
+        use victory_shader::{HwStage, RootType};
+        if crate::ours::enabled() {
+            return;
+        }
+        let cs = synthetic_shader(
+            "compute",
+            HwStage::Cs,
+            "ours_seam_test",
+            Vec::new(),
+            vec![UserData { index: 0, slot: 0, root: RootType::Constants, dword: 0 }],
+            vec![1],
+            vec![2],
+            vec![3],
+            Vec::new(),
+            true,
+        );
+        let constants = D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: USER_DATA_SPACE, Num32BitValues: 4 },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
+        let mut params = vec![constants];
+        assert_eq!(ours_seam(&cs, &mut params), None);
+        assert_eq!(params.len(), 1);
+        // SAFETY: the union member read is the one the type says is set.
+        assert_eq!(unsafe { params[0].Anonymous.Constants.Num32BitValues }, 4);
+        assert_eq!(params[0].ParameterType, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS);
     }
 
     fn sample_static_sampler(filter: u32, bias: f32) -> D3D12_STATIC_SAMPLER_DESC {

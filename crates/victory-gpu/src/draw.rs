@@ -5162,7 +5162,7 @@ impl State {
             return;
         }
         let timed = timed.map(|began| crate::memory::builder_time(0, began));
-        if self.sky_miss_left_out(p) {
+        if self.sky_miss_left_out(p) || self.ours_dropped(p) {
             return;
         }
         if !self.bind(list, p, true) {
@@ -5220,8 +5220,21 @@ impl State {
             })
             .flatten();
         note_defrag(p, Some(u64::from(x) * u64::from(y) * u64::from(z)));
-        // SAFETY: an open list with everything set.
-        unsafe { list.list.Dispatch(x, y, z) };
+        // The seam: a program of ours in place of the title's (`VICTORY_OURS=1`
+        // and its entry's switch; with the master unset `ours_run` is one load
+        // and None, and the dispatch below is the title's as ever). `bind` has
+        // set the title's pipeline state and every root argument; ours sets its
+        // own state and the places and dispatches, so the transitions and the
+        // copy-back that follow, and the next bind, are the title's.
+        let ours = self.ours_run(p, [x, y, z], true, false);
+        if let Some(run) = &ours {
+            self.record_ours(list, p, run);
+            // SAFETY: an open list with everything set, and ours over the title's root signature.
+            unsafe { list.list.Dispatch(run.groups[0], run.groups[1], run.groups[2]) };
+        } else {
+            // SAFETY: an open list with everything set.
+            unsafe { list.list.Dispatch(x, y, z) };
+        }
         if let Some(stamp) = stamp {
             crate::host::call_stamps::stamp_done(list, stamp);
         }
@@ -5235,6 +5248,8 @@ impl State {
         }
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
+            // while ours is in place of this program, ambient's pass for its role does not also run
+            && ours.as_ref().and_then(|run| run.supersedes) != Some(role)
             && crate::ambient::on(role)
             && ![x, y, z].contains(&0)
             && self.ambient(list, p, role)
@@ -5353,30 +5368,94 @@ impl State {
         Some(OursTitles { state: self, tables: &self.ambient_tables, count: heap.count() })
     }
 
-    /// The places block of a dispatch of the program of entry `index` (`Shader::ours_entry` of `p`'s first stage) with `groups` groups, for the twin's root constants; None when the title's own program runs this dispatch, with the reason counted for the entry's line. After `bind(p)`, on the thread that records the dispatch. The views are looked at as the title left them, in the state bind put them in for the title's program, and nothing is moved or copied here. Not lock-free: looking at a view takes what `State::ambient` takes (the views read lock in `descriptor::view`, the per-resource mutex of `host_resource` or `host_copy`, which can make the host copy), with no other lock held by `bind` or `dispatch` at that point.
-    #[allow(dead_code)] // the dispatch seam of the next step is its caller
-    fn ours_places(&self, p: &HostPipeline, index: u8, groups: [u32; 3]) -> Option<[u32; crate::ours::places::DWORDS]> {
-        use crate::ours::places::{Grid, Miss, note_miss, places};
-        let miss = |why: Miss| {
-            note_miss(index, why);
-            None
-        };
+    /// The places block of a dispatch of the program of entry `index` (`Shader::ours_entry` of `p`'s first stage) with `groups` groups (the title's own, and zeros for an indirect dispatch, whose counts are not known: a slot sized by the groups then misses), for the twin's root constants; the reason when the title's own program runs this dispatch (counted for the entry's line by the caller, [`State::ours_run`]). After `bind(p)`, on the thread that records the dispatch. The views are looked at as the title left them, in the state bind put them in for the title's program, and nothing is moved or copied here. Not lock-free: looking at a view takes what `State::ambient` takes (the views read lock in `descriptor::view`, the per-resource mutex of `host_resource` or `host_copy`, which can make the host copy), with no other lock held by `bind` or `dispatch` at that point.
+    fn ours_places(
+        &self,
+        p: &HostPipeline,
+        index: u8,
+        groups: [u32; 3],
+    ) -> Result<[u32; crate::ours::places::DWORDS], crate::ours::places::Miss> {
+        use crate::ours::places::{Grid, Miss, places};
         let (Some(stage), Some(entry)) = (p.stages.first(), crate::ours::entry(index)) else {
-            return miss(Miss::Unresolved);
+            return Err(Miss::Unresolved);
         };
         let t = stage.translated();
         let Ok(resolved) = &stage.shader.ours_outcome(index, t).resolved else {
-            return miss(Miss::Unresolved);
+            return Err(Miss::Unresolved);
         };
         let Some(titles) = self.ours_titles() else {
-            return miss(Miss::NoView);
+            return Err(Miss::NoView);
         };
         // a program that does not say its group size cannot have a size checked against its groups
         let grid = Grid { groups, threads: t.threads.unwrap_or([0; 3]) };
-        match places(entry.slots, resolved, &grid, &titles) {
-            Ok(block) => Some(block),
-            Err(why) => miss(why),
+        places(entry.slots, resolved, &grid, &titles)
+    }
+
+    /// The seam of a dispatch of `p` (after `bind(p)` succeeded, on the thread that records it): whether ours is recorded in place of the title's program, and with what. `groups` are the title's group counts (zeros for an indirect dispatch, `direct` false). None when the title's own program runs: the master is unset (one load), `p` has no twin (for a variant of an entry that is on and runs code of its own, in its own or as an anchor, that is counted as a variant not resolved and, for an anchor, holds the group), the entry's switch is off, `check` (the check itself is a later step's) or the title's half of `turns`; and for a dispatch that is left to the title's although its entry is on, the reason is counted for the entry's line (a twin not ready or not made, the group not in place, groups that cannot be converted, a view that is not what the contract says) and told to the group's state (`crate::ours::dispatch_settled`). `merged`: indirect executions are joined (`VICTORY_INDIRECT_MERGE=1`), which records a held or joined execution under the state of an earlier call, so no twin is put in place of an indirect dispatch then.
+    fn ours_run<'a>(&self, p: &'a HostPipeline, groups: [u32; 3], direct: bool, merged: bool) -> Option<OursRun<'a>> {
+        use crate::ours::places::{Miss, note_miss};
+        use crate::ours::twin::{decide, note_placed};
+        if !crate::ours::enabled() {
+            return None;
         }
+        let frame = crate::frame::current();
+        let Some(seam) = p.ours.as_ref() else {
+            // A variant of a recognised entry that has no seam (its slots did not resolve, or its root signature had no room for the places) runs the title's code. For an entry on its own that is a count; for an anchor it is also a missed contract, which holds the group: the dropped members must not stay skipped while this variant runs the title's program, which reads what they would have written. A dropped member never holds its own group, and an entry that has no code of its own has no variant to miss.
+            let index = p.stages.first().and_then(|s| s.shader.ours_entry())?;
+            let pick = crate::ours::pick(Some(index))?;
+            if pick.entry.program.is_none()
+                || !matches!(pick.entry.part, crate::ours::Part::Instead | crate::ours::Part::Anchor(_))
+                || !pick.instead(frame)
+            {
+                return None;
+            }
+            note_miss(index, Miss::Unresolved);
+            crate::ours::dispatch_settled(index, false, Miss::Unresolved.contract(), frame);
+            return None;
+        };
+        let pick = crate::ours::pick(Some(seam.entry))?;
+        if !pick.instead(frame) {
+            return None;
+        }
+        let verdict = decide(
+            merged,
+            pick.grouped(frame),
+            &seam.twin,
+            pick.entry.regroup,
+            direct,
+            groups,
+            || self.ours_places(p, seam.entry, groups),
+        );
+        let (twin, ours_groups, places) = match verdict {
+            Ok(run) => run,
+            Err(why) => {
+                note_miss(seam.entry, why);
+                crate::ours::dispatch_settled(seam.entry, false, why.contract(), frame);
+                return None;
+            }
+        };
+        note_placed(seam.entry);
+        crate::ours::dispatch_settled(seam.entry, true, false, frame);
+        Some(OursRun {
+            twin,
+            param: seam.param,
+            places,
+            groups: ours_groups,
+            supersedes: pick.entry.supersedes,
+        })
+    }
+
+    /// Sets ours in place of the title's pipeline state on `list`: our pipeline state, kept alive for the list and named for the card meter (`ours <entry>`), and the places block. The caller dispatches. The next `bind` sets the title's pipeline state again (`host_pipeline` names the one set now).
+    fn record_ours(&mut self, list: &HostList, p: &HostPipeline, run: &OursRun) {
+        list.bind_pipeline(&run.twin.name, &run.twin.pso, &p.root);
+        run.twin.set(&list.list, run.param, &run.places);
+        self.host_pipeline = run.twin.pso.as_raw() as usize;
+    }
+
+    /// Whether this dispatch of `p` is skipped before it is bound, as a dropped member of a group of our programs that is in place (`crate::ours::dropped`). With the master unset one load and false.
+    fn ours_dropped(&self, p: &HostPipeline) -> bool {
+        crate::ours::enabled()
+            && crate::ours::dropped(p.stages.first().and_then(|s| s.shader.ours_entry()), crate::frame::current())
     }
 
 
@@ -7439,6 +7518,10 @@ impl State {
             once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_KEEP=1 runs it)");
             return false;
         }
+        if kind == DISPATCH && self.ours_dropped(p) {
+            once!("a program of a group of ours that is in place is left out (VICTORY_OURS)");
+            return false;
+        }
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
         // number) are completed by the pipeline's geometry stage: the
@@ -7649,6 +7732,9 @@ impl State {
         merge::count(verdict, joined);
         #[cfg(feature = "diagnostics")]
         crate::copystat::stage("ei.window_bound", &mut mark);
+        // The program of ours that is in place of the title's for this execution
+        // (`ours_run`), when there is one: ambient's pass after it is told.
+        let mut ours: Option<OursRun> = None;
         if !joined {
             let ran = match kind {
                 DRAW | INDEXED => self.prepare(list, kind == INDEXED),
@@ -7702,6 +7788,17 @@ impl State {
                     crate::host::program_stamps::draw(list, &self.pass, Some(p));
                 }
                 let stamp = (kind == DISPATCH && self.walk_stamped(p)).then(|| walk_stamp(list, p, self.rt_slotted, 0)).flatten();
+                // The seam, as in `dispatch` (`VICTORY_OURS=1`; one load and None
+                // otherwise): ours sets its pipeline state and the places after
+                // `bind` set the title's, and the execution below runs it over the
+                // same arguments. The group counts are the card's, so an entry that
+                // converts them, or sizes a slot by them, is left to the title's.
+                if kind == DISPATCH {
+                    ours = self.ours_run(p, [0; 3], false, joining);
+                    if let Some(run) = &ours {
+                        self.record_ours(list, p, run);
+                    }
+                }
                 // SAFETY: an open list with everything set; the scratch buffer and
                 // host copies are kept alive by the list, and the signature is cached.
                 unsafe {
@@ -7754,6 +7851,7 @@ impl State {
         if kind == DISPATCH
             && !joined
             && let Some(role @ crate::ambient::Role::Miss) = p.stages.first().and_then(|s| s.shader.ambient)
+            && ours.as_ref().and_then(|run| run.supersedes) != Some(role)
             && crate::ambient::on(role)
         {
             unsettle_indirect(list);
@@ -8894,6 +8992,20 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
         Some(budget) if budget > 12 * GIB => 256 * MIB,
         _ => 192 * MIB,
     }
+}
+
+/// What the seam of one dispatch decided: ours in place of the title's program ([`State::ours_run`]).
+struct OursRun<'a> {
+    /// Our pipeline state, owned by the host pipeline of the title's program.
+    twin: &'a crate::ours::twin::Twin,
+    /// The index of the places parameter in the root signature.
+    param: u32,
+    /// The 16 root constants: heap indices of the views, then words.
+    places: [u32; crate::ours::places::DWORDS],
+    /// The group counts ours dispatches: the title's, or the entry's conversion of them.
+    groups: [u32; 3],
+    /// The role of `crate::ambient`'s stand-in that ours replaces: its pass after this dispatch does not run.
+    supersedes: Option<crate::ambient::Role>,
 }
 
 /// The title's compute state as a program of ours' contract looks at it. Borrowed for one dispatch (or one listing), on the thread that records it; reads the title's descriptor slot straight from title memory, as `descriptor::view` does everywhere, then takes the views read lock and, for a texture, the resource's `host.made` mutex (it can make the host copy); the same locks as `State::ambient`, none held around the call.

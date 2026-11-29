@@ -1870,18 +1870,20 @@ impl Menu {
         self.hear_binding();
     }
 
-    /// Records the copy of the box onto `back` (in the copy-destination state).
-    pub(super) fn draw(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, (width, height): (u32, u32), format: DXGI_FORMAT) {
+    /// Records the copy of the box onto `back` (in the copy-destination state). Answers the size
+    /// in pixels of the frame-rate line's box in the corner when this draw copied it, else `None`
+    /// (the present watch looks for it in the frame).
+    pub(super) fn draw(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, (width, height): (u32, u32), format: DXGI_FORMAT) -> Option<(u32, u32)> {
         // (Nothing in the corner until this draw says otherwise.)
         CORNER_HIGH.store(0, Ordering::Relaxed);
         if self.failed {
-            return;
+            return None;
         }
         // Closed: the frame-rate line in the top left corner, if it is wanted and there is a rate.
         let open = Self::open();
         let line = if open { None } else { fps_line() };
         if !open && line.is_none() {
-            return;
+            return None;
         }
         // Our own copies are not part of a recorded frame (the recorder is in diagnostics builds).
         #[cfg(feature = "diagnostics")]
@@ -1903,7 +1905,7 @@ impl Menu {
         } else {
             None
         };
-        let Some(buffers) = &mut self.buffers else { return };
+        let Some(buffers) = &mut self.buffers else { return None };
         if let Some(lines) = lines {
             self.changed = false;
             buffers.write(&lines);
@@ -1951,6 +1953,7 @@ impl Menu {
             let part = D3D12_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
             list.CopyTextureRegion(&to, x, y, 0, &from, Some(&part));
         }
+        line.is_some().then_some((w, h))
     }
 }
 

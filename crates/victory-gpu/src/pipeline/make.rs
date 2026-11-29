@@ -468,6 +468,13 @@ impl Pending {
             match contained(|| HostPipeline::new(&self.shaders, self.graphics.as_deref())) {
                 Ok(made) => {
                     super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
+                    // The twin of a program of ours (`VICTORY_OURS=1`) is queued
+                    // after the title's own pipeline is made: its compile and its
+                    // pipeline state are on the worker `victory-ours-twin`, never
+                    // on this thread, and until it is made the title's program runs.
+                    if let Some(made) = &made {
+                        made.queue_twin();
+                    }
                     made
                 }
                 Err(why) => {

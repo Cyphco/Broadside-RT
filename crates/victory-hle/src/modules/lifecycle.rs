@@ -9,13 +9,13 @@
 #![allow(clippy::too_many_arguments)]
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId, TerminateProcess};
 use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HMENU};
 use windows_sys::core::{PCSTR, PCWSTR, w};
 
@@ -613,6 +613,168 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
     )
 }
 
+/// Whether the title's windows are logged as they change (`VICTORY_PRESENT_WATCH`, the switch of
+/// the present watch in victory-gpu: on unless `=0`, read once). Window changes are few and
+/// early, and what a white start needs from this thread is when its window was made, shown,
+/// restyled and sized, and on which thread; [`WINDOW_LINES`] caps what a run can write.
+fn watch_windows() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PRESENT_WATCH").is_none_or(|v| v != "0"))
+}
+
+/// The most lines of the title's windows a run writes.
+const MOST_WINDOW_LINES: u32 = 200;
+
+/// Lines of the title's windows written so far.
+static WINDOW_LINES: AtomicU32 = AtomicU32::new(0);
+
+/// What a line of the title's windows may do: be written, be the one that says the cap is
+/// reached, or be dropped. `count` is the lines asked for so far.
+#[derive(Debug, PartialEq)]
+enum Line {
+    Write,
+    Last,
+    Drop,
+}
+
+fn window_line_slot(count: &AtomicU32, most: u32) -> Line {
+    match count.fetch_add(1, Ordering::Relaxed) {
+        n if n < most => Line::Write,
+        n if n == most => Line::Last,
+        _ => Line::Drop,
+    }
+}
+
+/// Writes one line about the title's windows, if the watch is on and the cap is not reached.
+fn window_log(line: impl FnOnce() -> String) {
+    if !watch_windows() {
+        return;
+    }
+    match window_line_slot(&WINDOW_LINES, MOST_WINDOW_LINES) {
+        Line::Write => tracing::info!("{}", line()),
+        Line::Last => tracing::info!("present watch: further window changes are not logged"),
+        Line::Drop => {}
+    }
+}
+
+/// The place a `WM_WINDOWPOSCHANGED` carries (`WINDOWPOS`).
+struct Place {
+    x: i32,
+    y: i32,
+    cx: i32,
+    cy: i32,
+    flags: u32,
+}
+
+/// What a `WINDOWPOS`' flags say was done, in words: moved, sized, z-order, shown, hidden, frame changed.
+fn place_changes(flags: u32) -> String {
+    let mut done = Vec::new();
+    if flags & wm::SWP_NOMOVE == 0 {
+        done.push("moved");
+    }
+    if flags & wm::SWP_NOSIZE == 0 {
+        done.push("sized");
+    }
+    if flags & wm::SWP_NOZORDER == 0 {
+        done.push("z-order");
+    }
+    if flags & wm::SWP_SHOWWINDOW != 0 {
+        done.push("shown");
+    }
+    if flags & wm::SWP_HIDEWINDOW != 0 {
+        done.push("hidden");
+    }
+    if flags & wm::SWP_FRAMECHANGED != 0 {
+        done.push("frame changed");
+    }
+    if done.is_empty() { "nothing".to_owned() } else { done.join(", ") }
+}
+
+/// Why a `WM_SHOWWINDOW` came (its `lparam`).
+fn show_reason(lparam: LPARAM) -> &'static str {
+    match lparam as u32 {
+        0 => "a call to ShowWindow",
+        wm::SW_PARENTCLOSING => "its parent was minimised or hidden",
+        wm::SW_OTHERZOOM => "another window was maximised",
+        wm::SW_PARENTOPENING => "its parent was restored or shown",
+        wm::SW_OTHERUNZOOM => "another window was restored",
+        _ => "another reason",
+    }
+}
+
+/// The event and details a window message says, for the log; `None` for a message that is none
+/// of the ones logged. `place` and `style` are what `lparam` points to for the messages that
+/// carry a structure there (`WINDOWPOS`; `STYLESTRUCT`'s old and new style), read by the caller.
+fn window_event(message: u32, wparam: WPARAM, lparam: LPARAM, place: Option<Place>, style: Option<(u32, u32)>) -> Option<(&'static str, String)> {
+    Some(match message {
+        wm::WM_SHOWWINDOW => (if wparam != 0 { "shown" } else { "hidden" }, format!("reason={}", show_reason(lparam))),
+        wm::WM_WINDOWPOSCHANGED => {
+            let p = place?;
+            ("placed", format!("rect=({},{},{},{}) {}", p.x, p.y, p.x + p.cx, p.y + p.cy, place_changes(p.flags)))
+        }
+        wm::WM_STYLECHANGED => {
+            let (old, new) = style?;
+            let which = if wparam as i32 == wm::GWL_EXSTYLE { "ex" } else { "style" };
+            ("restyled", format!("{which} {old:#010x} -> {new:#010x}"))
+        }
+        wm::WM_SIZE => {
+            let event = match wparam as u32 {
+                wm::SIZE_MINIMIZED => "minimised",
+                wm::SIZE_MAXIMIZED => "maximised",
+                wm::SIZE_RESTORED => "restored",
+                _ => "resized",
+            };
+            (event, format!("client={}x{}", lparam as u16, (lparam >> 16) as u16))
+        }
+        wm::WM_ACTIVATE => (if wparam as u16 != 0 { "activated" } else { "deactivated" }, "window".to_owned()),
+        wm::WM_ACTIVATEAPP => (if wparam != 0 { "activated" } else { "deactivated" }, "app".to_owned()),
+        wm::WM_DISPLAYCHANGE => ("display changed", format!("bits={} size={}x{}", wparam, lparam as u16, (lparam >> 16) as u16)),
+        wm::WM_DPICHANGED => ("dpi changed", format!("dpi={}", wparam as u16)),
+        wm::WM_NCDESTROY => ("destroyed", String::new()),
+        _ => return None,
+    })
+}
+
+/// Logs what `message` says of the title's window, before the message goes on to the title.
+/// On the title's own thread (the window's), so the time and thread are the change's own.
+fn log_window_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) {
+    if !watch_windows() {
+        return;
+    }
+    // Only these messages; every other is one comparison.
+    if !matches!(
+        message,
+        wm::WM_SHOWWINDOW
+            | wm::WM_WINDOWPOSCHANGED
+            | wm::WM_STYLECHANGED
+            | wm::WM_SIZE
+            | wm::WM_ACTIVATE
+            | wm::WM_ACTIVATEAPP
+            | wm::WM_DISPLAYCHANGE
+            | wm::WM_DPICHANGED
+            | wm::WM_NCDESTROY
+    ) {
+        return;
+    }
+    // SAFETY: for these two messages the system passes a pointer to a structure that lives for
+    // the call; a null or unaligned one is read as nothing and unaligned.
+    let (place, style) = unsafe {
+        let place = (message == wm::WM_WINDOWPOSCHANGED && lparam != 0)
+            .then(|| std::ptr::read_unaligned(lparam as *const wm::WINDOWPOS))
+            .map(|p| Place { x: p.x, y: p.y, cx: p.cx, cy: p.cy, flags: p.flags });
+        let style = (message == wm::WM_STYLECHANGED && lparam != 0)
+            .then(|| std::ptr::read_unaligned(lparam as *const wm::STYLESTRUCT))
+            .map(|s| (s.styleOld, s.styleNew));
+        (place, style)
+    };
+    let Some((event, details)) = window_event(message, wparam, lparam, place, style) else { return };
+    window_log(|| {
+        // SAFETY: plain queries on the window the message is for.
+        let (top_level, tid) = unsafe { (wm::GetParent(hwnd).is_null(), GetCurrentThreadId()) };
+        format!("title window {event}: hwnd={:#x} top_level={top_level} tid={tid} {details}", hwnd as usize)
+    });
+}
+
 /// Puts our procedure in front of the title's.
 fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
     if hwnd.is_null() {
@@ -624,6 +786,24 @@ fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
         let title = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
+        // The window as it is made, before the title shows it and before `fullscreen` changes it.
+        window_log(|| {
+            let mut rect: RECT = std::mem::zeroed();
+            wm::GetWindowRect(hwnd, &mut rect);
+            format!(
+                "title window made: hwnd={:#x} parent={:#x} style={:#010x} ex={:#010x} rect=({},{},{},{}) asked={orig_w}x{orig_h} visible={} tid={}",
+                hwnd as usize,
+                wm::GetParent(hwnd) as usize,
+                wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32,
+                wm::GetWindowLongW(hwnd, wm::GWL_EXSTYLE) as u32,
+                rect.left,
+                rect.top,
+                rect.right,
+                rect.bottom,
+                wm::IsWindowVisible(hwnd) != 0,
+                GetCurrentThreadId()
+            )
+        });
         if wm::GetParent(hwnd).is_null() && !offscreen() {
             fullscreen(hwnd, orig_w, orig_h);
             english_input();
@@ -641,6 +821,8 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // First, so each change of the window is logged as it arrives, before anything below can answer it.
+    log_window_message(hwnd, message, wparam, lparam);
     if message == wm::WM_SETCURSOR
         && (lparam as u16) == wm::HTCLIENT as u16
         && !super::gameinput::native_mouse_enabled()
@@ -1140,6 +1322,61 @@ mod tests {
         ] {
             assert_eq!(parse_window_limit(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn window_messages_are_said_in_words() {
+        // WINDOWPOS flags
+        assert_eq!(place_changes(0), "moved, sized, z-order");
+        assert_eq!(place_changes(wm::SWP_NOMOVE | wm::SWP_NOSIZE | wm::SWP_NOZORDER), "nothing");
+        assert_eq!(place_changes(wm::SWP_NOMOVE | wm::SWP_NOZORDER | wm::SWP_FRAMECHANGED), "sized, frame changed");
+        assert_eq!(place_changes(wm::SWP_NOSIZE | wm::SWP_NOZORDER | wm::SWP_SHOWWINDOW), "moved, shown");
+        assert_eq!(place_changes(wm::SWP_NOSIZE | wm::SWP_NOMOVE | wm::SWP_NOZORDER | wm::SWP_HIDEWINDOW), "hidden");
+        // placed
+        let place = Place { x: 10, y: 20, cx: 1280, cy: 720, flags: wm::SWP_NOZORDER };
+        assert_eq!(
+            window_event(wm::WM_WINDOWPOSCHANGED, 0, 0, Some(place), None),
+            Some(("placed", "rect=(10,20,1290,740) moved, sized".to_owned()))
+        );
+        assert_eq!(window_event(wm::WM_WINDOWPOSCHANGED, 0, 0, None, None), None);
+        // shown and hidden, with the reason
+        assert_eq!(window_event(wm::WM_SHOWWINDOW, 1, 0, None, None), Some(("shown", "reason=a call to ShowWindow".to_owned())));
+        assert_eq!(
+            window_event(wm::WM_SHOWWINDOW, 0, wm::SW_PARENTCLOSING as isize, None, None),
+            Some(("hidden", "reason=its parent was minimised or hidden".to_owned()))
+        );
+        // restyled: style, then extended style
+        assert_eq!(
+            window_event(wm::WM_STYLECHANGED, wm::GWL_STYLE as usize, 0, None, Some((0x16cf_0000, 0x9000_0000))),
+            Some(("restyled", "style 0x16cf0000 -> 0x90000000".to_owned()))
+        );
+        assert_eq!(
+            window_event(wm::WM_STYLECHANGED, wm::GWL_EXSTYLE as usize, 0, None, Some((0x100, 0x8))),
+            Some(("restyled", "ex 0x00000100 -> 0x00000008".to_owned()))
+        );
+        assert_eq!(window_event(wm::WM_STYLECHANGED, 0, 0, None, None), None);
+        // sized: the client size is in lparam's two words
+        let size = (720isize << 16) | 1280;
+        assert_eq!(window_event(wm::WM_SIZE, wm::SIZE_MINIMIZED as usize, size, None, None), Some(("minimised", "client=1280x720".to_owned())));
+        assert_eq!(window_event(wm::WM_SIZE, wm::SIZE_MAXIMIZED as usize, size, None, None).map(|e| e.0), Some("maximised"));
+        assert_eq!(window_event(wm::WM_SIZE, wm::SIZE_RESTORED as usize, size, None, None).map(|e| e.0), Some("restored"));
+        // activation: the window's carries the state in the low word of wparam
+        assert_eq!(window_event(wm::WM_ACTIVATE, 0x0001_0001, 0, None, None).map(|e| e.0), Some("activated"));
+        assert_eq!(window_event(wm::WM_ACTIVATE, 0x0001_0000, 0, None, None).map(|e| e.0), Some("deactivated"));
+        assert_eq!(window_event(wm::WM_ACTIVATEAPP, 1, 0, None, None).map(|e| e.0), Some("activated"));
+        assert_eq!(window_event(wm::WM_ACTIVATEAPP, 0, 0, None, None).map(|e| e.0), Some("deactivated"));
+        assert_eq!(window_event(wm::WM_DISPLAYCHANGE, 32, size, None, None), Some(("display changed", "bits=32 size=1280x720".to_owned())));
+        assert_eq!(window_event(wm::WM_DPICHANGED, 0x0078_0078, 0, None, None), Some(("dpi changed", "dpi=120".to_owned())));
+        assert_eq!(window_event(wm::WM_NCDESTROY, 0, 0, None, None), Some(("destroyed", String::new())));
+        // anything else is not logged
+        assert_eq!(window_event(wm::WM_MOUSEMOVE, 0, 0, None, None), None);
+    }
+
+    #[test]
+    fn a_run_writes_at_most_the_capped_number_of_window_lines_and_then_one_more() {
+        let count = AtomicU32::new(0);
+        let slots: Vec<Line> = (0..6).map(|_| window_line_slot(&count, 3)).collect();
+        assert_eq!(slots, [Line::Write, Line::Write, Line::Write, Line::Last, Line::Drop, Line::Drop]);
     }
 
     #[test]
