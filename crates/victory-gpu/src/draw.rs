@@ -6503,19 +6503,54 @@ impl State {
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
                         constants = true;
+                        // One lookup of the copy for both switches (each
+                        // lookup takes the copies' map locks, and this runs
+                        // for every table constant buffer of every draw).
+                        let found = (crate::port_cbv::in_place_on() || crate::port_cbv::card_on())
+                            .then(|| crate::shadow::find(address, u64::from(size)))
+                            .flatten();
+                        // How the in-place case ended, counted below only if
+                        // the buffer is not read from the card either:
+                        // `None` it was not asked or it was in place and
+                        // read; `Some(aligned)` it is copied as before.
+                        let mut copied = None;
                         // Renderer port 5: title memory in place is the
                         // card's to read where it is; nothing is copied.
                         if crate::port_cbv::in_place_on() {
-                            match crate::shadow::find(address, u64::from(size)).filter(|s| s.in_place()) {
+                            match found.as_ref().filter(|s| s.in_place()) {
                                 Some(shadow) => {
                                     if host.constant_raw_at(index, &shadow.buffer, shadow.gpu(address), size) {
                                         crate::port_cbv::in_place(size);
                                         continue;
                                     }
-                                    crate::port_cbv::copied(false);
+                                    copied = Some(false);
                                 }
-                                None => crate::port_cbv::copied(true),
+                                None => copied = Some(true),
                             }
+                        }
+                        // `VICTORY_PORT_CBV_CARD=1`: a copy in the card's
+                        // memory is read where it is. The bytes stay put:
+                        // title memory -> the copy on the card (the copy's
+                        // own refresh, a step run ahead of the lists) ->
+                        // the shader's raw load; no fill into scratch and
+                        // no step on the card for it. The raw view shows
+                        // `size` up to 64 KiB rounded up to 256 bytes (as
+                        // the host sizes it), so that whole range is
+                        // brought up to date, not only `size`.
+                        if crate::port_cbv::card_on()
+                            && let Some(shadow) = found.as_ref().filter(|s| {
+                                crate::port_cbv::from_card(s.carded(), s.in_place(), s.gpu(address))
+                            })
+                        {
+                            let shown = u64::from(size).min(64 << 10).next_multiple_of(256).min(shadow.left(address));
+                            shadow.refresh(list, address, shown.max(u64::from(size)));
+                            if host.constant_raw_at(index, &shadow.buffer, shadow.gpu(address), size) {
+                                crate::port_cbv::from_card_done(size);
+                                continue;
+                            }
+                        }
+                        if let Some(aligned) = copied {
+                            crate::port_cbv::copied(aligned);
                         }
                         if let Some((buffer, gpu)) = list.place_constant(address as usize, size as usize) {
                             host.constant_at(index, &buffer, gpu, size);

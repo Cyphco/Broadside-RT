@@ -6926,6 +6926,7 @@ pub use menu::{settings_pad_capture, settings_pad_key};
 mod panel;
 pub(crate) mod place;
 mod pacing;
+pub(crate) mod stage_times;
 mod recycle;
 
 /// A buffer of at least `size` bytes for one recording of a list: taken
@@ -14648,6 +14649,8 @@ struct Presenter {
     advisor: panel::Advisor,
     /// The F1 settings menu.
     menu: menu::Menu,
+    /// The stage times in the top left corner (`VICTORY_STAGE_TIMES`, F1).
+    stages: stage_times::Readout,
     /// With `VICTORY_HDR`: the display the window is on, followed so the
     /// output leaves HDR10 when that display does (`hdr::Follow`).
     follow: crate::hdr::Follow,
@@ -15035,7 +15038,6 @@ impl Meter {
             }
         });
         self.frames += 1;
-        crate::cardmeter::collect();
         self.table_slot_frames += 1;
         #[cfg(feature = "diagnostics")]
         {
@@ -15093,6 +15095,9 @@ impl Meter {
         crate::loading::sample(elapsed.as_secs_f64());
         let draws = (drawn - self.drawn) as f64 / frames;
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
+        // The counters this line empties go back to 0 from here: the stage times, which took
+        // theirs at this present just before, count from 0 at the next.
+        stage_times::line_passed();
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
         let [cpu, gpu] = [0, 1].map(|i| {
             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
@@ -16310,6 +16315,8 @@ impl Host {
             p.notice.draw(self, copy, &back, (width, height), format);
             p.advisor.draw(self, copy, &back, (width, height), format, p.notice.showing());
             p.menu.draw(self, copy, &back, (width, height), format);
+            // After the menu: it says how high the frame-rate line in the corner is.
+            p.stages.draw(self, copy, &back, (width, height), format);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             if composed {
@@ -16459,6 +16466,11 @@ impl Host {
             p.panel.frame(p.meter.line_due());
             p.advisor.frame();
             p.menu.frame();
+            // Pull this frame's card batch into the totals first (presenting thread, as the
+            // meter did): the readout below then sees it before the line can swap it out.
+            crate::cardmeter::collect();
+            // Before the meter: its frame-rate line may empty the counters read here.
+            p.stages.frame();
             p.meter.frame(p.hwnd, shown.0, retry);
             showing.end();
             #[cfg(feature = "diagnostics")]
@@ -16652,6 +16664,7 @@ impl Host {
                 notice: panel::Notice::new(),
                 advisor: panel::Advisor::new(),
                 menu: menu::Menu::new(),
+                stages: stage_times::Readout::new(),
                 follow,
                 converted_hudless: ConvertedHudless::default(),
                 tearing,

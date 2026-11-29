@@ -46,10 +46,31 @@ pub(crate) fn in_place_on() -> bool {
     on() && crate::toggled!("VICTORY_PORT_CBV_PLACE")
 }
 
+/// Whether a table's constant buffer in a copy in the card's memory is read
+/// from that copy (`VICTORY_PORT_CBV_CARD=1`, only with `VICTORY_PORT_CBV=1`;
+/// off by default, read once). Before, such a constant buffer went title
+/// memory -> a fill into the list's scratch (on the submitting thread, or a
+/// step on the card) -> the shader. With it, title memory -> the copy on the
+/// card (the copy's own refresh, which it has anyway when anything else
+/// reads it) -> the shader, as a raw view of the copy: one hop less, and no
+/// fill. Only the table loop of `crate::draw` asks, on a translating thread.
+pub(crate) fn card_on() -> bool {
+    on() && crate::asked_for!("VICTORY_PORT_CBV_CARD")
+}
+
+/// Whether a constant buffer of a copy can be read from the copy: the copy is
+/// in the card's memory (`carded`), is not title memory in place (that is
+/// [`in_place_on`]'s case), and `gpu`, its address in the copy's buffer, is
+/// on 16 bytes ([`raw_ok`]).
+pub(crate) fn from_card(carded: bool, in_place: bool, gpu: u64) -> bool {
+    carded && !in_place && raw_ok(gpu)
+}
+
 /// Since the last line: tables' constant buffers given in place, their bytes;
 /// copied as before because not in place, because not on 16 bytes; title
-/// slots' constant buffers whose twin is a raw view.
-static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// slots' constant buffers whose twin is a raw view; tables' constant buffers
+/// read from the copy on the card, their bytes.
+static STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// A table's constant buffer of `size` bytes was given in place.
 pub(crate) fn in_place(size: u32) {
@@ -61,6 +82,13 @@ pub(crate) fn in_place(size: u32) {
 /// is in place but not on 16 bytes.
 pub(crate) fn copied(aligned: bool) {
     STATS[if aligned { 2 } else { 3 }].fetch_add(1, Relaxed);
+}
+
+/// A table's constant buffer of `size` bytes is read from the copy on the
+/// card ([`from_card`]).
+pub(crate) fn from_card_done(size: u32) {
+    STATS[5].fetch_add(1, Relaxed);
+    STATS[6].fetch_add(u64::from(size), Relaxed);
 }
 
 /// A title slot's constant buffer view got a raw twin.
@@ -79,16 +107,26 @@ pub(crate) fn log(frames: f64) {
     if !on() {
         return;
     }
-    let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames.max(1e-9)).collect();
+    let s: Vec<f64> = STATS
+        .iter()
+        .map(|s| s.swap(0, Relaxed) as f64 / frames.max(1e-9))
+        .collect();
     tracing::info!(
-        "renderer port 5 (VICTORY_PORT_CBV=1) per frame: {:.0} tables' constant buffers read by the card in place ({:.1} KB not copied, \
-         no step at submission); copied as before: {:.0} not in place, {:.0} not on 16 bytes; {:.0} title slots' constant buffers with a raw twin",
+        "renderer port 5 (VICTORY_PORT_CBV=1) per frame: {:.0} tables' constant buffers read by the card in place ({:.1} KB not copied,          no step at submission); copied as before: {:.0} not in place, {:.0} not on 16 bytes; {:.0} title slots' constant buffers with a raw twin",
         s[0],
         s[1] / 1024.0,
         s[2],
         s[3],
         s[4],
     );
+    // Told only with the card switch on, so the line above is as before.
+    if card_on() {
+        tracing::info!(
+            "renderer port 5 per frame: {:.0} constant buffers read from the copy on the card ({:.1} KB, VICTORY_PORT_CBV_CARD)",
+            s[5],
+            s[6] / 1024.0,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -101,5 +139,17 @@ mod tests {
         assert!(raw_ok(0x3500_0100));
         assert!(!raw_ok(0x3500_0008));
         assert!(!raw_ok(0x3500_0004));
+    }
+
+    #[test]
+    fn card_views_need_a_card_copy_not_in_place_on_sixteen_bytes() {
+        // The good case.
+        assert!(from_card(true, false, 0x3500_0010));
+        // Not in the card's memory.
+        assert!(!from_card(false, false, 0x3500_0010));
+        // Title memory in place is the in-place path's.
+        assert!(!from_card(true, true, 0x3500_0010));
+        // An address off 16 bytes cannot be a raw view.
+        assert!(!from_card(true, false, 0x3500_0008));
     }
 }

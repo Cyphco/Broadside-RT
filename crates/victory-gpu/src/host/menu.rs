@@ -31,7 +31,7 @@
 //! that panel is: white text on a black box, copied onto the swap chain's
 //! buffer, in the middle of the picture.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -268,6 +268,11 @@ const ITEMS: &[Item] = &[
     Item { var: X_RES, label: "SERIES X PICTURE", values: &[("1440", "2560X1440"), ("1080to1440", "1080P TO 1440P"), ("4k", "3840X2160"), ("wide", "5120X1440 (32:9)"), ("ultrawide", "3440X1440 (21:9)")], live: false },
     // In place of SERIES X PICTURE when CONSOLE is Series S.
     Item { var: S_RES, label: "SERIES S PICTURE", values: &[("720", "1280X720 (THE GAME)"), ("626", "1113X626"), ("540", "960X540"), ("360", "640X360 (FASTEST)")], live: false },
+    // The milliseconds of a frame by stage in the upper left corner (`stage_times.rs`): the frame, the submitting
+    // thread and its largest parts, its wait for the card, the card by kind of list, the list translating threads,
+    // ray tracing. After the picture rows, so that the list's first page still holds them. Unset: off, and nothing
+    // of it runs but the look at this switch.
+    Item { var: "VICTORY_STAGE_TIMES", label: "STAGE TIMES (MS)", values: &[("", "OFF"), ("1", "COMPACT"), ("2", "FULL")], live: true },
     // The layer's switches.
     // All three HDR items apply at the next start: the title asks about HDR at start and sets up its own picture by
     // the answer, the swap chain's format is fixed then, and all three are read once (`crate::hdr`). The paper white
@@ -417,6 +422,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "A PANEL OF NUMBERS: FRAME TIMES, CARD AND MEMORY USE,",
             "WHAT WAS SKIPPED OR IS WAITED FOR. F3 TURNS IT ON OR",
             "OFF WHILE YOU PLAY.",
+        ],
+        "VICTORY_STAGE_TIMES" => [
+            "MILLISECONDS A FRAME BY STAGE IN THE TOP LEFT CORNER: THE",
+            "SUBMIT THREAD AND ITS PARTS, WAITS FOR THE CARD, CARD TIME,",
+            "LIST THREADS, RAY TRACING. FULL SHOWS EVERY ROW. LIVE.",
         ],
         "VICTORY_FULLSCREEN" => [
             "ON: THE GAME FILLS THE SCREEN IN A WINDOW WITH NO BORDER.",
@@ -597,6 +607,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "DLSS RAY RECONSTRUCTION CLEANS THE RAY TRACED LIGHT WHILE",
             "IT UPSCALES. NEEDS DLSS ON. ITS TWO FILES ARE FETCHED AT",
             "THE NEXT START.",
+        ],
+        "VICTORY_DLSS_NR" => [
+            "DLSS NEURAL RENDERING: THE PLUGIN IS ASKED FOR AND ITS",
+            "FILES ARE CHECKED. NOTHING IS DRAWN BY IT YET: NVIDIA HAS",
+            "NOT MADE ITS OPTIONS PUBLIC. NEEDS DLSS ON.",
         ],
         "VICTORY_RR_PRESET" => [
             "THE MODEL RAY RECONSTRUCTION RUNS. F IS THE NEWEST AND",
@@ -832,6 +847,16 @@ fn live(item: &Item) -> bool {
 fn fps_line_on() -> &'static AtomicBool {
     static ON: OnceLock<AtomicBool> = OnceLock::new();
     ON.get_or_init(|| AtomicBool::new(std::env::var_os("VICTORY_FPS_LINE").is_none_or(|v| v != "0")))
+}
+
+/// The height in pixels of the frame-rate line's box in the top left corner as the last
+/// [`Menu::draw`] copied it (0: none), on the thread that presents: the stage times
+/// (`stage_times.rs`) go under it.
+static CORNER_HIGH: AtomicU32 = AtomicU32::new(0);
+
+/// [`CORNER_HIGH`] as of the last draw.
+pub(super) fn corner_high() -> u32 {
+    CORNER_HIGH.load(Ordering::Relaxed)
 }
 
 /// That line: the frames rendered a second and, while frame generation shows more, those shown.
@@ -1443,6 +1468,7 @@ impl Menu {
             "VICTORY_FPS_LINE" => fps_line_on().store(value != "0", Ordering::Relaxed),
             "VICTORY_PANEL" => super::panel::shown().store(value == "1", Ordering::Relaxed),
             "VICTORY_ADVISOR" => super::panel::advisor_shown().store(value == "1", Ordering::Relaxed),
+            "VICTORY_STAGE_TIMES" => super::stage_times::set(value),
             _ => {}
         }
     }
@@ -1846,6 +1872,8 @@ impl Menu {
 
     /// Records the copy of the box onto `back` (in the copy-destination state).
     pub(super) fn draw(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, (width, height): (u32, u32), format: DXGI_FORMAT) {
+        // (Nothing in the corner until this draw says otherwise.)
+        CORNER_HIGH.store(0, Ordering::Relaxed);
         if self.failed {
             return;
         }
@@ -1892,6 +1920,9 @@ impl Menu {
         };
         let (w, h) = (w.min(width), h.min(height));
         let (x, y) = if line.is_some() { (0, 0) } else { ((width - w) / 2, (height - h) / 2) };
+        if line.is_some() {
+            CORNER_HIGH.store(h, Ordering::Relaxed);
+        }
         let list = &list.list;
         // SAFETY: an open list and live resources; the box lies within both.
         unsafe {

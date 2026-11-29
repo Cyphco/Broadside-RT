@@ -39,6 +39,11 @@ use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock};
 #[path = "rt_leaves.rs"]
 mod leaves;
 
+// The seal: which top levels the card may trace, written and read by passes
+// on the card alone, in the leaf tables' buffer (`rt_seal.rs`).
+#[path = "rt_seal.rs"]
+mod seal;
+
 // The title's own geometry formats (its cluster index streams, its
 // quantized positions, the stride's winding flip) and the pass that
 // decodes them, and every geometry's indices, on the card before our

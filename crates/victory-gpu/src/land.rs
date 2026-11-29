@@ -29,7 +29,7 @@
 //! [`crate::watch::landed_beside`] notes the blocks written afterwards, so
 //! that the next refresh takes them as before.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 /// The unit pieces are cut in (of title memory), and the guards' blocks.
@@ -42,9 +42,7 @@ const JOB: usize = 256 << 10;
 /// See the file.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_LAND").is_none_or(|v| v != "0") && crate::safecopy::on() && crate::shadow::exact_back()
-    })
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAND").is_none_or(|v| v != "0") && crate::safecopy::on() && crate::shadow::exact_back())
 }
 
 /// How many threads land, the relay's own counted (`VICTORY_LAND_THREADS`).
@@ -179,11 +177,7 @@ pub(crate) fn log(frames: f64) {
         ms(stat::REST),
         ms(stat::BURY),
         u8::from(crate::host::bury_aside()),
-        if crate::host::bury_aside() {
-            "handed to the thread that drops it, after the waiters are woken"
-        } else {
-            "released here, in the rest"
-        },
+        if crate::host::bury_aside() { "handed to the thread that drops it, after the waiters are woken" } else { "released here, in the rest" },
     );
     tracing::info!(
         "landed per frame: {:.0} pieces, {:.0} with a new byte; of their {:.0} pages of 4 KiB {:.0} with a new byte ({:.1} MB), \
@@ -487,9 +481,7 @@ impl Had {
     /// Whether a fetch behind the flight of `fence` brought all of the
     /// piece.
     pub(crate) fn holds(&self, fence: u64, (copy, at, len): Piece) -> bool {
-        self.0.iter().any(|(behind, all)| {
-            *behind >= fence && all.get(&(copy, at / BLOCK)).is_some_and(|had| had.0 <= at && at + len <= had.1)
-        })
+        self.0.iter().any(|(behind, all)| *behind >= fence && all.get(&(copy, at / BLOCK)).is_some_and(|had| had.0 <= at && at + len <= had.1))
     }
 }
 
@@ -726,6 +718,284 @@ unsafe fn piece_at(
     crate::shadow::PUT[0].fetch_add(u64::from(dwords > 0), Ordering::Relaxed);
     crate::shadow::PUT[2].fetch_add(dwords * 4, Ordering::Relaxed);
     dwords * 4
+}
+
+/// One 4 KiB page of title memory that some pair of [`words`] falls in.
+struct Touched {
+    /// The page's number in title memory (its address over 4 KiB).
+    page: usize,
+    /// Our own address of the page's first byte, as [`crate::inplace::beside`]
+    /// gives it; 0: the page is put through the title's own address.
+    view: usize,
+    /// Some pair on it holds a value title memory does not (or title memory
+    /// could not be read there): only set for pages put through the title's
+    /// own address, where it decides whether the guards are opened.
+    differs: bool,
+    /// A dword was stored into it.
+    stored: bool,
+    /// A dword for it could not be read or stored (the page is not there).
+    missing: bool,
+}
+
+/// Stores `value` at `at` (a multiple of 4). `Some(true)`: it differed and
+/// is stored; `Some(false)`: it was there already; `None`: the page is not
+/// there. `plain`: the caller holds `crate::watch::title_memory_reading`, so
+/// the page is where our view says and one volatile load and store do; else
+/// the store is [`crate::safecopy::merge`]'s, as [`piece`] makes it: the
+/// 32 bytes of title memory around the dword are read, and only the dword,
+/// and only if it differs, is stored with one masked store of a dword.
+///
+/// # Safety
+/// `at` is a multiple of 4 and an address of title memory that may be read
+/// and written (or, without `plain`, not mapped at all);
+/// [`crate::safecopy::on`] has been asked.
+unsafe fn put(at: usize, value: u32, plain: bool) -> Option<bool> {
+    if plain {
+        // SAFETY: the caller's; aligned, so each is one access, and the
+        // title's own threads write other dwords beside it.
+        unsafe {
+            let p = at as *mut u32;
+            if p.read_volatile() == value {
+                return Some(false);
+            }
+            p.write_volatile(value);
+        }
+        return Some(true);
+    }
+    // `held` differs from `value` in every bit, so the merge looks at title
+    // memory and stores the dword if that differs from `value`.
+    let mut held = !value;
+    // SAFETY: four bytes of ours on each side and the caller's address,
+    // on 4 bytes, in one page; a fault leaves through the copier's failing exit.
+    let merged = unsafe { crate::safecopy::merge(at as *mut u8, (&raw const value).cast::<u8>(), (&raw mut held).cast::<u8>(), 4, false) };
+    merged.there.then_some(merged.dwords > 0)
+}
+
+/// Lands the pairs a gather made for one copy in the card's memory
+/// (`VICTORY_IMAGE`): each is `[byte offset in the copy, value]`, in no
+/// order, and `start` is the title address of the copy's first byte.
+///
+/// Where the bytes are: the pairs are in read-back memory (fetched from the
+/// card by the copy queue) and each value goes to title memory with one
+/// store of a dword, nothing in between: no copy of the pairs, no staging.
+/// Who reads the result: the title's own CPU code. Runs on the relay thread
+/// or one of the landing pool's ([`each`]), one call for each copy of a job;
+/// the caller flushes `notes` at the end of the job, as for [`piece`].
+///
+/// Pages are put the way [`piece`] puts them. With a view of ours of the
+/// title's pages ([`crate::inplace::beside`], `VICTORY_LAND_BESIDE`) the
+/// store goes through it and the guards are left alone; the pages are noted
+/// for [`Notes::flush`]. Else the title's own address is opened first
+/// ([`crate::watch::landing`]), but only over the pages where some pair
+/// differs (read through the fault-safe copier first, as `piece_at` does),
+/// and every load and store goes through the fault-safe copier, because the
+/// page may be gone; no notes are left there (`landing` has noted them), as
+/// `piece` leaves none. A pair whose page is
+/// not there is counted, not stored.
+///
+/// A pair whose offset, or whose address, is not a multiple of 4 is dropped
+/// and not counted in the result (the caller's counter is of pages that were
+/// not there); the first time in a process that happens it is logged. The
+/// caller's pairs come from a gather over the copy's
+/// parts, so nothing lies outside the copy; this does not know the copy's
+/// length and cannot check it.
+///
+/// Returns the dwords stored (those equal to the value are not) and the
+/// pairs not stored for lack of a page.
+///
+/// # Safety
+/// `start` is the title address of a copy whose pairs these are, and `copy`
+/// is that copy or null; title memory is as [`piece`]'s.
+#[allow(dead_code)] // until host::image is wired (frame-build P8)
+pub(crate) unsafe fn words(start: usize, pairs: &[[u32; 2]], notes: &mut Notes, copy: *const crate::shadow::Shadow) -> (u64, u64) {
+    if pairs.is_empty() {
+        return (0, 0);
+    }
+    // Logged once for the process: the relay calls this for every copy of
+    // every submission.
+    static COPIER_WARNED: AtomicBool = AtomicBool::new(false);
+    static DROPPED_WARNED: AtomicBool = AtomicBool::new(false);
+    if !crate::safecopy::on() {
+        if !COPIER_WARNED.swap(true, Ordering::Relaxed) {
+            tracing::warn!("{} pairs not landed: the fault-safe copier is off (VICTORY_SAFE_COPY=0)", pairs.len());
+        }
+        return (0, 0);
+    }
+    // The address of a pair's dword, if it is one we may store.
+    let address = |offset: u32| {
+        let at = start.checked_add(offset as usize)?;
+        (offset.is_multiple_of(4) && at.is_multiple_of(4) && at.checked_add(4).is_some()).then_some(at)
+    };
+    // Pass one: the lowest and highest offset of the pairs we can store.
+    let (mut lo, mut hi, mut dropped) = (usize::MAX, 0usize, 0u64);
+    for &[offset, _] in pairs {
+        if address(offset).is_some() {
+            lo = lo.min(offset as usize);
+            hi = hi.max(offset as usize);
+        } else {
+            dropped += 1;
+        }
+    }
+    if dropped > 0 && !DROPPED_WARNED.swap(true, Ordering::Relaxed) {
+        tracing::warn!("{dropped} of {} pairs dropped: an offset or an address is not on 4 bytes", pairs.len());
+    }
+    if lo > hi {
+        return (0, 0);
+    }
+    // The pages touched, from the lowest to the highest: one bit each.
+    let first = (start + lo) / PAGE;
+    let span = (start + hi) / PAGE - first + 1;
+    let mut bits = vec![0u64; span.div_ceil(64)];
+    for &[offset, _] in pairs {
+        if let Some(at) = address(offset) {
+            let i = at / PAGE - first;
+            bits[i / 64] |= 1 << (i % 64);
+        }
+    }
+    let mut touched: Vec<Touched> = Vec::with_capacity(bits.iter().map(|w| w.count_ones() as usize).sum());
+    for (w, &word) in bits.iter().enumerate() {
+        let mut rest = word;
+        while rest != 0 {
+            touched.push(Touched { page: first + w * 64 + rest.trailing_zeros() as usize, view: 0, differs: false, stored: false, missing: false });
+            rest &= rest - 1;
+        }
+    }
+    // Where each page is written: the choice `piece_at` makes. The reading
+    // guard is held while pages are put through our view, so the title sees
+    // the same pages at its address meanwhile; if the runtime is changing a
+    // mapping now, `anytime` says whether our view is still used.
+    let beside = beside_on();
+    let reading = beside.then(crate::watch::title_memory_reading_now).flatten();
+    let plain = reading.is_some();
+    if reading.is_some() || beside && anytime() {
+        for t in &mut touched {
+            t.view = crate::inplace::beside(t.page * PAGE, PAGE).unwrap_or(0);
+        }
+    }
+    let (mut dwords, mut missing) = (0u64, 0u64);
+    let page_of = |touched: &[Touched], at: usize| touched.binary_search_by_key(&(at / PAGE), |t| t.page).ok();
+    // Pairs on pages with a view of ours, in the order given.
+    if touched.iter().any(|t| t.view != 0) {
+        for &[offset, value] in pairs {
+            let Some(at) = address(offset) else {
+                continue;
+            };
+            let Some(i) = page_of(&touched, at).filter(|&i| touched[i].view != 0) else {
+                continue;
+            };
+            // SAFETY: our view of the page, held by `reading` or put through
+            // the fault-safe copier; `at` is on 4 bytes.
+            match unsafe { put(touched[i].view + at % PAGE, value, plain) } {
+                Some(put) => {
+                    dwords += u64::from(put);
+                    touched[i].stored |= put;
+                }
+                None => {
+                    touched[i].missing = true;
+                    missing += 1;
+                }
+            }
+        }
+    }
+    // The pages without one: the title's own address, after the guards are
+    // told. `landing` takes locks the reading guard may not be held over
+    // (`piece_at` lets it go first as well).
+    drop(reading);
+    if touched.iter().any(|t| t.view == 0) {
+        // Which pages differ, before any guard is opened (a guarded block is
+        // read-only, so a read needs no `landing`): none, and the guard
+        // stays, as in `piece_at`. A dword that cannot be read marks its page
+        // too, so the store below finds it missing and the retry is kept.
+        for &[offset, value] in pairs {
+            let Some(at) = address(offset) else {
+                continue;
+            };
+            let Some(i) = page_of(&touched, at).filter(|&i| touched[i].view == 0) else {
+                continue;
+            };
+            if touched[i].differs {
+                continue;
+            }
+            let mut there = 0u32;
+            // SAFETY: four bytes of ours and the caller's address, on 4 bytes; a
+            // fault leaves through the copier's failing exit.
+            let read = unsafe { crate::safecopy::copy((&raw mut there).cast::<u8>(), at as *const u8, 4) };
+            touched[i].differs = !read || there != value;
+        }
+        for run in touched.chunk_by(|a, b| a.page + 1 == b.page && (a.view == 0 && a.differs) == (b.view == 0 && b.differs)) {
+            if run[0].view == 0 && run[0].differs {
+                crate::watch::landing(run[0].page * PAGE, run.len() * PAGE);
+            }
+        }
+        let since = crate::watch::changes();
+        // What was not there, with the pair's page: tried again when a
+        // change of mapping that was under way is over.
+        let mut failed: Vec<(usize, usize, u32)> = Vec::new();
+        for &[offset, value] in pairs {
+            let Some(at) = address(offset) else {
+                continue;
+            };
+            // (A page where no pair differs holds every value already.)
+            let Some(i) = page_of(&touched, at).filter(|&i| touched[i].view == 0 && touched[i].differs) else {
+                continue;
+            };
+            // SAFETY: title memory through the fault-safe copier; `at` is on 4 bytes.
+            match unsafe { put(at, value, false) } {
+                Some(put) => {
+                    dwords += u64::from(put);
+                    touched[i].stored |= put;
+                }
+                None => failed.push((i, at, value)),
+            }
+        }
+        if !failed.is_empty() {
+            crate::watch::again_after_change(since, || {
+                failed.retain(|&(i, at, value)| {
+                    // SAFETY: as above.
+                    match unsafe { put(at, value, false) } {
+                        Some(put) => {
+                            dwords += u64::from(put);
+                            touched[i].stored |= put;
+                            false
+                        }
+                        None => true,
+                    }
+                });
+                failed.is_empty()
+            });
+            for &(i, _, _) in &failed {
+                touched[i].missing = true;
+            }
+            missing += failed.len() as u64;
+        }
+    }
+    // The notes, in the form `piece_at` leaves them, for the pages put
+    // beside the guards: each page once, its span cut to the pairs' own
+    // range (which lies in the copy), and each 64 KiB block once; a block
+    // that has a page put the other way or a page missing is not noted as
+    // landed through the copy.
+    let (from, to) = (start + lo, start + hi + 4);
+    for block in touched.chunk_by(|a, b| a.page / (BLOCK / PAGE) == b.page / (BLOCK / PAGE)) {
+        let clean = block.iter().all(|t| t.view != 0 && !t.missing);
+        let mut any = false;
+        for t in block.iter().filter(|t| t.view != 0 && t.stored) {
+            any = true;
+            if notes.pages.last() != Some(&t.page) {
+                notes.pages.push(t.page);
+            }
+            let (a, b) = ((t.page * PAGE).max(from), ((t.page + 1) * PAGE).min(to));
+            notes.spans.push((a, b.saturating_sub(a)));
+        }
+        if any {
+            notes.landed.push((block[0].page * PAGE / BLOCK, if clean { copy } else { std::ptr::null() }));
+        }
+    }
+    count(stat::PAGES, touched.len() as u64);
+    count(stat::DWORDS, dwords);
+    count(stat::MISSING, touched.iter().filter(|t| t.missing).count() as u64);
+    crate::shadow::PUT[0].fetch_add(u64::from(dwords > 0), Ordering::Relaxed);
+    crate::shadow::PUT[2].fetch_add(dwords * 4, Ordering::Relaxed);
+    (dwords, missing)
 }
 
 /// `parts` of a piece that begins at `title`, cut where 4 KiB pages of title

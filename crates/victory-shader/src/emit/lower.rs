@@ -7272,9 +7272,17 @@ impl<'a> Lower<'a> {
             }
             "s_lshl1_add_u32" | "s_lshl2_add_u32" | "s_lshl3_add_u32" | "s_lshl4_add_u32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
-                let k = self.s.m.i32(u32::from(name.as_bytes()[6] - b'0'));
-                let t = self.s.m.bin(c, Bin::Shl, a, k);
-                (self.s.m.bin(c, Bin::Add, t, b), None)
+                let shift = u32::from(name.as_bytes()[6] - b'0');
+                let (up, down) = (self.s.m.i32(shift), self.s.m.i32(32 - shift));
+                let t = self.s.m.bin(c, Bin::Shl, a, up);
+                let r = self.s.m.bin(c, Bin::Add, t, b);
+                // SCC is the carry out of (a << n) + b, for a following s_addc_u32:
+                // bits the shift loses, or a wrap of the addition.
+                let lost = self.s.m.bin(c, Bin::LShr, a, down);
+                let zero = self.s.m.i32(0);
+                let lost = self.s.m.cmp(c, pred::NE, lost, zero);
+                let wraps = self.s.m.cmp(c, pred::IULT, r, t);
+                (r, Some(self.s.m.bin(c, Bin::Or, lost, wraps)))
             }
             "s_min_u32" | "s_max_u32" | "s_min_i32" | "s_max_i32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);

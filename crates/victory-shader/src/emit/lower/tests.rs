@@ -1231,6 +1231,65 @@ fn a_compressed_export_is_unpacked_only_for_pieces() {
     }
 }
 
+/// `s_lshl1_add_u32` to `s_lshl4_add_u32` followed by `s_addc_u32` (which reads SCC) lower.
+#[test]
+fn shift_and_add_carry_feeds_addc() {
+    for op in 0x2E..=0x31u32 {
+        lowers_valu(&[
+            0x8006_0100 | op << 23, // s_lshl<n>_add_u32 s6, s0, s1
+            0x8207_8080,            // s_addc_u32 s7, 0, 0
+            0x7E00_0207,            // v_mov_b32 v0, s7
+        ])
+        .unwrap_or_else(|e| panic!("op {op:#x}: {e}"));
+    }
+}
+
+/// `s_lshl1_add_u32` to `s_lshl4_add_u32` leave the carry out of the whole sum in SCC,
+/// which `s_addc_u32` adds to the high dword of an address.
+#[test]
+fn shift_and_add_leave_their_carry_in_scc() {
+    let mut body = Vec::new();
+    for op in 0x2E..=0x31u32 {
+        body.extend([
+            0x8006_0100 | op << 23, // s_lshl<n>_add_u32 s6, s0, s1
+            0x8207_8080,            // s_addc_u32 s7, 0, 0
+            0x7E00_0207,            // v_mov_b32 v0, s7
+            0xE070_0000,
+            0x8002_0000, // buffer_store_dword v0, off, s[8:11], 0
+        ]);
+    }
+    INSPECT_OFFSETS.set(Some(|m| {
+        let stored: Vec<_> = m.call_args("dx.op.rawBufferStore.i32").map(|a| a[4]).collect();
+        assert_eq!(stored.len(), 5, "one store each, and the one `lower_valu` ends with");
+        for (a, b) in [
+            (0, 0),
+            (1, 2),
+            (0x1000_0000, 0),
+            (0x2000_0000, 0),
+            (0x4000_0000, 0),
+            (0x8000_0000, 0),
+            (0x7FFF_FFFF, 1),
+            (0x7FFF_FFFF, 2),
+            (0x0FFF_FFFF, 15),
+            (0x0FFF_FFFF, 16),
+            (0, u32::MAX),
+            (1, u32::MAX),
+            (u32::MAX, u32::MAX),
+        ] {
+            for (shift, &carry) in (1..=4).zip(&stored) {
+                let sum = (u64::from(a) << shift) + u64::from(b);
+                assert_eq!(
+                    m.address_value(carry, &[a, b]),
+                    Some(u32::from(sum > u64::from(u32::MAX))),
+                    "({a:#x} << {shift}) + {b:#x}"
+                );
+            }
+        }
+    }));
+    lower_valu(&body).unwrap();
+    assert!(INSPECT_OFFSETS.get().is_none());
+}
+
 /// The group counter switch is read once per run; a test answers for its own
 /// thread alone and the answer goes back after it.
 #[test]

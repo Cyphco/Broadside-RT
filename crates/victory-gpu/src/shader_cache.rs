@@ -6,8 +6,7 @@
 //! atomically; an entry that does not read back is translated again.
 //!
 //! The entry is our own encoding of [`HostShader`]: a field added to it
-//! must be added to `encode` and `decode` too (entries of older builds
-//! are ignored anyway).
+//! must be added to `encode` and `decode` too, and [`FORMAT`] raised.
 
 use std::path::PathBuf;
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -18,17 +17,41 @@ use victory_shader::emit::{HostShader, RayTracing, StaticSampler, UserData};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
+/// The form of an entry. The fingerprint (`build.rs`) reads this file without its
+/// comments, but an `encode` or `decode` change can leave old entries readable and
+/// wrong: raise this when entries of the old form must not be read back.
+pub(crate) const FORMAT: u32 = 1;
+
+/// The helpers of the build script's fingerprint, tested here.
+#[cfg(test)]
+#[path = "../fingerprint.rs"]
+mod fingerprint;
+
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps translated shaders in `dir` from now on.
+/// `VICTORY_SHADER_CACHE_DAYS=n` (above 0; off by default): entries not used for `n` days
+/// are removed, on a thread of their own, since a folder otherwise keeps every
+/// translation each translator change made.
 pub fn use_shader_cache(dir: PathBuf) {
     #[cfg(windows)]
     crate::pipeline::samplers::use_folder(dir.with_file_name("pipelines"));
     match Cache::open(dir) {
         Ok(cache) => {
-            let _ = CACHE.set(cache);
+            let days = std::env::var("VICTORY_SHADER_CACHE_DAYS").ok().and_then(|v| v.trim().parse::<u64>().ok());
+            // The prune starts only with the call that installs the cache: a
+            // second call in the process (precompile opens it twice) would
+            // walk and delete in the same folder at the same time.
+            if CACHE.set(cache.clone()).is_ok()
+                && let Some(days) = days.filter(|&d| d > 0)
+            {
+                let max_age = std::time::Duration::from_secs(days.saturating_mul(24 * 60 * 60));
+                let _ = std::thread::Builder::new().name("shader cache prune".into()).spawn(move || {
+                    cache.prune(max_age);
+                });
+            }
         }
         Err(e) => tracing::warn!(error = %e, "no shader cache"),
     }
@@ -126,6 +149,7 @@ fn build() -> [u8; 32] {
             );
         }
         let mut bytes = env!("VICTORY_TRANSLATOR").as_bytes().to_vec();
+        bytes.extend_from_slice(&FORMAT.to_le_bytes());
         bytes.extend_from_slice(&limit.to_le_bytes());
         // Which group barriers wait is part of the translation too.
         bytes.push(victory_shader::emit::group_sync());
@@ -249,9 +273,16 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// entry was made.
 pub fn cached_already(container: &[u8]) -> bool {
     let _ = crate::host::host();
-    CACHE
-        .get()
-        .is_some_and(|cache| entry(cache, &build(), container).is_file())
+    CACHE.get().is_some_and(|cache| {
+        let path = entry(cache, &build(), container);
+        let found = path.is_file();
+        // A shader the precompile asks for counts as used, so the prune
+        // (`VICTORY_SHADER_CACHE_DAYS`) does not take it after it was counted.
+        if found {
+            Cache::mark_used(&path);
+        }
+        found
+    })
 }
 
 /// Where a container's translation is kept under the settings of this run,
@@ -852,6 +883,8 @@ fn cached_keyed(
             let _ = std::fs::remove_file(&path);
         } else {
             HITS.fetch_add(1, Ordering::Relaxed);
+            // The entry was read here, not through `get_or_convert`: mark it used.
+            Cache::mark_used(&path);
             tracing::debug!(path = %path.display(), "shader from the cache");
             return Ok(Made { shader, there: true, encoded: None });
         }
@@ -1273,7 +1306,8 @@ mod tests {
         for e in std::fs::read_dir(dir).unwrap().flatten() {
             if e.path().is_dir() {
                 files.extend(walk(&e.path()));
-            } else {
+            } else if e.file_name() != "touched-since" {
+                // (The marker the cache makes in its folder is no entry.)
                 files.push(e.path());
             }
         }

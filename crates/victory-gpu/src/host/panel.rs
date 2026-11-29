@@ -105,6 +105,27 @@ pub(super) struct Shape {
 /// The numbers panel's box.
 const PANEL: Shape = Shape { columns: COLUMNS, lines: LINES, graphs: GRAPHS };
 
+impl Shape {
+    /// A box of text alone: `columns` characters a line, `lines` lines, no
+    /// graphs (the stage times, `stage_times.rs`).
+    pub(super) const fn text(columns: u32, lines: u32) -> Shape {
+        Shape { columns, lines, graphs: 0 }
+    }
+}
+
+/// The height in pixels of the top `lines` lines of a text box with its rim,
+/// a dot being `scale` pixels: what [`Buffers::copy_high`] copies of a box
+/// whose lower lines are empty.
+pub(super) const fn lines_high(lines: u32, scale: u32) -> u32 {
+    (lines * CELL.1 + 2 * RIM) * scale
+}
+
+/// The height in pixels of the numbers panel's box at `scale`: what lies
+/// below it in the corner starts there.
+pub(super) const fn panel_high(scale: u32) -> u32 {
+    size(PANEL, scale).1
+}
+
 /// The box's size in pixels, a dot being `scale` of them each way.
 const fn size(shape: Shape, scale: u32) -> (u32, u32) {
     (
@@ -115,7 +136,7 @@ const fn size(shape: Shape, scale: u32) -> (u32, u32) {
 
 /// Pixels to a dot for a picture that high: a 720-line screenshot of it
 /// shows one and a third.
-fn scale(height: u32) -> u32 {
+pub(super) fn scale(height: u32) -> u32 {
     (height / 540).max(1)
 }
 
@@ -297,7 +318,7 @@ fn pc_lines(pc: Pc) -> [String; 2] {
 const LEGEND: &str = "GRAPHS 2 MIN: FPS/60 CPU RAM/PC VRAM";
 
 /// Show the applied mode and, when the backend reports it, the last present count.
-fn generated(fps: f64, reading: crate::streamline::FramegenReading) -> String {
+pub(super) fn generated(fps: f64, reading: crate::streamline::FramegenReading) -> String {
     use crate::streamline::FramegenReading;
     match reading {
         FramegenReading::Off => "FRAME GEN OFF".to_owned(),
@@ -359,7 +380,7 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (u3
 }
 
 /// The buffers of a box that size and format.
-struct Buffers {
+pub(super) struct Buffers {
     shape: Shape,
     format: DXGI_FORMAT,
     scale: u32,
@@ -376,7 +397,12 @@ struct Buffers {
 unsafe impl Send for Buffers {}
 
 impl Buffers {
-    fn new(host: &Host, shape: Shape, format: DXGI_FORMAT, scale: u32) -> Option<Buffers> {
+    /// The swap chain format and pixels to a dot these were made for.
+    pub(super) fn made_for(&self) -> (DXGI_FORMAT, u32) {
+        (self.format, self.scale)
+    }
+
+    pub(super) fn new(host: &Host, shape: Shape, format: DXGI_FORMAT, scale: u32) -> Option<Buffers> {
         let (width, height) = size(shape, scale);
         let pitch = (width * colours(format)?[0].len() as u32).next_multiple_of(256);
         let bytes = u64::from(pitch) * u64::from(height);
@@ -405,7 +431,7 @@ impl Buffers {
         Some(Buffers { shape, format, scale, pitch, uploads, card: card?, turn: 0, fresh: false })
     }
 
-    fn write(&mut self, lines: &[String], graphs: &[Vec<f32>]) {
+    pub(super) fn write(&mut self, lines: &[String], graphs: &[Vec<f32>]) {
         let Some(colours) = colours(self.format) else { return };
         let picture = painted(lines, graphs, self.shape, self.scale, colours, self.pitch as usize);
         self.turn = (self.turn + 1) % UPLOADS;
@@ -417,8 +443,23 @@ impl Buffers {
     /// Records the copy of the box onto `back` (of `width` x `height`, in the
     /// state to be copied into), its upper left corner at `at`.
     fn copy(&mut self, list: &ID3D12GraphicsCommandList, back: &ID3D12Resource, at: (u32, u32), (width, height): (u32, u32)) {
-        let (w, h) = size(self.shape, self.scale);
-        if at.0 >= width || at.1 >= height {
+        self.copy_high(list, back, at, (width, height), u32::MAX);
+    }
+
+    /// [`Buffers::copy`] of the top `high` pixels of the box at most: a box
+    /// made for more lines than it holds now is copied down to its last line
+    /// and rim ([`lines_high`]), the rest of the picture left alone.
+    pub(super) fn copy_high(
+        &mut self,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        at: (u32, u32),
+        (width, height): (u32, u32),
+        high: u32,
+    ) {
+        let (w, full) = size(self.shape, self.scale);
+        let h = full.min(high);
+        if at.0 >= width || at.1 >= height || h == 0 {
             return;
         }
         // SAFETY: an open list and live resources; the box lies within both.

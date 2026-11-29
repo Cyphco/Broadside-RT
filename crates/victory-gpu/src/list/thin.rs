@@ -282,6 +282,33 @@ static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 static CHUNKS: AtomicU64 = AtomicU64::new(0);
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
+/// Translating threads started at most ([`start`] clamps `VICTORY_THIN_THREADS` to it).
+pub(crate) const THREADS_MOST: usize = 32;
+/// The translating threads [`start`] got going.
+static THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// By translating thread, the microseconds it translated since the start, counted only while
+/// the stage times are shown (`crate::host::stage_times`, one flag looked at a chunk): they
+/// never go back to 0, the readout takes what came between two presents. Translations done
+/// at the title's own call (a bake's draws) are in [`STATS`] alone.
+static THREAD_US: [AtomicU64; THREADS_MOST] = [const { AtomicU64::new(0) }; THREADS_MOST];
+
+thread_local! {
+    /// This thread's place in [`THREAD_US`]; none for a thread that is not one of [`start`]'s.
+    static WORKER: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+/// The translating threads that run, and by thread the microseconds translated so far while
+/// the stage times were shown (for `crate::host::stage_times`, on the thread that presents).
+pub(crate) fn thread_us() -> (usize, [u64; THREADS_MOST]) {
+    (THREADS.load(Relaxed).min(THREADS_MOST), std::array::from_fn(|i| THREAD_US[i].load(Relaxed)))
+}
+
+/// Microseconds translated since the last frame-rate line, all threads ([`STATS`], which
+/// [`line`] puts back to 0).
+pub(crate) fn translated_us() -> u64 {
+    STATS[1].load(Relaxed)
+}
+
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -402,6 +429,13 @@ impl Recording {
         let us = began.elapsed().as_micros() as u64;
         STATS[0].fetch_add(calls, Relaxed);
         STATS[1].fetch_add(us, Relaxed);
+        // By thread only while the stage times are shown: off, this is the one look at a flag.
+        if crate::host::stage_times::on() {
+            let at = WORKER.with(std::cell::Cell::get);
+            if let Some(thread) = THREAD_US.get(at) {
+                thread.fetch_add(us, Relaxed);
+            }
+        }
         #[cfg(feature = "diagnostics")]
         if repeat::on() {
             held(&self.inner).us += us;
@@ -488,9 +522,11 @@ fn back_list(kind: u32) -> This {
 }
 
 fn start() {
-    let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
+    let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, THREADS_MOST);
     for i in 0..threads {
         let worker = move || {
+            // (Its place among the counts by thread, for the stage times.)
+            WORKER.with(|w| w.set(i));
             crate::cores::keep_list_worker("victory-list");
             crate::queue::no_drain_here();
             loop {
@@ -509,8 +545,11 @@ fn start() {
                 }
             }
         };
-        if let Err(e) = std::thread::Builder::new().name(format!("victory-list-{i}")).spawn(worker) {
-            tracing::warn!(error = %e, "a thread less to translate lists");
+        match std::thread::Builder::new().name(format!("victory-list-{i}")).spawn(worker) {
+            Ok(_) => {
+                THREADS.fetch_add(1, Relaxed);
+            }
+            Err(e) => tracing::warn!(error = %e, "a thread less to translate lists"),
         }
     }
     tracing::info!(threads, "list calls are written down and translated by threads of ours (VICTORY_THIN=1)");

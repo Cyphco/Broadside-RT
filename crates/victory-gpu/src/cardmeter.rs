@@ -51,6 +51,14 @@ pub(crate) enum Kind {
 /// every other host list.
 static TOTALS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
+/// [`TOTALS`]' microseconds as they stand, without taking them (the stage times,
+/// `crate::host::stage_times`): the title's lists and our present copies, our lists that
+/// bring the card's copies up to date, our compare lists. They go back to 0 at the
+/// frame-rate line ([`line`]).
+pub(crate) fn microseconds() -> [u64; 3] {
+    [TOTALS[4].load(Relaxed), TOTALS[0].load(Relaxed), TOTALS[2].load(Relaxed)]
+}
+
 /// With `VICTORY_PROGRAM_STATS`: microseconds of every other host list (as
 /// `TOTALS[4]`) since its ten-second line last took them
 /// ([`lists_us_for_programs`]), the frame's card time its shares are of.

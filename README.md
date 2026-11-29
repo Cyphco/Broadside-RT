@@ -374,6 +374,13 @@ In F1, **CONTROLS** selects Auto, Keyboard, Gamepad, or DualSense (Native). Save
   B cancels a pending assignment or returns to Settings.
 - **F3** shows the stats panel (frame rate, frame generation, draws, GPU and
   memory numbers).
+- **F1 > STAGE TIMES (MS)** (`VICTORY_STAGE_TIMES`: `1` compact, `2` full;
+  live) shows milliseconds a frame by stage in the top left corner, averaged
+  over half a second with the longest frame beside: the frame, the submitting
+  thread (in full with its largest parts, by the frame line's names), its wait
+  for the card, the card's busy time (in full by kind of list, a second late),
+  the list translating threads with THIN LISTS on, and ray tracing (emulated or
+  RTX cores; the card's trace and build times while those calls are stamped).
 - **Pads**: Xbox (XInput) pads, PlayStation 4 and 5 pads, and generic HID
   pads (DirectInput pads), such as the no-name USB pads sold as "PC
   Controller" or "USB Gamepad" (tested with a DragonRise "PC Controller",
@@ -600,6 +607,8 @@ speed, in the picture and in simply being able to play it:
 - **The F3 stats panel**, in every build: frame rate and frame time, frames
   shown with frame generation, draws, how busy the GPU and the submitting
   thread are, copies, RAM and VRAM. The menu switches it too.
+- **The stage times** (F1 > STAGE TIMES (MS)), in every build: milliseconds a
+  frame by stage in the top left corner, under the stats panel when it is on.
 - **Open water without dark blocks.** Two of the title's water light programs
   run on 32-lane cards only in a form that left whole tiles of the sea dark
   (around boats, along shores, under bridges) and cost about 15 ms of the
