@@ -81,6 +81,9 @@ This fork is built and tested on NVIDIA cards only. On AMD and Intel GPUs it
 may crash where an NVIDIA card doesn't, often inside the GPU driver. Reports
 with logs are still welcome.
 
+`LaunchAMD.bat` starts the game on these cards without DLSS, Reflex or any NVIDIA file (see the
+[README](../README.md#amd-and-intel-cards-launchamdbat)).
+
 ### The game closes after about 20 seconds on the first start
 
 That is on purpose. The first start of each new version runs the game for

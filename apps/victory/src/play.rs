@@ -782,7 +782,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     set("VICTORY_MENU_FPS", &fps.to_string());
     if !dlss_on {
         let mut off = Vec::new();
-        if fg_type != "dlss" && (framegen || o.framegen_ready && !o.no_framegen_ready) {
+        if !pc_fsr && fg_type != "dlss" && (framegen || o.framegen_ready && !o.no_framegen_ready) {
             off.push("FRAME GEN OFF: DLSS IS OFF (FSR 3 NEEDS DLSS'S UPSCALING)");
         }
         if series_s && s_res != "720" {
@@ -1985,6 +1985,8 @@ mod tests {
         assert_eq!(settings["VICTORY_MENU_FRAMEGEN"], "2");
         assert!(!settings.contains_key("VICTORY_DLSS"));
         assert!(!settings.contains_key("VICTORY_FRAMEGEN"));
+        // FSR 4 runs frame generation, so the "frame gen off" note must not be said
+        assert!(!settings.contains_key(NO_DLSS_NOTE));
     }
 
     #[test]

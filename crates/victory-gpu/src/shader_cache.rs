@@ -247,18 +247,42 @@ pub fn cached_already(container: &[u8]) -> bool {
         .is_some_and(|cache| entry(cache, &build(), container).is_file())
 }
 
-/// Whether translating ahead of a run can be of any use here, or in a
-/// plain sentence why not. Opens the host, as [`precompile`] does.
-pub fn precompile_ready() -> Result<(), String> {
-    // Without a device the translator keeps its default host facts (wave
-    // width, view heap limit): translations would go under keys that no
-    // run on this PC asks for.
+/// The file the cache keeps `container`'s translation in under the key a run
+/// with these settings on this card asks for, written or not; `None` when no
+/// cache folder is open. Opens the host first, as [`cached_already`] does,
+/// since what it tells the translator is part of the key. For
+/// `victory bench shaders`, which reads back the entry a translation made to
+/// record its size and hash.
+pub fn entry_path(container: &[u8]) -> Option<PathBuf> {
+    let _ = crate::host::host();
+    CACHE.get().map(|cache| entry(cache, &build(), container))
+}
+
+/// The stage and the DXIL size an encoded cache entry holds, or `None` when
+/// it does not decode: the entry's own reader, so that a tool needs no second
+/// copy of the layout.
+pub fn entry_facts(bytes: &[u8]) -> Option<(String, usize)> {
+    decode(bytes).map(|shader| (format!("{:?}", shader.stage), shader.dxil.len()))
+}
+
+/// Whether the host's Direct3D 12 device opens, or in a plain sentence why
+/// not. Without a device the translator keeps its default host facts (wave
+/// width, view heap limit): translations would go under keys that no run on
+/// this PC asks for.
+pub fn host_ready() -> Result<(), String> {
     if crate::host::host().is_none() {
         return Err(
             "no Direct3D 12 device could be opened: shaders translated now would be stored under keys no run of the game looks up"
                 .to_owned(),
         );
     }
+    Ok(())
+}
+
+/// Whether translating ahead of a run can be of any use here, or in a
+/// plain sentence why not. Opens the host, as [`precompile`] does.
+pub fn precompile_ready() -> Result<(), String> {
+    host_ready()?;
     // Without a folder each shader would translate and be thrown away.
     if CACHE.get().is_none() {
         return Err(

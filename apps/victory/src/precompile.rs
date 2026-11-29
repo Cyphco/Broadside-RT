@@ -154,6 +154,13 @@ pub(crate) fn hold_cache() -> bool {
 /// before it touches anything: opening the book cuts a torn end off, and
 /// would cut the record a running game is writing.
 fn open() -> Result<PathBuf> {
+    open_with(true)
+}
+
+/// [`open`], where `keep` off leaves the shader cache unopened: a
+/// translation then keeps nothing (`victory bench translate`). The folder
+/// of the book is named the same either way.
+fn open_with(keep: bool) -> Result<PathBuf> {
     static OPENED: OnceLock<PathBuf> = OnceLock::new();
     if let Some(dir) = OPENED.get() {
         return Ok(dir.clone());
@@ -166,7 +173,9 @@ fn open() -> Result<PathBuf> {
     }
     let cfg = victory_core::Config::load()?;
     let shaders = cfg.cache_subdir("shaders")?;
-    victory_hle::modules::d3d12x::use_shader_cache(shaders.clone());
+    if keep {
+        victory_hle::modules::d3d12x::use_shader_cache(shaders.clone());
+    }
     let pipelines = shaders.with_file_name("pipelines");
     Ok(OPENED.get_or_init(|| pipelines).clone())
 }
@@ -398,6 +407,12 @@ pub(crate) struct Shaders {
     /// A stop was asked for before the end.
     stopped: bool,
     seconds: f64,
+    /// Seconds of the translating step alone (the finding step is not in it).
+    pub(crate) translate_seconds: f64,
+    /// User and kernel CPU seconds of the whole process at the end of the
+    /// translating step, taken before the benchmark's read-back (`None`
+    /// without a recorder, or where the call is not there).
+    pub(crate) process_at_translate_end: Option<(f64, f64)>,
 }
 
 impl Shaders {
@@ -478,8 +493,32 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// logical core). The quick look (`deep` off) reads programs and the files
 /// that start with the shader file's magic; a deep one reads every file.
 pub(crate) fn shaders(paths: Vec<PathBuf>, jobs: Option<usize>, deep: bool) -> Result<Shaders> {
+    shaders_with(paths, jobs, deep, None)
+}
+
+/// [`shaders`], with a recorder that takes one record per translation
+/// (`victory bench`); without one it is exactly [`shaders`]. A recorder that
+/// keeps nothing leaves the shader cache unopened, so every container found
+/// is translated and thrown away.
+pub(crate) fn shaders_with(
+    paths: Vec<PathBuf>,
+    jobs: Option<usize>,
+    deep: bool,
+    recorder: Option<&crate::bench::Recorder>,
+) -> Result<Shaders> {
     let began = Instant::now();
-    let book_dir = open()?;
+    let book_dir = open_with(recorder.is_none_or(|r| r.keeps()))?;
+    // The benchmark times what runs use: the host's facts are part of every
+    // key, so without a device (or, when entries are kept, a cache folder)
+    // it would measure a configuration no run has. `steps` refuses likewise.
+    if let Some(recorder) = recorder {
+        let ready = if recorder.keeps() {
+            victory_hle::modules::d3d12x::precompile_ready()
+        } else {
+            victory_hle::modules::d3d12x::host_ready()
+        };
+        ready.map_err(anyhow::Error::msg)?;
+    }
     let threads = jobs
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()))
         .max(1);
@@ -673,6 +712,7 @@ pub(crate) fn shaders(paths: Vec<PathBuf>, jobs: Option<usize>, deep: bool) -> R
     // Translate: one list for every thread, the total known before the
     // first one starts.
     if !todo.is_empty() && !stopped() {
+        let translating = Instant::now();
         let weight: u64 = todo.iter().map(|j| j.bytes.len() as u64).sum();
         let progress = Progress::new("Shaders", todo.len(), weight, SHADER_WINDOW);
         let next = AtomicUsize::new(0);
@@ -682,13 +722,26 @@ pub(crate) fn shaders(paths: Vec<PathBuf>, jobs: Option<usize>, deep: bool) -> R
             std::thread::scope(|s| {
                 for _ in 0..threads.min(todo.len()) {
                     s.spawn(|| {
-                        while let Some(job) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        // this worker's records, handed over once at its end
+                        let mut records = Vec::new();
+                        loop {
+                            let at = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(job) = todo.get(at) else { break };
                             if stopped() {
                                 break;
                             }
                             // a translation that panics is that shader's failure, not the end
                             // of every worker (upstream 108a08d1)
-                            match contain_panic(|| victory_hle::modules::d3d12x::precompile(&job.bytes)) {
+                            let translate = || contain_panic(|| victory_hle::modules::d3d12x::precompile(&job.bytes));
+                            let done = match recorder {
+                                Some(recorder) => {
+                                    let (done, record) = recorder.measure(at, &job.hash, &job.bytes, translate);
+                                    records.push(record);
+                                    done
+                                }
+                                None => translate(),
+                            };
+                            match done {
                                 Ok(false) => {
                                     translated.fetch_add(1, Ordering::Relaxed);
                                 }
@@ -703,10 +756,24 @@ pub(crate) fn shaders(paths: Vec<PathBuf>, jobs: Option<usize>, deep: bool) -> R
                             }
                             progress.add(job.bytes.len() as u64);
                         }
+                        if let Some(recorder) = recorder {
+                            recorder.merge(records);
+                        }
                     });
                 }
             });
         });
+        out.translate_seconds = translating.elapsed().as_secs_f64();
+        // CPU is read here, before the read-back's file opens and hashing.
+        if recorder.is_some() {
+            out.process_at_translate_end = crate::bench::process_seconds();
+        }
+        // The entries the benchmark's records point at are read back now,
+        // after the rate was taken.
+        if let Some(recorder) = recorder {
+            let views: Vec<&[u8]> = todo.iter().map(|j| &j.bytes[..]).collect();
+            recorder.read_back(&views, threads, &victory_hle::modules::d3d12x::entry_path);
+        }
         out.translated = translated.into_inner();
         out.cached += cached.into_inner();
         out.failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());

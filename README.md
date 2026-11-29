@@ -18,8 +18,8 @@ and released on its own.
 
 ![PLAY.cmd, the launcher: resolution, window, console, DLSS, frame generation, Reflex, HDR10, frame cap, wide interface and speed on one screen](https://github.com/Kemerd/Broadside-RT/releases/download/rt-test-7/launcher.png)
 
-**Download:** [latest test build](https://github.com/Kemerd/Broadside-RT/releases) (`victory.exe`, `victory-win10.exe`, `PLAY.cmd` and `PRECOMPILE.cmd`).
-Put them next to your own `random_xbox_game.exe` and double-click `PLAY.cmd`.
+**Download:** [latest test build](https://github.com/Kemerd/Broadside-RT/releases) (`victory.exe`, `victory-win10.exe`, `PLAY.cmd`, `LaunchAMD.bat` and `PRECOMPILE.cmd`).
+Put them next to your own `random_xbox_game.exe` and double-click `PLAY.cmd`, or `LaunchAMD.bat` on an AMD or Intel card.
 
 | RTX 5090, 2560x1440, DLSS Quality, open world, no frame generation | official settings | this fork (fast) |
 |---|---|---|
@@ -60,6 +60,29 @@ The choices are remembered; `PLAY.cmd last` starts with no questions. What the F
 console, DLSS, Ray Reconstruction, frame generation, frame cap, window, Reflex, HDR, HDR paper white, interface,
 native ray tracing) is taken over by the launcher at its next start and shown on its first screen; changing them
 there (C) replaces them. Every other F1 choice is kept as F1 saved it.
+
+### AMD and Intel cards, `LaunchAMD.bat`
+
+`LaunchAMD.bat` is `PLAY.cmd` for a card without NVIDIA's features. It never asks for or downloads an NVIDIA file:
+DLSS, Ray Reconstruction, DLSS frame generation and Reflex are always off, and the game's own upscaling runs. It asks
+eight things: resolution (the same sizes, ultrawide and any width from 2560 to 7680), window, console profile, frame
+generation, HDR10 and its paper white, frame cap, the interface on ultrawide screens, and speed (fast, plain, or fast
+with the game's own ray tracing, emulated; the RTX cores' modes are NVIDIA only and not offered).
+
+- **Frame generation** is off, or **AMD FSR 4, 2x** (experimental, Series X only, `--fg-type fsr4`). FSR 3 frame
+  generation needs DLSS's upscaling, so it is not offered. FSR 4 needs AMD's loader, frame generation and upscaler DLLs
+  in one folder (`VICTORY_FIDELITYFX_DIR`, `%LOCALAPPDATA%\victory\amd-fidelityfx`, `fidelityfx` beside `victory.exe`,
+  or `amd-sdk\FidelityFX\bin` there): `victory.exe get-fsr` fetches the first two into
+  `%LOCALAPPDATA%\victory\amd-fidelityfx`, and the upscaler's `amd_fidelityfx_upscaler_dx12.dll` is AMD's and goes into
+  that same folder from AMD's own SDK (in a repository checkout, `Get-AMD-FSR.cmd` is the script route). With a file missing the start says which and runs without frame generation.
+- `LaunchAMD.bat last` starts with the last choices, no questions. They are kept in `launcher-amd-last.cmd` under
+  `%LOCALAPPDATA%\victory`, apart from `PLAY.cmd`'s `launcher-last.cmd`.
+- What the F1 menu saved for the rows it asks (picture, console, frame cap, window, HDR, HDR paper white, interface,
+  native ray tracing) is taken over as in `PLAY.cmd`. F1's DLSS, Ray Reconstruction, frame generation, frame generation
+  type, Reflex and RTX-core rows are taken out of F1's file at each start of this launcher, so a row saved on another
+  card cannot turn DLSS back on. The frame generation unlocker rows stay in F1's file for `PLAY.cmd`; this launcher
+  starts with them off.
+- Not here: the precompile (`PRECOMPILE.cmd` runs `PLAY.cmd`'s choices).
 
 F1 has three HDR rows, each applied at the next start: **HDR10 OUTPUT** (on or off), **HDR PAPER WHITE (NITS)**, and
 **HDR PICTURE** (the game renders HDR itself, or its SDR picture is placed at paper white). While one is picked, the

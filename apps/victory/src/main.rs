@@ -3,6 +3,7 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+mod bench;
 mod census;
 mod inspect;
 #[cfg(windows)]
@@ -418,6 +419,22 @@ enum Command {
         #[arg(long)]
         jobs: Option<NonZeroUsize>,
     },
+    /// Time the precompile's shader step and record each shader: one line per
+    /// translation (container hash, stage, sizes, thread CPU cycles, outcome,
+    /// BLAKE3 of the entry) in `--out`, and a summary. `translate` opens no
+    /// cache and keeps nothing (the translator alone); `shaders` translates
+    /// into the cache `VICTORY_CACHE_DIR` names, which must be a scratch folder.
+    Bench {
+        #[arg(value_enum)]
+        mode: bench::Mode,
+        paths: Vec<PathBuf>,
+        /// Positive worker count (defaults to every logical core).
+        #[arg(long)]
+        jobs: Option<NonZeroUsize>,
+        /// The record file, outside the repository.
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Make the host pipelines of every pipeline the title ever created
     /// (runs with `VICTORY_PIPELINE_BOOK=1` write them down), so that the
     /// driver's cache on disk has them before a run needs one: once per change
@@ -753,6 +770,7 @@ fn main() -> Result<()> {
             precompile::shaders(crate::default_paths(paths)?, jobs.map(NonZeroUsize::get), true)?.say();
             Ok(())
         }
+        Command::Bench { mode, paths, jobs, out } => bench::run(mode, paths, jobs.map(NonZeroUsize::get), &out),
         #[cfg(windows)]
         Command::Warm { jobs, limit, again, used, these } => {
             let which = if used { warm::Which::Used } else { warm::Which::Every };
@@ -927,6 +945,8 @@ mod tests {
         &["translate", "synthetic-input"],
         &["translate", "synthetic-input", "--warm", "synthetic-hashes"],
         &["shaders", "synthetic-input"],
+        &["bench", "shaders", "synthetic-input", "--out", "synthetic-records"],
+        &["bench", "translate", "synthetic-input", "--out", "synthetic-records"],
     ];
 
     fn parse_shader_jobs(args: &[&str], job_args: &[&str]) -> Result<Option<usize>, clap::Error> {
@@ -936,7 +956,7 @@ mod tests {
                 .chain(job_args.iter().copied()),
         )?;
         match cli.command {
-            Command::Translate { jobs, .. } | Command::Shaders { jobs, .. } => {
+            Command::Translate { jobs, .. } | Command::Shaders { jobs, .. } | Command::Bench { jobs, .. } => {
                 Ok(jobs.map(usize::from))
             }
             _ => unreachable!("expected a shader command"),

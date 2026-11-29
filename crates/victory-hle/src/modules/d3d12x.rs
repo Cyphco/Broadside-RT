@@ -173,6 +173,33 @@ pub fn cached_already(container: &[u8]) -> bool {
     }
 }
 
+/// The cache file `container`'s translation is kept in (`victory bench`):
+/// `None` when no cache folder is open.
+pub fn entry_path(container: &[u8]) -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        victory_gpu::shader_cache::entry_path(container)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = container;
+        None
+    }
+}
+
+/// The stage and DXIL size of an encoded cache entry (`victory bench`).
+pub fn entry_facts(bytes: &[u8]) -> Option<(String, usize)> {
+    #[cfg(windows)]
+    {
+        victory_gpu::shader_cache::entry_facts(bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = bytes;
+        None
+    }
+}
+
 /// Whether [`precompile`] can do anything useful here: the host's Direct3D
 /// 12 device opens (its facts are part of every key) and the cache folder
 /// is open ([`use_shader_cache`]); else a plain sentence saying which is
@@ -181,6 +208,19 @@ pub fn precompile_ready() -> Result<(), String> {
     #[cfg(windows)]
     {
         victory_gpu::shader_cache::precompile_ready()
+    }
+    #[cfg(not(windows))]
+    {
+        Err("no host".into())
+    }
+}
+
+/// Whether the host's Direct3D 12 device opens (the part of
+/// [`precompile_ready`] that needs no cache folder), else a plain sentence.
+pub fn host_ready() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        victory_gpu::shader_cache::host_ready()
     }
     #[cfg(not(windows))]
     {
