@@ -37,10 +37,15 @@ build, measured, start to finish in **1 minute 13 seconds**:
   source, not by `victory.exe`. A new build that leaves the translator alone keeps every translation and asks for no
   precompile at all.
 
-| RTX 5090, 2560x1440, DLSS Quality, open world, no frame generation | official settings | this fork (fast) |
-|---|---|---|
-| median | 11.8 fps | **21.9 fps** |
-| best | 18.3 fps | **31.9 fps** |
+| RTX 5090, 2560x1440, DLSS Quality, open world, rendered frames | official settings | an earlier test build | **test 13** |
+|---|---|---|---|
+| median | 11.8 fps | 21.9 fps | **32.5 fps** |
+| best | 18.3 fps | 31.9 fps | **37.3 fps** |
+
+Test 13's column is one 225-second run with ray tracing off and Ray Reconstruction on, counted in rendered frames;
+frame generation 6x on top of it showed about 170 to 210 frames a second. The two older columns were measured on
+another day without frame generation, so it is not a like-for-like comparison. In that run the submitting thread took
+about 27 ms of a 31 ms frame, and the card about 15 ms for the game's own work.
 
 ## Bug ##
 1. If faces invisible restart game once
