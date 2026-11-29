@@ -1343,6 +1343,7 @@ fn log_heap_elsewhere() {
         HEAP_MADE_AGAIN_NULL.load(Relaxed),
     );
     let [taken, not_made, below, below_unsized, above] = crate::shadow::window_trim();
+    let mb = |bytes: u64| bytes as f64 / f64::from(1u32 << 20);
     tracing::info!(
         "memory, windows cut nearer: {taken} asks of draws took a longer window of their cell instead of \
          making the cell's own ({:.0} MB not made, since the start); of the windows alive, {:.0} MB lie \
