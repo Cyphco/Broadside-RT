@@ -235,6 +235,95 @@ fn longest_hex_literal_run(content: &[u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::check;
+    use std::path::Path;
+    use std::process::Command;
+
+    /// Parses `files` (paths relative to `root`) with PowerShell's own parser, which only
+    /// parses and runs nothing, and returns one `<file>:<line>: <message>` per parse error.
+    /// Returns `None` when powershell.exe cannot be started (not Windows).
+    fn powershell_parse_errors(root: &Path, files: &[String]) -> Option<Vec<String>> {
+        if files.is_empty() {
+            return Some(Vec::new());
+        }
+        // Paths go in single quotes with quotes doubled, so no path can end the literal.
+        let list = files
+            .iter()
+            .map(|f| format!("'{}'", f.replace('\'', "''")))
+            .collect::<Vec<_>>()
+            .join(",");
+        let script = format!(
+            "$ErrorActionPreference='Stop'; foreach ($f in @({list})) {{              $t=$null; $e=$null;              [void][System.Management.Automation.Language.Parser]::ParseFile(             (Join-Path (Get-Location) $f),[ref]$t,[ref]$e);              foreach ($x in $e) {{ \"$($f):$($x.Extent.StartLineNumber): $($x.Message)\" }} }}"
+        );
+        let out = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .current_dir(root)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            // A failure of the checker itself must not pass silently as "no errors".
+            return Some(vec![format!(
+                "powershell failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )]);
+        }
+        Some(
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect(),
+        )
+    }
+
+    /// Every tracked PowerShell script must parse: a duplicate key in a hash literal
+    /// stops the launcher before it starts, and nothing else would notice.
+    #[test]
+    fn tracked_powershell_scripts_parse() {
+        let root = crate::workspace_root();
+        let files: Vec<String> = super::list_files(&root, false)
+            .unwrap()
+            .into_iter()
+            .filter(|f| f.to_ascii_lowercase().ends_with(".ps1"))
+            .collect();
+        let Some(errors) = powershell_parse_errors(&root, &files) else {
+            eprintln!("powershell.exe cannot start here; skipping the .ps1 parse check");
+            return;
+        };
+        assert!(errors.is_empty(), "PowerShell parse errors:
+{}", errors.join("
+"));
+    }
+
+    /// Writes `body` to a scratch .ps1 and returns the checker's report for it.
+    fn parse_constructed(name: &str, body: &str) -> Option<Vec<String>> {
+        let dir = std::env::temp_dir().join(format!("xtask-ps1-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("t.ps1"), body).unwrap();
+        let r = powershell_parse_errors(&dir, &["t.ps1".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+        r
+    }
+
+    #[test]
+    fn ps1_checker_reports_duplicate_hash_keys() {
+        let Some(errors) = parse_constructed("dup", "$s = @{ A = '1'; A = '2' }
+") else {
+            return;
+        };
+        assert!(
+            errors.iter().any(|e| e.starts_with("t.ps1:1:") && e.contains("Duplicate keys")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn ps1_checker_accepts_distinct_hash_keys() {
+        let Some(errors) = parse_constructed("ok", "$s = @{ A = '1'; B = '2' }
+") else {
+            return;
+        };
+        assert!(errors.is_empty(), "{errors:?}");
+    }
 
     /// Enforces the policy wherever tests run, even in clones without the hook.
     #[test]
