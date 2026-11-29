@@ -3647,6 +3647,11 @@ impl State {
         if let Some(buffer) = host.strides_buffer() {
             list.keep(buffer);
         }
+        // The frame's pass is for a list that runs, not for a list of the
+        // close autopsy's own that replays a recording ([`crate::host::quiet`]).
+        if crate::host::quiet::on_scratch() {
+            return Some(gpu);
+        }
         // The pass itself once per frame: per list it ran up to 51 times a
         // frame over 81,000 views and 4,100 host copies, 18 s of every
         // frame (2026-11-24, run 11).
@@ -4063,6 +4068,12 @@ impl State {
     /// after the GPU copy finishes so concurrent `VICTORY_THIN=1` lists can
     /// never submit a bake draw ahead of its texture uploads.
     fn early_textures(&self, list: &HostList, p: &HostPipeline, compute: bool) {
+        // Not on a list of the close autopsy's own (replayed to find a call,
+        // never submitted): the pass would flip slots and upload for a list
+        // that never runs, and the frame's real lists would find it done.
+        if crate::host::quiet::on_scratch() {
+            return;
+        }
         let (early_ms, bake_ms) = early_budgets();
         // A bake draw takes the bake path while it has a budget for the
         // pass or brings its own sources: with a 0 budget the pass is left
@@ -4156,7 +4167,15 @@ impl State {
                 }
                 crate::texture::BAKING.set(false);
                 if bake_list.has_recorded_work() {
-                    bake_list.close();
+                    // A refusal here is fatal even while the close autopsy
+                    // replays a recording on this thread ([`crate::host::quiet`]
+                    // counts the closes of the lists it owns, not this one):
+                    // a list that did not close must not be submitted.
+                    if let Err(e) = bake_list.close_result() {
+                        crate::host::fail(format_args!(
+                            "a host command list did not close ({e}): a command recorded into it was invalid"
+                        ));
+                    }
                     gpu.execute_sync_internal(bake_list);
                     bake_list.reset();
                 } else if !sync.publish.is_empty() {

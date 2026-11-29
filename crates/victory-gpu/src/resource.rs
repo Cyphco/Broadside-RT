@@ -4199,6 +4199,57 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     hosted(this, true).map(|made| made.0)
 }
 
+/// The host description of a title texture's host copy, if it is made (not
+/// made here): for the close autopsy.
+#[cfg(windows)]
+pub(crate) fn host_desc(this: This) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC> {
+    if !is_resource(this) {
+        return None;
+    }
+    // SAFETY: a plain query of a live resource, which the copy holds.
+    made_copy(this).map(|copy| unsafe { copy.texture.GetDesc() })
+}
+
+/// One line on a title resource and its host copy, for the close autopsy:
+/// the title's description, the host copy's, and what tells copies apart
+/// (the level its level 0 is, whether it was grown, its serial). Nothing is
+/// made or counted as a use.
+#[cfg(windows)]
+pub(crate) fn autopsy_line(this: This) -> String {
+    if this.is_null() {
+        return "null".to_string();
+    }
+    if !is_resource(this) {
+        return "not a resource of ours".to_string();
+    }
+    let d = resource(this).desc;
+    let title = format!(
+        "title {}x{}x{} levels {} format {} samples {} flags {:#x}",
+        d.width, d.height, d.depth_or_array_size, d.mip_levels, d.format, d.sample_count, d.flags
+    );
+    if d.dimension == BUFFER {
+        return format!("{title} (a buffer)");
+    }
+    let Some(copy) = made_copy(this) else {
+        return format!("{title}; no host copy made");
+    };
+    // SAFETY: a plain query of a live resource, which the copy holds.
+    let h = unsafe { copy.texture.GetDesc() };
+    format!(
+        "{title}; host {}x{}x{} levels {} format {} samples {} flags {:#x}; base {} grown {} serial {}",
+        h.Width,
+        h.Height,
+        h.DepthOrArraySize,
+        h.MipLevels,
+        h.Format.0,
+        h.SampleDesc.Count,
+        h.Flags.0,
+        copy.base,
+        copy.grown.load(std::sync::atomic::Ordering::Relaxed),
+        copy.serial
+    )
+}
+
 /// A title texture's host copy if it is made; not made here.
 #[cfg(windows)]
 pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {

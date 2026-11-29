@@ -1412,6 +1412,22 @@ pub fn on_failure(report: fn(&str) -> !) {
 /// the debug layer's first error, if any (`VICTORY_D3D12_DEBUG=1` in a
 /// diagnostics build names the command).
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
+    fail_with(what, true)
+}
+
+/// [`fail`] for a failure whose text already names the command (the close
+/// autopsy's): without the hint to run a diagnostics build to find it.
+pub(crate) fn fail_named(what: std::fmt::Arguments) -> ! {
+    fail_with(what, false)
+}
+
+/// Whether the device has been removed (a plain query; false with no host GPU).
+pub(crate) fn device_removed() -> bool {
+    // SAFETY: a plain query.
+    host().is_some_and(|host| unsafe { host.device.GetDeviceRemovedReason() }.is_err())
+}
+
+fn fail_with(what: std::fmt::Arguments, hint: bool) -> ! {
     let mut text = what.to_string();
     if let Some(host) = host() {
         // SAFETY: a plain query.
@@ -1421,7 +1437,7 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         }
         match host.log_messages() {
             Some(first) => text.push_str(&format!("; debug layer: {first}")),
-            None if host.messages.is_none() => text.push_str(
+            None if host.messages.is_none() && hint => text.push_str(
                 "; a diagnostics build with VICTORY_D3D12_DEBUG=1 names the command",
             ),
             None => {}
@@ -1434,6 +1450,109 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     match ON_FAILURE.get() {
         Some(report) => report(&text),
         None => std::process::abort(),
+    }
+}
+
+/// The steps of a host list's close, in order ([`HostList::close_steps`]).
+pub(crate) const CLOSE_STEPS: usize = 12;
+const CLOSE_STEP_NAMES: [&str; CLOSE_STEPS] = [
+    "flush_indirect",
+    "program_stamps end_run",
+    "leave_mesh",
+    "twins_to_depth",
+    "textures_back",
+    "indirect_common",
+    "batches_common",
+    "between_common",
+    "card_budget_out",
+    "take_coming",
+    "cardmeter ends",
+    "diagnostics stamps",
+];
+
+/// Closes of host lists that fail are counted instead of ending the run, on
+/// a thread that asked for it: the close autopsy replays a recording on a
+/// list of its own, and a replay that fails is the answer, not a crash.
+pub(crate) mod quiet {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Whether this thread is inside [`quietly`], and the closes that
+        /// failed there.
+        static QUIET: Cell<(bool, u32)> = const { Cell::new((false, 0)) };
+    }
+
+    /// Whether this thread's failed closes are counted and not fatal.
+    pub(crate) fn active() -> bool {
+        QUIET.with(|q| q.get().0)
+    }
+
+    /// A close failed on this thread inside [`quietly`].
+    pub(crate) fn failed() {
+        QUIET.with(|q| {
+            let (on, n) = q.get();
+            q.set((on, n.saturating_add(1)));
+        });
+    }
+
+    thread_local! {
+        /// Resets of a host list that failed on this thread while it was
+        /// inside [`quietly`], over the thread's life (a reader takes the
+        /// difference before and after what it ran).
+        static RESETS: Cell<u32> = const { Cell::new(0) };
+        /// Whether this thread is replaying a recording on a list of the
+        /// autopsy's own that is never submitted ([`on_scratch`]).
+        static SCRATCH: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// A reset of a host list failed on this thread inside [`quietly`]: the
+    /// list is left as it is and the caller must not trust it.
+    pub(crate) fn reset_failed() {
+        RESETS.with(|r| r.set(r.get().saturating_add(1)));
+    }
+
+    /// How many resets failed on this thread inside [`quietly`], so far.
+    pub(crate) fn resets_failed() -> u32 {
+        RESETS.with(Cell::get)
+    }
+
+    /// Whether this thread replays a recording on a list of the autopsy's own
+    /// that nobody submits. The work a translation does outside the list (the
+    /// frame's passes over the descriptor heaps, uploads that wait for the
+    /// card) must not be done there: it would be done for a list that never
+    /// runs, and the frame's real lists would find it done.
+    pub(crate) fn on_scratch() -> bool {
+        SCRATCH.with(Cell::get)
+    }
+
+    /// Puts [`on_scratch`] back as it was, also on a panic.
+    struct RestoreScratch(bool);
+    impl Drop for RestoreScratch {
+        fn drop(&mut self) {
+            SCRATCH.with(|s| s.set(self.0));
+        }
+    }
+
+    /// [`quietly`] for a replay on a list that is never submitted: with
+    /// [`on_scratch`] set while `f` runs.
+    pub(crate) fn quietly_on_scratch<R>(f: impl FnOnce() -> R) -> (R, u32) {
+        let _restore = RestoreScratch(SCRATCH.with(|s| s.replace(true)));
+        quietly(f)
+    }
+
+    /// Puts the thread's earlier setting back, also on a panic.
+    struct Restore((bool, u32));
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            QUIET.with(|q| q.set(self.0));
+        }
+    }
+
+    /// Runs `f` with failed closes counted; its result and how many failed.
+    pub(crate) fn quietly<R>(f: impl FnOnce() -> R) -> (R, u32) {
+        let _restore = Restore(QUIET.with(|q| q.replace((true, 0))));
+        let result = f();
+        (result, QUIET.with(|q| q.get().1))
     }
 }
 
@@ -4263,6 +4382,9 @@ struct CardPlan {
     /// Held through completion of the DIRECT commands consuming the copy.
     upload_slot: Option<upq::Slot>,
 }
+
+/// Steps [`HostList::carry_out`] took, to be put back.
+pub(crate) struct Carried(Vec<Step>);
 
 /// One piece of submission-time work, in recorded order.
 enum Step {
@@ -10905,41 +11027,95 @@ impl HostList {
         }
     }
 
+    /// Closes the list; a close that fails ends the run ([`fail`]), or, inside
+    /// [`quiet::quietly`], is only counted.
     pub(crate) fn close(&self) {
+        if let Err(e) = self.close_result() {
+            if quiet::active() {
+                quiet::failed();
+                return;
+            }
+            fail(format_args!(
+                "a host command list did not close ({e}): a command recorded into it was invalid"
+            ));
+        }
+    }
+
+    /// [`HostList::close`] that says whether the driver accepted the list.
+    pub(crate) fn close_result(&self) -> windows::core::Result<()> {
+        self.close_steps(CLOSE_STEPS)
+    }
+
+    /// The first `upto` of the [`CLOSE_STEPS`] a close records, in the order
+    /// a close does them, then the driver's `Close`. The close autopsy
+    /// (`crate::list::autopsy`) uses it to tell which step of a close
+    /// recorded what the driver refused; [`HostList::close_result`] is all of
+    /// them, so the order is written once.
+    pub(crate) fn close_steps(&self, upto: usize) -> windows::core::Result<()> {
+        self.close_with(upto, usize::MAX)
+    }
+
+    /// [`HostList::close_steps`] with step `leave` not done (`usize::MAX`:
+    /// none): the autopsy goes on with a list whose close step it found to
+    /// be the one the driver refused.
+    pub(crate) fn close_with(&self, upto: usize, leave: usize) -> windows::core::Result<()> {
         let _closing = crate::timeline::span("closing a host list");
+        // Whether step `n` is done: ten compares of small numbers in a close
+        // that records into a command list.
+        let step = |n: usize| upto > n && leave != n;
         self.left_open[0].store(0, Ordering::Release);
-        self.flush_indirect();
-        // The run of draws open here ends with the title's last draw (and
-        // the executions held back, just recorded), not with what we record
-        // below to close the list.
-        if program_stamps::on() {
+        // Step 0. The run of draws open here ends with the title's last draw
+        // (and the executions held back, just recorded), not with what we
+        // record below to close the list.
+        if step(0) {
+            self.flush_indirect();
+        }
+        if step(1) && program_stamps::on() {
             program_stamps::end_run(self);
         }
-        self.leave_mesh();
-        self.twins_to_depth(false);
-        self.textures_back();
-        let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if let Some((scratch, _)) = scratch {
-            if close_lean() >= 2 {
-                self.deferred().indirect_readable = 0;
-            } else {
-                self.indirect_common(&scratch);
+        if step(2) {
+            self.leave_mesh();
+        }
+        if step(3) {
+            self.twins_to_depth(false);
+        }
+        if step(4) {
+            self.textures_back();
+        }
+        if step(5) {
+            let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some((scratch, _)) = scratch {
+                if close_lean() >= 2 {
+                    self.deferred().indirect_readable = 0;
+                } else {
+                    self.indirect_common(&scratch);
+                }
             }
         }
-        self.batches_common();
-        self.between_common();
-        self.card_budget_out();
-        if !coming_at_submit() {
+        if step(6) {
+            self.batches_common();
+        }
+        if step(7) {
+            self.between_common();
+        }
+        if step(8) {
+            self.card_budget_out();
+        }
+        if step(9) && !coming_at_submit() {
             self.take_coming();
         }
-        crate::cardmeter::end(&self.list, crate::cardmeter::Span::from_raw(self.pipeline_meter.swap(u32::MAX, Ordering::Relaxed)));
-        crate::cardmeter::end_named(
-            &self.list,
-            crate::cardmeter::Span::from_raw(self.meter.swap(u32::MAX, Ordering::Relaxed)),
-            &self.pipelines.lock().unwrap_or_else(|e| e.into_inner()),
-        );
+        if step(10) {
+            crate::cardmeter::end(&self.list, crate::cardmeter::Span::from_raw(self.pipeline_meter.swap(u32::MAX, Ordering::Relaxed)));
+            crate::cardmeter::end_named(
+                &self.list,
+                crate::cardmeter::Span::from_raw(self.meter.swap(u32::MAX, Ordering::Relaxed)),
+                &self.pipelines.lock().unwrap_or_else(|e| e.into_inner()),
+            );
+        }
         #[cfg(feature = "diagnostics")]
-        if let Some((heap, back)) = self.stamps() {
+        if step(11)
+            && let Some((heap, back)) = self.stamps()
+        {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
             // SAFETY: an open list, our heap and read-back buffer.
             unsafe {
@@ -10948,11 +11124,21 @@ impl HostList {
             }
         }
         // SAFETY: our list.
-        if let Err(e) = unsafe { self.list.Close() } {
-            fail(format_args!(
-                "a host command list did not close ({e}): a command recorded into it was invalid"
-            ));
-        }
+        unsafe { self.list.Close() }
+    }
+
+    /// The name of [`HostList::close_steps`] step `step` (0 based), for the
+    /// autopsy's report.
+    pub(crate) fn close_step_name(step: usize) -> &'static str {
+        CLOSE_STEP_NAMES.get(step).copied().unwrap_or("the driver's Close")
+    }
+
+    /// The state the list tracks for a title texture's host copy as it
+    /// stands (none: the list has not used the texture), for the autopsy's
+    /// report.
+    pub(crate) fn tracked_state(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> Option<u32> {
+        let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        states.get(&(std::sync::Arc::as_ptr(copy) as usize)).map(|entry| entry.1)
     }
 
     /// `work` finds, on a thread of ours, refreshes that belong at this
@@ -10962,6 +11148,35 @@ impl HostList {
         let at = self.deferred().copies.len();
         let coming = aside::begin(work);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = Some((at, coming));
+    }
+
+    /// The host work and buffer refreshes the list's steps hold, taken out of
+    /// them, for the close autopsy: it translates a list that failed to close
+    /// again after a [`HostList::reset`], which drops every step, and some of
+    /// what those steps do is not recorded by any call of the title (the
+    /// slot flips and refreshes of the frame's passes over the descriptor
+    /// heaps, which run once a frame and are not made again). The refreshes
+    /// that were still to come are among the steps already: the close took
+    /// them ([`HostList::take_coming`]). Put back with
+    /// [`HostList::carry_in`].
+    pub(crate) fn carry_out(&self) -> Carried {
+        let mut deferred = self.deferred();
+        let (kept, rest): (Vec<Step>, Vec<Step>) =
+            std::mem::take(&mut deferred.copies).into_iter().partition(|s| matches!(s, Step::Host(..) | Step::Refresh(..)));
+        deferred.copies = rest;
+        Carried(kept)
+    }
+
+    /// Puts what [`HostList::carry_out`] took among the steps again, ahead of
+    /// those the list recorded since. The calls translated again record their
+    /// own host work and refreshes a second time; that is harmless, because a
+    /// list's host work is run at every submission of it and a refresh only
+    /// brings a range up to date.
+    pub(crate) fn carry_in(&self, carried: Carried) {
+        let mut deferred = self.deferred();
+        deferred.copies.splice(0..0, carried.0);
+        // The places noted for joining refreshes moved with the steps.
+        deferred.open.clear();
     }
 
     /// The refreshes that were still to come are put among the steps: at the
@@ -11221,6 +11436,13 @@ impl HostList {
             // SAFETY: the list is not executing; a fresh allocator is new
             // and empty.
             if !fresh && let Err(e) = unsafe { allocator.Reset() } {
+                // On a list of the close autopsy's: counted, and the autopsy
+                // gives up on the list ([`quiet`]); the run then ends with the
+                // text of the close that failed.
+                if quiet::active() {
+                    quiet::reset_failed();
+                    return;
+                }
                 fail(format_args!("{}", reset_error("allocator", &e)));
             }
             // A reset refused for want of memory is asked again once the spares are
@@ -11231,6 +11453,10 @@ impl HostList {
                 free_all_spares,
             );
             match reset {
+                Err(_) if quiet::active() => {
+                    quiet::reset_failed();
+                    return;
+                }
                 Err(e) => fail(format_args!("{}", reset_error("list", &e))),
                 Ok(()) if freed != 0 => {
                     short::COUNTS[5].fetch_add(1, Ordering::Relaxed);

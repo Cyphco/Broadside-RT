@@ -452,9 +452,9 @@ impl Recording {
         // Every stream of a sampled list is timed, at the call and on the workers.
         let sample = self.sampled.then(Sample::new);
         #[cfg(not(test))]
-        let (calls, closed) = translate(back, stream, || self.abandoned.load(Acquire), sample);
+        let Translated { calls, closed, failed } = translate(back, stream, || self.abandoned.load(Acquire), sample);
         #[cfg(test)]
-        let (calls, closed) = {
+        let Translated { calls, closed, failed } = {
             drop(sample);
             tests::translate(back, stream)
         };
@@ -473,7 +473,22 @@ impl Recording {
         if repeat::on() {
             held(&self.inner).us += us;
         }
-        closed
+        // The driver refused the list at its close: the autopsy (only here,
+        // after the failure; a close that worked costs nothing more) finds
+        // the call, then ends the run or goes on ([`super::autopsy`]).
+        match failed {
+            Some(error) => self.failed_close(back, stream, error),
+            None => closed,
+        }
+    }
+
+    /// The close of the list `back` failed at the end of `stream`: the
+    /// streams translated before it are copied (under the lock, which is
+    /// not held while they are replayed) for [`super::autopsy`]. Whether
+    /// the list closed after all.
+    fn failed_close(&self, back: This, stream: &[u64], error: windows::core::Error) -> bool {
+        let kept = held(&self.inner).kept.clone();
+        super::autopsy::after_failed_close(self.kind, back, &kept, stream, error)
     }
 
     /// A stream is translated (`handed`: one that was handed over).
@@ -746,6 +761,25 @@ macro_rules! plain {
             }
             true
         }
+        /// The call `op` with its arguments as the names they have here
+        /// and their words in hex, if it is one of them (the close
+        /// autopsy's report).
+        fn describe_plain(op: u64, w: &[u64]) -> Option<String> {
+            match op {
+                $(n if n == Plain::$op as u64 => {
+                    #[allow(unused_mut, unused_variables)]
+                    let mut words = w.iter();
+                    #[allow(unused_mut)]
+                    let mut args: Vec<String> = Vec::new();
+                    $({
+                        let value: $t = Word::unword(words.next().copied().unwrap_or(0));
+                        args.push(format!("{}: {:#x}", stringify!($a), Word::word(value)));
+                    })*
+                    Some(format!("{}({})", stringify!($name), args.join(", ")))
+                })*
+                _ => None,
+            }
+        }
     };
 }
 
@@ -784,10 +818,10 @@ plain! {
 const fn after(n: u64) -> u64 {
     Plain::END as u64 + n
 }
-const RESET: u64 = after(0);
-const CLOSE: u64 = after(1);
-const UPLOAD: u64 = after(2);
-const BARRIER: u64 = after(3);
+pub(super) const RESET: u64 = after(0);
+pub(super) const CLOSE: u64 = after(1);
+pub(super) const UPLOAD: u64 = after(2);
+pub(super) const BARRIER: u64 = after(3);
 const BARRIER_GROUPS: u64 = after(4);
 const VIEWPORTS: u64 = after(5);
 const SCISSORS: u64 = after(6);
@@ -800,9 +834,86 @@ const VERTEX_BUFFERS: u64 = after(12);
 const TARGETS: u64 = after(13);
 const CLEAR_RTV: u64 = after(14);
 const CLEAR_DSV: u64 = after(15);
-const COPY_TEXTURE: u64 = after(16);
+pub(super) const COPY_TEXTURE: u64 = after(16);
 /// Work of ours (`super::external`), boxed.
-const EXTERNAL: u64 = after(17);
+pub(super) const EXTERNAL: u64 = after(17);
+/// A clear of an unordered access view of the title's ([`super::clear_uav`]):
+/// plain data, so that it can be translated again. Words: the resource, the
+/// flags (bit 0: floats, bit 1: a view description follows), the rectangle
+/// count, the description (ten u32, zeros for none), four values, then the
+/// rectangles.
+pub(super) const CLEAR_UAV: u64 = after(18);
+
+/// The plain calls the autopsy reads the resources of.
+pub(super) const OP_COPY_RESOURCE: u64 = Plain::COPY_RESOURCE as u64;
+pub(super) const OP_COPY_RESOURCE_X: u64 = Plain::COPY_RESOURCE_X as u64;
+pub(super) const OP_RESOLVE: u64 = Plain::RESOLVE as u64;
+
+/// Words of the plain calls the autopsy's tests write.
+#[cfg(test)]
+pub(super) mod describe_test {
+    use super::Plain;
+    pub(in super::super) const DRAW: u64 = Plain::DRAW as u64;
+    /// One past the last plain call.
+    pub(in super::super) const PLAIN_END: u64 = Plain::END as u64;
+}
+
+/// The words that are not plain calls, by name.
+const NAMED: [(u64, &str); 19] = [
+    (RESET, "reset"),
+    (CLOSE, "close"),
+    (UPLOAD, "upload"),
+    (BARRIER, "barrier"),
+    (BARRIER_GROUPS, "barrier_groups"),
+    (VIEWPORTS, "viewports"),
+    (SCISSORS, "scissors"),
+    (BLEND_FACTOR, "blend_factor"),
+    (HEAPS, "heaps"),
+    (COMPUTE_CONSTANTS, "compute_constants"),
+    (GRAPHICS_CONSTANTS, "graphics_constants"),
+    (INDEX_BUFFER, "index_buffer"),
+    (VERTEX_BUFFERS, "vertex_buffers"),
+    (TARGETS, "targets"),
+    (CLEAR_RTV, "clear_rtv"),
+    (CLEAR_DSV, "clear_dsv"),
+    (COPY_TEXTURE, "copy_texture_region"),
+    (EXTERNAL, "external"),
+    (CLEAR_UAV, "clear_uav"),
+];
+
+/// Words of a call shown at most by [`describe_op`].
+const DESCRIBED_WORDS: usize = 32;
+
+/// The call `op` with arguments `w` as one line: a plain call by its name and
+/// its arguments' names, any other by its name and words (at most
+/// [`DESCRIBED_WORDS`] of them, so a garbled length cannot flood the log).
+pub(super) fn describe_op(op: u64, w: &[u64]) -> String {
+    if let Some(text) = describe_plain(op, w) {
+        return text;
+    }
+    let shown: Vec<String> = w.iter().take(DESCRIBED_WORDS).map(|word| format!("{word:#x}")).collect();
+    let more = if w.len() > DESCRIBED_WORDS { format!(", ... {} words", w.len()) } else { String::new() };
+    match NAMED.iter().find(|(named, _)| *named == op) {
+        Some((_, name)) => format!("{name}({}{more})", shown.join(", ")),
+        None => format!("op {op}({}{more})", shown.join(", ")),
+    }
+}
+
+/// [`translate_with`] of `words` as they are, with no clock and nothing
+/// left out: what the close autopsy runs on a list of its own.
+pub(super) fn replay(list: This, words: &[u64]) -> Translated {
+    translate_with(list, words, || false, NoClock)
+}
+
+/// A list of ours nobody uses, closed, for the close autopsy.
+pub(super) fn scratch_list(kind: u32) -> This {
+    back_list(kind)
+}
+
+/// Gives back a list [`scratch_list`] gave.
+pub(super) fn give_scratch(list: This) {
+    held(&BACKS).push(list as usize);
+}
 
 /// Writes down work of ours at this place of a title list's stream
 /// ([`super::external`]); gives it back if the list is not written down.
@@ -818,6 +929,38 @@ pub(super) fn put_external(this: This, work: super::External) -> Result<(), supe
     let _fb = crate::frame_bound::call(crate::frame_bound::Call::List);
     front.put(EXTERNAL, &[Box::into_raw(Box::new(work)) as u64]);
     Ok(())
+}
+
+/// Writes down a clear of an unordered access view of the title's list `this`
+/// ([`CLEAR_UAV`]); gives back false if the list is not written down (the
+/// caller then runs it as work of ours, [`super::external`]).
+pub(super) fn put_clear_uav(
+    this: This,
+    resource: This,
+    desc: Option<[u32; 10]>,
+    values: super::ClearValues,
+    count: u32,
+    rects: *const Rect,
+) -> bool {
+    if this.is_null() || !wanted() || !on() {
+        return false;
+    }
+    let front = front(this);
+    if front.closed || front.recording.is_none() {
+        return false;
+    }
+    let (float, bits) = match values {
+        super::ClearValues::Uint(v) => (0u64, v),
+        super::ClearValues::Float(v) => (1u64, v.map(f32::to_bits)),
+    };
+    let count = if rects.is_null() { 0 } else { count };
+    let described = desc.unwrap_or_default();
+    front.put_with(
+        CLEAR_UAV,
+        &[resource as u64, float | u64::from(desc.is_some()) << 1, u64::from(count)],
+        &[bytes_of(described.as_ptr(), 10), bytes_of(bits.as_ptr(), 4), bytes_of(rects, count as usize)],
+    );
+    true
 }
 
 /// The bytes of `count` things at `items` (none if null).
@@ -1238,11 +1381,20 @@ impl Clock for Sample {
     }
 }
 
+/// What [`translate_with`] did: the calls made, whether the last one closed the
+/// list, and the driver's refusal if the close failed.
+#[derive(Debug)]
+pub(super) struct Translated {
+    pub(super) calls: u64,
+    pub(super) closed: bool,
+    pub(super) failed: Option<windows::core::Error>,
+}
+
 /// Makes the calls of a stream on `list`: how many, and whether the last one
-/// closed it. Once `left` says so only what must not be lost is done. `sample`
+/// closed it (and the driver's refusal if it did not close). Once `left` says so only what must not be lost is done. `sample`
 /// times the calls by kind (a sampled list's stream, `VICTORY_LIST_CLOCK`);
 /// none: the loop has no clock in it.
-fn translate(list: This, stream: &[u64], left: impl Fn() -> bool, sample: Option<Sample>) -> (u64, bool) {
+fn translate(list: This, stream: &[u64], left: impl Fn() -> bool, sample: Option<Sample>) -> Translated {
     match sample {
         Some(sample) => translate_with(list, stream, left, sample),
         None => translate_with(list, stream, left, NoClock),
@@ -1250,8 +1402,8 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool, sample: Option
 }
 
 /// [`translate`] with the clock chosen.
-fn translate_with(list: This, stream: &[u64], left: impl Fn() -> bool, mut clock: impl Clock) -> (u64, bool) {
-    let (mut i, mut calls, mut closed) = (0, 0, false);
+fn translate_with(list: This, stream: &[u64], left: impl Fn() -> bool, mut clock: impl Clock) -> Translated {
+    let (mut i, mut calls, mut closed, mut failed) = (0, 0, false, None);
     let mut skip = left();
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
@@ -1293,7 +1445,8 @@ fn translate_with(list: This, stream: &[u64], left: impl Fn() -> bool, mut clock
                 super::reset(list, allocator, w[0] as This);
             }
             CLOSE => {
-                super::close(list);
+                // (A refusal is told to the caller, which looks for the call.)
+                failed = super::close_checked(list).err();
                 closed = true;
             }
             BARRIER => {
@@ -1352,6 +1505,21 @@ fn translate_with(list: This, stream: &[u64], left: impl Fn() -> bool, mut clock
                     at(w, 3 + RECORD, n),
                 );
             }
+            CLEAR_UAV => {
+                // Ten words of the call's own before the rectangles; a
+                // stream that says more rectangles than it holds is not made.
+                let count = w.get(2).copied().unwrap_or(0) as usize;
+                if w.len() >= 10 && count <= (w.len() - 10) / 2 {
+                    let desc = (w[1] & 2 != 0).then(|| std::array::from_fn(|k| (w[3 + k / 2] >> (32 * (k % 2))) as u32));
+                    let bits: [u32; 4] = std::array::from_fn(|k| (w[8 + k / 2] >> (32 * (k % 2))) as u32);
+                    let values = if w[1] & 1 != 0 {
+                        super::ClearValues::Float(bits.map(f32::from_bits))
+                    } else {
+                        super::ClearValues::Uint(bits)
+                    };
+                    super::run_external(list, super::clear_uav_work(w[0] as usize, desc, values, count as u32, at(w, 10, count)));
+                }
+            }
             COPY_TEXTURE => {
                 let step = size_of::<CopyLocation>().div_ceil(8);
                 let boxed = (w[1] >> 32) as usize;
@@ -1369,7 +1537,7 @@ fn translate_with(list: This, stream: &[u64], left: impl Fn() -> bool, mut clock
         }
     }
     clock.flush();
-    (calls, closed)
+    Translated { calls, closed, failed }
 }
 
 /// The table of a list whose calls are written down: that of the others with
@@ -1671,7 +1839,7 @@ mod tests {
 
     /// [`super::translate`] in the tests: no list is made, the calls are
     /// written into [`LOG`].
-    pub(super) fn translate(_list: This, stream: &[u64]) -> (u64, bool) {
+    pub(super) fn translate(_list: This, stream: &[u64]) -> Translated {
         let (mut i, mut calls, mut closed) = (0, 0, false);
         while i < stream.len() {
             let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
@@ -1684,7 +1852,7 @@ mod tests {
                 held(&LOG).push((w[0], TITLE.get()));
             }
         }
-        (calls, closed)
+        Translated { calls, closed, failed: None }
     }
 
     /// A list that binds a pipeline of the bake is translated at the
@@ -1818,13 +1986,14 @@ mod tests {
         f.put(Plain::TOPOLOGY as u64, &[4]);
         f.put(EXTERNAL, &[Box::into_raw(Box::new(make())) as u64]);
         let s = std::mem::take(&mut f.words);
-        let (calls, closed) = super::translate(std::ptr::null(), &s, || true, None);
-        assert_eq!((calls, closed), (3, false));
+        let done = super::translate(std::ptr::null(), &s, || true, None);
+        assert_eq!((done.calls, done.closed), (3, false));
         assert_eq!((ran.load(Relaxed), dropped.load(Relaxed)), (0, 2));
         // Not let go of, but without a host list behind it: dropped unrun.
         f.put(EXTERNAL, &[Box::into_raw(Box::new(make())) as u64]);
         let s = std::mem::take(&mut f.words);
-        assert_eq!(super::translate(std::ptr::null(), &s, || false, None), (1, false));
+        let done = super::translate(std::ptr::null(), &s, || false, None);
+        assert_eq!((done.calls, done.closed), (1, false));
         assert_eq!((ran.load(Relaxed), dropped.load(Relaxed)), (0, 3));
         f.recording = None;
     }
@@ -1834,7 +2003,7 @@ mod tests {
     #[test]
     fn every_call_word_has_its_kind() {
         use Plain as P;
-        let table: [(u64, usize); 47] = [
+        let table: [(u64, usize); 48] = [
             (P::TOPOLOGY as u64, 8),
             (P::STENCIL_REF as u64, 8),
             (P::DEPTH_BOUNDS as u64, 8),
@@ -1882,6 +2051,7 @@ mod tests {
             (CLEAR_DSV, 8),
             (COPY_TEXTURE, 6),
             (EXTERNAL, 8),
+            (CLEAR_UAV, 8),
         ];
         for (op, kind) in table {
             assert_eq!(kind_of(op), kind, "word {op}");
@@ -1953,13 +2123,14 @@ mod tests {
         let stream = words(&ops);
         let at = |kind: usize| CLOCK[kind * 2].load(Relaxed);
         let before: Vec<u64> = (0..KINDS.len()).map(at).collect();
-        let (calls, closed) = super::translate(std::ptr::null(), &stream, || true, Some(Sample::new()));
-        assert_eq!((calls, closed), (6, false));
+        let done = super::translate(std::ptr::null(), &stream, || true, Some(Sample::new()));
+        assert_eq!((done.calls, done.closed), (6, false));
         let added: Vec<u64> = (0..KINDS.len()).map(|k| at(k) - before[k]).collect();
         assert_eq!(added, [2, 0, 1, 0, 1, 1, 0, 0, 1]);
         // Without a sample the clock is not touched.
         let before: Vec<u64> = (0..KINDS.len()).map(at).collect();
-        assert_eq!(super::translate(std::ptr::null(), &stream, || true, None), (6, false));
+        let done = super::translate(std::ptr::null(), &stream, || true, None);
+        assert_eq!((done.calls, done.closed), (6, false));
         assert_eq!((0..KINDS.len()).map(at).collect::<Vec<_>>(), before);
     }
 

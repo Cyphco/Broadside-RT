@@ -19,6 +19,8 @@ use crate::queue::Written;
 use crate::resource::PAGEABLE_IIDS;
 
 #[cfg(windows)]
+mod autopsy;
+#[cfg(windows)]
 pub(crate) mod thin;
 
 const ALLOCATOR_IIDS: [Iid; 4] = [
@@ -925,6 +927,31 @@ extern "system" fn close(this: This) -> HRESULT {
     }
     S_OK
 }
+/// [`close`] for a list whose calls are translated on a thread of ours: says
+/// whether the driver took the list, and does not end the run if it did not
+/// (the close autopsy looks for the call, [`autopsy`]). Null, or a list with
+/// no host list, recorded nothing and is taken.
+#[cfg(windows)]
+pub(super) fn close_checked(this: This) -> windows::core::Result<()> {
+    let _called = crate::timeline::span("the title's Close");
+    check_put(&[this], "Close");
+    match host_list(this) {
+        Some(host) => host.close_result(),
+        None => Ok(()),
+    }
+}
+
+/// The close of a list that records the first `upto` steps of it only
+/// ([`crate::host::HostList::close_steps`]), leaving out step `leave` (none:
+/// `usize::MAX`), for the close autopsy.
+#[cfg(windows)]
+fn close_part(this: This, upto: usize, leave: usize) -> windows::core::Result<()> {
+    match host_list(this) {
+        Some(host) => host.close_with(upto, leave),
+        None => Ok(()),
+    }
+}
+
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
     if allocator.is_null() {
         return E_INVALIDARG;
@@ -2091,7 +2118,6 @@ fn clear_uav(
 ) {
     #[cfg(windows)]
     {
-        use windows::Win32::Foundation::RECT;
         let Some(crate::descriptor::View::Unordered(viewed, _, desc)) =
             crate::descriptor::view(cpu)
         else {
@@ -2109,19 +2135,39 @@ fn clear_uav(
         } else {
             resource as usize
         };
-        let rects: Vec<RECT> = if count > 0 && !rects.is_null() {
-            // SAFETY: the title passes `count` rectangles, laid out as the host's.
-            unsafe { std::slice::from_raw_parts(rects.cast::<RECT>(), count as usize) }.to_vec()
-        } else {
-            Vec::new()
-        };
-        external(
-            this,
-            Box::new(move |list| clear_uav_on_host(list, resource as This, desc, values, &rects)),
-        );
+        // Written down as plain data where the list's calls are translated on
+        // threads of ours: the close autopsy can then translate it again
+        // (work of ours boxed with `external` cannot be).
+        if thin::put_clear_uav(this, resource as This, desc, values, count, rects) {
+            return;
+        }
+        external(this, clear_uav_work(resource, desc, values, count, rects));
     }
     #[cfg(not(windows))]
     let _ = (this, cpu, resource, values, count, rects);
+}
+
+/// The work of a clear of an unordered access view ([`clear_uav`]) at its place
+/// in a list's calls: run when the title calls it, or when the translation of
+/// what [`thin::put_clear_uav`] wrote down reaches it (and again by the close
+/// autopsy's).
+#[cfg(windows)]
+fn clear_uav_work(
+    resource: usize,
+    desc: Option<[u32; 10]>,
+    values: ClearValues,
+    count: u32,
+    rects: *const Rect,
+) -> External {
+    use windows::Win32::Foundation::RECT;
+    let rects: Vec<RECT> = if count > 0 && !rects.is_null() {
+        // SAFETY: `count` rectangles, laid out as the host's: the title's, or
+        // the words of the stream that hold them.
+        unsafe { std::slice::from_raw_parts(rects.cast::<RECT>(), count as usize) }.to_vec()
+    } else {
+        Vec::new()
+    };
+    Box::new(move |list| clear_uav_on_host(list, resource as This, desc, values, &rects))
 }
 
 /// The views clears take: a ring of slots in a shader-visible heap and the
