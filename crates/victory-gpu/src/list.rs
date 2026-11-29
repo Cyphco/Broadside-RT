@@ -308,6 +308,13 @@ impl Detached {
         // The submitted host recording was taken from the title list.
         self._state.tables_done(true);
     }
+
+    /// Gives the list's scratch chunks to the next lists once its submission
+    /// has landed ([`crate::host::HostList::release_scratch`]), like
+    /// [`Self::release_tables`].
+    pub(crate) fn release_scratch(&self) {
+        self.host.release_scratch();
+    }
 }
 
 /// A host list that has run and waits to be used again, the bytes of
@@ -934,10 +941,15 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         }
     }
     #[cfg(windows)]
-    with_state(this, |host, state| {
-        host.reset();
-        state.reset(pipeline);
-    });
+    if let Some(host) = host_list_held(this) {
+        // Not counted as a recorded call when the list is still as it was
+        // left open ([`crate::host::HostList::title_reset_call`]).
+        host.title_reset_call();
+        with_state_on(Some(host), this, "reset", |host, state| {
+            host.reset();
+            state.reset(pipeline);
+        });
+    }
     crate::pipeline::bound(pipeline);
     #[cfg(not(windows))]
     let _ = this;
@@ -2837,6 +2849,8 @@ extern "system" fn execute_indirect(
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         with_state_on(host_list_held(this), this, "execute_indirect", |list, s| {
+            // Records without a title call: the list is no longer untouched.
+            list.indirect_on_replacement();
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
         });
     } else {
@@ -4068,6 +4082,99 @@ mod tests {
         assert_eq!(writes(3, &global([[1, 2], [4, 8]])), GroupWrites::Ended);
         // SAFETY: nothing is read.
         assert_eq!(unsafe { group_writes(std::ptr::null(), 2) }, GroupWrites::Ended);
+    }
+
+    /// The title's reset of a list left open and untouched is not counted as
+    /// a recorded call, and the host list's reset keeps it open; any recorded
+    /// call, a held indirect execution, an indirect execution or a change of
+    /// the list's epoch makes it an ordinary reset. Run in a process of its
+    /// own, so that no other test moves the process-wide count of lists kept
+    /// open. Skipped without a host GPU.
+    #[cfg(windows)]
+    #[test]
+    fn title_reset_is_not_a_recorded_call_on_an_untouched_list() {
+        const CHILD: &str = "VICTORY_TEST_RESET_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["list::tests::title_reset_is_not_a_recorded_call_on_an_untouched_list", "--exact", "--nocapture"])
+                .env(CHILD, "1")
+                .env("VICTORY_FRESH_OPEN", "1")
+                .env("VICTORY_THIN", "0")
+                .env("VICTORY_CUT_WRITES", "0")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        if crate::host::host().is_none() {
+            eprintln!("SKIPPED: no D3D12 device");
+            return;
+        }
+        let null = std::ptr::null();
+        let (mut allocator, mut list) = (null, null);
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+        assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list), S_OK);
+        assert_eq!(close(list), S_OK);
+        // Submitted: the title's list has a new host list, left open.
+        let _submitted = detach(&[list]);
+        let reset = slot::<extern "system" fn(This, This, This) -> HRESULT>(list, 0x50);
+        let reused = crate::host::HostList::reused_open_lists;
+        // The replacement may be a recycled list that has counted before.
+        let base = host_list_held(list).expect("a host list").title_calls();
+        let kept = reused();
+        assert_eq!(reset(list, allocator, null), S_OK);
+        let calls = || host_list_held(list).expect("a host list").title_calls();
+        // Reset after the detach: nothing counted, the open list kept.
+        assert_eq!(calls(), base, "the reset of an untouched list counted itself");
+        assert_eq!(reused(), kept + 1, "the reset of an untouched list did not keep it open");
+
+        // Reset after a recorded call: counted, the ordinary reset.
+        host_list_held(list).unwrap().leave_open();
+        let mut value = 0u32;
+        write32(list, std::ptr::from_mut(&mut value) as u64, 9, 0, 0);
+        let written = calls();
+        assert_eq!(written, base + 1, "the write is a title call");
+        assert_eq!(reset(list, allocator, null), S_OK);
+        assert_eq!(calls(), written + 1, "a recorded command needs the ordinary reset");
+        assert_eq!(reused(), kept + 1, "a recorded command's list was kept open");
+
+        // Reset with an indirect execution held back: ordinary.
+        host_list_held(list).unwrap().leave_open();
+        host_list_held(list).unwrap().hold_indirect();
+        let held = calls();
+        assert_eq!(reset(list, allocator, null), S_OK);
+        assert_eq!(calls(), held + 1, "a held indirect execution needs the ordinary reset");
+        assert_eq!(reused(), kept + 1, "a list with an indirect execution held back was kept open");
+
+        // A change of the list's epoch since it was left open: ordinary.
+        host_list_held(list).unwrap().leave_open();
+        host_list_held(list).unwrap().changed_something();
+        let changed = calls();
+        assert_eq!(reset(list, allocator, null), S_OK);
+        assert_eq!(calls(), changed + 1, "a changed list needs the ordinary reset");
+        assert_eq!(reused(), kept + 1, "a changed list was kept open");
+
+        // An indirect execution counts no title call but is recorded, so
+        // the reset after it is ordinary.
+        let signature = crate::signature::test_signature(2, 12);
+        let arguments = crate::resource::test_buffer(12);
+        host_list_held(list).unwrap().leave_open();
+        let before = calls();
+        execute_indirect(list, signature, 1, arguments, 0, null, 0);
+        assert_eq!(calls(), before, "an indirect execution is not a title call");
+        assert_eq!(reset(list, allocator, null), S_OK);
+        assert_eq!(calls(), before + 1, "an indirect execution needs the ordinary reset");
+        assert_eq!(reused(), kept + 1, "a list with an indirect execution was kept open");
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        assert_eq!(release(arguments), 0);
+        assert_eq!(release(signature), 0);
+        assert_eq!(list_release(list), 0);
+        assert_eq!(allocator_release(allocator), 0);
     }
 
     #[test]

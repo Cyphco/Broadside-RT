@@ -116,8 +116,9 @@ pub(super) fn give_uavs(buffers: Vec<(ID3D12Resource, u64)>) {
     {
         let mut spare = UAV_SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (buffer, size) in buffers {
+            // Nothing is evicted for a buffer that does not fit, as before.
             let rejected = if pool_on && size <= UAV_SPARE_MAX_ITEM {
-                spare.give(buffer, size, limit)
+                spare.give(buffer, size, limit, false).pop().map(|(buffer, _)| buffer)
             } else {
                 Some(buffer)
             };
@@ -305,12 +306,12 @@ mod tests {
     fn trim_above_and_trim_to_preserve_warm_floor_and_evict_oldest() {
         let mut spare: Spare<u32> = Spare::new();
         for id in 1..=6 {
-            assert_eq!(spare.give(id, 8 << 20, 256 << 20), None);
+            assert!(spare.give(id, 8 << 20, 256 << 20, false).is_empty());
         }
         assert_eq!(spare.bytes, 48 << 20);
-        // First window primes `low` without evicting.
+        // First window primes `old` without evicting.
         assert!(spare.trim_above(16 << 20).is_empty());
-        assert_eq!(spare.low, 48 << 20);
+        assert_eq!(spare.old, 6);
 
         // Second idle window trims down to the 16 MiB warm floor, oldest first.
         let evicted = spare.trim_above(16 << 20);

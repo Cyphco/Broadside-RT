@@ -86,6 +86,7 @@ pub(super) fn tick(now: u64) {
     let [list_trims, prelude_trims] = [0, 1].map(|i| count(&super::ALLOCATOR_TRIMS[i]));
     let trimmed_lists = count(&crate::list::TRIMMED_LISTS);
     let spare_trimmed = count(&super::SPARE_TRIMMED);
+    let spare_evicted = count(&super::SPARE_EVICTED);
 
     // The packed budgets (`VICTORY_BUDGET_PACK`): the two lengths are copied
     // out, so the lock is gone before anything is logged.
@@ -109,7 +110,7 @@ pub(super) fn tick(now: u64) {
          host lists {} alive of {} made, preludes {} alive of {} made; \
          list scratch {} chunks {} MB, of them spare {} chunks {} MB; \
          allocator trim {}: {} list and {} prelude allocators taken anew, {} idle lists destroyed, \
-         {} MB of spare scratch freed; \
+         {} MB of spare scratch freed, {} MB more to keep chunks given back to a full pool; \
          packed budgets {}: {} buffers, {} slots free; \
          slot eviction: {} textures let go {} MB, {} made again ({} within two seconds), {} given up",
         crate::frame::current(),
@@ -131,6 +132,7 @@ pub(super) fn tick(now: u64) {
         prelude_trims,
         trimmed_lists,
         spare_trimmed >> 20,
+        spare_evicted >> 20,
         pack,
         slabs,
         free,

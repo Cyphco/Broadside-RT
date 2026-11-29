@@ -988,37 +988,57 @@ fn bury_lag() -> u64 {
     })
 }
 
-/// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
-/// numbers come in order within each thread's shard.
+/// Drops what waited for submissions up to `finished` ([`bury_lag`]): on
+/// the thread that only drops ([`grave`]), or with `VICTORY_BURY_ASIDE=0`
+/// here. The numbers come in order within each thread's shard.
 fn bury(finished: u64) {
     uav_pool::drain_retired_uavs(finished);
-    let finished = finished.saturating_sub(bury_lag());
+    bury_from(&RETIRED, finished, bury_lag(), bury_aside().then(grave).flatten());
+}
+
+/// [`bury`] from `shards`: what waited for submissions up to `finished`
+/// less `lag` is taken out of each shard into one batch, which goes to
+/// `grave` in one piece, or without one (or when it is behind) is dropped
+/// here, now.
+fn bury_from<T: Send + 'static>(
+    shards: &[Mutex<std::collections::VecDeque<(u64, T)>>],
+    finished: u64,
+    lag: u64,
+    grave: Option<&grave::Grave<T>>,
+) {
+    let finished = finished.saturating_sub(lag);
     let timing = relay_timing().then(Instant::now);
-    let mut done: Vec<(u64, Retired)> = Vec::new();
+    let mut done: Vec<T> = Vec::new();
     let mut lock_time = timing.map(|_| Duration::ZERO);
-    for shard in &RETIRED {
+    for shard in shards {
         let asked = timing.map(|_| Instant::now());
         let mut retired = shard.lock().unwrap_or_else(|e| e.into_inner());
         if let (Some(asked), Some(total)) = (asked, lock_time.as_mut()) {
             *total += asked.elapsed();
         }
-        let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
-        if n > 0 {
-            done.extend(retired.drain(..n));
-        }
+        due_into(&mut retired, finished, &mut done);
     }
     if done.is_empty() && timing.is_none() {
         return;
     }
     let count = done.len();
     let drained = timing.map(|_| Instant::now());
-    drop(done);
+    // Handed to the grave, which keeps the batch when it is not behind;
+    // else dropped here.
+    let handed_off = match grave {
+        Some(grave) if count > 0 => grave.hand(done),
+        _ => {
+            drop(done);
+            false
+        }
+    };
     if let (Some(start), Some(lock_time), Some(drained)) = (timing, lock_time, drained) {
         let total = start.elapsed();
         if total >= Duration::from_millis(5) {
             tracing::info!(
                 finished,
                 objects = count,
+                handed_off,
                 thread = std::thread::current().name().unwrap_or("unnamed"),
                 total_us = total.as_micros() as u64,
                 lock_us = lock_time.as_micros() as u64,
@@ -1028,6 +1048,83 @@ fn bury(finished: u64) {
             );
         }
     }
+}
+
+/// What of `retired` (in order of the submission each waits for) waited
+/// for submissions up to `finished`, taken out.
+#[cfg(test)]
+fn due<T>(retired: &mut std::collections::VecDeque<(u64, T)>, finished: u64) -> Vec<T> {
+    let mut done = Vec::new();
+    due_into(retired, finished, &mut done);
+    done
+}
+
+/// [`due`], appended to `done` without a collect of its own (the shards'
+/// locks are held meanwhile).
+fn due_into<T>(retired: &mut std::collections::VecDeque<(u64, T)>, finished: u64, done: &mut Vec<T>) {
+    let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
+    done.extend(retired.drain(..n).map(|(_, object)| object));
+}
+
+/// The end of a landing whose last flight was `last` (0: none), the
+/// finished count already stored: `tell` gives the line its new state and
+/// wakes the waiters; `bury` lets go what waited for the flights. With the
+/// grave (`aside`) after the telling, so no waiter waits for releases;
+/// without, before it, as it always was.
+fn tell_and_bury(last: u64, aside: bool, mut bury: impl FnMut(u64), tell: impl FnOnce()) {
+    if last > 0 && !aside {
+        bury(last);
+    }
+    tell();
+    if last > 0 && aside {
+        bury(last);
+    }
+}
+
+/// Whether what [`bury`] lets go is dropped by a thread of its own
+/// ([`grave`]), and a landing tells the title and wakes its waiters before
+/// it buries (`VICTORY_BURY_ASIDE=0`: dropped by the thread that buries,
+/// the relay's after the finished count and before the line; `VICTORY_AB`
+/// can flip it while the title runs).
+pub(crate) fn bury_aside() -> bool {
+    crate::toggled!("VICTORY_BURY_ASIDE")
+}
+
+/// The thread that drops what [`bury`] lets go (`grave`); none if it could
+/// not be made (then dropped where buried).
+fn grave() -> Option<&'static grave::Grave<Retired>> {
+    static GRAVE: OnceLock<Option<grave::Grave<Retired>>> = OnceLock::new();
+    GRAVE
+        .get_or_init(|| {
+            let made = grave::Grave::new("victory-bury", grave::MOST);
+            if made.is_none() {
+                tracing::warn!("no thread to drop retired objects: the thread that buries them drops them");
+            }
+            made
+        })
+        .as_ref()
+}
+
+/// For the relay's line: who dropped what [`bury`] let go, per frame.
+fn graveyard(frames: f64) -> String {
+    let aside = bury_aside();
+    // Switched off: no thread is started just to report on it.
+    if !aside {
+        return "what landed submissions let go was dropped by the thread that lands (VICTORY_BURY_ASIDE=0)".into();
+    }
+    let Some(grave) = grave() else {
+        return "what landed submissions let go was dropped by the thread that lands (no thread of its own)".into();
+    };
+    let c = grave.counts();
+    let take = |a: &std::sync::atomic::AtomicU64| a.swap(0, Ordering::Relaxed) as f64 / frames;
+    let (dropped, us, batches, behind) = (take(&c.dropped), take(&c.dropping_us), take(&c.batches), take(&c.behind));
+    let (now, most) = c.backlog();
+    format!(
+        "what landed submissions let go (VICTORY_BURY_ASIDE={}): {dropped:.0} objects dropped by the thread of its own in {batches:.1} \n         batches, {:.2} ms, {now} waiting for it now and at most {most} (it is behind past {}: the thread that buries then drops \n         them, {behind:.0} objects)",
+        u8::from(aside),
+        us / 1000.0,
+        grave::MOST,
+    )
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -2016,14 +2113,14 @@ mod tests {
     #[test]
     fn spare_pool_separates_streaming_and_reuses_wb_fallbacks() {
         let mut spare: Spare<(u32, bool)> = Spare::new();
-        assert!(spare.give((1, false), 4096, 65536).is_none());
-        assert!(spare.give((2, true), 4096, 65536).is_none());
+        assert!(spare.give((1, false), 4096, 65536, false).is_empty());
+        assert!(spare.give((2, true), 4096, 65536, false).is_empty());
         // Write-combined request skips the newer write-back entry.
         assert_eq!(take_spare_wb(&mut spare, 4096, false, |x| x.1), Some((1, false)));
         // Write-combined request never receives the remaining write-back entry.
         assert_eq!(take_spare_wb(&mut spare, 4096, false, |x| x.1), None);
         // Write-back request prefers write-back when both exist.
-        assert!(spare.give((3, false), 4096, 65536).is_none());
+        assert!(spare.give((3, false), 4096, 65536, false).is_empty());
         assert_eq!(take_spare_wb(&mut spare, 4096, true, |x| x.1), Some((2, true)));
         // After a fallback, write-back still reuses the kept write-combined chunk.
         assert_eq!(take_spare_wb(&mut spare, 4096, true, |x| x.1), Some((3, false)));
@@ -3134,20 +3231,33 @@ fn scratch_pool() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_POOL").is_none_or(|v| v != "0"))
 }
 
+/// Whether a list gives its scratch chunks back when its submission lands
+/// ([`HostList::release_scratch`]; on by default, `VICTORY_SCRATCH_AT_LANDING=0`:
+/// at its reset, as before).
+fn scratch_at_landing() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_AT_LANDING").is_none_or(|v| v != "0"))
+}
+
 /// Things of some sizes that nothing holds now, kept for whoever next asks
 /// for one of the same size.
 struct Spare<T> {
+    /// In the order they were given back: a give appends, and a take or an
+    /// eviction removes without reordering the rest.
     kept: Vec<(T, u64)>,
     bytes: u64,
-    /// The fewest bytes kept since the last [`Spare::trim`]: kept all that
-    /// while and never asked for (memory stack by skornuta,
-    /// skornuta/victory-memory-stack 57fb136, GPL-3.0).
-    low: u64,
+    /// How many of `kept`, from the front, were already kept at the last
+    /// [`Spare::trim`]: kept all the while since and never asked for (memory
+    /// stack by skornuta, skornuta/victory-memory-stack 57fb136, GPL-3.0).
+    /// They are always a prefix, by `kept`'s order. Counted by thing, not by
+    /// bytes: a count of bytes could not tell such a thing from one given
+    /// back since, of a size that fits in it.
+    old: usize,
 }
 
 impl<T> Spare<T> {
     const fn new() -> Self {
-        Spare { kept: Vec::new(), bytes: 0, low: 0 }
+        Spare { kept: Vec::new(), bytes: 0, old: 0 }
     }
 
     /// A kept thing of `size` bytes, the one given last.
@@ -3159,29 +3269,36 @@ impl<T> Spare<T> {
     fn take_if(&mut self, size: u64, pred: impl Fn(&T) -> bool) -> Option<T> {
         let at = self.kept.iter().rposition(|(t, s)| *s == size && pred(t))?;
         self.bytes -= size;
-        self.low = self.low.min(self.bytes);
+        // A thing taken from the old prefix leaves it one shorter.
+        if at < self.old {
+            self.old -= 1;
+        }
         Some(self.kept.remove(at).0)
     }
 
-    /// With [`allocator_trim`]: takes out the oldest things kept, up to the
-    /// fewest bytes kept since the last trim (none of those was asked for in
-    /// all that time), to be freed. The first trim knows no window yet and
-    /// takes nothing.
+    /// With [`allocator_trim`]: takes out the things kept since the last trim
+    /// and never asked for in all that time, to be freed. What was given back
+    /// since stays, whatever its size. The first trim knows no window yet
+    /// and takes nothing.
     fn trim(&mut self) -> Vec<(T, u64)> {
         self.trim_above(0)
     }
 
-    /// As [`Spare::trim`], keeping at least `floor` bytes warm.
+    /// As [`Spare::trim`], keeping at least `floor` bytes warm: the oldest
+    /// of the things kept all the window go while the rest of them still
+    /// come to `floor` bytes.
     fn trim_above(&mut self, floor: u64) -> Vec<(T, u64)> {
-        let mut out = Vec::new();
-        let mut left = self.low.saturating_sub(floor);
-        while let Some(at) = self.kept.iter().position(|(_, s)| *s <= left) {
-            let (thing, size) = self.kept.remove(at);
-            left -= size;
-            self.bytes -= size;
-            out.push((thing, size));
+        let old = self.old.min(self.kept.len());
+        let mut left: u64 = self.kept[..old].iter().map(|(_, s)| *s).sum();
+        let mut count = 0;
+        while count < old && left.saturating_sub(self.kept[count].1) >= floor {
+            left -= self.kept[count].1;
+            count += 1;
         }
-        self.low = self.bytes;
+        let out: Vec<(T, u64)> = self.kept.drain(..count).collect();
+        self.bytes -= out.iter().map(|(_, size)| size).sum::<u64>();
+        // Everything kept now has been kept for one window.
+        self.old = self.kept.len();
         out
     }
 
@@ -3191,7 +3308,7 @@ impl<T> Spare<T> {
         if self.bytes <= most { return Vec::new(); }
         if most == 0 {
             self.bytes = 0;
-            self.low = 0;
+            self.old = 0;
             return std::mem::take(&mut self.kept);
         }
         let mut count = 0;
@@ -3200,20 +3317,51 @@ impl<T> Spare<T> {
             count += 1;
             if self.bytes <= most { break; }
         }
-        self.low = self.low.min(self.bytes);
+        // The oldest go first: those of the old prefix before any other.
+        self.old = self.old.saturating_sub(count);
         self.kept.drain(..count).collect()
     }
 
-    /// Keeps `thing` (`size` bytes) unless that takes the kept bytes past
-    /// `most`: then it comes back.
-    fn give(&mut self, thing: T, size: u64, most: u64) -> Option<T> {
-        if self.bytes + size > most {
-            return Some(thing);
+    /// Keeps `thing` (`size` bytes). Where that takes the kept bytes past
+    /// `most`, the things kept longest go first to make room (`evict`, see
+    /// [`spare_evict`]): they were given back before everything else kept
+    /// and not asked for since, while what was just given back is of a size
+    /// in use. Gives what is not kept, to be freed: those evicted, or
+    /// `thing` itself when it is larger than `most` alone, or (`evict` off)
+    /// when it does not fit, as before.
+    fn give(&mut self, thing: T, size: u64, most: u64, evict: bool) -> Vec<(T, u64)> {
+        if size > most || (!evict && self.bytes + size > most) {
+            return vec![(thing, size)];
         }
+        let mut out = Vec::new();
+        // `kept` is in the order things were given back: the front is the
+        // oldest (a take removes, a give appends).
+        let over = (self.bytes + size).saturating_sub(most);
+        if over > 0 {
+            let (mut freed, mut count) = (0, 0);
+            while freed < over && count < self.kept.len() {
+                freed += self.kept[count].1;
+                count += 1;
+            }
+            out.extend(self.kept.drain(..count));
+            self.bytes -= freed;
+            // The oldest go first: those kept since the last trim before any
+            // given back after it.
+            self.old = self.old.saturating_sub(count);
+        }
+        // (`thing` was not kept at the last trim: it goes after `old`.)
         self.bytes += size;
         self.kept.push((thing, size));
-        None
+        out
     }
+}
+
+/// `VICTORY_SPARE_EVICT=0`: a scratch chunk given back to a full pool is
+/// freed, and the chunks kept stay, as before. On by default: the oldest
+/// kept chunks are freed to keep it.
+fn spare_evict() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SPARE_EVICT").is_none_or(|v| v != "0"))
 }
 
 /// Whether [`HostList::fill_scratch`] uses shared memory so [`card_steps`]
@@ -3318,6 +3466,45 @@ fn scratch_any_size() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_ANY_SIZE").is_none_or(|v| v != "0"))
 }
 
+/// The most bytes of scratch chunks the spare pools keep together.
+fn spare_limit() -> u64 {
+    if keep_freed() && !crate::residency::limited_host_ram() {
+        SPARE_KEPT
+    } else {
+        SPARE_MOST
+    }
+}
+
+/// Gives `things` to `spare` while they fit within `most` bytes, without
+/// evicting anything kept ([`Spare::give`] with `evict` off); the ones that
+/// do not fit are handed back, in their order.
+fn spare_split<T>(spare: &mut Spare<T>, things: Vec<(T, u64)>, most: u64) -> Vec<(T, u64)> {
+    let mut rest = Vec::new();
+    for (thing, size) in things {
+        rest.extend(spare.give(thing, size, most, false));
+    }
+    rest
+}
+
+/// [`give_chunks_to`] for a list whose submission has landed but which is
+/// reset only after the bury lag ([`HostList::release_scratch`]): the chunks
+/// the spare pool takes go there, and the others are handed back, to be
+/// freed at that reset as before (nothing is freed earlier than it was).
+/// `shared`: the chunks are of shared memory ([`SPARE_SHARED`]).
+fn spare_what_fits(chunks: Vec<(Chunk, u64)>, shared: bool) -> Vec<(Chunk, u64)> {
+    let pool = if shared { &SPARE_SHARED } else { &SPARE };
+    let mut spare = pool.lock().unwrap_or_else(|e| e.into_inner());
+    // What the other pool keeps counts against the limit, as in
+    // [`give_chunks_to`].
+    let other = ALIVE[4].load(Ordering::Relaxed).saturating_sub(spare.bytes);
+    let (count, bytes) = (chunks.len() as u64, chunks.iter().map(|c| c.1).sum::<u64>());
+    let rest = spare_split(&mut spare, chunks, spare_limit().saturating_sub(other));
+    let (left, left_bytes) = (rest.len() as u64, rest.iter().map(|c| c.1).sum::<u64>());
+    ALIVE[3].fetch_add(count - left, Ordering::Relaxed);
+    ALIVE[4].fetch_add(bytes - left_bytes, Ordering::Relaxed);
+    rest
+}
+
 /// A list is done with `chunks` (it was reset after its submissions ran,
 /// or dropped): kept for the next list, or freed past [`SPARE_MOST`] and
 /// without the pool.
@@ -3334,27 +3521,25 @@ fn give_chunks_to(chunks: Vec<(Chunk, u64)>, shared: bool) {
         let pool = if shared { &SPARE_SHARED } else { &SPARE };
         let mut spare = pool.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
-            let back = if scratch_pool() {
-                let limit = if keep_freed() && !crate::residency::limited_host_ram() {
-                    SPARE_KEPT
-                } else {
-                    SPARE_MOST
-                };
-                let other = ALIVE[4].load(Ordering::Relaxed).saturating_sub(spare.bytes);
-                spare.give(chunk, size, limit.saturating_sub(other))
-            } else {
-                Some(chunk)
-            };
-            match back {
-                None => {
-                    ALIVE[3].fetch_add(1, Ordering::Relaxed);
-                    ALIVE[4].fetch_add(size, Ordering::Relaxed);
-                }
-                Some(chunk) => {
-                    ALIVE[1].fetch_sub(1, Ordering::Relaxed);
-                    ALIVE[2].fetch_sub(size, Ordering::Relaxed);
-                    freed.push(chunk);
-                }
+            if !scratch_pool() {
+                ALIVE[1].fetch_sub(1, Ordering::Relaxed);
+                ALIVE[2].fetch_sub(size, Ordering::Relaxed);
+                freed.push(chunk);
+                continue;
+            }
+            let limit = spare_limit();
+            let other = ALIVE[4].load(Ordering::Relaxed).saturating_sub(spare.bytes);
+            // Counted as kept first: what comes back is either this chunk or
+            // chunks kept before it, and both are counted out the same way.
+            ALIVE[3].fetch_add(1, Ordering::Relaxed);
+            ALIVE[4].fetch_add(size, Ordering::Relaxed);
+            for (chunk, size) in spare.give(chunk, size, limit.saturating_sub(other), spare_evict()) {
+                ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+                ALIVE[4].fetch_sub(size, Ordering::Relaxed);
+                ALIVE[1].fetch_sub(1, Ordering::Relaxed);
+                ALIVE[2].fetch_sub(size, Ordering::Relaxed);
+                SPARE_EVICTED.fetch_add(size, Ordering::Relaxed);
+                freed.push(chunk);
             }
         }
     }
@@ -3382,6 +3567,11 @@ fn give_chunks_to(chunks: Vec<(Chunk, u64)>, shared: bool) {
     // Freed outside the lock.
     drop(freed);
 }
+
+/// Bytes of scratch chunks freed when given back to a full pool (the oldest
+/// kept ones, or the chunk itself with `VICTORY_SPARE_EVICT=0`) since the
+/// start.
+pub(crate) static SPARE_EVICTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Bytes of spare scratch chunks freed by the trim ([`allocator_trim`])
 /// since the start.
@@ -3421,9 +3611,8 @@ fn give_uploads(pooled: Vec<(Chunk, u64, bool)>) {
     let most = upload_pool_most();
     let mut freed = Vec::new();
     for (chunk, class, shared) in pooled {
-        if let Some(chunk) = UPLOAD_SPARE[usize::from(shared)].lock().unwrap_or_else(|e| e.into_inner()).give(chunk, class, most) {
-            freed.push(chunk);
-        }
+        let back = UPLOAD_SPARE[usize::from(shared)].lock().unwrap_or_else(|e| e.into_inner()).give(chunk, class, most, false);
+        freed.extend(back.into_iter().map(|(chunk, _)| chunk));
     }
     // Freed outside the lock.
     drop(freed);
@@ -3487,16 +3676,16 @@ pub fn trim_spare_chunks() -> u64 {
         let mut spare = pool.lock().unwrap_or_else(|e| e.into_inner());
         if left == 0 {
             spare.bytes = 0;
-            spare.low = 0;
+            spare.old = 0;
             freed.append(&mut spare.kept);
         } else {
             // The chunks given last are kept.
             while spare.bytes > left && !spare.kept.is_empty() {
                 let (chunk, size) = spare.kept.remove(0);
                 spare.bytes -= size;
+                spare.old = spare.old.saturating_sub(1);
                 freed.push((chunk, size));
             }
-            spare.low = spare.low.min(spare.bytes);
             left = left.saturating_sub(spare.bytes);
         }
     }
@@ -3522,7 +3711,7 @@ fn free_all_spares() -> u64 {
     let chunks: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         spare.bytes = 0;
-        spare.low = 0;
+        spare.old = 0;
         std::mem::take(&mut spare.kept)
     };
     let count = chunks.len() as u64;
@@ -3536,7 +3725,7 @@ fn free_all_spares() -> u64 {
         let mut spare = spare.lock().unwrap_or_else(|e| e.into_inner());
         bytes += spare.bytes;
         spare.bytes = 0;
-        spare.low = 0;
+        spare.old = 0;
         uploads.extend(std::mem::take(&mut spare.kept));
     }
     // Freed outside the locks.
@@ -6627,12 +6816,13 @@ fn late_line(frames: f64) {
             "the relay per frame (VICTORY_RELAY=1): {:.1} flights landed in {:.1} landings by the thread that copies back, \
              beside the submitting thread; that thread waited {:.1} ms for the card with nothing to land and {:.1} ms for \
              fetches of card copies' pieces, and was {:.1} ms landing in all (the frame line's \"copying back\" is its time; \
-             \"settles\" above are waits of other threads for it)",
+             \"settles\" above are waits of other threads for it); {}",
             r[1],
             r[0],
             r[2] / 1000.0,
             r[3] / 1000.0,
             r[4] / 1000.0,
+            graveyard(frames),
         );
         let idle = RELAY_IDLE_WAITS.load(Ordering::Relaxed);
         if idle > 0 {
@@ -6715,6 +6905,7 @@ pub(crate) mod awake;
 #[cfg(test)]
 mod bus;
 mod card_steps;
+mod grave;
 #[cfg(feature = "diagnostics")]
 mod fill_wait;
 // Read only by the device-removed report, which the diagnostics feature builds; its own
@@ -8431,6 +8622,7 @@ impl Host {
                     }
                     for detached in &mut flight.lists {
                         detached.release_tables();
+                        detached.release_scratch();
                     }
                     landed.push((flight.lists, flight.order));
                     crate::land::spent(crate::land::stat::READ_BACKS, telling)
@@ -8445,74 +8637,90 @@ impl Host {
                 }
             };
         }
-        let retire_started = trace.then(Instant::now);
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
-            bury(last);
         }
-        let retire_time = retire_started.map(|start| start.elapsed());
-        stage.next("landing: the rest");
-        self.log_messages();
-        crate::land::spent(crate::land::stat::REST, telling);
-        RELAY_STATS[4].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
-        let line_started = trace.then(Instant::now);
-        {
-            let mut line = line();
-            let Line {
-                line: items,
-                written,
-                narrow,
-                lists,
-                settling,
-                poke,
-                landed: kept,
-                in_hand,
-                landing,
-                landed_items,
-                taking,
-                ..
-            } = &mut *line;
-            kept.extend(landed);
-            *landed_items += std::mem::take(taking);
-            in_hand.clear();
-            landing.clear();
-            // What is still in the air, from the flights that are.
-            written.clear();
-            narrow.clear();
-            *lists = 0;
-            let mut ranges = Vec::new();
-            let mut narrowed = Vec::new();
-            for item in items.iter() {
-                if let Late::Run(flight) = item {
-                    *lists += flight.order.len().max(1);
-                    ranges.extend(flight.back.iter().flat_map(|(_, r)| r.iter().copied()));
-                    ranges.extend(flight.texture_back_ranges.iter().copied());
-                    if lazy::narrow() {
-                        narrowed.extend(flight.texture_back_ranges.iter().copied());
-                        for (shadow, r) in &flight.back {
-                            if lazy::on(shadow) {
-                                for &(from, to) in r {
-                                    lazy::hot_within(shadow, from, to, &mut narrowed);
+        let aside = bury_aside();
+        // How long the burying took and when the line's update began and
+        // ended, for the slow landing line below (the burying comes after
+        // the update with the grave, before it without).
+        let retire_time: std::cell::Cell<Option<Duration>> = std::cell::Cell::new(None);
+        let line_began: std::cell::Cell<Option<Instant>> = std::cell::Cell::new(None);
+        let line_ended: std::cell::Cell<Option<Instant>> = std::cell::Cell::new(None);
+        let let_go = |last| {
+            // (With the grave, after the waiters are woken: its own span.)
+            let _burying = aside.then(|| crate::timeline::span("landing: what was let go, to the thread that drops it"));
+            let burying = Instant::now();
+            bury(last);
+            crate::land::spent(crate::land::stat::BURY, burying);
+            retire_time.set(Some(burying.elapsed()));
+        };
+        tell_and_bury(last, aside, let_go, || {
+            stage.next("landing: the rest");
+            self.log_messages();
+            crate::land::spent(crate::land::stat::REST, telling);
+            RELAY_STATS[4].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
+            line_began.set(trace.then(Instant::now));
+            {
+                let mut line = line();
+                let Line {
+                    line: items,
+                    written,
+                    narrow,
+                    lists,
+                    settling,
+                    poke,
+                    landed: kept,
+                    in_hand,
+                    landing,
+                    landed_items,
+                    taking,
+                    ..
+                } = &mut *line;
+                kept.extend(landed);
+                *landed_items += std::mem::take(taking);
+                in_hand.clear();
+                landing.clear();
+                // What is still in the air, from the flights that are.
+                written.clear();
+                narrow.clear();
+                *lists = 0;
+                let mut ranges = Vec::new();
+                let mut narrowed = Vec::new();
+                for item in items.iter() {
+                    if let Late::Run(flight) = item {
+                        *lists += flight.order.len().max(1);
+                        ranges.extend(flight.back.iter().flat_map(|(_, r)| r.iter().copied()));
+                        ranges.extend(flight.texture_back_ranges.iter().copied());
+                        if lazy::narrow() {
+                            narrowed.extend(flight.texture_back_ranges.iter().copied());
+                            for (shadow, r) in &flight.back {
+                                if lazy::on(shadow) {
+                                    for &(from, to) in r {
+                                        lazy::hot_within(shadow, from, to, &mut narrowed);
+                                    }
+                                } else {
+                                    narrowed.extend(r.iter().copied());
                                 }
-                            } else {
-                                narrowed.extend(r.iter().copied());
                             }
                         }
                     }
                 }
+                join_ranges(written, ranges);
+                join_ranges(narrow, narrowed);
+                *settling = false;
+                // The landed lists are reset, and what queues hold looked at,
+                // by the helper thread (they take locks a waiter may hold).
+                *poke = true;
             }
-            join_ranges(written, ranges);
-            join_ranges(narrow, narrowed);
-            *settling = false;
-            // The landed lists are reset, and what queues hold looked at,
-            // by the helper thread (they take locks a waiter may hold).
-            *poke = true;
-        }
-        LINE_MOVED.notify_all();
-        LINE_LANDED.notify_all();
-        if let (Some(copy_back_time), Some(retire_time), Some(line_started)) =
-            (copy_back_time, retire_time, line_started)
+            LINE_MOVED.notify_all();
+            LINE_LANDED.notify_all();
+            line_ended.set(trace.then(Instant::now));
+        });
+        if let (Some(copy_back_time), Some(line_started), Some(line_ended)) =
+            (copy_back_time, line_began.get(), line_ended.get())
         {
+            let retire_time = retire_time.get().unwrap_or_default();
             let finished = Instant::now();
             let total = finished.duration_since(landing);
             if total >= Duration::from_millis(5) {
@@ -8524,7 +8732,7 @@ impl Host {
                     fetch_fence_us = fetch_fence_time.as_micros() as u64,
                     publish_us = total.saturating_sub(copy_back_time).as_micros() as u64,
                     retire_us = retire_time.as_micros() as u64,
-                    line_update_us = finished.duration_since(line_started).as_micros() as u64,
+                    line_update_us = line_ended.duration_since(line_started).as_micros() as u64,
                     "slow relay landing"
                 );
             }
@@ -9080,6 +9288,7 @@ impl Host {
                         }
                         for detached in &mut flight.lists {
                             detached.release_tables();
+                            detached.release_scratch();
                         }
                         landed.push((flight.lists, flight.order));
                     }
@@ -10344,6 +10553,43 @@ impl HostList {
         }
     }
 
+    /// Whether the marks [`HostList::leave_open`] put (`calls`, `epoch`, as
+    /// stored: both one past the value they stand for, 0 for none) still
+    /// stand for the list's title calls and epoch now.
+    fn open_marks_match(&self, calls: u64, epoch: u64) -> bool {
+        calls != 0 && calls == self.title_calls() + 1 && epoch == self.epoch() + 1
+    }
+
+    /// The title's reset of this list, counted as a title call
+    /// ([`HostList::title_call`]) unless it finds nothing to undo: no
+    /// indirect execution held back, and the list still as
+    /// [`HostList::leave_open`] left it. Counting that reset would show the
+    /// list as recorded into, and [`HostList::reset`] would then close and
+    /// reset a list that is empty (`VICTORY_FRESH_OPEN=0` is the way back).
+    pub(crate) fn title_reset_call(&self) {
+        let calls = self.left_open[0].load(Ordering::Acquire);
+        let epoch = self.left_open[1].load(Ordering::Relaxed);
+        if !self.holding.load(Ordering::Relaxed) && self.open_marks_match(calls, epoch) {
+            return;
+        }
+        self.title_call();
+    }
+
+    /// How many resets found their list left open and untouched, and kept
+    /// it open (`FRESH_OPEN`), for tests that run alone in a process.
+    #[cfg(test)]
+    pub(crate) fn reused_open_lists() -> u64 {
+        FRESH_OPEN[1].load(Ordering::Relaxed)
+    }
+
+    /// An indirect execution is about to be recorded into the list. It is
+    /// not a title call (it may join the one held back), so the open marks
+    /// of [`HostList::leave_open`] are dropped here: the list is no longer
+    /// one the title's reset may leave alone.
+    pub(crate) fn indirect_on_replacement(&self) {
+        self.left_open[1].store(0, Ordering::Relaxed);
+    }
+
     /// Whether the list is as [`HostList::leave_open`] left it: nothing was
     /// recorded into it since, as far as its title calls and its epoch say.
     /// It is no longer marked so; one left open that something was recorded
@@ -10354,7 +10600,7 @@ impl HostList {
         if calls == 0 {
             return false;
         }
-        if calls == self.title_calls() + 1 && epoch == self.epoch() + 1 {
+        if self.open_marks_match(calls, epoch) {
             return true;
         }
         FRESH_OPEN[2].fetch_add(1, Ordering::Relaxed);
@@ -10398,6 +10644,26 @@ impl HostList {
         }
         for back in texture_backs {
             back.recycle();
+        }
+    }
+
+    /// Its submission has landed: the card read its scratch chunks for the
+    /// last time, so the next lists may take them now ([`spare_what_fits`])
+    /// rather than at its reset, after the bury lag (16 or 64 submissions,
+    /// [`bury_lag`]). Only with shared chunks ([`scratch_pool`]);
+    /// `VICTORY_SCRATCH_AT_LANDING=0`: at the reset, as before.
+    pub(crate) fn release_scratch(&self) {
+        if !scratch_pool() || !scratch_at_landing() {
+            return;
+        }
+        for scratch in [&self.scratch, &self.shared_scratch] {
+            let mut s = scratch.lock().unwrap_or_else(|e| e.into_inner());
+            (s.current, s.used) = (0, 0);
+            let chunks = std::mem::take(&mut s.chunks);
+            if chunks.is_empty() {
+                continue;
+            }
+            s.chunks = spare_what_fits(chunks, s.shared);
         }
     }
 
@@ -17709,23 +17975,23 @@ mod spare {
             pool.bytes -= entry.1;
             out.push(entry);
         }
-        pool.low = pool.low.min(pool.bytes);
+        pool.old = pool.old.saturating_sub(out.len());
         out
     }
 
     #[test]
-    fn pressure_trim_preserves_eviction_order_and_low_watermark() {
+    fn pressure_trim_preserves_eviction_order_and_old_prefix() {
         for n in 0..24 {
             for most in 0..80 {
                 let make = || {
                     let mut p = super::Spare::new();
-                    for i in 0..n { p.give(i, 1 << (i % 4), u64::MAX); }
-                    p.low = p.bytes / 2;
+                    for i in 0..n { p.give(i, 1 << (i % 4), u64::MAX, false); }
+                    p.old = n as usize / 2;
                     p
                 };
                 let (mut a, mut b) = (make(), make());
                 assert_eq!(legacy(&mut a, most), b.trim_to(most));
-                assert_eq!((a.bytes, a.low, a.kept), (b.bytes, b.low, b.kept));
+                assert_eq!((a.bytes, a.old, a.kept), (b.bytes, b.old, b.kept));
             }
         }
     }
@@ -17739,7 +18005,7 @@ mod spare {
                     let mut timings = Vec::new();
                     for _ in 0..17 {
                         let mut p = super::Spare::new();
-                        for i in 0..n { p.give([i;2], 1<<16, u64::MAX); }
+                        for i in 0..n { p.give([i;2], 1<<16, u64::MAX, false); }
                         let now = std::time::Instant::now();
                         let freed = if optimized {p.trim_to(most)} else {legacy(&mut p,most)};
                         std::hint::black_box((&freed,&p));
@@ -17753,18 +18019,23 @@ mod spare {
     }
 
 
+    /// What [`Spare::give`] did not keep, by thing.
+    fn things(out: Vec<(u32, u64)>) -> Vec<u32> {
+        out.into_iter().map(|(t, _)| t).collect()
+    }
+
     /// Kept things come back by size, the last given first, and nothing is
-    /// kept past the limit.
+    /// kept past the limit (`VICTORY_SPARE_EVICT=0`: the one given back).
     #[test]
     fn kept_things_come_back_by_size_within_the_limit() {
         let mut spare: Spare<u32> = Spare::new();
         assert_eq!(spare.take(4), None);
-        assert_eq!(spare.give(1, 4, 10), None);
-        assert_eq!(spare.give(2, 1, 10), None);
-        assert_eq!(spare.give(3, 4, 10), None);
+        assert!(spare.give(1, 4, 10, false).is_empty());
+        assert!(spare.give(2, 1, 10, false).is_empty());
+        assert!(spare.give(3, 4, 10, false).is_empty());
         assert_eq!(spare.bytes, 9);
         // Past the limit: handed back, nothing changes.
-        assert_eq!(spare.give(4, 4, 10), Some(4));
+        assert_eq!(things(spare.give(4, 4, 10, false)), vec![4]);
         assert_eq!(spare.bytes, 9);
         assert_eq!(spare.take(2), None, "no thing of that size");
         assert_eq!(spare.take(4), Some(3));
@@ -17782,19 +18053,177 @@ mod spare {
     fn a_trim_frees_only_what_was_never_asked_for_since_the_last() {
         let mut spare: Spare<u32> = Spare::new();
         for (thing, size) in [(1, 4), (2, 4), (3, 4)] {
-            assert_eq!(spare.give(thing, size, 100), None);
+            assert!(spare.give(thing, size, 100, true).is_empty());
         }
         // The first trim knows no window yet: nothing goes.
         assert!(spare.trim().is_empty());
         assert_eq!(spare.bytes, 12);
         // One taken and given back: 8 bytes stayed kept all the while.
         assert_eq!(spare.take(4), Some(3));
-        assert_eq!(spare.give(3, 4, 100), None);
+        assert!(spare.give(3, 4, 100, true).is_empty());
         let gone = spare.trim();
         assert_eq!(gone.iter().map(|g| g.1).sum::<u64>(), 8);
         assert_eq!(gone.iter().map(|g| g.0).collect::<Vec<_>>(), vec![1, 2], "the oldest go");
         assert_eq!(spare.bytes, 4);
         assert_eq!(spare.take(4), Some(3));
+    }
+
+    /// A full pool keeps what was just given back and frees the things kept
+    /// longest to make room, and only as many as needed.
+    #[test]
+    fn a_full_pool_frees_its_oldest_to_keep_the_one_given_back() {
+        let mut spare: Spare<u32> = Spare::new();
+        for thing in 1..=5 {
+            assert!(spare.give(thing, 2, 10, true).is_empty());
+        }
+        assert_eq!(spare.bytes, 10);
+        // 3 bytes over: the two oldest (4 bytes) go.
+        assert_eq!(things(spare.give(6, 3, 10, true)), vec![1, 2]);
+        assert_eq!(spare.bytes, 9);
+        assert_eq!(spare.take(3), Some(6), "the one given back is kept");
+        // A thing taken and given back is the newest again.
+        assert_eq!(spare.take(2), Some(5));
+        assert!(spare.give(5, 2, 10, true).is_empty());
+        assert_eq!(spare.kept.iter().map(|k| k.0).collect::<Vec<_>>(), vec![3, 4, 5]);
+        // 1 byte over a lower limit: only the oldest goes.
+        assert_eq!(things(spare.give(7, 2, 7, true)), vec![3]);
+        assert_eq!(spare.kept.iter().map(|k| k.0).collect::<Vec<_>>(), vec![4, 5, 7]);
+        // Larger than the limit alone: not kept, and nothing else goes.
+        assert_eq!(things(spare.give(8, 11, 10, true)), vec![8]);
+        assert_eq!(spare.bytes, 6);
+    }
+
+    /// A 128 MiB pool full of 256 KiB chunks, then 4 MiB ones taken and given
+    /// back. As before, none of the big ones is ever kept; with eviction
+    /// every take after the first finds one.
+    #[test]
+    fn chunks_of_a_new_size_are_reused_at_capacity() {
+        const KIB: u64 = 1 << 10;
+        let (most, small, big) = (128 << 20, 256 * KIB, 4 << 20);
+        for evict in [false, true] {
+            let mut spare: Spare<u32> = Spare::new();
+            for thing in 0..512 {
+                assert!(spare.give(thing, small, most, evict).is_empty());
+            }
+            assert!(spare.trim().is_empty());
+            let (mut hits, mut made) = (0, 1000);
+            for _ in 0..64 {
+                let chunk = match spare.take(big) {
+                    Some(chunk) => {
+                        hits += 1;
+                        chunk
+                    }
+                    None => {
+                        made += 1;
+                        made
+                    }
+                };
+                drop(spare.give(chunk, big, most, evict));
+            }
+            assert_eq!(hits, if evict { 63 } else { 0 }, "evict={evict}");
+            assert!(spare.bytes <= most);
+        }
+    }
+
+    /// One 4 MiB chunk into a full pool of 512 chunks of 256 KiB: the 16
+    /// oldest go, 128 MiB stay kept, and the next trim frees the other 496
+    /// (they were kept all the window) and leaves the new one to take.
+    #[test]
+    fn one_big_chunk_into_a_full_pool_and_the_trim_after_it() {
+        const KIB: u64 = 1 << 10;
+        let (most, small, big) = (128 << 20, 256 * KIB, 4 << 20);
+        let mut spare: Spare<u32> = Spare::new();
+        for thing in 0..512 {
+            assert!(spare.give(thing, small, most, true).is_empty());
+        }
+        assert!(spare.trim().is_empty());
+        assert_eq!(things(spare.give(9999, big, most, true)), (0..16).collect::<Vec<_>>());
+        assert_eq!(spare.bytes, most);
+        let gone = spare.trim();
+        assert_eq!(gone.len(), 496);
+        assert_eq!(gone.iter().map(|g| g.1).sum::<u64>(), 124 << 20);
+        assert_eq!(spare.take(big), Some(9999));
+        assert_eq!(spare.bytes, 0);
+    }
+
+    /// A small chunk kept at a trim, then a full pool's worth of big ones
+    /// given back, then a small one. With eviction the old small chunk and a
+    /// big one went, so nothing was kept all the window: the next trim frees
+    /// nothing, and the small chunk just given back is there to take. A
+    /// count of bytes (what the trim went by before) still held one small
+    /// chunk's worth, and the trim freed the new one.
+    #[test]
+    fn a_trim_never_frees_what_was_given_back_since_the_last() {
+        const KIB: u64 = 1 << 10;
+        let (small, big) = (256 * KIB, 4 << 20);
+        for (most, bigs) in [(1u64 << 30, 256u32), (128 << 20, 32)] {
+            for evict in [true, false] {
+                let mut spare: Spare<u32> = Spare::new();
+                assert!(spare.give(0, small, most, evict).is_empty());
+                assert!(spare.trim().is_empty());
+                for thing in 1..=bigs {
+                    drop(spare.give(thing, big, most, evict));
+                }
+                let last = bigs + 1;
+                drop(spare.give(last, small, most, evict));
+                let gone = things(spare.trim());
+                assert!(!gone.contains(&last), "most={most} evict={evict}: {gone:?}");
+                // Without eviction the old small chunk stayed, and it goes.
+                assert_eq!(gone, if evict { vec![] } else { vec![0] }, "most={most} evict={evict}");
+                assert_eq!(spare.take(small), Some(last), "most={most} evict={evict}");
+            }
+        }
+    }
+
+    /// The old chunk taken, a new one of another size given back in the
+    /// window: a count of bytes kept all the while (the new one's) would
+    /// have freed the new one.
+    #[test]
+    fn a_trim_after_the_old_chunk_was_taken_keeps_the_new_one() {
+        let mut spare: Spare<u32> = Spare::new();
+        assert!(spare.give(1, 4, 100, false).is_empty());
+        assert!(spare.trim().is_empty());
+        assert!(spare.give(2, 1, 100, false).is_empty());
+        assert_eq!(spare.take(4), Some(1));
+        assert!(spare.trim().is_empty(), "nothing was kept all the window");
+        assert_eq!(spare.take(1), Some(2));
+    }
+
+    /// A trim with a floor keeps that many bytes of the old things warm,
+    /// the newest of them, and frees the oldest.
+    #[test]
+    fn a_trim_above_a_floor_keeps_the_newest_old_things_warm() {
+        let mut spare: Spare<u32> = Spare::new();
+        for thing in 1..=6 {
+            assert!(spare.give(thing, 8, 100, true).is_empty());
+        }
+        assert!(spare.trim_above(16).is_empty());
+        assert_eq!(spare.old, 6);
+        // Given back since: not old, never freed by this trim.
+        assert!(spare.give(7, 8, 100, true).is_empty());
+        assert_eq!(things(spare.trim_above(16)), vec![1, 2, 3, 4]);
+        assert_eq!(spare.bytes, 24);
+        assert_eq!(spare.old, 3);
+        // The floor above what is old: nothing goes.
+        assert!(spare.trim_above(100).is_empty());
+    }
+
+    /// What does not fit the limit comes back, in order, and what fits is
+    /// kept without freeing anything kept before.
+    #[test]
+    fn a_split_keeps_what_fits_and_hands_back_the_rest() {
+        use super::spare_split;
+        let mut spare: Spare<u32> = Spare::new();
+        let rest = spare_split(&mut spare, vec![(1, 4), (2, 4), (3, 4), (4, 1), (5, 4)], 10);
+        assert_eq!(things(rest), vec![3, 5]);
+        assert_eq!(spare.bytes, 9);
+        assert_eq!(spare.kept.iter().map(|k| k.0).collect::<Vec<_>>(), vec![1, 2, 4]);
+        // A full pool: everything comes back, nothing kept is freed.
+        let rest = spare_split(&mut spare, vec![(6, 2), (7, 2)], 10);
+        assert_eq!(things(rest), vec![6, 7]);
+        assert_eq!(spare.bytes, 9);
+        // A limit below what is kept: nothing fits either.
+        assert_eq!(things(spare_split(&mut spare, vec![(8, 1)], 5)), vec![8]);
     }
 
     /// A list's small first chunk takes a kept 4 MiB one of the same memory
@@ -17806,15 +18235,15 @@ mod spare {
         use super::{SCRATCH_CHUNK, SCRATCH_FIRST, take_kept};
         let any = |_: &u32| true;
         let mut spare: Spare<u32> = Spare::new();
-        assert_eq!(spare.give(1, SCRATCH_CHUNK, u64::MAX), None);
+        assert!(spare.give(1, SCRATCH_CHUNK, u64::MAX, false).is_empty());
         assert_eq!(take_kept(&mut spare, SCRATCH_FIRST, false, any), None, "switched off: its own size only");
         assert_eq!(take_kept(&mut spare, 8 << 20, true, any), None, "only the small first chunk");
         assert_eq!(take_kept(&mut spare, SCRATCH_FIRST, true, |&c| c != 1), None, "not a chunk of the other memory");
         assert_eq!(take_kept(&mut spare, SCRATCH_FIRST, true, any), Some((1, SCRATCH_CHUNK)));
         assert_eq!(spare.bytes, 0);
         // A kept small one is taken before a 4 MiB one.
-        assert_eq!(spare.give(2, SCRATCH_CHUNK, u64::MAX), None);
-        assert_eq!(spare.give(3, SCRATCH_FIRST, u64::MAX), None);
+        assert!(spare.give(2, SCRATCH_CHUNK, u64::MAX, false).is_empty());
+        assert!(spare.give(3, SCRATCH_FIRST, u64::MAX, false).is_empty());
         assert_eq!(take_kept(&mut spare, SCRATCH_FIRST, true, any), Some((3, SCRATCH_FIRST)));
         assert_eq!(take_kept(&mut spare, SCRATCH_CHUNK, true, any), Some((2, SCRATCH_CHUNK)));
         assert_eq!(take_kept(&mut spare, SCRATCH_FIRST, true, any), None);
