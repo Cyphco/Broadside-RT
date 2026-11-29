@@ -1282,7 +1282,9 @@ fn pipelines(every: bool, computes: &HashSet<String>) -> Result<Ended> {
     // The few pipelines that take a minute or more in the driver are made here, into the library,
     // from the first second: given to a child they were compiled again by the library step after
     // every child was done, and the start waited for that.
-    let (giants, giant_keys) = warm::giants(computes)?;
+    // The recorded times come from ray tracing runs: with no ray tracing switch set none of them is
+    // large, and the pipelines go to the children as before.
+    let (giants, giant_keys) = if ray_tracing_switches().is_empty() { (Vec::new(), HashSet::new()) } else { warm::giants(computes)? };
     if !giants.is_empty() {
         println!(
             "{} large pipelines (each took a minute or more before): made here first, into the pipeline library, beside the others",
@@ -1300,7 +1302,10 @@ fn pipelines(every: bool, computes: &HashSet<String>) -> Result<Ended> {
                 maker.join()
             } else {
                 ticker(
-                    || large_line(large.total.saturating_sub(large.made.load(Ordering::Relaxed)), large.total, large.began.elapsed().as_secs_f64()),
+                    || {
+                        let left = large.total.saturating_sub(large.made.load(Ordering::Relaxed));
+                        large_line(left, large.total, large.began.elapsed().as_secs_f64(), stopped())
+                    },
                     || maker.join(),
                 )
             };
@@ -1357,10 +1362,12 @@ fn pipelines(every: bool, computes: &HashSet<String>) -> Result<Ended> {
 
 /// The status line while the large pipelines ([`warm::GIANT_MS`]'s) are the only work left:
 /// `Large    1 of 4 left, the driver is compiling it: 1:52 so far`. They have no steps to count, so
-/// the line says what is waited for and for how long, not a rate.
-fn large_line(left: usize, total: usize, seconds: f64) -> String {
+/// the line says what is waited for and for how long, not a rate. After a stop (`stopping`) it says
+/// that the compile running is finished first, as the driver cannot cut one short.
+fn large_line(left: usize, total: usize, seconds: f64, stopping: bool) -> String {
     let mut out = match left {
         0 => format!("Large    all {total} made: {} in all", clock(seconds)),
+        _ if stopping => format!("Large    stopping: the driver is finishing the compile it is on: {} so far", clock(seconds)),
         1 => format!("Large    1 of {total} left, the driver is compiling it: {} so far", clock(seconds)),
         _ => format!("Large    {left} of {total} left, the driver is compiling them: {} so far", clock(seconds)),
     };
@@ -1685,12 +1692,16 @@ mod tests {
     /// The line says what is waited for: one, or several, and how long.
     #[test]
     fn the_large_line_says_what_it_waits_for() {
-        let one = large_line(1, 4, 112.0);
+        let one = large_line(1, 4, 112.0, false);
         assert_eq!(one, "Large    1 of 4 left, the driver is compiling it: 1:52 so far");
-        let two = large_line(2, 4, 40.0);
+        let two = large_line(2, 4, 40.0, false);
         assert_eq!(two, "Large    2 of 4 left, the driver is compiling them: 0:40 so far");
-        assert!(large_line(0, 4, 161.0).starts_with("Large    all 4 made"));
-        for text in [one, two, large_line(0, 4, 161.0), large_line(12, 14, 359_999.0)] {
+        assert!(large_line(0, 4, 161.0, false).starts_with("Large    all 4 made"));
+        // after a stop the compile running is said to be finished first
+        let stopping = large_line(1, 4, 40.0, true);
+        assert_eq!(stopping, "Large    stopping: the driver is finishing the compile it is on: 0:40 so far");
+        assert!(large_line(0, 4, 161.0, true).starts_with("Large    all 4 made"));
+        for text in [one, two, stopping, large_line(0, 4, 161.0, false), large_line(12, 14, 359_999.0, true)] {
             assert!(text.len() <= WIDTH, "{text}");
         }
     }

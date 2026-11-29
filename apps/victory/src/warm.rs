@@ -435,10 +435,14 @@ pub(crate) fn run(
     let bad = bad_keys(&listed_bad, &fingerprint);
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let early: HashSet<&str> = early.lines().collect();
-    // Whether the pipeline with `key` is one asked for.
+    // Whether the pipeline with `key` is one asked for: the giants (`leave`) are asked for too,
+    // the precompile process makes them itself, so the counts below keep them.
+    let no_leave = HashSet::new();
+    let asked_for = |key: &str| wanted(&which, &early, &no_leave, key);
+    // Whether a child is to make it: asked for and not left to the precompile process.
     let wanted = |key: &str| wanted(&which, &early, leave, key);
-    let asked = keys.iter().filter(|k| wanted(k.as_str())).count();
-    let before = keys.iter().filter(|k| wanted(k.as_str()) && done.contains(k.as_str())).count();
+    let asked = keys.iter().filter(|k| asked_for(k.as_str())).count();
+    let before = keys.iter().filter(|k| asked_for(k.as_str()) && done.contains(k.as_str())).count();
     // Those earlier runs drew with first, the others in no order (by key).
     let mut all: Vec<usize> = (0..keys.len())
         .filter(|&n| {
@@ -914,6 +918,45 @@ fn library_set(dir: &Path, keys: &[String], computes: &HashSet<String>, fingerpr
     all
 }
 
+/// The file [`make_giants`] notes its compiles in, one writer: `<fingerprint> <key>` before a
+/// giant's compile begins, `<fingerprint> <key> over` after it is over. A process that ends inside
+/// a compile leaves the first line alone, which is how the next precompile knows which giant to
+/// keep away from itself ([`unfinished_giants`]). `warm-bad.txt` is the children's to write.
+const GIANTS_BEGUN: &str = "warm-giants-begun.txt";
+
+/// The keys [`GIANTS_BEGUN`] (`text`) holds under `fingerprint` that were begun and not over:
+/// each key's last line under the fingerprint decides.
+fn unfinished_giants<'a>(text: &'a str, fingerprint: &str) -> HashSet<&'a str> {
+    let mut open = HashSet::new();
+    for line in text.lines() {
+        let mut words = line.split_whitespace();
+        let (Some(of), Some(key)) = (words.next(), words.next()) else { continue };
+        if !of.eq_ignore_ascii_case(fingerprint) {
+            continue;
+        }
+        match words.next() {
+            Some("over") => {
+                open.remove(key);
+            }
+            None => {
+                open.insert(key);
+            }
+            // (a line this build does not write: passed over)
+            Some(_) => {}
+        }
+    }
+    open
+}
+
+/// Appends one line to [`GIANTS_BEGUN`]: the giant `key` is begun, or (`over`) is over. A line
+/// that cannot be written is only a lost note: the giant is then not kept away after a crash.
+fn note_giant(dir: &Path, fingerprint: &str, key: &str, over: bool) {
+    let line = format!("{fingerprint} {key}{}\n", if over { " over" } else { "" });
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(GIANTS_BEGUN)) {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
 /// The giants: the keys in `stored` (what the library step makes) that took [`GIANT_MS`] or more
 /// to make (`times`, [`slow_times`]) and that no process ended on by itself (`crashed`).
 fn giants_of(times: &HashMap<String, u64>, stored: &HashSet<&str>, crashed: &HashSet<&str>) -> HashSet<String> {
@@ -933,7 +976,12 @@ pub(crate) fn giants(computes: &HashSet<String>) -> Result<(Vec<usize>, HashSet<
     let set = library_set(&dir, &keys, computes, &fingerprint().0);
     let bad = std::fs::read_to_string(dir.join("warm-bad.txt")).unwrap_or_default();
     let stored: HashSet<&str> = set.iter().map(|&n| keys[n].as_str()).collect();
-    let keys_of = giants_of(&slow_times(&dir), &stored, &crashed_keys(&bad));
+    // A giant whose compile began in an earlier run and never ended is treated as a crash: it goes
+    // back to the children, whose watchdog and `warm-bad.txt` quarantine it.
+    let begun = std::fs::read_to_string(dir.join(GIANTS_BEGUN)).unwrap_or_default();
+    let mut crashed = crashed_keys(&bad);
+    crashed.extend(unfinished_giants(&begun, &fingerprint().0));
+    let keys_of = giants_of(&slow_times(&dir), &stored, &crashed);
     let numbers = set.into_iter().filter(|&n| keys_of.contains(keys[n].as_str())).collect();
     Ok((numbers, keys_of))
 }
@@ -968,8 +1016,8 @@ impl Giants {
 /// longest compiles run while the children make the rest, and [`into_library`] finds them stored.
 ///
 /// The library is opened here, before `run` has ended: see [`into_library`] for why that is safe.
-/// Nothing is written to the warm's files: `warm-times.txt` has one writer while `run` lives
-/// ([`note_times`] writes what is learnt here afterwards).
+/// It writes none of `run`'s files: `warm-times.txt` and `warm-bad.txt` have one writer while `run`
+/// lives ([`note_times`] writes what is learnt here afterwards). Its own note is [`GIANTS_BEGUN`].
 pub(crate) fn make_giants(list: &[usize], giants: &Giants) -> Result<()> {
     if list.is_empty() {
         return Ok(());
@@ -978,18 +1026,31 @@ pub(crate) fn make_giants(list: &[usize], giants: &Giants) -> Result<()> {
     let cfg = victory_core::Config::load()?;
     known::use_library(cfg.cache_subdir("shaders")?);
     let threads = library_workers(None, list.len());
+    let (keys, fingerprint) = (known::keys(&dir), fingerprint().0);
     // (the threads pull off one index, so that one with a long compile does not hold the others)
     let next = AtomicUsize::new(0);
     std::thread::scope(|s| {
         for _ in 0..threads {
-            let (dir, next) = (&dir, &next);
+            let (dir, next, keys, fingerprint) = (&dir, &next, &keys, &fingerprint);
             s.spawn(move || {
                 if precompile::stopped() {
                     return;
                 }
                 known::make_pulled(dir, list, next, |n, came| {
                     // before a pipeline: on unless a stop was asked for
-                    let Some((ms, why)) = came else { return !precompile::stopped() };
+                    let Some((ms, why)) = came else {
+                        if precompile::stopped() {
+                            return false;
+                        }
+                        // noted before the compile: a crash in it leaves the begun line alone
+                        if let Some(key) = keys.get(n) {
+                            note_giant(dir, fingerprint, key, false);
+                        }
+                        return true;
+                    };
+                    if let Some(key) = keys.get(n) {
+                        note_giant(dir, fingerprint, key, true);
+                    }
                     lock(&giants.times).push((n, ms));
                     giants.made.fetch_add(1, Ordering::Relaxed);
                     let why = why.map(|why| format!(", no host pipeline: {why}")).unwrap_or_default();
@@ -1896,6 +1957,16 @@ mod tests {
         // the older line forms are read as `bad_keys` reads them
         let first = format!("0123456789abcdef {c} exit code: 1\n{b} exit code: 1\n");
         assert_eq!(crashed_keys(&first), HashSet::from([b.as_str(), c.as_str()]));
+    }
+
+    /// A giant begun and not over is kept from the next precompile; the last line of a key decides,
+    /// and only lines under the fingerprint count.
+    #[test]
+    fn a_giant_begun_and_not_over_is_unfinished() {
+        let fp = "0123456789abcdef";
+        let text = format!("{fp} a\n{fp} a over\n{fp} b\nfedcba9876543210 c\n{fp} d\n{fp} d over\n{fp} d\n\n{fp}\n{fp} e later\n");
+        assert_eq!(unfinished_giants(&text, fp), HashSet::from(["b", "d"]));
+        assert!(unfinished_giants("", fp).is_empty());
     }
 
     /// The library step's set: the drawn pipelines less the bad ones of the fingerprint, early first.
