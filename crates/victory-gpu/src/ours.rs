@@ -22,10 +22,18 @@
 //! title's own root signature plus one parameter of ours (the places), and the
 //! dispatch records it in place of the title's program when the entry's switch
 //! says so and its contract holds. Anything else runs the title's program.
+//!
+//! Check mode ([`check`], `VICTORY_OURS_<NAME>=check`): the twin runs on
+//! shadows of the slots it writes, before the title's program, which then
+//! runs as it always does; compute passes on the card seed the shadows from
+//! the title's bytes and compare them with what the title's program wrote,
+//! and the counters are printed in the entry's line. The picture is the
+//! title's throughout.
 
 // until the first real entry and the dispatch seam exist, the variants, `pick` and `Pick` are used only by the tests
 #![cfg_attr(not(test), allow(dead_code))]
 
+pub(crate) mod check;
 mod code;
 pub(crate) mod places;
 pub(crate) mod twin;
@@ -167,7 +175,7 @@ pub(crate) enum Mode {
     Off,
     /// Ours in place of the title's.
     On,
-    /// Both on the same inputs, the title's result kept (a later step).
+    /// Both on the same inputs, the title's result kept: ours writes shadows only and the card compares them with what the title's wrote ([`check`]).
     Check,
     /// Ours for [`TURN`] frames, then the title's for [`TURN`] frames, and so on.
     Turns,
@@ -309,7 +317,7 @@ pub(crate) struct Pick {
 }
 
 impl Pick {
-    /// Whether ours runs in place of the title's at frame `frame`, as far as the mode goes. `check` runs the title's (the check itself is a later step's), `off` never.
+    /// Whether ours runs in place of the title's at frame `frame`, as far as the mode goes. `check` runs the title's (ours runs beside it on shadows, [`check`]), `off` never.
     pub(crate) fn instead(&self, frame: u64) -> bool {
         match self.mode {
             Mode::On => true,
@@ -504,7 +512,7 @@ pub(crate) fn line() {
         .enumerate()
         .map(|(i, e)| {
             let count = RECOGNISED.get(i).map_or(0, |c| c.load(Relaxed));
-            let contract = [places::summary(i), twin::summary(i)]
+            let contract = [places::summary(i), twin::summary(i), check::summary(i)]
                 .into_iter()
                 .filter(|part| !part.is_empty())
                 .collect::<Vec<_>>()

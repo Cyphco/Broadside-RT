@@ -38,6 +38,19 @@ pub(crate) struct Caps {
 
 static CAPS: OnceLock<Caps> = OnceLock::new();
 
+/// The formats check mode reads through typed unordered views (the ones
+/// `ours::check::class_of` decodes) that the device can load from, as
+/// `read_caps` found them. Unset until then.
+static TYPED_LOAD_OK: OnceLock<HashSet<u32>> = OnceLock::new();
+
+/// Whether typed loads from an unordered view of `format` are defined on the
+/// device: `R32_FLOAT`, `R32_UINT` and `R32_SINT` always are, any other
+/// needs `D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD`. False before `read_caps`
+/// has run, or for a format check mode does not decode.
+pub(crate) fn typed_load(format: u32) -> bool {
+    TYPED_LOAD_OK.get().is_some_and(|ok| ok.contains(&format))
+}
+
 /// Formats the translations load from typed UAVs; the ones the device cannot
 /// load are named in the caps line.
 const TYPED_LOADS: &[(DXGI_FORMAT, &str)] = &[
@@ -124,6 +137,24 @@ pub(crate) fn read_caps(device: &ID3D12Device) {
             no_typed_load.push(name);
         }
     }
+    // every format check mode decodes, by what the device says of typed loads from it
+    let mut loadable = HashSet::new();
+    for raw in 1..=132u32 {
+        if crate::ours::check::class_of(raw).is_none() {
+            continue;
+        }
+        if [DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_SINT].iter().any(|f| f.0 as u32 == raw) {
+            loadable.insert(raw);
+            continue;
+        }
+        let mut f = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: DXGI_FORMAT(raw as i32), ..Default::default() };
+        // SAFETY: as in `feature`.
+        let ok = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, (&raw mut f).cast(), size_of_val(&f) as u32) }.is_ok();
+        if ok && f.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD.0 != 0 {
+            loadable.insert(raw);
+        }
+    }
+    let _ = TYPED_LOAD_OK.set(loadable);
     tracing::info!(
         shader_model = format_args!("{}.{}", caps.model >> 4, caps.model & 15),
         wave_min = caps.wave_min,

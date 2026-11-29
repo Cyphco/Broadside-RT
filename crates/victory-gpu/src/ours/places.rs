@@ -72,7 +72,7 @@ pub(crate) const fn word_dword(k: usize) -> usize {
     PLACES + k
 }
 /// Slots an entry may declare, root constant buffers included, which take no place.
-const SLOTS: usize = 32;
+pub(crate) const SLOTS: usize = 32;
 
 /// What a slot is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -123,12 +123,12 @@ pub(crate) enum Access {
 }
 
 impl Access {
-    fn writes(self) -> bool {
+    pub(crate) fn writes(self) -> bool {
         matches!(self, Access::Write | Access::ReadWrite)
     }
 }
 
-/// How long what is written lives. Read by the check mode (a later step) to decide how a written view is compared; resolve and places do not look at it.
+/// How long what is written lives. Read by the check mode ([`super::check`]) to decide how a written view is compared; resolve and places do not look at it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Keeps {
     /// Used up within the frame.
@@ -137,6 +137,8 @@ pub(crate) enum Keeps {
     Feedback,
     /// The title's own CPU may read it.
     Cpu,
+    /// A buffer of records (`Shape::Structured`) whose order comes from atomics and may differ between runs of the title's own program: used within the frame, and compared as a set of records.
+    Set,
 }
 
 /// Where the title's program finds the slot.
@@ -464,6 +466,14 @@ pub(crate) trait Titles {
     fn view(&self, root: u8, dword: u32) -> Option<Seen>;
     /// Dword `dword` of the root constants the title set at root parameter `root`.
     fn constant(&self, root: u8, dword: u32) -> Option<u32>;
+    /// What the unordered view at that place looks at, for the shadow of check mode ([`super::check`]); None where it cannot be said (the default: that view is not checked).
+    fn target(&self, _root: u8, _dword: u32) -> Option<super::check::Target> {
+        None
+    }
+    /// Whether typed loads from an unordered view of `format` (a `DXGI_FORMAT`) are defined on the device, which the passes of check mode make from every written image ([`super::check`]). The default is that they are: the host's answer is in `pipeline::refused::typed_load`.
+    fn typed_load(&self, _format: u32) -> bool {
+        true
+    }
 }
 
 /// The threads of a dispatch: groups, and threads in a group.

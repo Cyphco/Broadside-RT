@@ -31,6 +31,7 @@
 //! from any thread; the pipeline state is made on the thread
 //! `victory-ours-twin`.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -38,6 +39,7 @@ use std::time::Duration;
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+use super::check;
 use super::code::{self, Program, State};
 use super::places::{DWORDS, Miss};
 use super::{COUNT, entry};
@@ -120,6 +122,8 @@ pub(crate) struct Seam {
     root_blob: Arc<[u8]>,
     /// The root signature has static samplers, so the twin skips the library as the title's pipeline does (`library::with_static_samplers`).
     static_samplers: bool,
+    /// The pipeline states of check mode's passes ([`super::check`]) over this root signature, each made on the worker the first time check mode asks for it.
+    passes: Mutex<HashMap<check::Pass, Cell>>,
 }
 
 impl Seam {
@@ -130,6 +134,7 @@ impl Seam {
             twin: Arc::new(OnceLock::new()),
             root_blob,
             static_samplers,
+            passes: Mutex::new(HashMap::new()),
         }
     }
 
@@ -147,7 +152,37 @@ impl Seam {
             static_samplers: self.static_samplers,
             cell: self.twin.clone(),
             label: label.to_owned(),
+            name: format!("ours {}", entry(self.entry).map_or("?", |e| e.name())),
+            counted: true,
         });
+    }
+
+    /// The cell of the pipeline state of check pass `pass` over `root` (the pipeline's root signature, `label` names the pipeline in logs): made on the worker the first time it is asked for, the same cell afterwards, so a pass is not ready at its first ask and the dispatch skips its check. Takes the lock of this pipeline's pass table for a lookup and, the first time, a send; any thread that records a dispatch.
+    pub(crate) fn pass(&self, pass: check::Pass, root: &ID3D12RootSignature, label: &str) -> Cell {
+        let mut passes = self.passes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cell) = passes.get(&pass) {
+            return cell.clone();
+        }
+        let cell: Cell = Arc::new(OnceLock::new());
+        passes.insert(pass, cell.clone());
+        drop(passes);
+        let program = check::program(pass);
+        submit(Job {
+            entry: self.entry,
+            program,
+            root: root.clone(),
+            root_blob: self.root_blob.clone(),
+            static_samplers: self.static_samplers,
+            cell: cell.clone(),
+            label: label.to_owned(),
+            name: format!(
+                "ours {} check {}",
+                entry(self.entry).map_or("?", |e| e.name()),
+                program.name
+            ),
+            counted: false,
+        });
+        cell
     }
 }
 
@@ -215,6 +250,10 @@ struct Job {
     static_samplers: bool,
     cell: Cell,
     label: String,
+    /// What the pipeline is called for the card meter: `ours <entry>`, or `ours <entry> check <pass>`.
+    name: String,
+    /// Whether it is the entry's own twin, which the line counts (a check pass is not).
+    counted: bool,
 }
 
 /// How long the worker waits for a program's code before it gives the pipeline up: far over a compile and a cold shader cache.
@@ -328,7 +367,7 @@ fn submit(job: Job) {
             }
         }
     });
-    let (index, cell) = (job.entry, job.cell.clone());
+    let (index, cell, counted) = (job.entry, job.cell.clone(), job.counted);
     // a sender is not `Sync` on every toolchain: held under a lock for the one send
     let sent = queue.as_ref().is_some_and(|q| {
         q.lock()
@@ -337,7 +376,9 @@ fn submit(job: Job) {
             .is_ok()
     });
     if !sent {
-        note_failed(index, Failed::Code);
+        if counted {
+            note_failed(index, Failed::Code);
+        }
         let _ = cell.set(None);
     }
 }
@@ -349,16 +390,31 @@ fn work(receiver: Receiver<Job>) {
         let made = make(&job);
         match made {
             Ok(twin) => {
-                if let Some(n) = MADE.get(usize::from(job.entry)) {
+                if let Some(n) = MADE.get(usize::from(job.entry)).filter(|_| job.counted) {
                     n.fetch_add(1, Relaxed);
                 }
-                tracing::info!("our program {name}: twin made for {}", job.label);
+                tracing::info!(
+                    "our program {name}: {} made for {}",
+                    if job.counted {
+                        "twin"
+                    } else {
+                        twin.name.as_str()
+                    },
+                    job.label
+                );
                 let _ = job.cell.set(Some(twin));
             }
             Err((why, text)) => {
-                note_failed(job.entry, why);
+                if job.counted {
+                    note_failed(job.entry, why);
+                }
                 tracing::warn!(
-                    "our program {name}: no twin for {}: {text}; the title's program runs",
+                    "our program {name}: no {} for {}: {text}; the title's program runs",
+                    if job.counted {
+                        "twin"
+                    } else {
+                        job.name.as_str()
+                    },
                     job.label
                 );
                 let _ = job.cell.set(None);
@@ -390,8 +446,10 @@ fn make(job: &Job) -> Result<Twin, (Failed, String)> {
             &job.label,
         ) {
             Ok(pso) => {
-                let name = format!("ours {}", entry(job.entry).map_or("?", |e| e.name()));
-                return Ok(Twin { pso, name });
+                return Ok(Twin {
+                    pso,
+                    name: job.name.clone(),
+                });
             }
             Err(e) => {
                 // put off for the PC's memory: not refused, asked for again later
@@ -1106,6 +1164,8 @@ void main(uint3 id : SV_DispatchThreadID) {
             static_samplers: false,
             cell: cell.clone(),
             label: "test".to_owned(),
+            name: "ours test".to_owned(),
+            counted: true,
         });
         assert!(matches!(choice(&cell), Choice::Refused));
         assert!(

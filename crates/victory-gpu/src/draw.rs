@@ -5227,11 +5227,23 @@ impl State {
         // own state and the places and dispatches, so the transitions and the
         // copy-back that follow, and the next bind, are the title's.
         let ours = self.ours_run(p, [x, y, z], true, false);
+        // An entry in check mode (`VICTORY_OURS_<NAME>=check`) runs ours on shadows
+        // before the title's program, which then runs as it always does into the real
+        // outputs; the card compares the two after it ([`crate::ours::check`]). Not
+        // with ours in place, and one load and None with the master unset.
+        let check = if ours.is_none() { self.ours_check(p, [x, y, z], true, false) } else { None };
+        let steps = check.as_ref().map(|c| c.ready.steps(c.compare)).unwrap_or_default();
         if let Some(run) = &ours {
             self.record_ours(list, p, run);
             // SAFETY: an open list with everything set, and ours over the title's root signature.
             unsafe { list.list.Dispatch(run.groups[0], run.groups[1], run.groups[2]) };
         } else {
+            if let Some(c) = &check {
+                self.record_check_before(list, p, c, &steps, &|list: &HostList| {
+                    // SAFETY: an open list with everything set, and ours over the title's root signature.
+                    unsafe { list.list.Dispatch(c.groups[0], c.groups[1], c.groups[2]) }
+                });
+            }
             // SAFETY: an open list with everything set.
             unsafe { list.list.Dispatch(x, y, z) };
         }
@@ -5247,6 +5259,9 @@ impl State {
             crate::memory::builder_time(2, began);
         }
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        if let Some(c) = &check {
+            self.record_check_after(list, c, &steps);
+        }
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             // while ours is in place of this program, ambient's pass for its role does not also run
             && ours.as_ref().and_then(|run| run.supersedes) != Some(role)
@@ -5450,6 +5465,93 @@ impl State {
         list.bind_pipeline(&run.twin.name, &run.twin.pso, &p.root);
         run.twin.set(&list.list, run.param, &run.places);
         self.host_pipeline = run.twin.pso.as_raw() as usize;
+    }
+
+    /// The check of a dispatch of `p` (after `bind(p)` succeeded, on the thread that records it), when its entry's switch is `check` ([`crate::ours::check`]): what ours runs on shadows with, or None when the title's program runs alone. None at once, with one load, with the master unset or the entry in another mode; for an entry in check mode the reason a dispatch is not checked is counted for its line ([`crate::ours::check::note_skip`]): the twin is not made yet, a view is not what the contract says, a shadow, a pass or the counters are still being made (all asked for, so a later dispatch finds them). The frame decides too: ours runs, and the card compares, in one frame of `VICTORY_OURS_CHECK_EVERY`; an entry that keeps a history runs ours every frame so that the history takes as many steps as the title's. `groups`, `direct` and `merged` are as for [`State::ours_run`].
+    fn ours_check<'a>(&self, p: &'a HostPipeline, groups: [u32; 3], direct: bool, merged: bool) -> Option<OursCheck<'a>> {
+        use crate::ours::check::{self, Skip};
+        use crate::ours::places::Miss;
+        use crate::ours::twin::decide;
+        if !crate::ours::enabled() {
+            return None;
+        }
+        let seam = p.ours.as_ref()?;
+        let pick = crate::ours::pick(Some(seam.entry))?;
+        if pick.mode != crate::ours::Mode::Check {
+            return None;
+        }
+        // the compare runs in a sampled frame; an entry with a history runs ours in every frame
+        let compare = check::sampled(crate::frame::current(), check::every());
+        if !compare && !check::entry_feeds_back(pick.entry) {
+            return None;
+        }
+        let index = seam.entry;
+        // a group's state is for runs in place: in check mode the title's program always runs, so the group stands as far as this check goes
+        let verdict = decide(merged, true, &seam.twin, pick.entry.regroup, direct, groups, || self.ours_places(p, index, groups));
+        let (twin, ours_groups, places) = match verdict {
+            Ok(run) => run,
+            Err(why @ (Miss::TwinNotReady | Miss::TwinRefused)) => {
+                check::note_skip(index, Skip::Twin, || check::miss_text(why));
+                return None;
+            }
+            Err(why) => {
+                check::note_skip(index, Skip::Contract, || check::miss_text(why));
+                return None;
+            }
+        };
+        let (Some(stage), Some(titles)) = (p.stages.first(), self.ours_titles()) else {
+            check::note_skip(index, Skip::View, || p.name.clone());
+            return None;
+        };
+        let Ok(resolved) = &stage.shader.ours_outcome(index, stage.translated()).resolved else {
+            check::note_skip(index, Skip::Contract, || "variant not resolved".to_owned());
+            return None;
+        };
+        let Some(heap) = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This).host()).flatten() else {
+            check::note_skip(index, Skip::View, || "no view heap".to_owned());
+            return None;
+        };
+        match check::prepare(index, resolved, &titles, heap, seam, &p.root, &p.name, compare) {
+            Ok(ready) => Some(OursCheck { entry: index, twin, param: seam.param, places, groups: ours_groups, ready, compare }),
+            Err(why) => {
+                check::note_skip(index, why, || p.name.clone());
+                None
+            }
+        }
+    }
+
+    /// Records the first half of a check of a dispatch of `p` on `list`, after `bind` set the title's pipeline state and every root argument: the seeds, then ours on the shadows (`dispatch_ours` records its dispatch, direct or indirect, after our pipeline state and the places are set), then a barrier and the title's pipeline state again, so that the dispatch the caller records next is the title's own. Everything `bind` set stands: the passes and ours run over the title's root signature with the places parameter. On the thread that records the dispatch.
+    fn record_check_before(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        c: &OursCheck,
+        steps: &[crate::ours::check::Step],
+        dispatch_ours: &dyn Fn(&HostList),
+    ) {
+        // the title may release the pipeline before it submits the list: it keeps ours and the passes
+        list.bind_pipeline(&c.twin.name, &c.twin.pso, &p.root);
+        for twin in steps.iter().flat_map(|s| [s.seed, s.test]).flatten() {
+            list.bind_pipeline(&twin.name, &twin.pso, &p.root);
+        }
+        let mut places = c.places;
+        crate::ours::check::record_before(&list.list, c.param, c.ready.counters(), steps, &mut places);
+        c.twin.set(&list.list, c.param, &places);
+        dispatch_ours(list);
+        crate::ours::check::uav_barrier(&list.list);
+        // SAFETY: an open list; the title's own pipeline state, over the root signature it was bound with.
+        unsafe { list.list.SetPipelineState(&p.pso) };
+        self.host_pipeline = p.pso.as_raw() as usize;
+        // the title's dispatch is timed under its own program, not the last pass of ours
+        list.used_pipeline(&p.name);
+        crate::ours::check::note_checked(c.entry);
+    }
+
+    /// Records the second half of a check on `list`, after the title's dispatch: the compares of this frame. The next `bind` sets the title's pipeline state again (`host_pipeline` names the one set last).
+    fn record_check_after(&mut self, list: &HostList, c: &OursCheck, steps: &[crate::ours::check::Step]) {
+        if let Some(last) = crate::ours::check::record_after(&list.list, c.param, c.ready.counters(), steps) {
+            self.host_pipeline = last;
+        }
     }
 
     /// Whether this dispatch of `p` is skipped before it is bound, as a dropped member of a group of our programs that is in place (`crate::ours::dropped`). With the master unset one load and false.
@@ -7735,6 +7837,9 @@ impl State {
         // The program of ours that is in place of the title's for this execution
         // (`ours_run`), when there is one: ambient's pass after it is told.
         let mut ours: Option<OursRun> = None;
+        // The check of an entry in check mode, when ours is not in place ([`State::ours_check`]).
+        let mut check: Option<OursCheck> = None;
+        let mut check_steps: Vec<crate::ours::check::Step> = Vec::new();
         if !joined {
             let ran = match kind {
                 DRAW | INDEXED => self.prepare(list, kind == INDEXED),
@@ -7797,11 +7902,13 @@ impl State {
                     ours = self.ours_run(p, [0; 3], false, joining);
                     if let Some(run) = &ours {
                         self.record_ours(list, p, run);
+                    } else {
+                        check = self.ours_check(p, [0; 3], false, joining);
                     }
                 }
                 // SAFETY: an open list with everything set; the scratch buffer and
                 // host copies are kept alive by the list, and the signature is cached.
-                unsafe {
+                let execute = |list: &HostList| unsafe {
                     list.list.ExecuteIndirect(
                         &signature,
                         max,
@@ -7811,6 +7918,13 @@ impl State {
                         counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
                     )
                 };
+                // In check mode ours runs first on its shadows over the same arguments,
+                // then the title's execution below.
+                if let Some(c) = &check {
+                    check_steps = c.ready.steps(c.compare);
+                    self.record_check_before(list, p, c, &check_steps, &execute);
+                }
+                execute(list);
                 if let Some(stamp) = stamp {
                     crate::host::call_stamps::stamp_done(list, stamp);
                 }
@@ -7843,6 +7957,10 @@ impl State {
             self.buffers_written();
         } else {
             self.drew(Some(p));
+        }
+        // The compares of a check (`crate::ours::check`), after the title's execution.
+        if let Some(c) = &check {
+            self.record_check_after(list, c, &check_steps);
         }
         // The stand-in for reflections after the program that gives rays
         // that found nothing the sky (`crate::ambient`, `Role::Miss`): the
@@ -9008,6 +9126,23 @@ struct OursRun<'a> {
     supersedes: Option<crate::ambient::Role>,
 }
 
+/// What the seam of one dispatch of an entry in check mode decided: ours runs on shadows beside the title's program and the card compares them afterwards ([`State::ours_check`]).
+struct OursCheck<'a> {
+    /// The registry index of the entry.
+    entry: u8,
+    twin: &'a crate::ours::twin::Twin,
+    /// The index of the places parameter in the root signature.
+    param: u32,
+    /// The places block of the title's own views; the shadows' views go in for the slots ours writes ([`crate::ours::check::record_before`]).
+    places: [u32; crate::ours::places::DWORDS],
+    /// The group counts ours dispatches: the title's, or the entry's conversion of them.
+    groups: [u32; 3],
+    /// Every shadow, view, pass and the counters of the dispatch, made.
+    ready: crate::ours::check::Ready,
+    /// This frame compares (one in `VICTORY_OURS_CHECK_EVERY`); otherwise ours runs alone on its shadows, for an entry that keeps a history.
+    compare: bool,
+}
+
 /// The title's compute state as a program of ours' contract looks at it. Borrowed for one dispatch (or one listing), on the thread that records it; reads the title's descriptor slot straight from title memory, as `descriptor::view` does everywhere, then takes the views read lock and, for a texture, the resource's `host.made` mutex (it can make the host copy); the same locks as `State::ambient`, none held around the call.
 struct OursTitles<'a> {
     state: &'a State,
@@ -9076,6 +9211,42 @@ impl crate::ours::places::Titles for OursTitles<'_> {
             [d.Width, u64::from(d.Height), u64::from(d.DepthOrArraySize)],
         );
         Some(Seen { index, kind, dimension, format, extent })
+    }
+
+    /// What the unordered view at `dword` of the table at `root` looks at, for the shadow of check mode: a buffer view's bytes and identity, or a texture's description, view record and identity. None for a view that is not a plain unordered view (a shader view, a placed view, a constant) and for a depth texture, whose unordered access is its colour twin's.
+    fn target(&self, root: u8, dword: u32) -> Option<crate::ours::check::Target> {
+        use crate::ours::check::{Target, TexDesc};
+        let Some(Root::Table(table)) = self.state.roots_ref(true).get(usize::from(root)) else {
+            return None;
+        };
+        let view = crate::descriptor::view(table.checked_add(u64::from(dword) * 4)?)?;
+        let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+        let View::Unordered(resource, _, words) = view else {
+            return None;
+        };
+        let this = resource as This;
+        // a buffer: the bytes the view covers (its range, else the whole buffer), by the title's address
+        if let Some((data, len)) = crate::resource::buffer_bytes(this) {
+            // the passes read it as raw words: only through a view the host makes raw
+            if !crate::descriptor::host::buffer_uav_raw(&view) {
+                return None;
+            }
+            let covered = crate::descriptor::host::buffer_range(&view).map_or(len, |r| r.1);
+            return Some(Target::Buffer { bytes: covered.min(len), id: data as u64 });
+        }
+        // a texture the host made as it is: no colour twin stands in for it
+        if crate::resource::twin_resource(this).is_some() || crate::resource::twin_plane_resource(this).is_some() {
+            return None;
+        }
+        let texture = crate::resource::host_resource(this)?;
+        // SAFETY: a live resource.
+        let desc = unsafe { texture.GetDesc() };
+        Some(Target::Texture { desc: TexDesc::of(&desc), words, id: texture.as_raw() as u64 })
+    }
+
+    /// Whether the device can load from a typed unordered view of `format` (`pipeline::refused::typed_load`).
+    fn typed_load(&self, format: u32) -> bool {
+        crate::pipeline::refused::typed_load(format)
     }
 
     /// Dword `dword` of the root constants the title set at root parameter `root`: unlike `State::user_value`, a root the title did not set is None and not 0.

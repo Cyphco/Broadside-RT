@@ -5438,6 +5438,30 @@ impl HostHeap {
         self.keep(index, None);
     }
 
+    /// Makes slot `index` (a dynamic one) an unordered access view of `texture` as the title's view record `words` describes it (None: the texture's own view), made as `make_twinned` makes a title's unordered view of a texture, for the shadow of check mode (`crate::ours::check`). False, with the slot made a null view, where the host refuses such a view of `texture`. On the thread that records the dispatch: one descriptor write.
+    pub(crate) fn texture_uav_at(&self, index: u32, texture: &ID3D12Resource, words: Option<&[u32; 10]>) -> bool {
+        let Some(host) = host() else { return false };
+        let mut desc = words.map(uav_desc);
+        if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true) {
+            self.null_raw_uav_at(index);
+            return false;
+        }
+        // SAFETY: a live texture and a slot of our heap.
+        unsafe {
+            host.device.CreateUnorderedAccessView(
+                texture,
+                None::<&ID3D12Resource>,
+                desc.as_ref().map(std::ptr::from_ref),
+                self.at(index),
+            )
+        };
+        self.put(index);
+        self.clear_twin(index);
+        self.write_stride(index, 0);
+        self.keep_ref(index, Some(texture));
+        true
+    }
+
     /// The shader-visible handle of slot `index`.
     pub(crate) fn gpu_handle(&self, index: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
         D3D12_GPU_DESCRIPTOR_HANDLE {
@@ -6435,18 +6459,16 @@ fn buffer_srv(
     Some(Some(shadow.buffer.clone()))
 }
 
-/// An unordered access view of title buffer memory at `address` (`len`
-/// bytes) on its host copy, as [`buffer_srv`]; false if the copy cannot be
-/// written by shaders (upload memory).
-/// shortcut: what shaders write stays in the host copy; title memory (and
-/// so the CPU, and copies run on the CPU) does not see it.
-fn buffer_uav(
+/// The host copy a buffer unordered view of title memory at `address` (`len`
+/// bytes) is made on, and the view's offset into it. A view off its copy's
+/// elements is made on a copy of its own bytes, and `desc` then begins there
+/// (first element 0). Shared by [`buffer_uav`] and [`buffer_uav_raw`], so
+/// that the view the host makes and the one asked about are the same.
+fn uav_home(
     address: u64,
     len: u64,
-    mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
-    at: D3D12_CPU_DESCRIPTOR_HANDLE,
-    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
-) -> Option<Kept> {
+    desc: &mut D3D12_UNORDERED_ACCESS_VIEW_DESC,
+) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64)> {
     let mut shadow = crate::shadow::find(address, len)?;
     let unit = {
         // SAFETY: a buffer view's union member.
@@ -6470,6 +6492,56 @@ fn buffer_uav(
         (shadow, address) = (home, start);
         own.FirstElement = 0;
     }
+    let offset = shadow.offset(address);
+    Some((shadow, offset))
+}
+
+/// The raw window ([`raw_window`]) the host makes of a structured unordered
+/// view `buffer` of format `format` at `offset` bytes into its copy; None for
+/// a view that stays as it is.
+fn uav_raw_window(format: DXGI_FORMAT, buffer: &D3D12_BUFFER_UAV, offset: u64) -> Option<(u64, u32)> {
+    (format == DXGI_FORMAT_UNKNOWN)
+        .then(|| raw_window(offset, buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride))
+        .flatten()
+}
+
+/// Whether the host's unordered view of the buffer the title's `view` names
+/// is raw: the title's own raw flag, or a structured view that [`buffer_uav`]
+/// makes a raw window of. A raw read through any other view is undefined (on
+/// NVIDIA it gives zeros), so check mode reads only the ones that are. False
+/// for a view that is not a buffer's, has no record, or has no host copy.
+pub(crate) fn buffer_uav_raw(view: &View) -> bool {
+    let View::Unordered(resource, _, Some(words)) = view else {
+        return false;
+    };
+    let Some((data, len)) = crate::resource::buffer_bytes(*resource as crate::object::This) else {
+        return false;
+    };
+    if len == 0 {
+        return false;
+    }
+    let mut desc = uav_desc(words);
+    let Some((_, offset)) = uav_home(data as u64, len, &mut desc) else {
+        return false;
+    };
+    // SAFETY: a buffer view's union member.
+    let buffer = unsafe { desc.Anonymous.Buffer };
+    buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 || uav_raw_window(desc.Format, &buffer, offset).is_some()
+}
+
+/// An unordered access view of title buffer memory at `address` (`len`
+/// bytes) on its host copy, as [`buffer_srv`]; false if the copy cannot be
+/// written by shaders (upload memory).
+/// shortcut: what shaders write stays in the host copy; title memory (and
+/// so the CPU, and copies run on the CPU) does not see it.
+fn buffer_uav(
+    address: u64,
+    len: u64,
+    mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+) -> Option<Kept> {
+    let (shadow, offset) = uav_home(address, len, &mut desc)?;
     // SAFETY: a live buffer.
     let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
     if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
@@ -6485,11 +6557,8 @@ fn buffer_uav(
     } else {
         crate::resource::element(desc.Format.0 as u32).map_or(0, |(bytes, _)| bytes)
     };
-    let offset = shadow.offset(address);
     // A structured view as a raw view of the same bytes (see `raw_window`).
-    let window = (desc.Format == DXGI_FORMAT_UNKNOWN)
-        .then(|| raw_window(offset, buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride))
-        .flatten();
+    let window = uav_raw_window(desc.Format, buffer, offset);
     if let Some((first, count)) = window {
         buffer.FirstElement = first;
         buffer.NumElements = count;

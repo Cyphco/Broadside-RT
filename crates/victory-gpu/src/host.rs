@@ -11534,19 +11534,20 @@ impl HostList {
     }
 
     /// The list binds a pipeline: it and its root signature are kept until
-    /// the list is reset, and its name noted, the first time only (a kept
-    /// object's address names no other).
+    /// the list is reset (the first time only; a kept object's address names no
+    /// other), and its name noted with a card-meter span on every bind.
     pub(crate) fn bind_pipeline(&self, name: &str, pso: &ID3D12PipelineState, root: &ID3D12RootSignature) {
         {
             let mut deferred = self.deferred();
-            if !deferred.bound.insert(pso.as_raw() as usize) {
-                return;
-            }
-            deferred.kept.push(pso.clone().into());
-            if deferred.bound.insert(root.as_raw() as usize) {
-                deferred.kept.push(root.clone().into());
+            if deferred.bound.insert(pso.as_raw() as usize) {
+                deferred.kept.push(pso.clone().into());
+                if deferred.bound.insert(root.as_raw() as usize) {
+                    deferred.kept.push(root.clone().into());
+                }
             }
         }
+        // Kept or already kept, the bind itself opens the card-meter span, so
+        // a pipeline bound again later in the list is timed under its own name.
         self.used_pipeline(name);
     }
 
