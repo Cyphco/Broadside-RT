@@ -220,7 +220,7 @@ pub const USER_RT_COUNTS: u32 = 0x108;
 /// two dwords (the high one gets the carry of the low one's add, from the
 /// one wave whose add went past it). The host never zeroes them: it reads
 /// what they are and takes the last read away.
-pub const RT_COUNTS: u32 = 31;
+pub const RT_COUNTS: u32 = 42;
 /// Bytes of one count (a low and a high dword).
 pub const RT_COUNT_BYTES: u32 = 8;
 /// Bytes of one program's counts: the step between two programs'
@@ -339,8 +339,42 @@ pub mod rt_count {
     /// Title hits short of the extent in `bvh::NAT_AFTER` (check native):
     /// an upper bound of what the driven walk lost.
     pub const NATIVE_LOST: u32 = 30;
+    /// The lane walks left to the title's own walk, told apart by why (check
+    /// native only; each lane walk once, the first reason that holds, so this
+    /// one and the nine after it add up to [`NAT_OWN`]): the lane was at a
+    /// node it was not sent to.
+    pub const OWN_STRAY: u32 = 31;
+    /// The card's step after the first found an anomaly (a candidate that did
+    /// not resolve, or a procedural one, at a later round).
+    pub const OWN_LATER: u32 = 32;
+    /// At the first step: the candidate was procedural.
+    pub const OWN_PROCEDURAL: u32 = 33;
+    /// At the first step: a page of the header, the instance node or its
+    /// second half had no copy, the instance lies past a 32-bit pointer, or
+    /// the instance node does not name itself.
+    pub const OWN_UNMAPPED: u32 = 34;
+    /// At the first step: the first node tested is not the header's root.
+    pub const OWN_ROOT: u32 = 35;
+    /// At the first step: the instance has no table of leaves.
+    pub const OWN_NO_TABLE: u32 = 36;
+    /// At the first step: the candidate's (geometry, primitive) lies outside
+    /// the instance's table.
+    pub const OWN_ENTRY_OUT: u32 = 37;
+    /// At the first step: the table's entry for it is `bvh::NONE`.
+    pub const OWN_NO_ENTRY: u32 = 38;
+    /// At the first step: the entry is not one of the bottom level's elements
+    /// at the title's instance's base (or a page of its header or node had no
+    /// copy).
+    pub const OWN_NOT_ELEMENT: u32 = 39;
+    /// At the first step: the node the entry names holds another geometry or
+    /// primitive.
+    pub const OWN_OTHER_LEAF: u32 = 40;
+    /// Of [`NATIVE_LOST`], the title's hits in walks in which no step of the
+    /// card found a candidate (the card said miss; the title's structure has
+    /// a hit).
+    pub const LOST_ON_MISS: u32 = 41;
 }
-const _: () = assert!(rt_count::NATIVE_LOST + 1 == RT_COUNTS);
+const _: () = assert!(rt_count::LOST_ON_MISS + 1 == RT_COUNTS);
 
 /// Ray flags of DXR (`RAY_FLAG_*`), for [`Shader::ray_query`] and
 /// [`Shader::trace_ray_inline`].

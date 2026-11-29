@@ -248,6 +248,16 @@ pub fn world_since() -> Option<std::time::Instant> {
 
 static WORLD_SINCE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
+/// The draws a frame the meter last counted (over its last window, about a second), rounded;
+/// 0 until the first line. Off Windows nothing presents, so it stays 0.
+pub(crate) static METER_DRAWS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The draws a frame of the last second, as the `draws/frame` of the frame-rate line; 0 before
+/// the first one. The input module's `VICTORY_AUTOPILOT` tells a screen from the world by it.
+pub fn last_second_draws() -> u32 {
+    METER_DRAWS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// At a present: the draws run on the host so far.
 #[cfg(windows)]
 pub(crate) fn world_frame(drawn: u64) {

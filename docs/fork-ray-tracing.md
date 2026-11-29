@@ -1450,8 +1450,8 @@ stats line, and the native check line follows "The check modes".
 ### The check modes
 
 CHECK, CHECK GUIDED and CHECK NATIVE count by program into a buffer of
-mapped card memory held for the run (root UAV u251, 31 counts of 64 bits a
-program, 248 bytes, 256 places: 62 KiB; `emit/shader.rs` `rt_count`), added
+mapped card memory held for the run (root UAV u251, 42 counts of 64 bits a
+program, 336 bytes, 256 places: 84 KiB; `emit/shader.rs` `rt_count`), added
 up over the wave and added once a wave. They are never zeroed: every ten
 seconds the CPU reads them where they lie and takes away the last read.
 Neither ON, BOUND, NATIVE, NATIVE CARD nor off emits or binds any of it.
@@ -1512,7 +1512,7 @@ convention, a positive denominator for a clockwise triangle, matched
 CHECK NATIVE drives the lane walks as NATIVE does and goes on past their
 end: once the card has no more candidates and the title is back at the top
 root, the walk becomes the title's own from the origin (`AFTER`), and what it
-finds short of the extent is `NATIVE_LOST`. Counts 24-30 are its own. Of the
+finds short of the extent is `NATIVE_LOST`. Counts 24-41 are its own. Of the
 older counts the driven lane walk writes only `UNASSISTED` (a walk the card
 could not drive, counted once), `ENTERED` (an instance the title entered:
 the first leaf of an instance run handed at the bottom root), `LEAF_GIVEN`
@@ -1521,7 +1521,27 @@ the first leaf of an instance run handed at the bottom root), `LEAF_GIVEN`
 `VISITS` and the rest stay 0 for it. The wave walks count as they do in the
 guided modes, with `NOT_WHOLE` added. The same fields are on `RtCheck`
 (`native`, `commits`, `nat_own`, `mask_wrong`, `rounds`, `not_whole`,
-`native_lost`), filled by `RtCheck::of`.
+`native_lost`, and the eleven below), filled by `RtCheck::of`.
+
+The count `NAT_OWN` says how many lane walks were left to the title's own walk,
+not why. Counts 31-40 split it, each lane walk in exactly one (so they add up
+to `NAT_OWN`): `OWN_STRAY` (sent to a node it was not sent to), `OWN_LATER`
+(an anomaly at a step after the first), and at the first step, the first
+link of the title's structure that failed, in the order `hw_resolve` checks
+them (`explain`, `Resolved::why`): `OWN_PROCEDURAL`, `OWN_UNMAPPED` (a page
+with no copy, an instance past a 32-bit pointer, or the instance node not
+naming itself, which the title's encoder makes true of every node it writes),
+`OWN_ROOT` (the first node tested is not the header's root), `OWN_NO_TABLE`,
+`OWN_ENTRY_OUT` ((geometry, primitive) outside the table's prefix),
+`OWN_NO_ENTRY` (the entry is `NO_LEAF`), `OWN_NOT_ELEMENT` (the entry is not
+one of the bottom level's elements at the instance's base: the instance is
+another record than the card's, or a page is missing) and `OWN_OTHER_LEAF`
+(the node there holds another geometry or primitive). `LOST_ON_MISS` (41) is
+the part of `NATIVE_LOST` in walks no step of which found a candidate: hits the
+title's structure has and the card's has not. `LEAF_TESTED`, `T_OFF`, `UV_OFF`
+and `FACING_OFF` are counted in check-native too, at the title's test of the
+triangle the card presented (`nat_compared`), against the candidate's
+distance, barycentrics and face: the evidence `native-card` waits on.
 
 What to read in a check-native run, per program, once one exists:
 `leaf given` over `native` is c and `entered` over `native` is k (the
@@ -1555,11 +1575,15 @@ The native check line is `native_said` in `bvh_builder.rs`, printed after
 
     ray tracing native check #key: native N (not whole W, no slot U); instances entered E, declined X;
     leaves handed F (f a walk), commits C; rounds R (r a walk); left to the title's own walk O;
-    lost at most L (l of the handed); mask wrong M
+    lost at most L (m on a miss; l of the walks that ended); mask wrong M;
+    own walk by cause: stray .., later .., procedural .., no copy or not named .., not at root .., no table ..,
+    outside table .., no entry .., not an element .., other leaf ..
 
 The parts "a walk" are over `native` (1 for none): `f` is leaves handed over
 `native`, and `r` is `1 + (rounds + entered + declined) / native`. The lost
-part is over `leaf given` (1 for none). `no slot U` is `UNASSISTED`.
+part is over `native - left to the title's own walk`, the walks that ended
+(1 for none). `no slot U` is `UNASSISTED`. The causes add up to the walks
+left to the title's own.
 
 ### Measured (2026-11-28)
 

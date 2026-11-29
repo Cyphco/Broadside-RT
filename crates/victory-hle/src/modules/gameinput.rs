@@ -446,6 +446,100 @@ impl MouseLook {
     }
 }
 
+/// What `VICTORY_AUTOPILOT` asks for: `1` taps the confirm button while the
+/// picture is a screen that waits for a button, `walk` also holds the left
+/// stick forward once the world is drawn. Anything else is off. Read once.
+/// It is for timed test runs started by a script with nobody at the PC, and
+/// changes only the reading handed to the title, never the host's input. It
+/// presses through the stand-in pad, so it needs the default `VICTORY_ONE_PAD`
+/// (or no host pad connected).
+fn autopilot_mode() -> Option<bool> {
+    static MODE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_AUTOPILOT").as_deref() {
+        Ok("1") => Some(false),
+        Ok("walk") => Some(true),
+        _ => None,
+    })
+}
+
+/// The world counts as drawn at this many draws a frame over the last second
+/// (`VICTORY_AUTOPILOT_WORLD_DRAWS`, default 1500); a screen that waits for a
+/// button draws far fewer.
+fn autopilot_world_draws() -> u32 {
+    std::env::var("VICTORY_AUTOPILOT_WORLD_DRAWS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(1500)
+}
+
+/// Taps the confirm button of the stand-in pad until the world is drawn, so a
+/// timed run gets past a screen that waits for a button. Pure: it is given
+/// the time and the last second's draws a frame, and answers what to add to
+/// the stand-in pad.
+struct Autopilot {
+    walk: bool,
+    world_draws: u32,
+    /// The clock's value at the first step; times below are since then.
+    origin_ms: Option<u64>,
+    /// When the current unbroken run of world frames began.
+    world_since_ms: Option<u64>,
+    /// The world has been drawn for [`Autopilot::SETTLE_MS`] in a row: no more taps.
+    reached: bool,
+    gave_up: bool,
+}
+
+impl Autopilot {
+    /// A tap starts this often and lasts [`Autopilot::TAP_MS`].
+    const PERIOD_MS: u64 = 2000;
+    const TAP_MS: u64 = 100;
+    /// How long the world has to stay drawn before taps stop for good.
+    const SETTLE_MS: u64 = 10_000;
+    /// Taps stop after this long without reaching the world.
+    const GIVE_UP_MS: u64 = 180_000;
+
+    fn new(walk: bool, world_draws: u32) -> Self {
+        Autopilot { walk, world_draws, origin_ms: None, world_since_ms: None, reached: false, gave_up: false }
+    }
+
+    /// What to add to the stand-in pad at `clock_ms` (any steady clock) given
+    /// the draws a frame of the last second.
+    fn pad(&mut self, clock_ms: u64, draws: u32) -> PadState {
+        let origin = *self.origin_ms.get_or_insert_with(|| {
+            tracing::info!("autopilot: tapping until the world is drawn");
+            clock_ms
+        });
+        let ms = clock_ms.saturating_sub(origin);
+        let mut pad = PadState::default();
+        if !self.reached {
+            if draws >= self.world_draws {
+                let since = *self.world_since_ms.get_or_insert(ms);
+                if ms - since >= Self::SETTLE_MS {
+                    self.reached = true;
+                    tracing::info!("autopilot: the world is drawn after {:.1} s; tapping stops", since as f64 / 1000.0);
+                }
+            } else {
+                // back on a screen: the ten seconds start again
+                self.world_since_ms = None;
+            }
+        }
+        if self.reached {
+            if self.walk {
+                pad.left_y = 1.0;
+            }
+        } else if self.world_since_ms.is_some() {
+            // the world is drawn and settling: nothing is pressed in it
+        } else if self.gave_up {
+            // giving up ends only the taps; a world that arrives later is still tracked above
+        } else if ms >= Self::GIVE_UP_MS {
+            self.gave_up = true;
+            tracing::info!("autopilot: the world was not reached in 180 s; tapping stops");
+        } else if ms % Self::PERIOD_MS < Self::TAP_MS {
+            pad.buttons = A;
+        }
+        pad
+    }
+}
+
 #[cfg(test)]
 fn fallback(keys: &[KeyState]) -> PadState {
     fallback_for_seat(keys, VehicleSeat::None)
@@ -714,6 +808,8 @@ struct State {
     /// Device callbacks running now: token and thread.
     running: Vec<(u64, ThreadId)>,
     look: MouseLook,
+    /// `VICTORY_AUTOPILOT`: `None` unless it is set.
+    autopilot: Option<Autopilot>,
     /// Host pads that have shown input. Some wireless receivers answer for a
     /// pad that is switched off with a success and an all-zero state: that is
     /// not a device the title can use, and counting it as one would take the
@@ -767,6 +863,7 @@ impl Hub {
                 pending: Vec::new(),
                 running: Vec::new(),
                 look: MouseLook::default(),
+                autopilot: autopilot_mode().map(|walk| Autopilot::new(walk, autopilot_world_draws())),
                 shown_input: [false; PADS],
             }),
             returned: Condvar::new(),
@@ -868,7 +965,11 @@ impl State {
         let look = self.look.pad(mouse, &LOOK);
         self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
         // One source only: the keys' stand-in pad and that source merged.
-        let base_fallback = fallback_for_seat(&keys, overlay.seat);
+        let mut base_fallback = fallback_for_seat(&keys, overlay.seat);
+        // the autopilot's taps and walk join the keys' pad like a held key
+        if let Some(autopilot) = &mut self.autopilot {
+            base_fallback = merged(base_fallback, autopilot.pad(now / 1000, victory_gpu::last_second_draws()));
+        }
         if one_pad {
             let pad = pads
                 .into_iter()
@@ -3194,6 +3295,106 @@ mod tests {
     use super::*;
     use crate::HleResolver;
 
+    /// Steps an autopilot every 8 ms over `from_ms..to_ms` at `draws`: the
+    /// times a tap began, and whether the stick was ever pushed.
+    fn run_autopilot(pilot: &mut Autopilot, from_ms: u64, to_ms: u64, draws: u32) -> (Vec<u64>, bool) {
+        let mut taps = Vec::new();
+        let mut walked = false;
+        let mut was = false;
+        for ms in (from_ms..to_ms).step_by(8) {
+            let pad = pilot.pad(ms, draws);
+            walked |= pad.left_y != 0.0;
+            let down = pad.buttons == A;
+            if down && !was {
+                taps.push(ms);
+            }
+            was = down;
+        }
+        (taps, walked)
+    }
+
+    #[test]
+    fn autopilot_taps_every_two_seconds_on_a_screen() {
+        let mut pilot = Autopilot::new(false, 1500);
+        let (taps, walked) = run_autopilot(&mut pilot, 0, 20_000, 14);
+        assert_eq!(taps, (0..10).map(|i| i * 2000).collect::<Vec<_>>());
+        assert!(!walked);
+        // a tap lasts about 100 ms
+        assert_eq!(pilot.pad(20_096, 14).buttons, A);
+        assert_eq!(pilot.pad(20_104, 14).buttons, 0);
+    }
+
+    #[test]
+    fn autopilot_stops_after_ten_world_seconds() {
+        let mut pilot = Autopilot::new(false, 1500);
+        run_autopilot(&mut pilot, 0, 20_000, 14);
+        // the world from 20 s: no taps while it settles, nor after
+        let (taps, _) = run_autopilot(&mut pilot, 20_000, 30_000, 4000);
+        assert!(taps.is_empty());
+        let (taps, walked) = run_autopilot(&mut pilot, 30_000, 60_000, 4000);
+        assert!(taps.is_empty() && !walked);
+        // and not even when it is a screen again: it never acts in the world
+        let (taps, _) = run_autopilot(&mut pilot, 60_000, 70_000, 14);
+        assert!(taps.is_empty());
+    }
+
+    #[test]
+    fn autopilot_resumes_when_the_world_drops_back_early() {
+        let mut pilot = Autopilot::new(false, 1500);
+        run_autopilot(&mut pilot, 0, 6000, 14);
+        let (taps, _) = run_autopilot(&mut pilot, 6000, 12_000, 4000);
+        assert!(taps.is_empty());
+        // back on a screen after 6 s of world: taps resume
+        let (taps, _) = run_autopilot(&mut pilot, 12_000, 16_000, 14);
+        assert_eq!(taps, vec![12_000, 14_000]);
+        // and the ten seconds began again: 9 s of world is still not enough
+        run_autopilot(&mut pilot, 16_000, 25_000, 4000);
+        assert!(!pilot.reached);
+        run_autopilot(&mut pilot, 25_000, 26_008, 4000);
+        assert!(pilot.reached);
+    }
+
+    #[test]
+    fn autopilot_gives_up_after_180_seconds() {
+        let mut pilot = Autopilot::new(true, 1500);
+        let (taps, walked) = run_autopilot(&mut pilot, 0, 181_000, 14);
+        assert_eq!(taps.len(), 90);
+        assert!(!walked && pilot.gave_up);
+        // giving up ends only the taps: a world arriving later is still reached and walked
+        let (taps, walked) = run_autopilot(&mut pilot, 181_000, 200_000, 4000);
+        assert!(taps.is_empty() && walked && pilot.reached);
+        assert_eq!(pilot.pad(200_008, 14).left_y, 1.0);
+    }
+
+    #[test]
+    fn autopilot_walks_only_once_the_world_is_reached() {
+        let mut pilot = Autopilot::new(true, 1500);
+        let (_, walked) = run_autopilot(&mut pilot, 0, 10_000, 14);
+        assert!(!walked);
+        // drawn but not yet for 10 s: no walking
+        let (_, walked) = run_autopilot(&mut pilot, 10_000, 19_992, 4000);
+        assert!(!walked);
+        let pad = pilot.pad(20_000, 4000);
+        assert_eq!((pad.left_y, pad.buttons), (1.0, 0));
+        assert_eq!(pilot.pad(40_000, 14).left_y, 1.0);
+    }
+
+    #[test]
+    fn autopilot_world_threshold_is_the_draws_a_frame() {
+        let mut pilot = Autopilot::new(false, 1500);
+        run_autopilot(&mut pilot, 0, 30_000, 1499);
+        assert!(!pilot.reached);
+        let mut pilot = Autopilot::new(false, 1500);
+        run_autopilot(&mut pilot, 0, 30_000, 1500);
+        assert!(pilot.reached);
+    }
+
+    #[test]
+    fn autopilot_is_off_unless_asked() {
+        // the tests run without VICTORY_AUTOPILOT, and a hub then has none
+        assert!(autopilot_mode().is_none());
+    }
+
     #[test]
     fn the_bound_defaults_are_the_readme_layout() {
         // every button control's default key is the one the old table gave it
@@ -3716,6 +3917,45 @@ mod tests {
         assert_eq!(pad(hub), PadState::default());
         assert_eq!(log.lock().unwrap().len(), 1);
         assert!(!hub.state().slots[2].connected);
+    }
+
+    /// The autopilot's tap reaches the title as a stand-in pad reading with A
+    /// down, then a newer one with A up, in one_pad mode with and without a
+    /// host pad; a hub without an autopilot reads as before.
+    #[test]
+    fn the_autopilot_tap_is_an_edge_on_the_stand_in_pad() {
+        let newest = |hub: &Hub| match &hub.state().slots[FALLBACK].history.back().unwrap().value {
+            Value::Pad(p) => *p,
+            _ => unreachable!(),
+        };
+        let stamp = |hub: &Hub| hub.state().slots[FALLBACK].history.back().unwrap().timestamp;
+        for with_host_pad in [false, true] {
+            let (hub, host) = fake_with(true);
+            // a hub without an autopilot reads as before
+            hub.poll();
+            assert_eq!(newest(hub).buttons, 0);
+            if with_host_pad {
+                host.lock().unwrap().pads[0] = Some(PadState { left_x: 0.5, ..Default::default() });
+            }
+            // no frames are drawn in tests, so this counts as a screen
+            hub.state().autopilot = Some(Autopilot::new(false, 1500));
+            hub.poll();
+            let down = newest(hub);
+            assert_eq!(down.buttons & A, A);
+            if with_host_pad {
+                assert_eq!(down.left_x, 0.5);
+            }
+            let down_at = stamp(hub);
+            // past the tap's 100 ms, before the next one at 2 s
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            hub.poll();
+            let up = newest(hub);
+            assert_eq!(up.buttons & A, 0);
+            if with_host_pad {
+                assert_eq!(up.left_x, 0.5);
+            }
+            assert!(stamp(hub) > down_at);
+        }
     }
 
     #[test]

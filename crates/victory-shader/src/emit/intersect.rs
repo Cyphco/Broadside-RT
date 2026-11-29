@@ -369,6 +369,11 @@ pub(super) struct HardwareNative {
     /// writes it, `nat_boxes` counts [`rt_count::MASK_WRONG`] from it). None
     /// otherwise, which declare no such variable.
     pub(super) hidden: Option<V>,
+    /// `check-native`: whether any step of this walk found a candidate, 0 or 1
+    /// (an `i32`, set by `native.rs` `nat_boxes`, reset with the state): a
+    /// hit of the title's after the card's end in a walk that never had one
+    /// is counted apart ([`rt_count::LOST_ON_MISS`]). None otherwise.
+    pub(super) had: Option<V>,
 }
 
 /// What a guided lane walk keeps of its trace's hit (`guide.rs`), made in
@@ -1277,6 +1282,7 @@ impl<'a> Lower<'a> {
                 head: [self.s.m.private_global("walk_nat_head_lo", word), self.s.m.private_global("walk_nat_head_hi", word)],
                 tri: [self.s.m.private_global("walk_nat_tri_lo", none), self.s.m.private_global("walk_nat_tri_hi", word)],
                 hidden: (check_mode && masked).then(|| self.s.m.private_global("walk_nat_hidden", word)),
+                had: check_mode.then(|| self.s.m.private_global("walk_nat_had", word)),
             }
         });
         // Check mode: the counts buffer, where this program's counts begin,
@@ -1333,6 +1339,10 @@ impl<'a> Lower<'a> {
             self.s.m.store(c, n.cur, minus);
             self.s.m.store(c, n.skip, minus);
             self.s.m.store(c, n.tri[0], none);
+            if let Some(had) = n.had {
+                let unseen = self.s.m.i32(0);
+                self.s.m.store(c, had, unseen);
+            }
         }
         // (check guided: the new walk has no triangle of the card's yet, so
         // a test of the last walk's is not counted as one of its own; only

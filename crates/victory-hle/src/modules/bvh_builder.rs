@@ -1015,9 +1015,15 @@ fn check_said(c: &victory_gpu::RtCheck) -> String {
 /// for each instance entered or declined); the lanes left to the title's own
 /// walk; the title's hits short of the driven walk's extent, as most lost,
 /// with its part of the leaves handed; and the instances a recognised mask
-/// would have hidden (must be 0 for the mask to be asked for). The parts a
-/// walk are over the walks driven (1 for none), the lost part over the leaves
-/// handed (1 for none).
+/// would have hidden (must be 0 for the mask to be asked for); last, the lanes left
+/// to the title's own walk told apart by cause (they add up to that count): sent
+/// astray, at a later step, and at the first step a procedural candidate, a page of
+/// the title's structure with no copy, a walk not at the root, an instance with no
+/// table, a (geometry, primitive) outside its table, no entry, an entry that is not
+/// an element of the bottom level, and a node holding another leaf. The lost part
+/// says how many of the title's hits were in walks whose card found no candidate.
+/// The parts a walk are over the walks driven (1 for none), the lost part over the
+/// walks that were not left to the title's own (1 for none).
 /// Totals since the last line.
 fn native_said(c: &victory_gpu::RtCheck) -> String {
     let walks = c.native.max(1) as f64;
@@ -1026,7 +1032,9 @@ fn native_said(c: &victory_gpu::RtCheck) -> String {
     format!(
         "ray tracing native check {}: native {} (not whole {}, no slot {}); instances entered {}, declined {}; \
          leaves handed {} ({:.1} a walk), commits {}; rounds {} ({:.1} a walk); left to the title's own walk {}; \
-         lost at most {} ({:.1e} of the handed); mask wrong {}",
+         lost at most {} ({} on a miss; {:.1e} of the walks that ended); mask wrong {}; \
+         own walk by cause: stray {}, later {}, procedural {}, no copy or not named {}, not at root {}, no table {}, \
+         outside table {}, no entry {}, not an element {}, other leaf {}",
         program_name(c.key),
         c.native,
         c.not_whole,
@@ -1040,8 +1048,19 @@ fn native_said(c: &victory_gpu::RtCheck) -> String {
         rounds,
         c.nat_own,
         c.native_lost,
-        c.native_lost as f64 / c.leaf_given.max(1) as f64,
+        c.lost_on_miss,
+        c.native_lost as f64 / c.native.saturating_sub(c.nat_own).max(1) as f64,
         c.mask_wrong,
+        c.own_stray,
+        c.own_later,
+        c.own_procedural,
+        c.own_unmapped,
+        c.own_root,
+        c.own_no_table,
+        c.own_entry_out,
+        c.own_no_entry,
+        c.own_not_element,
+        c.own_other_leaf,
     )
 }
 
@@ -2081,18 +2100,31 @@ mod tests {
             rounds: 250,
             nat_own: 6,
             native_lost: 2,
+            lost_on_miss: 1,
             mask_wrong: 0,
+            own_stray: 1,
+            own_later: 2,
+            own_procedural: 0,
+            own_unmapped: 1,
+            own_root: 0,
+            own_no_table: 0,
+            own_entry_out: 0,
+            own_no_entry: 1,
+            own_not_element: 1,
+            own_other_leaf: 0,
             ..Default::default()
         };
         assert_eq!(
             native_said(&c),
             "ray tracing native check #123456789abcdef: native 100 (not whole 4, no slot 3); instances entered 150, declined 50; \
              leaves handed 200 (2.0 a walk), commits 90; rounds 250 (5.5 a walk); left to the title's own walk 6; \
-             lost at most 2 (1.0e-2 of the handed); mask wrong 0"
+             lost at most 2 (1 on a miss; 2.1e-2 of the walks that ended); mask wrong 0; \
+             own walk by cause: stray 1, later 2, procedural 0, no copy or not named 1, not at root 0, no table 0, \
+             outside table 0, no entry 1, not an element 1, other leaf 0"
         );
         let none = native_said(&victory_gpu::RtCheck::default());
         assert!(none.starts_with("ray tracing native check #other: native 0 (not whole 0, no slot 0)"), "{none}");
-        assert!(none.contains("rounds 0 (1.0 a walk)") && none.ends_with("mask wrong 0"), "{none}");
+        assert!(none.contains("rounds 0 (1.0 a walk)") && none.ends_with("not an element 0, other leaf 0"), "{none}");
         assert!(!none.contains("NaN") && !none.contains("inf"), "{none}");
         // The seal's clause is appended with its separator, or not at all.
         assert_eq!(seal_part(String::new()), "");

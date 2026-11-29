@@ -15609,6 +15609,7 @@ impl Meter {
         // repainted every frame (`crate::loading`).
         crate::loading::sample(elapsed.as_secs_f64());
         let draws = (drawn - self.drawn) as f64 / frames;
+        crate::METER_DRAWS.store(draws.round() as u32, Ordering::Relaxed);
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
         // The counters this line empties go back to 0 from here: the stage times, which took
         // theirs at this present just before, count from 0 at the next.

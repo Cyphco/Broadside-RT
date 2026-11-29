@@ -159,6 +159,16 @@ pub(super) struct Resolved {
     pub(super) leaf: V,
     /// The leaf's node address, the half or'ed into the low dword; where asked for.
     pub(super) triangle: Option<[V; 2]>,
+    /// Where `explain` was asked for: which links of the match failed, each a
+    /// boolean of the block the resolve ends in, in the order of the checks:
+    /// a page with no copy, an instance past 32 bits or a node that does not
+    /// name itself; the walk not at the top level's root; the instance with
+    /// no table; the (geometry, primitive) outside the table's prefix; the
+    /// entry `bvh::NONE`; the entry not one of the bottom level's elements
+    /// (or the page of its header or its node with no copy); the node there
+    /// holding another geometry or primitive. Independent of one another
+    /// (the caller takes the first that holds).
+    pub(super) why: Option<[V; 7]>,
 }
 
 impl<'a> Lower<'a> {
@@ -426,7 +436,7 @@ impl<'a> Lower<'a> {
     /// with no copy fails the check, as does any number out of place.
     pub(super) fn hw_guide(&mut self, kept: HardwareGuide, guide: V, q: V, at: [V; 4], first: V, extent: V) {
         let [_, _, node_lo, node_hi] = at;
-        let resolved = self.hw_resolve(kept, q, at, Some(first), HitOf::Committed, kept.check.is_some());
+        let resolved = self.hw_resolve(kept, q, at, Some(first), HitOf::Committed, kept.check.is_some(), false);
         let Resolved { checked, valid, t, instance, root_pointer, bottom, leaf, triangle, .. } = resolved;
         let k = self.cur;
         let (zero, none) = (self.s.m.i32(0), self.s.m.i32(bvh::NONE));
@@ -482,11 +492,15 @@ impl<'a> Lower<'a> {
     /// at ([`HitOf::Candidate`], `native.rs`). `at`: the start of the slot's
     /// row (the top level's header) and the node the walk tests, low and
     /// high dwords; `first`: where given, the hit counts only as the walk's
-    /// first trace; `names`: the leaf's node address is made as well. Reads
+    /// first trace; `names`: the leaf's node address is made as well;
+    /// `explain`: the links of the match are told apart ([`Resolved::why`]),
+    /// extra values made only then, so a resolve that does not ask emits what
+    /// it always did. Reads
     /// the title's nodes through title memory (a page with no copy fails the
     /// check) and the table of leaves on the card; runs on the thread of the
     /// shader's lane. Leaves `self.cur` at the block it ends in.
-    pub(super) fn hw_resolve(&mut self, kept: HardwareGuide, q: V, at: [V; 4], first: Option<V>, hit: HitOf, names: bool) -> Resolved {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn hw_resolve(&mut self, kept: HardwareGuide, q: V, at: [V; 4], first: Option<V>, hit: HitOf, names: bool, explain: bool) -> Resolved {
         let [row_lo, row_hi, node_lo, node_hi] = at;
         let i64t = self.s.m.int(64);
         self.s.flags |= flags::INT64;
@@ -606,17 +620,38 @@ impl<'a> Lower<'a> {
         // holds.
         let most = self.s.m.i32(1 << 24);
         let count = self.s.m.bin(c, Bin::Sub, after, before);
-        let mut entry_held = has_table;
-        for holds in [
+        let prefix = [
             self.s.m.cmp(c, pred::IULT, g, most),
             self.s.m.cmp(c, pred::IULT, after, most),
             self.s.m.cmp(c, pred::IULT, geometry, g),
             self.s.m.cmp(c, pred::IULE, before, after),
             self.s.m.cmp(c, pred::IULT, primitive, count),
-            valid,
-        ] {
+        ];
+        let mut entry_held = has_table;
+        for holds in prefix.into_iter().chain([valid]) {
             entry_held = self.s.m.bin(c, Bin::And, entry_held, holds);
         }
+        // Check native: the links that failed before the entry is read. Page
+        // copies, the 32-bit pointer and the instance naming itself are one
+        // (the last is true of every node the title's encoder writes: it
+        // stores the node's own place there), then the root, the table, and
+        // the prefix with a table that is there.
+        let early = explain.then(|| {
+            let mut there = header_there;
+            for holds in [instance_there, second_there, fits, same] {
+                there = self.s.m.bin(c, Bin::And, there, holds);
+            }
+            let unmapped = self.nat_not(c, there);
+            let off_root = self.nat_not(c, at_root);
+            let no_table = self.nat_not(c, has_table);
+            let mut in_prefix = prefix[0];
+            for holds in &prefix[1..] {
+                in_prefix = self.s.m.bin(c, Bin::And, in_prefix, *holds);
+            }
+            let outside = self.nat_not(c, in_prefix);
+            let outside = self.s.m.bin(c, Bin::And, has_table, outside);
+            [unmapped, off_root, no_table, outside]
+        });
         let word = self.s.m.bin(c, Bin::Add, k2, g);
         let word = self.s.m.bin(c, Bin::Add, word, before);
         let word = self.s.m.bin(c, Bin::Add, word, primitive);
@@ -679,6 +714,20 @@ impl<'a> Lower<'a> {
             found = self.s.m.bin(r, Bin::And, found, holds);
         }
         let leaf = self.s.m.select(r, found, entry, none);
+        // Check native: the three links read here. No entry; an entry that is
+        // not an element of the bottom level (or a page of it has no copy);
+        // an element whose node holds another geometry or primitive.
+        let late = explain.then(|| {
+            let no_entry = self.nat_not(r, has);
+            let mut located = self.s.m.bin(r, Bin::And, has, leaf_there);
+            located = self.s.m.bin(r, Bin::And, located, element);
+            let unlocated = self.nat_not(r, located);
+            let not_element = self.s.m.bin(r, Bin::And, has, unlocated);
+            let same_ids = self.s.m.bin(r, Bin::And, geometry_same, primitive_same);
+            let other_ids = self.nat_not(r, same_ids);
+            let other_leaf = self.s.m.bin(r, Bin::And, located, other_ids);
+            [no_entry, not_element, other_leaf]
+        });
         // Check guided: the triangle the card hit as the title's walk will
         // name it, the leaf's node and the kind of the half that holds the
         // primitive (a node is on 64 bytes: its low bits are free).
@@ -700,6 +749,16 @@ impl<'a> Lower<'a> {
             self.s.m.set_phi(hi, vec![(zero, before_read), (high, r)]);
             [lo, hi]
         });
+        // (false where the entry was never read: those links did not fail)
+        let why = early.zip(late).map(|([unmapped, off_root, no_table, outside], late)| {
+            let never = self.s.m.bool(false);
+            let [no_entry, not_element, other_leaf] = late.map(|from_r| {
+                let phi = self.s.m.phi(k, self.s.t.i1);
+                self.s.m.set_phi(phi, vec![(never, before_read), (from_r, r)]);
+                phi
+            });
+            [unmapped, off_root, no_table, outside, no_entry, not_element, other_leaf]
+        });
         Resolved {
             checked,
             valid,
@@ -711,6 +770,7 @@ impl<'a> Lower<'a> {
             bottom_pointer: bottom_root,
             leaf: leaf_phi,
             triangle,
+            why,
         }
     }
 

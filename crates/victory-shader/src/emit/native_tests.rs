@@ -70,8 +70,8 @@ fn a_lane_walk_in_the_native_modes_is_driven_by_the_candidates() {
         );
         assert_eq!(
             read.contains(&Query::CandidateTriangleFrontFace),
-            mode == RAY_QUERY_NATIVE_CARD,
-            "mode {mode}: the face is the card's answer only in native-card"
+            mode != RAY_QUERY_NATIVE,
+            "mode {mode}: the face is read for the card's answer in native-card and for the comparison in check native"
         );
         assert_eq!(
             l.root_uavs.contains(&SLOT_RT_COUNTS),
@@ -82,6 +82,12 @@ fn a_lane_walk_in_the_native_modes_is_driven_by_the_candidates() {
         assert!(
             !declares(&l.dxil, "walk_visits"),
             "mode {mode}: no check guided state"
+        );
+        // (whether a step found a candidate is kept only to count, so only check native has it)
+        assert_eq!(
+            declares(&l.dxil, "walk_nat_had"),
+            mode == RAY_QUERY_CHECK_NATIVE,
+            "mode {mode}: the candidate kept for the lost count"
         );
         validate(&l.dxil, "a driven lane walk");
     }
@@ -330,7 +336,8 @@ fn a_recognised_mask_is_the_traces_only_when_asked_for_and_never_in_check_native
 /// Plain `check-native` (the mask not asked for) declares no `walk_nat_hidden` for a walk with a
 /// literal mask test, and its program is the one it was before `MASK_WRONG`: that count is made
 /// only when the mask is asked for, so plain check-native has no extra wave reduction. The bare
-/// lane walk's program is pinned (length and FNV-1a), as the older modes' are above.
+/// lane walk's program is pinned (length and FNV-1a), as the older modes' are above; check native's was
+/// pinned again when it began to tell the causes of a walk left to the title's own apart.
 #[test]
 fn plain_check_native_makes_no_mask_count() {
     let literal = masked_lane(&[], &[&and_literal(0x3C00_0000, 13)]);
@@ -339,7 +346,7 @@ fn plain_check_native_makes_no_mask_count() {
     let bare = lowered(&lane_program(LANE), RAY_QUERY_CHECK_NATIVE, false);
     assert_eq!(
         (bare.dxil.len(), fnv(&bare.dxil)),
-        (14564, 0x18a5_5a72_30ce_fb40)
+        (16404, 0xb90a_07ed_1d31_b354)
     );
 }
 
@@ -363,6 +370,54 @@ const SEAL_AT: u32 = 256;
 /// inline.
 #[test]
 fn a_driven_walk_is_handed_its_instance_and_leaf_and_answers_the_leaf_s_halves_on_the_card() {
+    driven_card_scene(Fault::None);
+}
+
+/// Check native's counts say which link failed. The scene above run with one thing wrong each
+/// time: every lane the card's trace crosses leaves the driven walk at its first step, counted
+/// under its cause and no other (the causes add up to the lanes left), or, for the card's
+/// structure moved off the title's, no lane has a candidate and the title's hits are lost on a
+/// miss; the card's square at another distance is a walk handed its leaf whose triangle the
+/// title's test finds off by distance (and by nothing else). Skipped without a card that traces
+/// inline.
+#[test]
+fn a_walk_the_card_cannot_resolve_is_counted_by_its_cause() {
+    for fault in [
+        Fault::NoEntry,
+        Fault::Header,
+        Fault::Primitive,
+        Fault::OtherBottom,
+        Fault::Outside,
+        Fault::Moved,
+        Fault::Shifted,
+    ] {
+        driven_card_scene(fault);
+    }
+}
+
+/// What is wrong in the scene of `driven_card_scene`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Fault {
+    /// Nothing: the card's square is the title's.
+    None,
+    /// The table's entries for the leaf are `NO_LEAF`.
+    NoEntry,
+    /// The entries name the bottom level's header, which is no element.
+    Header,
+    /// The leaf node holds other primitives than the table's entry says.
+    Primitive,
+    /// The instance's base points at another bottom level, with no elements.
+    OtherBottom,
+    /// The table's prefix holds no primitive of the leaf's geometry (an empty range).
+    Outside,
+    /// The card's square is far from the title's: no ray crosses it.
+    Moved,
+    /// The card's square is a unit further along the rays.
+    Shifted,
+}
+
+/// The driven card test's scene, with `fault` in it (`Fault::None`: the whole test above).
+fn driven_card_scene(fault: Fault) {
     use super::host::{Dispatch, Geometry, Host, Instance, Root, Stride, View};
     use super::lower::intersect::TEST_SEAL_AT;
     use super::{RT_LEAF_VIEW, RT_ROW_BYTES, RT_SLOTS, USER_RT_VIEWS};
@@ -383,7 +438,9 @@ fn a_driven_walk_is_handed_its_instance_and_leaf_and_answers_the_leaf_s_halves_o
     let records = ROUNDS * THREADS * CARD_RECORD;
     let top = CARD_BASE + u64::from(records);
     let bottom = top + 512;
-    let mut memory = vec![0u32; (records as usize + 1024) / 4];
+    // (a second bottom level after the first, for `Fault::OtherBottom`)
+    let other_bottom = bottom + 512;
+    let mut memory = vec![0u32; (records as usize + 1536) / 4];
     let mut put = |at: u64, words: &[u32]| {
         let w = ((at - CARD_BASE) / 4) as usize;
         memory[w..w + words.len()].copy_from_slice(words);
@@ -400,9 +457,14 @@ fn a_driven_walk_is_handed_its_instance_and_leaf_and_answers_the_leaf_s_halves_o
         [scene, [f32::NAN; 6], [f32::NAN; 6], [f32::NAN; 6]],
     );
     put(top + 64, &root);
+    let based = if fault == Fault::OtherBottom {
+        other_bottom
+    } else {
+        bottom
+    };
     put(
         top + u64::from(ELEMENTS) + 56,
-        &[ROOT_POINTER, (bottom >> 8) as u32],
+        &[ROOT_POINTER, (based >> 8) as u32],
     );
     put(top + u64::from(ELEMENTS) + 112, &[0]);
     // The bottom level: its root's one child the leaf (in a box behind the rays: the title's own
@@ -437,9 +499,17 @@ fn a_driven_walk_is_handed_its_instance_and_leaf_and_answers_the_leaf_s_halves_o
         [a, c, d],
         "triangle 1 as the input's"
     );
+    if fault == Fault::Primitive {
+        pair[13..15].copy_from_slice(&[5, 6]);
+    }
     put(leaf_at, &pair[..16]);
     // The card's structure: the same two triangles, geometry 0, primitives 0 and 1.
     let square = [a, b, c, a, c, d];
+    let square = match fault {
+        Fault::Moved => square.map(|v| [v[0], v[1] + 100.0, v[2]]),
+        Fault::Shifted => square.map(|v| [v[0] + 1.0, v[1], v[2]]),
+        _ => square,
+    };
     let instances = [Instance {
         transform: Instance::IDENTITY,
         id: 0,
@@ -532,13 +602,18 @@ fn a_driven_walk_is_handed_its_instance_and_leaf_and_answers_the_leaf_s_halves_o
     }
     let miss = bvh::MISS.map(f32::to_bits);
     let program = guided_walk_program(ROUNDS);
-    for (mode, whole) in [
-        (RAY_QUERY_NATIVE, true),
-        (RAY_QUERY_NATIVE, false),
-        (RAY_QUERY_NATIVE_CARD, true),
-        (RAY_QUERY_NATIVE_CARD, false),
-        (RAY_QUERY_CHECK_NATIVE, true),
-    ] {
+    let modes: &[(u32, bool)] = if fault == Fault::None {
+        &[
+            (RAY_QUERY_NATIVE, true),
+            (RAY_QUERY_NATIVE, false),
+            (RAY_QUERY_NATIVE_CARD, true),
+            (RAY_QUERY_NATIVE_CARD, false),
+            (RAY_QUERY_CHECK_NATIVE, true),
+        ]
+    } else {
+        &[(RAY_QUERY_CHECK_NATIVE, true)]
+    };
+    for &(mode, whole) in modes {
         // (check native: the title's own walk runs on once the card has no more candidates, and
         // the walks count into the one root UAV)
         let checking = mode == RAY_QUERY_CHECK_NATIVE;
@@ -557,7 +632,14 @@ fn a_driven_walk_is_handed_its_instance_and_leaf_and_answers_the_leaf_s_halves_o
         const STRUCTURE: u32 = 2;
         let filler = [0u32; 4];
         let mut leaves = vec![0u32; (SEAL_AT / 4) as usize + 4];
-        leaves[..5].copy_from_slice(&[1, 0, 2, leaf, leaf]);
+        let entry = match fault {
+            Fault::NoEntry => NONE,
+            Fault::Header => 0,
+            _ => leaf,
+        };
+        // (the table's header: one geometry, its primitives' range from 0 to 2, or to 0)
+        let prefix_end = if fault == Fault::Outside { 0 } else { 2 };
+        leaves[..5].copy_from_slice(&[1, 0, prefix_end, entry, entry]);
         if whole {
             leaves[(SEAL_AT / 4) as usize..].copy_from_slice(&[
                 1,
@@ -621,10 +703,18 @@ fn a_driven_walk_is_handed_its_instance_and_leaf_and_answers_the_leaf_s_halves_o
                 },
             )
             .unwrap_or_else(|e| panic!("mode {mode}: dispatch failed: {e}"));
+        // (a scene with a fault the card cannot resolve is the title's own walk in every lane,
+        // every round; the shifted square's answers differ by the distance moved: only its
+        // counts are read)
         for (t, (ray, lane, half)) in lanes.iter().enumerate() {
+            if fault == Fault::Shifted {
+                break;
+            }
+            let own_walk = !matches!(fault, Fault::None);
             let own = |kind| bvh::intersect(&pair, kind, ray, true);
-            let want: [[u32; 4]; ROUNDS as usize] = if !whole {
-                // The seal says no: every round is the title's own box or triangle test.
+            let want: [[u32; 4]; ROUNDS as usize] = if !whole || own_walk {
+                // The seal says no, or the card could not resolve the walk: every round is the
+                // title's own box or triangle test.
                 [
                     title_root[t],
                     [NONE; 4],
@@ -705,7 +795,11 @@ fn a_driven_walk_is_handed_its_instance_and_leaf_and_answers_the_leaf_s_halves_o
         // lanes whose title took their hit told the card at the bottom level's root the second
         // time; the crossing lanes entered and were handed their leaf, and tested five times
         // after the first (the bottom level's root, the leaf's two halves, the bottom level's
-        // root, the top level's); none left the driven walk, none lost a hit, none was unsealed.
+        // root, the top level's), the leaf's triangle once, the same as the card's; none left
+        // the driven walk, none lost a hit, none was unsealed. With a fault: the crossing lanes
+        // leave at their first step under the one cause (and cost no round), or have no
+        // candidate and lose the title's hit on a miss, or find the card's triangle off by
+        // distance.
         if checking {
             use super::rt_count;
             let count = |n: u32| {
@@ -713,21 +807,48 @@ fn a_driven_walk_is_handed_its_instance_and_leaf_and_answers_the_leaf_s_halves_o
             };
             let lanes_of = |k: Lane| lanes.iter().filter(|(_, lane, _)| *lane == k).count() as u64;
             let crossing = lanes_of(Lane::Takes) + lanes_of(Lane::Declines);
-            let want = [
+            // (the lanes the card hands their leaf, and the lanes that left at the first step)
+            let handed = if matches!(fault, Fault::None | Fault::Shifted) {
+                crossing
+            } else {
+                0
+            };
+            let cause = match fault {
+                Fault::NoEntry => Some(rt_count::OWN_NO_ENTRY),
+                Fault::Header | Fault::OtherBottom => Some(rt_count::OWN_NOT_ELEMENT),
+                Fault::Primitive => Some(rt_count::OWN_OTHER_LEAF),
+                Fault::Outside => Some(rt_count::OWN_ENTRY_OUT),
+                _ => None,
+            };
+            let left = if cause.is_some() { crossing } else { 0 };
+            let lost = if fault == Fault::Moved { crossing } else { 0 };
+            let mut want = vec![
                 (rt_count::NATIVE, u64::from(THREADS)),
-                (rt_count::COMMITS, lanes_of(Lane::Takes)),
-                (rt_count::NAT_OWN, 0),
+                (rt_count::COMMITS, if handed > 0 { lanes_of(Lane::Takes) } else { 0 }),
+                (rt_count::NAT_OWN, left),
                 (rt_count::MASK_WRONG, 0),
-                (rt_count::ROUNDS, 5 * crossing),
+                (rt_count::ROUNDS, 5 * handed),
                 (rt_count::NOT_WHOLE, 0),
-                (rt_count::NATIVE_LOST, 0),
+                (rt_count::NATIVE_LOST, lost),
+                (rt_count::LOST_ON_MISS, lost),
                 (rt_count::UNASSISTED, 0),
-                (rt_count::ENTERED, crossing),
-                (rt_count::LEAF_GIVEN, crossing),
+                (rt_count::ENTERED, handed),
+                (rt_count::LEAF_GIVEN, handed),
                 (rt_count::DECLINED_INSTANCE, 0),
+                (rt_count::LEAF_TESTED, handed),
+                (
+                    rt_count::T_OFF,
+                    if fault == Fault::Shifted { handed } else { 0 },
+                ),
+                (rt_count::UV_OFF, 0),
+                (rt_count::FACING_OFF, 0),
             ];
+            // (every cause, each in the one fault that has it)
+            for n in rt_count::OWN_STRAY..=rt_count::OWN_OTHER_LEAF {
+                want.push((n, if cause == Some(n) { crossing } else { 0 }));
+            }
             let got: Vec<(u32, u64)> = want.iter().map(|&(n, _)| (n, count(n))).collect();
-            assert_eq!(got, want.to_vec(), "check native's counts by rt_count");
+            assert_eq!(got, want, "fault {fault:?}: check native's counts by rt_count");
         }
     }
 

@@ -3007,6 +3007,23 @@ pub struct RtCheck {
     pub rounds: u64,
     pub not_whole: u64,
     pub native_lost: u64,
+    /// The lanes left to the title's own walk, by cause (`rt_count` `OWN_STRAY`
+    /// on, check native; each lane walk in one of them, so they add up to
+    /// `nat_own`): sent astray, at a later step, and at the first step a
+    /// procedural candidate, a page with no copy, not at the root, no table,
+    /// outside the table, no entry, not an element, another leaf.
+    pub own_stray: u64,
+    pub own_later: u64,
+    pub own_procedural: u64,
+    pub own_unmapped: u64,
+    pub own_root: u64,
+    pub own_no_table: u64,
+    pub own_entry_out: u64,
+    pub own_no_entry: u64,
+    pub own_not_element: u64,
+    pub own_other_leaf: u64,
+    /// Of `native_lost`, those in walks whose card found no candidate.
+    pub lost_on_miss: u64,
 }
 
 impl RtCheck {
@@ -3047,6 +3064,17 @@ impl RtCheck {
             rounds: at(ROUNDS),
             not_whole: at(NOT_WHOLE),
             native_lost: at(NATIVE_LOST),
+            own_stray: at(OWN_STRAY),
+            own_later: at(OWN_LATER),
+            own_procedural: at(OWN_PROCEDURAL),
+            own_unmapped: at(OWN_UNMAPPED),
+            own_root: at(OWN_ROOT),
+            own_no_table: at(OWN_NO_TABLE),
+            own_entry_out: at(OWN_ENTRY_OUT),
+            own_no_entry: at(OWN_NO_ENTRY),
+            own_not_element: at(OWN_NOT_ELEMENT),
+            own_other_leaf: at(OWN_OTHER_LEAF),
+            lost_on_miss: at(LOST_ON_MISS),
         }
     }
 }
@@ -8762,8 +8790,8 @@ mod tests {
         assert_eq!(last, 25);
         assert_eq!(risen((1 << 32) + 3, &mut last), (1 << 32) + 3 - 25);
         // The card's order of counts, every one of them mapped once.
-        assert_eq!(COUNTS, 31);
-        assert_eq!(CHECK_BYTES, (CHECK_PROGRAMS * 31 * 8) as u64);
+        assert_eq!(COUNTS, 42);
+        assert_eq!(CHECK_BYTES, (CHECK_PROGRAMS * 42 * 8) as u64);
         let counts: [u64; COUNTS] = std::array::from_fn(|n| n as u64 + 1);
         let c = RtCheck::of(7, &counts);
         let got = [
@@ -8798,6 +8826,17 @@ mod tests {
             c.rounds,
             c.not_whole,
             c.native_lost,
+            c.own_stray,
+            c.own_later,
+            c.own_procedural,
+            c.own_unmapped,
+            c.own_root,
+            c.own_no_table,
+            c.own_entry_out,
+            c.own_no_entry,
+            c.own_not_element,
+            c.own_other_leaf,
+            c.lost_on_miss,
         ];
         assert_eq!(got, std::array::from_fn::<u64, COUNTS, _>(|n| n as u64 + 1));
         assert_eq!(c.key, 7);

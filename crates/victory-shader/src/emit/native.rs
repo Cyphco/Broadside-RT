@@ -172,17 +172,17 @@ impl<'a> Lower<'a> {
     }
 
     /// `a & b` of two booleans, in `block`.
-    fn nat_and(&mut self, block: usize, a: V, b: V) -> V {
+    pub(super) fn nat_and(&mut self, block: usize, a: V, b: V) -> V {
         self.s.m.bin(block, Bin::And, a, b)
     }
 
     /// `a | b` of two booleans, in `block`.
-    fn nat_or(&mut self, block: usize, a: V, b: V) -> V {
+    pub(super) fn nat_or(&mut self, block: usize, a: V, b: V) -> V {
         self.s.m.bin(block, Bin::Or, a, b)
     }
 
     /// `!a` of a boolean, in `block`.
-    fn nat_not(&mut self, block: usize, a: V) -> V {
+    pub(super) fn nat_not(&mut self, block: usize, a: V) -> V {
         let on = self.s.m.bool(true);
         self.s.m.bin(block, Bin::Xor, a, on)
     }
@@ -437,6 +437,7 @@ impl<'a> Lower<'a> {
                 (rt_count::ENTERED, give_leaf),
                 (rt_count::LEAF_GIVEN, give_leaf),
                 (rt_count::NAT_OWN, strayed),
+                (rt_count::OWN_STRAY, strayed),
             ];
             if let Some(hidden) = w.n.hidden {
                 // (the title entered an instance the recognised mask would have
@@ -495,8 +496,16 @@ impl<'a> Lower<'a> {
             p_back,
             vec![(no, trace_end), (back, ask_end), (back, commit)],
         );
+        // (check native: whether this step is the walk's first, after the trace)
+        let p_trace = checking.then(|| {
+            let phi = self.s.m.phi(step, i1);
+            self.s
+                .m
+                .set_phi(phi, vec![(yes, trace_end), (no, ask_end), (no, commit)]);
+            phi
+        });
         self.cur = step;
-        let (outcome, candidate_index) = self.nat_advance(w, site);
+        let (outcome, candidate_index, reason) = self.nat_advance(w, site);
         let s = self.cur;
         let found = self.nat_is(s, outcome, 1);
         let nothing = self.nat_is(s, outcome, 0);
@@ -517,6 +526,13 @@ impl<'a> Lower<'a> {
         } else {
             self.s.m.bool(false)
         };
+        // (check native: a candidate found at any step of this walk, for the
+        // hits of the title's that follow the card's miss)
+        if let Some(had) = w.n.had {
+            let (one, was) = (self.s.m.i32(1), self.s.m.load(s, had));
+            let had_now = self.s.m.select(s, found, one, was);
+            self.s.m.store(s, had, had_now);
+        }
         let stray = self.nat_and(s, anomaly, p_root);
         let a_own = self.nat_or(s, stray, resume);
         // (a candidate of another instance met at the bottom level's root
@@ -548,14 +564,25 @@ impl<'a> Lower<'a> {
         let a_first = self.s.m.select(s, give_instance, instance, a_first);
         let a_second = self.s.m.select(s, give_leaf, bottom_pointer, none);
         let a_second = self.s.m.select(s, give_instance, root_pointer, a_second);
-        if let Some(check) = w.check {
-            self.hw_count(
-                check,
-                &[
-                    (rt_count::LEAF_GIVEN, give_leaf),
-                    (rt_count::NAT_OWN, anomaly),
-                ],
-            );
+        if let (Some(check), Some(p_trace), Some(reason)) = (w.check, p_trace, reason) {
+            // A lane that left the walk at this step: at a later step, or at the
+            // first one, where `nat_advance`'s reason says which link failed
+            // (1 to 8, `rt_count::OWN_PROCEDURAL` on). Exclusive: one count
+            // for each lane walk left, so they add up to NAT_OWN.
+            let later = self.nat_not(s, p_trace);
+            let later = self.nat_and(s, anomaly, later);
+            let first = self.nat_and(s, anomaly, p_trace);
+            let mut counts = vec![
+                (rt_count::LEAF_GIVEN, give_leaf),
+                (rt_count::NAT_OWN, anomaly),
+                (rt_count::OWN_LATER, later),
+            ];
+            for n in 1..=8 {
+                let is = self.nat_is(s, reason, n);
+                let is = self.nat_and(s, first, is);
+                counts.push((rt_count::OWN_PROCEDURAL + n - 1, is));
+            }
+            self.hw_count(check, &counts);
         }
         let step_end = self.cur;
         self.s.m.terminate(step_end, Term::Br(decided));
@@ -608,8 +635,13 @@ impl<'a> Lower<'a> {
     /// candidate, 1: a candidate resolved to a leaf, 2: an anomaly, a
     /// procedural candidate or one that does not resolve) and the candidate's
     /// instance index (-1 for the first and the last). `Proceed`'s result is
-    /// only ever a branch condition (`Shader::proceed`).
-    pub(super) fn nat_advance(&mut self, w: Native, site: Site) -> (V, V) {
+    /// only ever a branch condition (`Shader::proceed`). In `check-native` a
+    /// third value says, for an anomaly, which link failed: 0 none, 1 a
+    /// procedural candidate, then the first that held of the resolve's
+    /// ([`Resolved::why`]): 2 a page with no copy, 3 not at the root, 4 no
+    /// table, 5 outside the table's prefix, 6 no entry, 7 not an element,
+    /// 8 another leaf.
+    pub(super) fn nat_advance(&mut self, w: Native, site: Site) -> (V, V, Option<V>) {
         let q = w.n.query;
         let (step, cand, tri, resolve, out) = (
             self.s.m.new_block(),
@@ -651,8 +683,9 @@ impl<'a> Lower<'a> {
             bottom_pointer,
             leaf,
             triangle,
+            why,
             ..
-        } = self.hw_resolve(w.kept, q, at, None, HitOf::Candidate, true);
+        } = self.hw_resolve(w.kept, q, at, None, HitOf::Candidate, true, w.check.is_some());
         // `check-native` with the mask asked for: whether the recognised mask
         // would have hidden this instance from the trace, from the mask byte
         // of its node (dword 12, bits 31:24) read through title memory as the
@@ -695,6 +728,16 @@ impl<'a> Lower<'a> {
         self.s.m.store(e, w.n.index, index);
         let (one, two) = (self.s.m.i32(1), self.s.m.i32(2));
         let got = self.s.m.select(e, ok, one, two);
+        // (the first link that failed, the earliest check winning: the
+        // selects run from the last to the first)
+        let code = why.map(|why| {
+            let mut code = self.s.m.i32(0);
+            for (n, fails) in why.into_iter().enumerate().rev() {
+                let n = self.s.m.i32(n as u32 + 2);
+                code = self.s.m.select(e, fails, n, code);
+            }
+            code
+        });
         self.s.m.terminate(e, Term::Br(out));
         // The loop's ways out: no candidate, an anomaly, a candidate.
         let (zero, minus) = (self.s.m.i32(0), self.s.m.i32(u32::MAX));
@@ -708,8 +751,79 @@ impl<'a> Lower<'a> {
             candidate_index,
             vec![(minus, step), (minus, cand), (index, e)],
         );
+        let reason = code.map(|code| {
+            let (none, procedural) = (self.s.m.i32(0), self.s.m.i32(1));
+            let reason = self.s.m.phi(out, i32t);
+            self.s
+                .m
+                .set_phi(reason, vec![(none, step), (procedural, cand), (code, e)]);
+            reason
+        });
         self.cur = out;
-        (outcome, candidate_index)
+        (outcome, candidate_index, reason)
+    }
+
+    /// Check native, in the current block of a triangle test (`own`, the
+    /// title's four result dwords): for the lanes whose test is of the
+    /// triangle the card presented (`handed`), whether the title's distance
+    /// ([`bvh::hit_t_off`]), barycentrics ([`bvh::uv_off`]) and face
+    /// ([`bvh::facing_off`]) are off the card's, with the float operations of
+    /// `hw_guided_triangle`. The card's values are the candidate's: no
+    /// `Proceed` runs between a hand-over and the tests of its leaf. They are
+    /// read in a block only the handed lanes enter, since a candidate's
+    /// accessors are defined only at one. Leaves `self.cur` at the block
+    /// after; false for every lane not handed.
+    fn nat_compared(&mut self, w: Native, handed: V, own: [V; 4]) -> [V; 3] {
+        let (read, after) = (self.s.m.new_block(), self.s.m.new_block());
+        let before = self.cur;
+        self.s.m.terminate(before, Term::CondBr(handed, read, after));
+        let q = w.n.query;
+        // The card's distance, barycentrics and face.
+        let card_t = self.s.query(read, q, Query::CandidateTriangleRayT);
+        let card_u = self
+            .s
+            .query_vector(read, q, QueryVector::CandidateTriangleBarycentrics, 0);
+        let card_v = self
+            .s
+            .query_vector(read, q, QueryVector::CandidateTriangleBarycentrics, 1);
+        let front = self.s.query(read, q, Query::CandidateTriangleFrontFace);
+        self.cur = read;
+        let [num, den, i, j] = own.map(|x| self.as_float(x));
+        let c = self.cur;
+        let t = self.s.m.bin(c, Bin::SDiv, num, den);
+        // bvh::hit_t_off
+        let slack = self.s.m.f32(bvh::HW_START_SLACK.to_bits());
+        let near = self.s.m.f32(bvh::HW_START_NEAR.to_bits());
+        let part = self.s.m.bin(c, Bin::Mul, card_t, slack);
+        let part = self.s.m.bin(c, Bin::Add, part, near);
+        let apart = self.s.m.bin(c, Bin::Sub, t, card_t);
+        // (dx.op FAbs)
+        let apart = self.unary(6, apart);
+        let t_off = self.s.m.cmp(c, pred::UGT, apart, part);
+        // bvh::uv_off
+        let uv_slack = self.s.m.f32(bvh::UV_SLACK.to_bits());
+        let mut uv_off = self.s.m.bool(false);
+        for (weight, card) in [(i, card_u), (j, card_v)] {
+            let mine = self.s.m.bin(c, Bin::SDiv, weight, den);
+            let apart = self.s.m.bin(c, Bin::Sub, mine, card);
+            let apart = self.unary(6, apart);
+            let off = self.s.m.cmp(c, pred::UGT, apart, uv_slack);
+            uv_off = self.s.m.bin(c, Bin::Or, uv_off, off);
+        }
+        // bvh::facing_off: the title's clockwise against the card's front.
+        let fzero = self.s.m.f32(0);
+        let clockwise = self.s.m.cmp(c, pred::OGT, den, fzero);
+        let facing_off = self.s.m.bin(c, Bin::Xor, clockwise, front);
+        self.s.m.terminate(c, Term::Br(after));
+        // The other lanes: none off.
+        let i1 = self.s.t.i1;
+        let never = self.s.m.bool(false);
+        self.cur = after;
+        [t_off, uv_off, facing_off].map(|off| {
+            let phi = self.s.m.phi(after, i1);
+            self.s.m.set_phi(phi, vec![(never, before), (off, c)]);
+            phi
+        })
     }
 
     /// The triangle test of a lane walk the card drives ([`bvh::native_triangle`]
@@ -770,8 +884,10 @@ impl<'a> Lower<'a> {
         let own_test = self.bvh_triangle(at, kind, ray);
         // Check native: a hit of the title's short of the extent once the
         // driven walk is over (an upper bound of what it lost: the title's
-        // walk meets the triangles it was handed again).
-        if let Some(check) = w.check {
+        // walk meets the triangles it was handed again), of those the ones in
+        // a walk whose card found no candidate at any step, and the title's
+        // test of the triangle the card presented against the card's.
+        if let (Some(check), Some(had)) = (w.check, w.n.had) {
             let c = self.cur;
             let miss = self.s.m.i32(bvh::MISS[0].to_bits());
             let hit = self.s.m.cmp(c, pred::NE, own_test[0], miss);
@@ -783,7 +899,21 @@ impl<'a> Lower<'a> {
             let candidate = self.nat_and(c, hit, ahead);
             let candidate = self.nat_and(c, candidate, short);
             let lost = self.nat_and(c, after, candidate);
-            self.hw_count(check, &[(rt_count::NATIVE_LOST, lost)]);
+            let (zero, seen) = (self.s.m.i32(0), self.s.m.load(c, had));
+            let unseen = self.s.m.cmp(c, pred::EQ, seen, zero);
+            let lost_on_miss = self.nat_and(c, lost, unseen);
+            let [t_off, uv_off, facing_off] = self.nat_compared(w, handed, own_test);
+            self.hw_count(
+                check,
+                &[
+                    (rt_count::NATIVE_LOST, lost),
+                    (rt_count::LOST_ON_MISS, lost_on_miss),
+                    (rt_count::LEAF_TESTED, handed),
+                    (rt_count::T_OFF, t_off),
+                    (rt_count::UV_OFF, uv_off),
+                    (rt_count::FACING_OFF, facing_off),
+                ],
+            );
         }
         let test_end = self.cur;
         self.s.m.terminate(test_end, Term::Br(join));

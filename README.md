@@ -510,6 +510,11 @@ on, so the launch options are the script's own.
    comma-separated, in one argument —
    `-More VICTORY_GAMEPAD_LOG=1,VICTORY_AMBIENT=0.8`. `NAME=` unsets a switch.
 
+   For timed runs started by a script with nobody at the PC: `VICTORY_AUTOPILOT=1` taps the pad's A every
+   2 s while the picture is a screen that waits for a button (under `VICTORY_AUTOPILOT_WORLD_DRAWS`, 1500, draws a
+   frame), and stops for good once the world has been drawn for 10 s; `walk` then also holds the left stick forward. It presses through the stand-in pad, so it needs the default
+   `VICTORY_ONE_PAD` (or no pad connected).
+
 4. Controllers: Steam, **Settings → Controller** — turn on **Steam Input for
    Xbox/PlayStation controllers** and **Generic Gamepad Configuration Support**
    (a Stadia controller is a generic pad, so that second one is what makes
