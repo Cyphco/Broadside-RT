@@ -375,6 +375,9 @@ fn load<'a>(
     let key = key_of(request);
     let path = cache.path_for(&key);
     if let Some(code) = std::fs::read(&path).ok().filter(|c| container_ok(c)) {
+        // Read here, not through `get_or_convert`: mark it used, or the prune of the
+        // folder (`VICTORY_SHADER_CACHE_DAYS`) would take our own programs every n days.
+        Cache::mark_used(&path);
         return Ok((code, true));
     }
     let published = cache.convert_and_store(&key, &converter, &input);
@@ -793,6 +796,25 @@ void main() {
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::open(dir.path()).unwrap();
         (dir, cache, AtomicUsize::new(0))
+    }
+
+    #[test]
+    fn a_hit_on_an_old_entry_marks_it_used() {
+        let (_dir, cache, runs) = rig();
+        let compile = |r: &Request| {
+            runs.fetch_add(1, SeqCst);
+            seal(container(r.source.len() as u8))
+        };
+        let request = base();
+        load(Some(&cache), &request, &compile).unwrap();
+        // three days back, then read once
+        let path = cache.path_for(&key_of(&request));
+        let past = std::time::SystemTime::now() - Duration::from_secs(3 * 24 * 3600);
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(past).unwrap();
+        assert!(load(Some(&cache), &request, &compile).unwrap().1);
+        let age = std::fs::metadata(&path).unwrap().modified().unwrap().elapsed().unwrap();
+        assert!(age < Duration::from_secs(3600), "the hit left the entry {age:?} old");
+        assert_eq!(runs.load(SeqCst), 1);
     }
 
     #[test]

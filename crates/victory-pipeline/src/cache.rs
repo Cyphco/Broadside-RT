@@ -153,9 +153,12 @@ impl Cache {
 
     /// Removes the entries not used for `max_age`, and returns how many were kept and
     /// removed. Hits mark an entry used ([`touch`]) only since [`TOUCHED_SINCE`] was made,
-    /// so nothing goes before that is `max_age` old. An entry whose age is not known, a
-    /// staging file, and one that cannot be removed are kept.
-    pub fn prune(&self, max_age: Duration) -> (u64, u64) {
+    /// so nothing goes before that is `max_age` old. With `written_before`, an entry goes
+    /// only if its time is also before that moment: what a build wrote or used since is
+    /// kept whatever its age. An entry whose age is not known, a staging file, and one
+    /// that cannot be removed are kept.
+    pub fn prune(&self, max_age: Duration, written_before: Option<SystemTime>) -> (u64, u64) {
+        let started = std::time::Instant::now();
         let (mut kept, mut pruned) = (0, 0);
         let since = self.root.join(TOUCHED_SINCE);
         let age = |path: &Path| {
@@ -171,7 +174,13 @@ impl Cache {
             }
             for entry in std::fs::read_dir(dir.path()).into_iter().flatten().flatten() {
                 let staging = entry.file_name().to_string_lossy().starts_with(".tmp-");
-                let old = !staging && ready && age(&entry.path()).is_some_and(|a| a > max_age);
+                let old = !staging
+                    && ready
+                    && age(&entry.path()).is_some_and(|a| a > max_age)
+                    && written_before.is_none_or(|cut| {
+                        // An entry whose time cannot be read is kept.
+                        entry.metadata().and_then(|m| m.modified()).is_ok_and(|t| t < cut)
+                    });
                 if old && std::fs::remove_file(entry.path()).is_ok() {
                     pruned += 1;
                 } else {
@@ -179,8 +188,29 @@ impl Cache {
                 }
             }
         }
-        tracing::info!(cache = "<path>", kept, pruned, "cache pruned");
+        tracing::info!(cache = "<path>", kept, pruned, elapsed_ms = started.elapsed().as_millis() as u64, "cache pruned");
         (kept, pruned)
+    }
+
+    /// Whether a prune is due: true when the [`PRUNED_AT`] marker is missing, unreadable
+    /// or `every` old, and the marker is stamped now then, so the caller that got true
+    /// owns the walk and the next run within `every` gets false. A prune walks every
+    /// entry of the folder (tens of thousands of files), so it is run once a day, not at
+    /// each start. A marker that cannot be written still gives true: a prune that runs
+    /// too often is a slower start, one that never runs is a folder that only grows.
+    pub fn prune_due(&self, every: Duration) -> bool {
+        let marker = self.root.join(PRUNED_AT);
+        let age = std::fs::metadata(&marker).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+        if age.is_some_and(|a| a < every) {
+            return false;
+        }
+        // Stamp it: `File::create` truncates an old marker, and the time is set
+        // explicitly too, for a file system that keeps the old time on a truncation.
+        match File::create(&marker).and_then(|f| f.set_modified(SystemTime::now())) {
+            Ok(()) => {}
+            Err(error) => tracing::debug!(%error, "cache prune marker not written"),
+        }
+        true
     }
 
     /// Atomically publishes `bytes` as the entry of `key`, as a conversion
@@ -224,6 +254,10 @@ impl Cache {
 
 /// Made in a cache's folder when a build that marks hits ([`touch`]) first opens it.
 const TOUCHED_SINCE: &str = "touched-since";
+
+/// Made (and made again) by [`Cache::prune_due`] when a prune is due: its time is the
+/// last time a prune was started.
+const PRUNED_AT: &str = "pruned-at";
 
 /// Marks a hit entry used, for [`Cache::prune`]. Once a day at most.
 fn touch(path: &Path, meta: &std::fs::Metadata) {
@@ -618,11 +652,52 @@ mod tests {
         for path in [&entry, &staging] {
             File::options().write(true).open(path).unwrap().set_modified(past).unwrap();
         }
-        assert_eq!(cache.prune(hour), (2, 0), "hits not marked for an hour yet");
+        assert_eq!(cache.prune(hour, None), (2, 0), "hits not marked for an hour yet");
         let since = tmp.path().join(TOUCHED_SINCE);
         File::options().write(true).open(&since).unwrap().set_modified(past).unwrap();
-        assert_eq!(cache.prune(hour), (1, 1));
+        assert_eq!(cache.prune(hour, None), (1, 1));
         assert!(!entry.exists() && staging.exists());
+    }
+
+    #[test]
+    fn a_prune_with_a_cut_keeps_what_was_written_after_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path()).unwrap();
+        let conv = Upper {
+            version: 1,
+            runs: AtomicUsize::new(0),
+        };
+        let day = Duration::from_secs(24 * 3600);
+        let now = SystemTime::now();
+        let set_time = |path: &Path, t: SystemTime| {
+            File::options().write(true).open(path).unwrap().set_modified(t).unwrap();
+        };
+        // Hits count as used since long ago.
+        set_time(&tmp.path().join(TOUCHED_SINCE), now - 60 * day);
+        let before = cache.get_or_convert(&conv, b"before the cut").unwrap();
+        let after = cache.get_or_convert(&conv, b"after the cut").unwrap();
+        // Both are 30 days old; the cut lies 40 days back for the first, 50 for the second.
+        set_time(&before, now - 45 * day);
+        set_time(&after, now - 30 * day);
+        let cut = now - 40 * day;
+        let (kept, pruned) = cache.prune(14 * day, Some(cut));
+        assert_eq!((kept, pruned), (1, 1));
+        assert!(!before.exists(), "older than the cut and unused for 14 days");
+        assert!(after.exists(), "written after the cut: a set the running build reads");
+    }
+
+    #[test]
+    fn a_prune_is_due_once_a_day() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path()).unwrap();
+        let day = Duration::from_secs(24 * 3600);
+        assert!(cache.prune_due(day), "a fresh folder has never been pruned");
+        assert!(!cache.prune_due(day), "right after a run");
+        let marker = tmp.path().join(PRUNED_AT);
+        let back = SystemTime::now() - Duration::from_secs(25 * 3600);
+        File::options().write(true).open(&marker).unwrap().set_modified(back).unwrap();
+        assert!(cache.prune_due(day), "25 hours after the last run");
+        assert!(!cache.prune_due(day), "the run stamped the marker again");
     }
 
     #[test]

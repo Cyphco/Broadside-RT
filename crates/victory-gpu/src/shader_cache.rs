@@ -31,25 +31,107 @@ static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
+/// Days an entry may go unused before the prune takes it, when
+/// `VICTORY_SHADER_CACHE_DAYS` does not say.
+const DEFAULT_PRUNE_DAYS: u64 = 14;
+
+/// The prune's age limit in days from the value of `VICTORY_SHADER_CACHE_DAYS`:
+/// unset or not a number gives the default, `0` gives `None` (keep everything),
+/// `n` above 0 gives `n`.
+fn prune_days(value: Option<&str>) -> Option<u64> {
+    match value.map(|v| v.trim().parse::<u64>()) {
+        Some(Ok(0)) => None,
+        Some(Ok(days)) => Some(days),
+        _ => Some(DEFAULT_PRUNE_DAYS),
+    }
+}
+
+/// Names the marker of the running translator in the cache folder: `translator-` and
+/// the first 16 hex digits of its fingerprint.
+fn translator_marker(fingerprint: &str) -> String {
+    format!("translator-{}", fingerprint.chars().take(16).collect::<String>())
+}
+
+/// When this translator first opened `dir`, from its marker (made now if there is none),
+/// and the markers of other translators removed. Everything the translator wrote is
+/// newer than that moment, so a prune that only takes older entries never takes its set.
+/// `None` when the marker cannot be made or read: the caller then does not prune, as
+/// without the moment a prune could take the set in use.
+fn translator_cut(dir: &std::path::Path, fingerprint: &str) -> Option<std::time::SystemTime> {
+    if fingerprint.is_empty() {
+        tracing::warn!("shader cache: no translator fingerprint, nothing is pruned");
+        return None;
+    }
+    let mine = translator_marker(fingerprint);
+    // `create_new` leaves an existing marker (and its time) alone.
+    let _ = std::fs::File::create_new(dir.join(&mine));
+    let cut = std::fs::metadata(dir.join(&mine)).and_then(|m| m.modified());
+    // The markers of earlier translators: their sets are what the prune is for.
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("translator-") && name != mine.as_str() && entry.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    match cut {
+        Ok(cut) => Some(cut),
+        Err(error) => {
+            tracing::warn!(%error, "shader cache: translator marker not readable, nothing is pruned");
+            None
+        }
+    }
+}
+
 /// Keeps translated shaders in `dir` from now on.
-/// `VICTORY_SHADER_CACHE_DAYS=n` (above 0; off by default): entries not used for `n` days
-/// are removed, on a thread of their own, since a folder otherwise keeps every
-/// translation each translator change made.
+/// Shader sets of earlier builds that went unused for 14 days are removed, on a thread
+/// of their own at background priority, at most once a day: a translator change writes
+/// a whole new set of entries (about 890 MB) and the set of the old one is never read
+/// again, so a folder otherwise only grows. What the running translator wrote is never
+/// removed, however long the game was not started. This is on without a switch, the
+/// one place the layer deletes from the drive by default.
+/// `VICTORY_SHADER_CACHE_DAYS=n` changes the 14 days, `0` keeps everything.
 pub fn use_shader_cache(dir: PathBuf) {
     #[cfg(windows)]
     crate::pipeline::samplers::use_folder(dir.with_file_name("pipelines"));
+    let folder = dir.clone();
     match Cache::open(dir) {
         Ok(cache) => {
-            let days = std::env::var("VICTORY_SHADER_CACHE_DAYS").ok().and_then(|v| v.trim().parse::<u64>().ok());
+            let days = prune_days(std::env::var("VICTORY_SHADER_CACHE_DAYS").ok().as_deref());
             // The prune starts only with the call that installs the cache: a
             // second call in the process (precompile opens it twice) would
             // walk and delete in the same folder at the same time.
             if CACHE.set(cache.clone()).is_ok()
-                && let Some(days) = days.filter(|&d| d > 0)
+                && let Some(days) = days
             {
+                // The moment this translator first opened the folder; without it no prune.
+                let Some(cut) = translator_cut(&folder, env!("VICTORY_TRANSLATOR")) else {
+                    return;
+                };
+                tracing::info!(
+                    "shader cache: sets of earlier builds unused for {days} days are removed (VICTORY_SHADER_CACHE_DAYS=0 keeps them)"
+                );
                 let max_age = std::time::Duration::from_secs(days.saturating_mul(24 * 60 * 60));
                 let _ = std::thread::Builder::new().name("shader cache prune".into()).spawn(move || {
-                    cache.prune(max_age);
+                    // The walk reads and deletes tens of thousands of files while the title
+                    // loads from the same drive: background mode lowers this thread's disk
+                    // and CPU priority for its whole run.
+                    #[cfg(windows)]
+                    {
+                        use windows_sys::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+                        };
+                        // SAFETY: this thread's own priority.
+                        if unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) } == 0 {
+                            tracing::debug!("shader cache prune: background mode not set");
+                        }
+                    }
+                    // The walk reads every entry's time: once a day is enough.
+                    if cache.prune_due(std::time::Duration::from_secs(24 * 60 * 60)) {
+                        cache.prune(max_age, Some(cut));
+                    } else {
+                        tracing::debug!("shader cache prune skipped: one ran in the last 24 hours");
+                    }
                 });
             }
         }
@@ -523,7 +605,11 @@ fn decode_failure(bytes: &[u8]) -> Option<String> {
 
 /// The reason kept for `key`, if a whole note is there.
 fn read_failure(cache: &Cache, key: &CacheKey) -> Option<String> {
-    decode_failure(&std::fs::read(cache.path_beside(key, FAIL_SUFFIX)).ok()?)
+    let path = cache.path_beside(key, FAIL_SUFFIX);
+    let reason = decode_failure(&std::fs::read(&path).ok()?)?;
+    // A note that is read counts as used, so the prune does not age it out.
+    Cache::mark_used(&path);
+    Some(reason)
 }
 
 /// Keeps `reason` for `key`, unless a note is there already. Only for a
@@ -1121,6 +1207,46 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_translator_marker_gives_the_cut_and_clears_other_markers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let other = tmp.path().join(translator_marker("ffffffffffffffff0000"));
+        std::fs::write(&other, b"").unwrap();
+        let cut = translator_cut(tmp.path(), "0123456789abcdef0000").expect("a cut");
+        assert!(tmp.path().join("translator-0123456789abcdef").is_file());
+        assert!(!other.exists(), "the marker of another translator is removed");
+        // A second open keeps the first marker's time.
+        assert_eq!(translator_cut(tmp.path(), "0123456789abcdef0000"), Some(cut));
+        assert_eq!(translator_cut(tmp.path(), ""), None);
+    }
+
+    /// A refusal note that is read counts as used: the prune does not age it out.
+    #[test]
+    fn a_failure_note_that_is_read_is_marked_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let container = b"a container the translator refuses".as_slice();
+        let key = key_of(&[7u8; 32], container);
+        let refuse = |_: &[u8]| Err::<HostShader, _>("no wave32 lowering".to_owned());
+        cached_keyed(&cache, &key, container, refuse, false, false).err().expect("refused");
+        let note = cache.path_beside(&key, FAIL_SUFFIX);
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 24 * 3600);
+        std::fs::File::options().write(true).open(&note).unwrap().set_modified(old).unwrap();
+        assert!(read_failure(&cache, &key).is_some());
+        let age = std::fs::metadata(&note).unwrap().modified().unwrap().elapsed().unwrap();
+        assert!(age < std::time::Duration::from_secs(3600));
+    }
+
+    #[test]
+    fn the_prune_age_comes_from_the_switch() {
+        assert_eq!(prune_days(None), Some(14));
+        assert_eq!(prune_days(Some("0")), None);
+        assert_eq!(prune_days(Some(" 0 ")), None);
+        assert_eq!(prune_days(Some("7")), Some(7));
+        assert_eq!(prune_days(Some("x")), Some(14));
+        assert_eq!(prune_days(Some("")), Some(14));
+    }
 
     fn shader() -> HostShader {
         HostShader {

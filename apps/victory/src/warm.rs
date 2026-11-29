@@ -1322,9 +1322,11 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, Option<String>, bool)
         const IDLE_PRIORITY_CLASS: u32 = 0x40;
         Command::new(exe)
             .args(["warm", "--these", &list.join(",")])
-            // The parent prunes the shader cache, once: twenty workers that each
-            // walked and deleted in the same folder would fight it and each other.
-            .env_remove("VICTORY_SHADER_CACHE_DAYS")
+            // The workers never prune the shader cache (0 keeps everything, whatever the
+            // parent was given): the parent prunes once by its own setting, as twenty
+            // workers that each walked and deleted in the same folder would fight it
+            // and each other. An unset switch would mean the default prune.
+            .env("VICTORY_SHADER_CACHE_DAYS", "0")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -1666,8 +1668,8 @@ fn feed(
         const IDLE_PRIORITY_CLASS: u32 = 0x40;
         Command::new(exe)
             .args(["warm", "--these", "-"])
-            // (as `child` has it: the parent prunes the shader cache, once)
-            .env_remove("VICTORY_SHADER_CACHE_DAYS")
+            // (as `child` has it: the workers get 0 and never prune the shader cache)
+            .env("VICTORY_SHADER_CACHE_DAYS", "0")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
