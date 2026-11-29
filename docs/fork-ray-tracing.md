@@ -443,17 +443,18 @@ native modes only) is the native modes' other switch.
 | BOUND ONLY | `bound` | `RAY_QUERY_BOUND` 3 | the bound alone, exactly as ON first shipped (8c1286e): the baseline ON is measured against |
 | CHECK (SLOW) | `check` | `RAY_QUERY_CHECK` 2 | traces as the bound does, never begins past the origin, counts what the bound and the miss end would change |
 | CHECK GUIDED (SLOW) | `check-guided` | `RAY_QUERY_CHECK_GUIDED` 4 | as ON, but a guided walk that is done goes on as the title's whole walk, and counts where the two part |
-| (no F1 value yet) | `native` | `RAY_QUERY_NATIVE` 5 | each lane walk is driven by the card: one trace with every triangle a candidate, each handed to the title's own loop; the handed leaf gets the title's own triangle test. Wave walks as ON, traced only where the seal says whole |
-| (no F1 value yet) | `native-card` | `RAY_QUERY_NATIVE_CARD` 6 | as `native`, the handed leaf's answer made from the card's distance, barycentrics and face |
-| (no F1 value yet) | `check-native` | `RAY_QUERY_CHECK_NATIVE` 7 | as `native`, then the title's whole walk runs behind the driven one and both are counted. Slow |
+| NATIVE | `native` | `RAY_QUERY_NATIVE` 5 | each lane walk is driven by the card: one trace with every triangle a candidate, each handed to the title's own loop; the handed leaf gets the title's own triangle test. Wave walks as ON, traced only where the seal says whole |
+| NATIVE (CARD TRIANGLE) | `native-card` | `RAY_QUERY_NATIVE_CARD` 6 | as `native`, the handed leaf's answer made from the card's distance, barycentrics and face |
+| CHECK NATIVE (SLOW) | `check-native` | `RAY_QUERY_CHECK_NATIVE` 7 | as `native`, then the title's whole walk runs behind the driven one and both are counted. Slow |
 
 `VICTORY_RT_HW_MASK=1` (off, read once with `asked_for!`) or's
 `RAY_QUERY_MASKED` (0x100) into the word of a native mode: the trace is to use
-the walk's own instance mask where one is recognised. The recognition is not
-built yet, so the word changes the shader cache's key and nothing else
-("The native walk", "The mask"). Any other mode drops it. The F1 menu has no
-row for the three native values or the mask: they are set with `-More @{
-VICTORY_RT_NATIVE = '1'; VICTORY_RT_HW = 'native' }` (the launcher clears the shell's `VICTORY_*`).
+the walk's own instance mask where one is recognised. In `native` and
+`native-card` the trace then uses the recognised mask; `check-native` still
+traces every instance and counts what the mask would have hidden
+(`MASK_WRONG`; "The native walk", "The mask"). Any other mode drops the word.
+The F1 menu has the three native values (above) and its own row for the mask,
+`RAY TRACING NATIVE: WALK MASK`; PLAY.cmd options 6 to 8 set the three modes.
 
 BOUND and CHECK are pinned byte for byte by the lowering tests
 (`hw_walks_tests.rs`: `bound_alone_is_the_walk_first_shipped_byte_for_byte`,
@@ -1062,7 +1063,7 @@ alone:
    start and the ray is finite, traces the top level's structure once with a
    second ray query made with `FORCE_NON_OPAQUE`: the card commits nothing by
    itself, every triangle the ray crosses is a candidate at a `Proceed`.
-   Mask 0xFF, no ray flags, from 0 to the extent the title tests boxes to.
+   Mask 0xFF (or the walk's own with `VICTORY_RT_HW_MASK=1` outside `check-native`), no ray flags, from 0 to the extent the title tests boxes to.
 2. Each candidate is resolved against the title's own top level with the
    loads and checks the guided walk makes for a committed hit
    (`Lower::hw_resolve`, on the candidate's accessors): the title's instance
@@ -1172,12 +1173,17 @@ asking. The query is left as it is; the next walk's reset starts over.
 The switch is for the native modes alone: with one of them it or's
 `RAY_QUERY_MASKED` (0x100) into the mode word the translator is told
 (`walks_asked`; the word keys the shader cache), and in every other mode it is
-dropped. **The recognition of the walk's own instance mask is not in the tree
-this was written on.** `Lower::nat_mask` answers 0xFF whatever the word says,
-so with the switch set the trace is the unmasked one and a run differs only in
-its cache key; `MASK_WRONG` is declared and never counted, so it reads 0. When
-the recognition lands, the same switch and count take effect without another
-host change.
+dropped. The walks pass (`walks::WalkMask`) recognises the mask a walk's own
+code tests an instance's node against: `Literal` (a byte in the top eight bits
+of a literal), `Scalar` (the low byte of a scalar that was shifted left by 24)
+or `All` (not recognised: every instance). `Lower::nat_mask` (native.rs) gives
+the trace that mask in `native` and `native-card` when the word has 0x100
+(a literal's byte, a scalar's low byte, else 0xFF), and 0xFF otherwise.
+`check-native` always traces with 0xFF, so the title's own mask test decides
+while the mask is being proved; it counts `MASK_WRONG` (an instance the title
+entered that the recognised mask would have hidden) only when the mask was
+asked for, through the lane's `hidden` variable. Without the switch,
+`check-native` emits no `MASK_WRONG` count and it reads 0.
 
 #### What a driven walk costs (derived, not measured)
 
@@ -1190,9 +1196,12 @@ no log has measured, so a driven walk takes fewer rounds while c stays below
 about 20 to 38, and halves the memory accesses while c stays below about 6 to
 11. c and k are in no log yet; `leaf given` over `native` and `rounds` over
 `native` in a `check-native` run measure them. `ROUNDS` does not hold that
-total: it leaves out the walk's first test (in `START`) and the k instance-node
-tests, so it is about 2c + 2k a traced walk, and 0 for a miss. The formula's
-total is `rounds` over `native` plus `entered` over `native` plus 1.
+total: it leaves out the walk's first test (in `START`) and every
+instance-node test, entered or declined, so it is about 2c + 2k + d for d
+declines a traced walk, and 0 for a miss (a decline costs the top root, its
+instance node, which is not counted, and the top root again in `ENTER`). The
+total is (`rounds` + `entered` + `declined instance`) over `native`, plus 1,
+which is the check line's own `(r a walk)`.
 
 #### Not yet measured
 
@@ -1402,9 +1411,9 @@ count and `take_decoded`, and decide nothing about what is traced.
 `victory_gpu::rt_seal_said(frames)` (`seal::said`) prints, a frame, `seal a
 frame: sealed S, refused R, let go L, rows whole W, rows not whole O, ids out
 N` and takes the counts back to zero; it is empty outside the native modes.
-Nothing calls it in the tree this was written on: the builder's stats line
-does not carry it yet (see "The check modes"). `victory_gpu::rt_native()`
-(`native_on`) is likewise exported with no caller.
+The builder's stats line appends it as `; seal a frame: ...` (`seal_part`, in
+`bvh_builder.rs`), and `victory_gpu::rt_native()` (`native_on`) tells the
+builder whether the native modes are on.
 
 ### What the log says
 
@@ -1434,9 +1443,9 @@ In the native modes the stage-time line names the mode (`RTX CORES (NATIVE)`,
 `(NATIVE CARD)`, `(CHECK NATIVE)`), and the seal's pass, the records pass's
 native variant and the seal's memory warn once if one could not be made. The
 device line, the translation lines and the stamp text are as they are for the
-other modes. **Not in the tree yet:** the stamp text that says `hardware
-(native)`, the seal's clause on the builder's stats line (`rt_seal_said`
-exists and nothing calls it) and the native check line.
+other modes. The stamp text says `hardware (native)`, or `hardware (native and
+bound)` where bound walks are among them; the seal's clause is on the builder's
+stats line, and the native check line follows "The check modes".
 
 ### The check modes
 
@@ -1476,7 +1485,7 @@ Neither ON, BOUND, NATIVE, NATIVE CARD nor off emits or binds any of it.
 | 24 | `NATIVE` | lane walks the card drove: traced with the native query | |
 | 25 | `COMMITS` | commits passed on to the card: the title's extent shortened at a candidate it was handed, at `bvh::arrived` | |
 | 26 | `NAT_OWN` | lanes that left the driven walk after its trace (an anomaly, or a node they were not sent to): the title's own walk ran on from the origin | near 0 |
-| 27 | `MASK_WRONG` | instances the title entered that the recognised mask would have hidden (**never counted until the mask is built**) | 0 |
+| 27 | `MASK_WRONG` | instances the title entered that the recognised mask would have hidden (counted only with `VICTORY_RT_HW_MASK=1`) | 0 |
 | 28 | `ROUNDS` | box and triangle tests of a driven walk in `TOP`, `ENTER`, `LEAF` or `DONE`: the tests past the first; instance nodes not counted | |
 | 29 | `NOT_WHOLE` | walks whose row held the node and whose slot word did not say whole (a wave walk once, at its first world test): they run as the console's | |
 | 30 | `NATIVE_LOST` | in `AFTER`, the title's own hits short of the extent: an upper bound of what the driven walk lost (the title's walk meets again the triangles it was handed) | a small part of `leaf given` |
@@ -1518,12 +1527,15 @@ What to read in a check-native run, per program, once one exists:
 `leaf given` over `native` is c and `entered` over `native` is k (the
 candidates and instance runs a walk, which the cost estimate in "The native
 walk" rests on); `rounds` over `native` is what a driven walk pays less its first test and its
-instance-node tests (add `entered` over `native` and 1 for the total); `nat own`
+instance-node tests (the line's `(r a walk)` is already the total, `1 + (rounds
++ entered + declined) / native`, with nothing to add); `nat own`
 near 0 says the title's loop did what the walk's steering assumed;
 `native lost` over `leaf given` is what the border rays and the card's
-order lose; `not whole` over `native + unassisted` (the lane walks' first tests; `NOT_WHOLE`
-also holds the wave walks') says how often the seal sent a walk
-to the console's path.
+order lose; `not whole` over `native + unassisted` is an upper bound of the seal's share,
+not the lane walks' share: `native` is the lane walks the card traced;
+`unassisted` is every walk, lane or wave, whose first world test found no slot
+or a slot not whole (`not whole` included); wave walks that traced are in
+neither.
 
 One line a program, every ten seconds:
 
@@ -1538,15 +1550,16 @@ title's whole walk shows as nearer commits and hits after done 0, done
 plus the two declines equal to the walks guided, instance bad 0 and long
 0.
 
-**The native check line is not printed yet.** The tree has the counts
-(`RtCheck`) and the line above prints the older ones; a line for counts 24-30,
-`native_said` after `check_said` in `bvh_builder.rs`, with the stamp text
-`hardware (native)` and the seal's clause, is a separate package that has not
-landed. Its planned shape, for when it does:
+The native check line is `native_said` in `bvh_builder.rs`, printed after
+`check_said` when `native` is not 0:
 
-    ray tracing native check #key: native N (not whole W, not driven U, which includes W); instances entered E, declined X;
+    ray tracing native check #key: native N (not whole W, no slot U); instances entered E, declined X;
     leaves handed F (f a walk), commits C; rounds R (r a walk); left to the title's own walk O;
     lost at most L (l of the handed); mask wrong M
+
+The parts "a walk" are over `native` (1 for none): `f` is leaves handed over
+`native`, and `r` is `1 + (rounds + entered + declined) / native`. The lost
+part is over `leaf given` (1 for none). `no slot U` is `UNASSISTED`.
 
 ### Measured (2026-11-28)
 
@@ -1639,13 +1652,12 @@ had an unsized compaction, to see which cause keeps the veto up.
   lost`, `not whole`) against what the cost estimate assumed; then `native`
   against `on` and `bound` on the same scene for the frame and the trace by
   program; then `native-card` after `check-guided`'s `facing off` and `uv off`
-  have been read. None of these has been run. The mask's recognition is still
-  to be built, and `mask wrong` with it.
+  have been read. None of these has been run.
 
 ## Known gaps
 
 - The card's walks (`VICTORY_RT_HW`), what is left out:
-  - The trace is of every instance and every triangle as opaque (mask 0xFF,
+  - The trace is of every instance and every triangle as opaque (mask 0xFF, or the recognised one with `VICTORY_RT_HW_MASK=1` in native and native-card,
     FORCE_OPAQUE, no culling), not with the title's ray mask and cull
     flags: it has to be a superset of what the title's walk can hit for a
     miss to end the walk and the guide to be right. Where a masked-out or
@@ -1700,7 +1712,7 @@ had an unsized compaction, to see which cause keeps the veto up.
   - Not narrowed: the trace is of every instance and every triangle as
     non-opaque candidates, so each triangle the title's own rules decline
     costs its rounds. The walk's own instance mask on the trace is switched
-    (`VICTORY_RT_HW_MASK`) and not built; culling and opacity are not on the
+    (`VICTORY_RT_HW_MASK`, native and native-card only); culling and opacity are not on the
     trace at all.
   - A top level built from records in upload memory, or cloned from the veto,
     is never whole in these modes: its walks run as the console's.
