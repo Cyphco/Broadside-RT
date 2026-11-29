@@ -7,7 +7,9 @@
 //! program when something with an effect (an export, a branch) needs it.
 
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
+// fixed-seed tables (structure::Fx): same names as std's, no random order
+use crate::structure::{Map as HashMap, Set as HashSet};
 
 use super::UserData;
 use super::bitcode::{Attr, Bin, Cast, Rmw, Tag, Term, V, pred};
@@ -203,7 +205,7 @@ pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, Sha
 /// [`lower_counted`], with the program's walks asking the card's ray
 /// tracing cores where they begin (`walks`), or none.
 pub(super) fn lower_walks(parts: &Parts, counted: bool, walks: Option<&super::walks::Walks>) -> Result<Lowered, ShaderError> {
-    let mut bad = HashMap::new();
+    let mut bad = HashMap::default();
     loop {
         match Lower::new(parts, &bad, walks).run(counted) {
             Ok(l) => return Ok(l),
@@ -258,7 +260,7 @@ fn ordered_section(p: &Program) -> HashSet<Site> {
         i.name() == "s_sendmsg"
             && matches!(i.fields, Fields::Sopp { imm } if imm & 0xF == ORDERED_PS_DONE)
     };
-    let mut section = HashSet::new();
+    let mut section = HashSet::default();
     let mut entered = vec![false; p.blocks.len()];
     let mut work: Vec<Site> = p
         .blocks
@@ -980,10 +982,29 @@ pub(super) fn with_first_half_pairs<R>(translate: impl FnOnce() -> R) -> R {
     result
 }
 
+#[cfg(test)]
+thread_local! {
+    /// What a test makes [`ticket_on`] answer on this thread (the switch is read once per run).
+    static TEST_TICKET: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with the group counter on or off for the programs this thread lowers (tests).
+#[cfg(test)]
+pub(super) fn with_test_ticket<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let was = TEST_TICKET.replace(Some(on));
+    let r = f();
+    TEST_TICKET.set(was);
+    r
+}
+
 /// Whether programs with console lanes in groups of several host waves take their console
 /// threads from a group counter (`ticket`). `VICTORY_THREAD_TICKET=0`: as before.
 fn ticket_on() -> bool {
-    std::env::var_os("VICTORY_THREAD_TICKET").is_none_or(|v| v != "0")
+    #[cfg(test)]
+    if let Some(on) = TEST_TICKET.get() {
+        return on;
+    }
+    env_once!("VICTORY_THREAD_TICKET").is_none_or(|v| v != "0")
 }
 
 pub(super) fn host_max_wave() -> u32 {
@@ -1178,7 +1199,7 @@ fn half_outputs(io: &StageIo, outputs: &[SigElement]) -> HashMap<u8, (bool, Opti
     let entries = match io {
         StageIo::Vs { outputs, .. } => outputs,
         StageIo::Ms(ms) => &ms.outputs,
-        _ => return HashMap::new(),
+        _ => return HashMap::default(),
     };
     let per_vertex = || entries.iter().filter(|o| o.param & 0x80 == 0);
     let mut free: Vec<u8> = outputs
@@ -1213,7 +1234,7 @@ fn half_input_partners(io: &StageIo, inputs: &[SigElement]) -> HashMap<u8, u8> {
         inputs: entries, ..
     } = io
     else {
-        return HashMap::new();
+        return HashMap::default();
     };
     let packed = || entries.iter().filter(|i| i.fp16 && i.pack2);
     let mut free: Vec<u8> = inputs
@@ -1227,7 +1248,7 @@ fn half_input_partners(io: &StageIo, inputs: &[SigElement]) -> HashMap<u8, u8> {
     free.dedup();
     let mut missing: Vec<_> = packed().filter(|i| i.row2 == i.row).collect();
     missing.sort_by_key(|i| i.row);
-    let mut partners = HashMap::new();
+    let mut partners = HashMap::default();
     for i in missing {
         if let Some(k) = free.iter().position(|&r| r > i.row) {
             partners.insert(i.row, free.remove(k));
@@ -1300,7 +1321,7 @@ pub(super) fn code_table_after() -> bool {
 impl<'a> Lower<'a> {
     fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>, walks: Option<&'a super::walks::Walks>) -> Self {
         let p = x.p;
-        let mut phi_at = HashMap::new();
+        let mut phi_at = HashMap::default();
         for (b, block) in p.blocks.iter().enumerate() {
             for (i, phi) in block.phis.iter().enumerate() {
                 phi_at.insert(phi.value, (b, i));
@@ -1345,7 +1366,7 @@ impl<'a> Lower<'a> {
         // (and only around the LDS accesses whose order counts)
         let lds_order = {
             let all = if PAIR_MEETINGS.get() || loop_atomics_on() { lds_order(p, x.st) } else { LdsOrder::default() };
-            let looped = if loop_atomics_on() { all.looped } else { HashSet::new() };
+            let looped = if loop_atomics_on() { all.looped } else { HashSet::default() };
             if PAIR_MEETINGS.get() {
                 LdsOrder { looped, unordered: all.unordered, unstable: all.unstable }
             } else {
@@ -1449,10 +1470,10 @@ impl<'a> Lower<'a> {
                             }
                         }
                         // `VICTORY_WAVE_WHY=1`: why a program keeps 64-lane waves (one line per reason)
-                        if wave == 64 && std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+                        if wave == 64 && super::wave_why() {
                             log_wave64_why(p, x.st, group, s.lds_dwords > 0, false, lds_refusal);
                         }
-                    } else if wave == 64 && std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+                    } else if wave == 64 && super::wave_why() {
                         log_wave64_why(p, x.st, group, s.lds_dwords > 0, true, None);
                     }
                 }
@@ -1553,9 +1574,9 @@ impl<'a> Lower<'a> {
                 })
                 .collect()
         } else {
-            HashSet::new()
+            HashSet::default()
         };
-        let mut no_barrier = HashSet::new();
+        let mut no_barrier = HashSet::default();
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
             // The group in whole console waves: a wave64 program sets all
@@ -1610,20 +1631,20 @@ impl<'a> Lower<'a> {
             s,
             x,
             bad,
-            lane_fail: HashMap::new(),
-            vals: HashMap::new(),
-            floats: HashMap::new(),
+            lane_fail: HashMap::default(),
+            vals: HashMap::default(),
+            floats: HashMap::default(),
             block: vec![None; p.blocks.len()],
             cur: 0,
-            bools: HashMap::new(),
-            lane_bits: HashMap::new(),
+            bools: HashMap::default(),
+            lane_bits: HashMap::default(),
             phi_at,
-            mask_phis: HashMap::new(),
+            mask_phis: HashMap::default(),
             pending_masks: Vec::new(),
             data_phis: Vec::new(),
-            read_phis: HashSet::new(),
-            stale: HashSet::new(),
-            coherent: HashSet::new(),
+            read_phis: HashSet::default(),
+            stale: HashSet::default(),
+            coherent: HashSet::default(),
             root_copy: None,
             page_there: None,
             looks: Vec::new(),
@@ -1631,7 +1652,7 @@ impl<'a> Lower<'a> {
             ordered: if x.native.stage == HwStage::Ps {
                 ordered_section(p)
             } else {
-                HashSet::new()
+                HashSet::default()
             },
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
             user_data: None,
@@ -1655,7 +1676,7 @@ impl<'a> Lower<'a> {
                 // first half only the second half reads is gone before lowering.
                 // Only in the second translation of a program the first
                 // one refused for it ([`with_first_half_pairs`]).
-                if FIRST_HALF_PAIRS.get() && std::env::var_os("VICTORY_FIRST_HALF").is_none_or(|v| v != "0") {
+                if FIRST_HALF_PAIRS.get() && env_once!("VICTORY_FIRST_HALF").is_none_or(|v| v != "0") {
                     for (_, i) in &x.io.interps {
                         if let Interp::Interpolated { first, .. } = i {
                             for s in first {
@@ -1666,11 +1687,11 @@ impl<'a> Lower<'a> {
                 }
                 m
             },
-            handles: HashMap::new(),
-            heap_indices: HashMap::new(),
+            handles: HashMap::default(),
+            heap_indices: HashMap::default(),
             pending_marks: Vec::new(),
-            strides: HashMap::new(),
-            edges: HashMap::new(),
+            strides: HashMap::default(),
+            edges: HashMap::default(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
@@ -1686,11 +1707,11 @@ impl<'a> Lower<'a> {
                 Some((_, false, all)) if !LOCAL_WAVES.get() => {
                     lane_uniform(p, x.st, all, split_lds && super::group_sync() != 0, &lds_order.unstable)
                 }
-                _ => HashSet::new(),
+                _ => HashSet::default(),
             },
             own_bits: match &exchange {
                 Some((_, false, _)) if !LOCAL_WAVES.get() && own_bits_on() => {
-                    super::own_bits::find(p, x.st, std::env::var_os("VICTORY_WAVE_WHY").is_some())
+                    super::own_bits::find(p, x.st, super::wave_why())
                 }
                 _ => Default::default(),
             },
@@ -1721,8 +1742,8 @@ impl<'a> Lower<'a> {
                 _ => MaskData::None,
             },
             mask_ok: false,
-            ballots: HashMap::new(),
-            balloting: HashSet::new(),
+            ballots: HashMap::default(),
+            balloting: HashSet::default(),
             def_block: p
                 .blocks
                 .iter()
@@ -1736,14 +1757,14 @@ impl<'a> Lower<'a> {
                 })
                 .collect(),
             cur_ir: 0,
-            sections: HashMap::new(),
-            section_out: HashSet::new(),
+            sections: HashMap::default(),
+            section_out: HashSet::default(),
             mode16: round16::Mode::Default,
             code_table: None,
-            counters: HashMap::new(),
+            counters: HashMap::default(),
             abort: None,
             hw: walks.map(|walks| HardwareWalks::new(walks, host_ray_query())),
-            exit_caps: HashMap::new(),
+            exit_caps: HashMap::default(),
             half_meet,
             meet_base,
             meet_cap,
@@ -1937,7 +1958,7 @@ impl<'a> Lower<'a> {
     /// Finds the whole-wave sections and the values they leave.
     fn find_sections(&mut self) {
         let p = self.x.p;
-        let mut inside: HashMap<Value, (usize, usize, usize)> = HashMap::new();
+        let mut inside: HashMap<Value, (usize, usize, usize)> = HashMap::default();
         for b in 0..p.blocks.len() {
             let found = super::wave::sections(p, b);
             for (&start, sec) in &found {
@@ -2376,7 +2397,7 @@ impl<'a> Lower<'a> {
         self.pair_safe = !counted;
         // A host group has 32 KiB of LDS (D3D12): the program's LDS with the meetings' and
         // exchanges' dwords past it must fit (`CS_CollectTriangles_Meshlets` uses all 32 KiB).
-        if self.s.lds_dwords > HOST_LDS_DWORDS && std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+        if self.s.lds_dwords > HOST_LDS_DWORDS && super::wave_why() {
             // (the program's own LDS, then what the translation adds past it)
             let own = match &self.x.native.io {
                 StageIo::Cs(cs) => cs.lds_bytes() / 4,
@@ -3158,7 +3179,7 @@ impl<'a> Lower<'a> {
     /// join), rather than in a descriptor operand.
     fn read_as_number(&self, v: Value) -> bool {
         let numbers = self.numbers.get_or_init(|| {
-            let mut read = HashSet::new();
+            let mut read = HashSet::default();
             for b in &self.x.p.blocks {
                 read.extend(b.phis.iter().flat_map(|p| p.args.iter().copied()));
                 for i in &b.insts {
@@ -3181,7 +3202,7 @@ impl<'a> Lower<'a> {
         // Indexed: a scan of the whole program per call, again for each move it follows,
         // took 39f0e9aeb156a61c (13890 blocks, 2453 descriptor loads) 25-45 s.
         let readers = self.readers.get_or_init(|| {
-            let mut readers: HashMap<Value, Vec<&'a Inst>> = HashMap::new();
+            let mut readers: HashMap<Value, Vec<&'a Inst>> = HashMap::default();
             for i in self.x.p.blocks.iter().flat_map(|b| &b.insts) {
                 for r in &i.reads {
                     let at = readers.entry(r.1).or_default();
@@ -5530,7 +5551,7 @@ impl<'a> Lower<'a> {
             // still emitted with the lower maxima (drivers take them);
             // refuse them here if one hangs.
             // Experiment (`VICTORY_MESH_OUTPUT_STRICT=1`): they are refused.
-            if !fits(mesh) && std::env::var_os("VICTORY_MESH_OUTPUT_STRICT").is_some() {
+            if !fits(mesh) && env_once!("VICTORY_MESH_OUTPUT_STRICT").is_some() {
                 return Err("a mesh shader whose outputs pass the host's 32 KiB");
             }
             self.s.mesh = Some(mesh);
@@ -5911,7 +5932,7 @@ impl<'a> Lower<'a> {
         data: &[Operand],
         elements: &[(u32, u32)],
     ) -> Option<(V, Vec<(u32, u32)>)> {
-        if std::env::var("VICTORY_LDS_FIRST_INIT").is_ok_and(|v| v.trim() == "0") {
+        if env_once!("VICTORY_LDS_FIRST_INIT").is_some_and(|v| v.to_str().is_some_and(|s| s.trim() == "0")) {
             return None;
         }
         let StageIo::Cs(cs) = self.x.native.io else { return None };
@@ -7688,7 +7709,7 @@ impl<'a> Lower<'a> {
             }
             _ => None,
         };
-        let mut rows: HashMap<u32, V> = HashMap::new();
+        let mut rows: HashMap<u32, V> = HashMap::default();
         for k in 0..count {
             let x = match constant {
                 Some(base) => {
@@ -14204,7 +14225,7 @@ impl<'a> Lower<'a> {
                 continue;
             };
             // The loop: what reaches a latch without passing the header.
-            let mut body = HashSet::from([h]);
+            let mut body = HashSet::from_iter([h]);
             let mut todo = back.clone();
             while let Some(q) = todo.pop() {
                 if body.insert(q) {

@@ -1,6 +1,7 @@
 //! Wave and LDS analysis helpers moved out of `emit/lower.rs` to stay under the file-size limit.
 
-use std::collections::{HashMap, HashSet};
+// fixed-seed tables (structure::Fx): same names as std's, no random order
+use crate::structure::{Map as HashMap, Set as HashSet};
 
 use super::{
     MASK_ELSEWHERE, NEEDS, PAIR_MEETINGS, Why, has_memory_or_export_side_effect,
@@ -202,7 +203,7 @@ pub(in crate::emit) fn loop_branches(p: &Program, st: &Structured) -> HashSet<us
             _ => Vec::new(),
         }
     };
-    let mut out = HashSet::new();
+    let mut out = HashSet::default();
     for latch in (0..n).filter(|&b| rpo[b] != usize::MAX) {
         for head in succ(latch).into_iter().filter(|&h| rpo[h] <= rpo[latch]) {
             // the loop's blocks: the head, and what reaches the latch without passing it
@@ -233,7 +234,7 @@ pub(in crate::emit) fn loop_branches(p: &Program, st: &Structured) -> HashSet<us
 /// Whether accesses outside a program's own shared memory are done as the console does them
 /// (reads give 0, writes are dropped; `VICTORY_LDS_BOUNDS=0`: taken as inside, as before).
 pub(super) fn lds_bounds() -> bool {
-    !std::env::var("VICTORY_LDS_BOUNDS").is_ok_and(|v| v.trim() == "0")
+    !env_once!("VICTORY_LDS_BOUNDS").is_some_and(|v| v.to_str().is_some_and(|s| s.trim() == "0"))
         && !lds_bounds_exempt()
 }
 
@@ -419,7 +420,7 @@ pub(super) fn lane_uniform(
     unstable: &HashSet<(usize, usize)>,
 ) -> HashSet<Value> {
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
-    let mut same: HashSet<Value> = HashSet::new();
+    let mut same: HashSet<Value> = HashSet::default();
     let loads = uniform_loads_on();
     let writes = |inst: &Inst| {
         matches!(inst.fields, Fields::Buffer { .. } | Fields::Image { .. } | Fields::Flat { .. })
@@ -427,7 +428,7 @@ pub(super) fn lane_uniform(
     };
     // other waves of the dispatch write too, between the two halves' loads: a load counts only
     // from a table slot no write of the program takes its descriptor from
-    let mut defs: HashMap<Value, (&Inst, i32)> = HashMap::new();
+    let mut defs: HashMap<Value, (&Inst, i32)> = HashMap::default();
     for block in &p.blocks {
         for inst in &block.insts {
             for (k, w) in inst.writes.iter().enumerate() {
@@ -883,8 +884,8 @@ pub(in crate::emit) fn wave_local(p: &Program, st: &Structured) -> Result<(), (u
         }
         Ok(())
     };
-    let mut kind: HashMap<Value, Wave> = HashMap::new();
-    let mut firsts: HashSet<Value> = HashSet::new();
+    let mut kind: HashMap<Value, Wave> = HashMap::default();
+    let mut firsts: HashSet<Value> = HashSet::default();
     // to a fixpoint (values carried around loops), then once more to say what is wrong
     let mut settled = false;
     for _ in 0..16 {
@@ -1139,7 +1140,7 @@ pub(super) fn lane_constant_masks(st: &Structured) -> bool {
     // the lane's own bit of it.
     // shortcut: masks only selects read (`v_cndmask_b32`, carries in) are not followed; such
     // a program still stops with "a constant lane mask" or "an opaque lane mask".
-    let (mut seen, mut joins) = (HashSet::new(), HashSet::new());
+    let (mut seen, mut joins) = (HashSet::default(), HashSet::default());
     while let Some(g) = work.pop() {
         if !seen.insert(g) {
             continue;
@@ -1162,7 +1163,7 @@ pub(super) fn lane_constant_masks(st: &Structured) -> bool {
 /// Whether accumulator initialisations are also stored at the start of the program
 /// ([`lds_init_hoists`]); `VICTORY_LDS_INIT_HOIST=0` turns it off.
 pub(super) fn lds_init_hoist_on() -> bool {
-    std::env::var_os("VICTORY_LDS_INIT_HOIST").is_none_or(|v| v != "0")
+    env_once!("VICTORY_LDS_INIT_HOIST").is_none_or(|v| v != "0")
 }
 
 /// The value an LDS dword must start with for the atomic `name` to accumulate into it (`min`

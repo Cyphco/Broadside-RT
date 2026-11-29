@@ -35,7 +35,8 @@
 //! rewrite does not cover (an operation listed in [`fold`]'s errors) is left to
 //! the other forms.
 
-use std::collections::{HashMap, HashSet};
+// fixed-seed tables (structure::Fx): same names as std's, no random order
+use crate::structure::{Map as HashMap, Set as HashSet};
 
 use crate::gfx10::{self, Encoding, Fields, Instruction, NULL, Operand};
 use crate::ir::Reg;
@@ -1466,7 +1467,7 @@ pub fn fold(native: &NativeProgram) -> Result<(NativeProgram, Folded), (usize, W
     let index: HashMap<usize, usize> = list.iter().enumerate().map(|(i, x)| (x.offset, i)).collect();
     let mut succs = Vec::with_capacity(list.len());
     let mut flows = Vec::with_capacity(list.len());
-    let mut leaders: HashSet<usize> = HashSet::new();
+    let mut leaders: HashSet<usize> = HashSet::default();
     for inst in &list {
         let flow = gfx10::control(inst, code.len(), |at| list[..list.partition_point(|i| i.offset < at)].last())
             .map_err(|_| (inst.offset, "control flow that does not decode"))?;
@@ -1558,7 +1559,7 @@ pub fn fold(native: &NativeProgram) -> Result<(NativeProgram, Folded), (usize, W
         }
     }
 
-    let mut at: HashMap<usize, usize> = HashMap::new();
+    let mut at: HashMap<usize, usize> = HashMap::default();
     for (i, inst) in list.iter().enumerate() {
         if leaders.contains(&inst.offset) {
             f.flush();
@@ -1652,7 +1653,7 @@ pub fn fold(native: &NativeProgram) -> Result<(NativeProgram, Folded), (usize, W
     }
     Ok((words, f.getpc, short, f.out.bases))
     };
-    let mut far = HashSet::new();
+    let mut far = HashSet::default();
     let (mut words, getpc, bases) = loop {
         let (words, getpc, short, bases) = emit(&far)?;
         if short.is_empty() {

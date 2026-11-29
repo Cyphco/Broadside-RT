@@ -43,7 +43,8 @@
 //! Which passes run is `emit::shader_opt()` (`VICTORY_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
 
-use std::collections::HashMap;
+// fixed-seed tables (structure::Fx): same names as std's, no random order
+use crate::structure::Map as HashMap;
 
 use super::{
     Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
@@ -453,6 +454,12 @@ pub(super) fn effect(f: &Func) -> Effect {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Rounds [`Module::optimise`] ran on this thread (tests count them).
+    static ROUNDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
@@ -461,18 +468,32 @@ impl Module {
             // the next (a loop's registers that only go round), a branch
             // that goes one way leaves blocks with one way in, and LICM
             // exposes hoisted pure values to REUSE/FOLD outside the loop.
-            for _ in 0..4 {
-                let mut changed = false;
-                if passes & (FOLD | REUSE | FACTS | LOADS | BARRIERS) != 0 {
-                    changed |= self.merge(passes);
-                }
-                if passes & FOLD != 0 {
-                    changed |= self.prune();
-                }
-                if passes & LICM != 0 {
-                    changed |= self.licm();
-                }
+            for round in 0..4 {
+                #[cfg(not(test))]
+                let _ = round;
+                #[cfg(test)]
+                ROUNDS.set(ROUNDS.get() + 1);
+                let (changed, again) = self.round(passes);
                 if !changed {
+                    break;
+                }
+                // A round that changed something is followed by one that
+                // finds nothing more, unless what it did is of the kinds
+                // that give the next walk something new: a branch that now
+                // goes one way (blocks with fewer ways in), a hoisted value,
+                // a dropped store or barrier (what the walk takes as
+                // escaping or as written), or a join left with one value or
+                // two the same (a walk replaces a join before it knows the
+                // values it will be given later in the same walk). Anything
+                // else leaves that round with nothing to do, and it is not
+                // run.
+                if !again && !self.joins_collapse() {
+                    // Tests run the round anyway: it must change nothing.
+                    #[cfg(test)]
+                    if round < 3 {
+                        let (more, _) = self.round(passes);
+                        assert!(!more, "a skipped confirmation round changed something");
+                    }
                     break;
                 }
             }
@@ -480,6 +501,96 @@ impl Module {
         if passes & DEAD != 0 {
             self.drop_dead();
         }
+    }
+
+    /// [`Module::optimise`] as it was: every round that changed something is
+    /// followed by another, up to four (the oracle of the tests).
+    #[cfg(test)]
+    fn optimise_every_round(&mut self, passes: u32) {
+        if passes & (FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS) != 0 {
+            for _ in 0..4 {
+                if !self.round(passes).0 {
+                    break;
+                }
+            }
+        }
+        if passes & DEAD != 0 {
+            self.drop_dead();
+        }
+    }
+
+    /// One round of [`Module::optimise`]: returns whether anything changed
+    /// and whether what changed is of the kinds that call for another round
+    /// whatever the joins look like.
+    fn round(&mut self, passes: u32) -> (bool, bool) {
+        let (mut changed, mut again) = (false, false);
+        if passes & (FOLD | REUSE | FACTS | LOADS | BARRIERS) != 0 {
+            let mut dropped = false;
+            let mut seen = Vec::new();
+            let merged = self.merge(passes, &mut dropped, &mut seen);
+            changed |= merged;
+            again |= dropped;
+            // A round can fold away the only non-address use of a global
+            // (a select of one pointer, a join of one pointer): the next
+            // walk then sees the global as private, so it is not skipped.
+            if merged && !seen.is_empty() {
+                let order = self.dominator_tree().order;
+                again |= self.escaped_globals(&order) != seen;
+            }
+        }
+        if passes & FOLD != 0 {
+            let pruned = self.prune();
+            changed |= pruned;
+            again |= pruned;
+        }
+        if passes & LICM != 0 {
+            let hoisted = self.licm();
+            changed |= hoisted;
+            again |= hoisted;
+        }
+        (changed, again)
+    }
+
+    /// Whether any join (as the blocks stand after a round) has one value
+    /// from all its edges, or two joins in one block take the same value
+    /// from each edge: what [`Module::merge`] replaces. Over-reports (it
+    /// looks at blocks no edge reaches, and at joins no pass asked for) and
+    /// never under-reports, which only costs a round.
+    fn joins_collapse(&self) -> bool {
+        let mut seen: HashMap<Vec<(usize, V)>, ()> = HashMap::default();
+        for blk in &self.blocks {
+            seen.clear();
+            for &p in &blk.phis {
+                let Op::Phi(incoming) = &self.insts[p as usize].op else {
+                    continue;
+                };
+                // one value besides the join itself
+                let mut one = None;
+                let mut same = true;
+                for &(v, _) in incoming {
+                    if v == V::Inst(p) {
+                        continue;
+                    }
+                    match one {
+                        None => one = Some(v),
+                        Some(o) if o == v => {}
+                        Some(_) => same = false,
+                    }
+                }
+                if same && one.is_some() {
+                    return true;
+                }
+                if blk.phis.len() > 1 {
+                    let mut key: Vec<(usize, V)> = incoming.iter().map(|&(v, from)| (from, v)).collect();
+                    key.sort();
+                    key.push((self.insts[p as usize].ty.0 as usize, V::Global(u32::MAX)));
+                    if seen.insert(key, ()).is_some() {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Per function: what a call of it does.
@@ -1596,13 +1707,14 @@ impl Module {
 
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`BARRIERS`]: one walk
     /// over the dominator tree. Returns whether anything changed.
-    fn merge(&mut self, passes: u32) -> bool {
+    fn merge(&mut self, passes: u32, dropped: &mut bool, seen: &mut Vec<bool>) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
         let effects = self.effects();
         let tree = self.dominator_tree();
         let escaped = self.escaped_globals(&tree.order);
+        seen.clone_from(&escaped);
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
@@ -1643,19 +1755,19 @@ impl Module {
         }
         // The values every path to the block being walked has computed
         // (those of the blocks above it in the tree, and its own so far).
-        let mut known: HashMap<Key, V> = HashMap::new();
+        let mut known: HashMap<Key, V> = HashMap::default();
         // Per-block resource memory reads (`dx.op.*` with `Effect::Reads`).
-        let mut read_mem: HashMap<Key, V> = HashMap::new();
+        let mut read_mem: HashMap<Key, V> = HashMap::default();
         // Per-block wave/quad lane ops (`Effect::Lanes`).
-        let mut read_lanes: HashMap<Key, V> = HashMap::new();
+        let mut read_lanes: HashMap<Key, V> = HashMap::default();
         // Per-block shared memory (LDS, space 3) tracked values.
-        let mut shared_const: HashMap<(u32, Vec<u64>), V> = HashMap::new();
-        let mut shared_dyn: HashMap<(u32, V, Ty), V> = HashMap::new();
+        let mut shared_const: HashMap<(u32, Vec<u64>), V> = HashMap::default();
+        let mut shared_dyn: HashMap<(u32, V, Ty), V> = HashMap::default();
         // Per-block escaped/unknown pointer loads.
-        let mut unknown_loads: HashMap<V, V> = HashMap::new();
+        let mut unknown_loads: HashMap<V, V> = HashMap::default();
         // Per-block un-observed local/shared stores eligible for overwritten DSE.
-        let mut pending_const_stores: HashMap<(u32, Vec<u64>), usize> = HashMap::new();
-        let mut pending_dyn_stores: HashMap<(u32, V, Ty), usize> = HashMap::new();
+        let mut pending_const_stores: HashMap<(u32, Vec<u64>), usize> = HashMap::default();
+        let mut pending_dyn_stores: HashMap<(u32, V, Ty), usize> = HashMap::default();
         // Exit state of non-escaping thread-private globals for single-pred children.
         let mut exit_private: Vec<Option<PrivateVals>> = vec![None; self.blocks.len()];
         let mut facts = Facts::default();
@@ -1716,7 +1828,7 @@ impl Module {
             let mut dropped_kept = false;
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
-                let mut joins: HashMap<Vec<(usize, V)>, V> = HashMap::new();
+                let mut joins: HashMap<Vec<(usize, V)>, V> = HashMap::default();
                 for &p in &self.blocks[b].phis {
                     if repl[p as usize].is_some() {
                         continue;
@@ -1897,11 +2009,13 @@ impl Module {
                                         let slot = (g, cp);
                                         if priv_vals.const_vals.get(&slot) == Some(&val) {
                                             changed = true;
+                                            *dropped = true;
                                             continue;
                                         }
                                         if let Some(prev) = pending_const_stores.remove(&slot) {
                                             kept[prev] = u32::MAX;
                                             dropped_kept = true;
+                                            *dropped = true;
                                             changed = true;
                                         }
                                         priv_vals.dyn_vals.retain(|(pg, _, _), _| *pg != g);
@@ -1917,11 +2031,13 @@ impl Module {
                                         let slot = (g, ptr, val_ty);
                                         if priv_vals.dyn_vals.get(&slot) == Some(&val) {
                                             changed = true;
+                                            *dropped = true;
                                             continue;
                                         }
                                         if let Some(prev) = pending_dyn_stores.remove(&slot) {
                                             kept[prev] = u32::MAX;
                                             dropped_kept = true;
+                                            *dropped = true;
                                             changed = true;
                                         }
                                         pending_const_stores.retain(|(pg, _), _| *pg != g);
@@ -1942,6 +2058,7 @@ impl Module {
                                         if let Some(prev) = pending_const_stores.remove(&slot) {
                                             kept[prev] = u32::MAX;
                                             dropped_kept = true;
+                                            *dropped = true;
                                             changed = true;
                                         }
                                         shared_dyn.retain(|(pg, _, _), _| *pg != g);
@@ -1961,6 +2078,7 @@ impl Module {
                                         if let Some(prev) = pending_dyn_stores.remove(&slot) {
                                             kept[prev] = u32::MAX;
                                             dropped_kept = true;
+                                            *dropped = true;
                                             changed = true;
                                         }
                                         pending_const_stores.retain(|(pg, _), _| *pg != g);
@@ -2049,6 +2167,7 @@ impl Module {
                                         && (prev & m) == m
                                     {
                                         changed = true;
+                                        *dropped = true;
                                         continue;
                                     }
                                     if let Some(m) = mode {
@@ -2074,6 +2193,7 @@ impl Module {
                                                 if (m & 9) == 9 && (m & mid_mode) == mid_mode {
                                                     kept[mid_pos] = u32::MAX;
                                                     dropped_kept = true;
+                                                    *dropped = true;
                                                     changed = true;
                                                     if (anchor_mode & m) == m {
                                                         RarState::AfterMid {
@@ -2194,11 +2314,13 @@ impl Module {
                     } if (mid_mode & 1) != 0 && mid_mode & !(1 | 8) == 0 => {
                         kept[mid_pos] = u32::MAX;
                         dropped_kept = true;
+                        *dropped = true;
                         changed = true;
                     }
                     RarState::TailBeforeRet { mid_pos } => {
                         kept[mid_pos] = u32::MAX;
                         dropped_kept = true;
+                        *dropped = true;
                         changed = true;
                     }
                     _ => {}
@@ -2394,7 +2516,7 @@ impl Module {
         let effects = self.effects();
         let mut tree = self.dominator_tree();
         // Group all backedges `(latch -> header)` by header.
-        let mut latches_by_header: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut latches_by_header: HashMap<usize, Vec<usize>> = HashMap::default();
         for &b in &tree.order {
             for &s in successors(self.blocks[b].term).iter() {
                 if dominates(&tree.idom, s, b) {
@@ -6868,5 +6990,202 @@ mod tests {
         assert_eq!(k.m.float_k(V::Const(u32::MAX)), None);
         assert_eq!(k.m.float_k(V::Inst(u32::MAX)), None);
         assert_eq!(k.m.int_bits(Ty(u32::MAX)), None);
+    }
+
+    /// Builds one module with `make`, optimises it as it was (every changing
+    /// round followed by another) and again as it is, and holds the two
+    /// equal; returns the rounds the new loop ran and the module it made.
+    fn same_as_every_round(passes: u32, make: impl Fn() -> Kit) -> (u32, Module) {
+        let mut old = make().m;
+        old.optimise_every_round(passes);
+        let mut new = make().m;
+        let before = ROUNDS.get();
+        new.optimise(passes);
+        let rounds = ROUNDS.get() - before;
+        assert_eq!(new.write(), old.write(), "the output differs from the one every round gives");
+        (rounds, new)
+    }
+
+    /// A branch whose join takes a value from each side; one side computes it
+    /// as `x + 0`, which the walk folds to `x` only after it has passed the
+    /// join's predecessors, so the join has one value only after the first
+    /// round has rewritten it.
+    fn forward_diamond() -> Kit {
+        let mut k = kit();
+        let (b, reads, writes) = (k.b, k.reads, k.writes);
+        let m = &mut k.m;
+        let i32t = m.int(32);
+        let (zero, one, two) = (m.i32(0), m.i32(1), m.i32(2));
+        let x = m.call(b, reads, vec![one, two]);
+        let c = m.cmp(b, pred::IULT, x, two);
+        let (t, f, join) = (m.new_block(), m.new_block(), m.new_block());
+        m.terminate(b, Term::CondBr(c, t, f));
+        let u = m.bin(t, Bin::Add, x, zero);
+        m.terminate(t, Term::Br(join));
+        m.terminate(f, Term::Br(join));
+        let p = m.phi(join, i32t);
+        m.set_phi(p, vec![(u, t), (x, f)]);
+        m.call(join, writes, vec![p, one]);
+        m.terminate(join, Term::Ret);
+        k
+    }
+
+    #[test]
+    fn a_join_that_a_round_leaves_with_one_value_is_folded_by_the_next() {
+        let (rounds, m) = same_as_every_round(ALL, forward_diamond);
+        assert!(rounds >= 2, "ran {rounds} rounds");
+        assert!(m.blocks.iter().all(|b| b.phis.is_empty()), "a join with one value is left");
+    }
+
+    /// A private global whose pointer goes through a select of one value
+    /// (or a join of one): the first round folds that use away, and only
+    /// then does the global stop escaping, so the load behind the store
+    /// is forwarded by the round after.
+    fn escape_folded(join: bool) -> Kit {
+        let mut k = kit();
+        let (b, reads, writes) = (k.b, k.reads, k.writes);
+        let m = &mut k.m;
+        let i32t = m.int(32);
+        let arr = m.array(2, i32t);
+        let g = m.global("g", arr, 0);
+        let (zero, one) = (m.i32(0), m.i32(1));
+        let x = m.call(b, reads, vec![one, one]);
+        let c = m.cmp(b, pred::IULT, x, one);
+        let p = m.element(b, g, zero);
+        let ptr = if join {
+            let (t, f, j) = (m.new_block(), m.new_block(), m.new_block());
+            m.terminate(b, Term::CondBr(c, t, f));
+            m.terminate(t, Term::Br(j));
+            m.terminate(f, Term::Br(j));
+            let pty = m.ptr(i32t);
+            let phi = m.phi(j, pty);
+            m.set_phi(phi, vec![(p, t), (p, f)]);
+            m.store(j, phi, x);
+            let v = m.load(j, phi);
+            m.call(j, writes, vec![v, one]);
+            m.terminate(j, Term::Ret);
+            return k;
+        } else {
+            m.select(b, c, p, p)
+        };
+        m.store(b, ptr, x);
+        let v = m.load(b, ptr);
+        m.call(b, writes, vec![v, one]);
+        m.terminate(b, Term::Ret);
+        k
+    }
+
+    #[test]
+    fn a_global_that_stops_escaping_in_a_round_is_seen_by_the_next() {
+        same_as_every_round(ALL, || escape_folded(false));
+        same_as_every_round(ALL, || escape_folded(true));
+    }
+
+    /// Two joins of a loop that become the same once the value one of them
+    /// takes round the loop is folded.
+    fn twin_loop_joins() -> Kit {
+        let mut k = kit();
+        let (b, reads, writes) = (k.b, k.reads, k.writes);
+        let m = &mut k.m;
+        let i32t = m.int(32);
+        let (zero, one) = (m.i32(0), m.i32(1));
+        let (head, exit) = (m.new_block(), m.new_block());
+        m.terminate(b, Term::Br(head));
+        let (p1, p2) = (m.phi(head, i32t), m.phi(head, i32t));
+        let a = m.call(head, reads, vec![p1, one]);
+        let a0 = m.bin(head, Bin::Add, a, zero);
+        let more = m.cmp(head, pred::IULT, a, one);
+        m.terminate(head, Term::CondBr(more, head, exit));
+        m.set_phi(p1, vec![(zero, b), (a0, head)]);
+        m.set_phi(p2, vec![(zero, b), (a, head)]);
+        m.call(exit, writes, vec![p2, one]);
+        m.terminate(exit, Term::Ret);
+        k
+    }
+
+    #[test]
+    fn two_joins_that_a_round_leaves_the_same_are_one_after_the_next() {
+        let (rounds, m) = same_as_every_round(ALL, twin_loop_joins);
+        assert!(rounds >= 2, "ran {rounds} rounds");
+        let head = m.blocks.iter().find(|b| !b.phis.is_empty()).expect("the loop");
+        assert_eq!(head.phis.len(), 1, "the twin is left");
+    }
+
+    /// A branch on a test the walk folds to a constant.
+    fn folded_branch() -> Kit {
+        let mut k = kit();
+        let (b, reads, writes) = (k.b, k.reads, k.writes);
+        let m = &mut k.m;
+        let i32t = m.int(32);
+        let (zero, one, two) = (m.i32(0), m.i32(1), m.i32(2));
+        let x = m.call(b, reads, vec![one, two]);
+        let c = m.cmp(b, pred::IULT, zero, one);
+        let (t, f, join) = (m.new_block(), m.new_block(), m.new_block());
+        m.terminate(b, Term::CondBr(c, t, f));
+        let y = m.bin(t, Bin::Add, x, one);
+        m.terminate(t, Term::Br(join));
+        let z = m.bin(f, Bin::Sub, x, one);
+        m.terminate(f, Term::Br(join));
+        let p = m.phi(join, i32t);
+        m.set_phi(p, vec![(y, t), (z, f)]);
+        m.call(join, writes, vec![p, one]);
+        m.terminate(join, Term::Ret);
+        k
+    }
+
+    #[test]
+    fn a_branch_folded_to_one_way_leaves_its_join_for_the_next_round() {
+        let (rounds, m) = same_as_every_round(ALL, folded_branch);
+        assert!(rounds >= 2, "ran {rounds} rounds");
+        assert!(m.blocks.iter().all(|b| b.phis.is_empty()));
+    }
+
+    /// Straight code that folds in one walk: nothing a second walk would
+    /// find, so the second is not run.
+    fn straight_code() -> Kit {
+        let mut k = kit();
+        let (b, reads, writes) = (k.b, k.reads, k.writes);
+        let m = &mut k.m;
+        let (zero, one, two) = (m.i32(0), m.i32(1), m.i32(2));
+        let x = m.call(b, reads, vec![one, two]);
+        let a = m.bin(b, Bin::Add, x, zero);
+        let a = m.bin(b, Bin::Mul, a, one);
+        let twin = m.bin(b, Bin::Add, x, one);
+        let twin2 = m.bin(b, Bin::Add, a, one);
+        m.call(b, writes, vec![twin, twin2]);
+        m.terminate(b, Term::Ret);
+        k
+    }
+
+    #[test]
+    fn code_the_first_round_settles_runs_one_round() {
+        let (rounds, _) = same_as_every_round(ALL, straight_code);
+        assert_eq!(rounds, 1);
+    }
+
+    /// A store dropped as overwritten changes what the next walk takes as
+    /// written: it is followed by another round, as it was.
+    #[test]
+    fn a_dropped_store_is_followed_by_another_round() {
+        let make = || {
+            let mut k = kit();
+            let (b, reads) = (k.b, k.reads);
+            let m = &mut k.m;
+            let i32t = m.int(32);
+            let arr = m.array(2, i32t);
+            let g = m.global("priv", arr, 0);
+            let (zero, one, two) = (m.i32(0), m.i32(1), m.i32(2));
+            let x = m.call(b, reads, vec![one, two]);
+            let ptr = m.element(b, g, zero);
+            m.store(b, ptr, x);
+            m.store(b, ptr, two);
+            let v = m.load(b, ptr);
+            let w = m.call(b, reads, vec![v, one]);
+            let _ = w;
+            m.terminate(b, Term::Ret);
+            k
+        };
+        let (rounds, _) = same_as_every_round(ALL, make);
+        assert!(rounds >= 2, "ran {rounds} rounds");
     }
 }

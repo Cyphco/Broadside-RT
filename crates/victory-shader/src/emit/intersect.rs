@@ -174,7 +174,7 @@ pub(super) struct HardwareWalks<'a> {
     pub(super) walks: &'a super::super::walks::Walks,
     /// The IR blocks at whose end a lane starts a new walk (every walk's
     /// resets): what it knew of the last trace is let go there.
-    pub(super) resets: std::collections::HashSet<usize>,
+    pub(super) resets: crate::structure::Set<usize>,
     /// The host's check modes ([`RAY_QUERY_CHECK`] and
     /// [`RAY_QUERY_CHECK_GUIDED`]): the walks trace as in [`RAY_QUERY_ON`]
     /// but never begin past the ray's origin, and count the bound.

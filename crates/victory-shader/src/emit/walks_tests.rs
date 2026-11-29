@@ -6,7 +6,8 @@
 //! One test (ignored unless asked for) runs the recogniser over shader containers saved from
 //! the title's archive on this PC (`VICTORY_SHADER_SAVE`), and prints only counts.
 
-use std::collections::HashMap;
+// fixed-seed tables (structure::Fx): same names as std's, no random order
+use crate::structure::Map as HashMap;
 
 use super::walks::{self, Loops, Shape, Walks};
 use crate::native::HwStage;

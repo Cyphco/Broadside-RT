@@ -16,7 +16,8 @@
 //! operand's whole possible range: from the encoded register up to the
 //! program's VGPR count, all read (and all written, for a destination).
 
-use std::collections::{HashMap, HashSet};
+// fixed-seed tables (structure::Fx): same names as std's, no random order
+use crate::structure::{Map as HashMap, Set as HashSet};
 
 use crate::ShaderError;
 use crate::gfx10::{self, Fields, Flow, Instruction, Operand};
@@ -135,6 +136,12 @@ impl Inst {
 /// count. Fails on instructions the IR cannot express yet
 /// ([`ShaderError::Unsupported`]).
 pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderError> {
+    build_decoded(code, wave64, vgprs, true)
+}
+
+/// [`build`]; `reuse` keeps what [`unspill`] decoded for the instructions it left alone, so
+/// they are not decoded a second time below (tests build both ways and compare).
+fn build_decoded(code: &[u8], wave64: bool, vgprs: u16, reuse: bool) -> Result<Program, ShaderError> {
     let mut list = gfx10::decode(code)?;
     // A folded program's VGPR bases (`crate::fold`)
     let bases = crate::fold::vgpr_bases(code);
@@ -166,7 +173,20 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
     }
     leaders.sort_unstable();
     leaders.dedup();
-    let parked = unspill(&mut list, &flows, &leaders, wave64, lanes, vgprs);
+    // Only a program with a lane write or read can park a scalar; for any other the search
+    // finds nothing after decoding every instruction (names compared by content).
+    let may_park = list
+        .iter()
+        .any(|i| matches!(i.name(), Some("v_writelane_b32" | "v_readlane_b32")));
+    let mut decoded = Vec::new();
+    let parked = if may_park {
+        unspill(&mut list, &flows, &leaders, wave64, lanes, vgprs, &mut decoded)
+    } else {
+        Vec::new()
+    };
+    if !reuse {
+        decoded.clear();
+    }
     let block_at = |offset: usize| {
         leaders
             .binary_search(&offset)
@@ -192,7 +212,13 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
             offset: machine.offset,
             what: "unknown opcode",
         })?;
-        let mut fields = machine.fields(wave64);
+        // What `unspill` decoded of an instruction it did not rewrite is what this decodes
+        // (the word, the bases and the lane counts are the same); a rewritten one is
+        // decoded anew.
+        let (mut fields, cached) = match decoded.get_mut(n).and_then(Option::take) {
+            Some((fields, fx)) => (fields, Some(fx)),
+            None => (machine.fields(wave64), None),
+        };
         // A move to or from a scalar parked in a VGPR lane (`unspill`): its register
         // codes may be ones the machine word cannot hold.
         if let Ok(k) = parked.binary_search_by_key(&n, |m| m.0)
@@ -224,7 +250,11 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
                 Flow::Stop => Exit::End,
             };
         }
-        if let Some((mut reads, writes)) = effects(&machine, &fields, name, lanes, vgprs)? {
+        let fx = match cached {
+            Some(fx) => fx,
+            None => effects(&machine, &fields, name, lanes, vgprs)?,
+        };
+        if let Some((mut reads, writes)) = fx {
             // Lanes disabled in EXEC keep the old value.
             for w in writes.iter().filter(|w| matches!(w, Reg::V(_))) {
                 if !reads.contains(w) {
@@ -287,6 +317,7 @@ fn unspill(
     wave64: bool,
     lanes: u8,
     vgprs: u16,
+    decoded: &mut Vec<Option<Decoded>>,
 ) -> Vec<(usize, u8, u8)> {
     /// `v_writelane_b32 vN, sX, K` / `v_readlane_b32 sX, vN, K`: (save, N, X, K).
     fn parked(inst: &gfx10::Instruction, fields: &Fields) -> Option<(bool, u16, u8, u32)> {
@@ -317,21 +348,25 @@ fn unspill(
     let mut written: Vec<Vec<u8>> = Vec::with_capacity(list.len());
     let mut read: Vec<Vec<u8>> = Vec::with_capacity(list.len());
     for inst in list.iter() {
-        let Some(name) = inst.name() else { return Vec::new() };
+        let Some(name) = inst.name() else {
+            decoded.clear();
+            return Vec::new();
+        };
         let fields = inst.fields(wave64);
         let park = parked(inst, &fields);
         let Ok(effects) = effects(inst, &fields, name, lanes, vgprs) else {
+            decoded.clear();
             return Vec::new();
         };
         let mut codes = Vec::new();
         let mut from = Vec::new();
-        if let Some((reads, writes)) = effects {
-            for &reg in &writes {
+        if let Some((reads, writes)) = &effects {
+            for &reg in writes {
                 if let Reg::S(c) = reg {
                     codes.push(c);
                 }
             }
-            for &reg in &reads {
+            for &reg in reads {
                 if let Reg::S(c) = reg {
                     from.push(c);
                 }
@@ -342,7 +377,7 @@ fn unspill(
             // ordinary ones. (Relative writes still do.)
             let relative = name == "v_movrels_b32";
             let n_reads = reads.len();
-            for (k, reg) in reads.into_iter().chain(writes).enumerate() {
+            for (k, reg) in reads.iter().chain(writes).copied().enumerate() {
                 if relative && k < n_reads && matches!(reg, Reg::V(_)) {
                     continue;
                 }
@@ -354,6 +389,8 @@ fn unspill(
                 }
             }
         }
+        // kept for `build`, which needs the same of every instruction this does not rewrite
+        decoded.push(Some((fields, effects)));
         parks.push(park);
         written.push(codes);
         read.push(from);
@@ -450,7 +487,7 @@ fn unspill(
             }
             let at = |offset: usize| list.partition_point(|i| i.offset < offset);
             for save in (0..list.len()).filter(|&i| parks[i].is_some_and(|p| p.0)) {
-                let mut seen = HashSet::new();
+                let mut seen = HashSet::default();
                 let mut work = vec![save + 1];
                 while let Some(from) = work.pop() {
                     for i in from..list.len() {
@@ -484,7 +521,7 @@ fn unspill(
                 first[i] = root(&mut first, i);
             }
         } else {
-            let mut of: HashMap<(u16, u32), usize> = HashMap::new();
+            let mut of: HashMap<(u16, u32), usize> = HashMap::default();
             for i in 0..list.len() {
                 if let Some(s) = slot(i) {
                     first[i] = *of.entry(s).or_insert(i);
@@ -622,6 +659,10 @@ fn unspill(
     }
     let mut moves = Vec::new();
     for (i, edit) in edits {
+        // the word at `i` is a new one (a move, or a nop): decoded again by `build`
+        if let Some(d) = decoded.get_mut(i) {
+            *d = None;
+        }
         match edit {
             Some((wide, dst, src)) => {
                 put(list, i, gfx10::Encoding::Sop1, 3 + u16::from(wide), mov(wide, dst, src));
@@ -799,12 +840,12 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     };
     // Scalars moved from register to register (a scalar the compiler parked in a VGPR lane
     // comes back by such a move, `unspill`) are the value they copy.
-    let mut copy: std::collections::HashMap<Value, Value> = Default::default();
+    let mut copy: crate::structure::Map<Value, Value> = Default::default();
     // Values something reads, directly or through joins. A scalar operation none of whose
     // results is read reads nothing either (the compiler restores EXEC from a saved mask
     // and overwrites it at once where two branches end together).
-    let mut live: std::collections::HashSet<Value> = Default::default();
-    let idle = |inst: &Inst, live: &std::collections::HashSet<Value>| {
+    let mut live: crate::structure::Set<Value> = Default::default();
+    let idle = |inst: &Inst, live: &crate::structure::Set<Value>| {
         let name = inst.name();
         matches!(inst.fields, crate::gfx10::Fields::Sop { .. })
             && !(name.starts_with("s_setpc")
@@ -983,7 +1024,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         };
         // A chain of decided branches that comes back to a state it was in.
         let decided_cycle = |start: State| -> bool {
-            let mut seen: HashSet<State> = HashSet::new();
+            let mut seen: HashSet<State> = HashSet::default();
             let mut work = vec![start];
             // (states followed in all; past that the region is taken not to stall)
             let mut budget = 20_000u32;
@@ -1020,8 +1061,8 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         };
         // Any cycle reachable without a proven exit (and past the budget, taken to be one).
         let any_cycle = |start: State| -> bool {
-            let mut visiting = HashSet::new();
-            let mut finished = HashSet::new();
+            let mut visiting = HashSet::default();
+            let mut finished = HashSet::default();
             let mut work = vec![(false, start)];
             let mut budget = 20_000u32;
             while let Some((leaving, state)) = work.pop() {
@@ -1098,7 +1139,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             return None;
         }
         if stalls(b, target, first, &inside) {
-            if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+            if crate::emit::wave_why() {
                 eprintln!(
                     "WAVE64-SKIP kept at {:#x}: a loop behind it does not end with no lane left",
                     p.blocks[target].offset.min(p.blocks[first].offset)
@@ -1553,6 +1594,9 @@ const DROPPED: &[&str] = &[
 
 /// Registers read, registers written.
 type Effects = (Vec<Reg>, Vec<Reg>);
+
+/// What `build` decodes of an instruction: its fields and its register effects.
+type Decoded = (Fields, Option<Effects>);
 
 /// The registers `inst` of `p` reads as operands: its reads without the old
 /// value of a VGPR it only writes.
@@ -2476,5 +2520,94 @@ mod tests {
         assert_eq!(header.insts[0].read(Reg::S(2)), Some(lp_s2));
         assert_eq!(exit.insts[0].read(Reg::S(1)), Some(next_s1));
         assert_eq!(exit.insts[0].read(Reg::S(2)), Some(lp_s2));
+    }
+
+    /// The old path: every instruction decoded a second time after `unspill`.
+    fn build_redecoding(words: &[u32], wave64: bool) -> Program {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        build_decoded(&code, wave64, 256, false).unwrap()
+    }
+
+    /// Builds `words` both ways and holds the two programs equal.
+    fn same_both_ways(words: &[u32], wave64: bool) -> Program {
+        let kept = build_words(words, wave64);
+        assert_eq!(kept, build_redecoding(words, wave64));
+        kept
+    }
+
+    /// A program that parks scalars: a save, work and a branch in between, a restore.
+    fn parking_program(pair: bool) -> Vec<u32> {
+        use crate::fold::{Asm, int, sgpr, vgpr};
+        let mut a = Asm::default();
+        a.sop1("s_mov_b32", 20, sgpr(0));
+        a.vop3("v_writelane_b32", 9, 0, &[sgpr(20), int(0)]);
+        if pair {
+            a.sop1("s_mov_b32", 21, sgpr(1));
+            a.vop3("v_writelane_b32", 9, 0, &[sgpr(21), int(1)]);
+        }
+        a.sop1("s_mov_b32", 20, int(0));
+        a.vop1("v_mov_b32", 1, sgpr(2));
+        a.sopc("s_cmp_eq_u32", sgpr(2), sgpr(3));
+        a.sopp("s_cbranch_scc1", 1);
+        a.vop1("v_mov_b32", 1, int(5));
+        a.vop3("v_readlane_b32", 22, 0, &[vgpr(9), int(0)]);
+        if pair {
+            a.vop3("v_readlane_b32", 23, 0, &[vgpr(9), int(1)]);
+        }
+        a.sop2("s_add_u32", 24, sgpr(22), int(1));
+        a.words.push(S_ENDPGM);
+        a.words
+    }
+
+    /// A program that parks gets what it got when every instruction was decoded
+    /// twice, and its parking instructions are scalar moves.
+    #[test]
+    fn a_program_that_parks_builds_the_same_when_its_decodes_are_kept() {
+        for (pair, wave64) in [(false, false), (false, true), (true, false), (true, true)] {
+            let words = parking_program(pair);
+            let p = same_both_ways(&words, wave64);
+            let names: Vec<&str> = p.blocks.iter().flat_map(|b| &b.insts).map(|i| i.name()).collect();
+            assert!(
+                !names.contains(&"v_writelane_b32") && !names.contains(&"v_readlane_b32"),
+                "{names:?}"
+            );
+        }
+    }
+
+    /// A program with no lane write or read skips the parking search and
+    /// builds as it did with the search.
+    #[test]
+    fn a_program_that_cannot_park_builds_the_same_without_the_search() {
+        use crate::fold::{Asm, int, sgpr};
+        let mut a = Asm::default();
+        a.sop1("s_mov_b32", 4, sgpr(0));
+        a.vop1("v_mov_b32", 1, sgpr(4));
+        a.sopc("s_cmp_lg_u32", sgpr(4), int(0));
+        a.sopp("s_cbranch_scc1", 2);
+        a.vop1("v_mov_b32", 2, int(3));
+        a.vop1("v_mov_b32", 3, int(4));
+        a.words.push(S_ENDPGM);
+        for wave64 in [false, true] {
+            same_both_ways(&a.words, wave64);
+        }
+        // a name that merely starts like the two does not search either
+        let words = [0x7E02_0204u32, S_ENDPGM];
+        same_both_ways(&words, false);
+    }
+
+    /// A parked VGPR that is also used as an ordinary one (the search then
+    /// leaves it alone) builds the same both ways.
+    #[test]
+    fn a_vgpr_of_other_uses_builds_the_same_when_its_decodes_are_kept() {
+        use crate::fold::{Asm, int, sgpr, vgpr};
+        let mut a = Asm::default();
+        a.vop1("v_mov_b32", 9, sgpr(1));
+        a.vop3("v_writelane_b32", 9, 0, &[sgpr(0), int(0)]);
+        a.vop3("v_readlane_b32", 22, 0, &[vgpr(9), int(0)]);
+        a.sop2("s_add_u32", 24, sgpr(22), int(1));
+        a.words.push(S_ENDPGM);
+        for wave64 in [false, true] {
+            same_both_ways(&a.words, wave64);
+        }
     }
 }

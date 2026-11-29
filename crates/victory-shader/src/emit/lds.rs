@@ -14,7 +14,9 @@
 //!   shortcut stays behind the opt-in 32-lane `VICTORY_LDS_WRITE_ONLY_OK=1` switch.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
+// fixed-seed tables (structure::Fx): same names as std's, no random order
+use crate::structure::{Map as HashMap, Set as HashSet};
 
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::io::{Input, Io};
@@ -211,7 +213,7 @@ pub(super) fn meetings(
     cs: ComputeIo,
     all: &[bool],
 ) -> Option<Vec<(bool, bool)>> {
-    analyze(p, st, io, res, cs, all, &HashSet::new()).ok()
+    analyze(p, st, io, res, cs, all, &HashSet::default()).ok()
 }
 
 /// Computes per-block `(meet_before, meet_before_exit)` barrier placements for LDS regions in a
@@ -942,8 +944,8 @@ impl<'a> AddrCtx<'a> {
         }
         let idom = idoms(&p.blocks, &order, &rpo_index);
 
-        let mut def_inst = HashMap::new();
-        let mut def_phi = HashMap::new();
+        let mut def_inst = HashMap::default();
+        let mut def_phi = HashMap::default();
         for (b, block) in p.blocks.iter().enumerate() {
             for (pi, phi) in block.phis.iter().enumerate() {
                 def_phi.insert(phi.value, (b, pi));
@@ -969,7 +971,7 @@ impl<'a> AddrCtx<'a> {
 
         let io_map: HashMap<Value, Input> = io.inputs.iter().copied().collect();
         let user_sgprs = cs.user_sgprs();
-        let mut reg_inputs = HashMap::new();
+        let mut reg_inputs = HashMap::default();
         for &(reg, val) in &p.inputs {
             let kind = match io_map.get(&val).copied() {
                 Some(Input::ThreadIdInGroup(c)) if c < 3 => InputKind::Tid(usize::from(c)),
@@ -1009,7 +1011,7 @@ impl<'a> AddrCtx<'a> {
             scalar,
             writes_memory,
             reg_inputs,
-            eval_memo: RefCell::new(HashMap::new()),
+            eval_memo: RefCell::new(HashMap::default()),
         }
     }
 
@@ -1062,7 +1064,7 @@ impl<'a> AddrCtx<'a> {
     }
 
     fn is_uniform_val_at(&self, v: Value, use_block: usize) -> bool {
-        let mut visiting = HashSet::new();
+        let mut visiting = HashSet::default();
         let mut hit_cycle = false;
         if let Some(sym) = self.eval_val(v, use_block, &mut visiting, &mut hit_cycle) {
             match sym {
@@ -1076,7 +1078,7 @@ impl<'a> AddrCtx<'a> {
         {
             return false;
         }
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         is_group_uniform_val(
             self.p,
             self.st,
@@ -1103,7 +1105,7 @@ impl<'a> AddrCtx<'a> {
         let Fields::Ds { addr: Some(op), .. } = &inst.fields else {
             return None;
         };
-        let mut visiting = HashSet::new();
+        let mut visiting = HashSet::default();
         let mut hit_cycle = false;
         let sym = self.eval_operand(inst, op, use_block, &mut visiting, &mut hit_cycle)?;
         match sym {
@@ -1188,7 +1190,7 @@ impl<'a> AddrCtx<'a> {
                 self.eval_memo.borrow_mut().insert(v, None);
                 return None;
             }
-            let mut seen = HashSet::new();
+            let mut seen = HashSet::default();
             let uniform_ok = phi.args.iter().all(|&a| {
                 is_group_uniform_val(
                     self.p,
@@ -1232,7 +1234,7 @@ impl<'a> AddrCtx<'a> {
         let res = if folded.is_some() {
             folded
         } else if self.uniform_block(def_b) {
-            let mut seen = HashSet::new();
+            let mut seen = HashSet::default();
             if is_group_uniform_val(
                 self.p,
                 self.st,
@@ -1787,8 +1789,8 @@ fn is_uniform_branch(
         return false;
     };
     let all_true = vec![true; p.blocks.len()];
-    let def_phi = HashMap::new();
-    let mut seen = HashSet::new();
+    let def_phi = HashMap::default();
+    let mut seen = HashSet::default();
     is_group_uniform_val(
         p,
         st,
@@ -2091,7 +2093,7 @@ fn uniform_result_tz(inst: &Inst, v: Value) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use crate::structure::Set as HashSet;
 
     use super::super::lower;
     use crate::native::{
@@ -2196,7 +2198,7 @@ mod tests {
         let StageIo::Cs(cs) = native.io else {
             unreachable!();
         };
-        super::analyze(&p, &st, &io, &res, cs, &all, &HashSet::new())
+        super::analyze(&p, &st, &io, &res, cs, &all, &HashSet::default())
     }
 
     fn with_write_only_ok<T>(host_wave: u32, enabled: bool, f: impl FnOnce() -> T) -> T {
@@ -2221,7 +2223,7 @@ mod tests {
         let group = cs.threads.iter().product::<u32>();
         let refusal = all
             .as_ref()
-            .and_then(|a| super::analyze(&p, &st, &io, &res, cs, a, &HashSet::new()).err());
+            .and_then(|a| super::analyze(&p, &st, &io, &res, cs, a, &HashSet::default()).err());
         lower::wave64_why_reasons(&p, &st, group, cs.lds_bytes() > 0, all.is_none(), refusal)
     }
 
@@ -3337,11 +3339,11 @@ mod tests {
         let all = lower::all_lane_blocks(&st).expect("all_lane_blocks");
 
         assert_eq!(
-            super::analyze(&p, &st, &io, &res, cs, &all, &HashSet::new()),
+            super::analyze(&p, &st, &io, &res, cs, &all, &HashSet::default()),
             Err(super::Refusal::ReadWriteOverlap)
         );
 
-        let mut unordered = HashSet::new();
+        let mut unordered = HashSet::default();
         for (b, block) in p.blocks.iter().enumerate() {
             if all[b] {
                 continue;

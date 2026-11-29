@@ -3,7 +3,8 @@
 //! so that the two host waves can exchange their halves inside it. Lowered, validated by
 //! `dxil.dll` when present, and run on the host GPU when it takes waves of 32.
 
-use std::collections::HashSet;
+// fixed-seed tables (structure::Fx): same names as std's, no random order
+use crate::structure::Set as HashSet;
 
 use super::host::{Dispatch, Host, Root, View};
 use super::{HostShader, lower, validator};
@@ -175,7 +176,7 @@ fn a_select_by_a_number_in_a_program_made_from_pieces_has_console_lanes() {
         slot: u8::MAX,
     });
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-    let shader = lowered(&native, &p, &HashSet::new()).expect("lower");
+    let shader = lowered(&native, &p, &HashSet::default()).expect("lower");
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
         v.validate(&mut copy).expect("DXIL validation failed");
@@ -199,7 +200,7 @@ fn vcc_read_on_entry_past_an_empty_exec_reads_as_zero_in_a_program_made_from_pie
         0x80 << 24 | 2 << 16, // buffer_store_dword v0, off, s[8:11], 0
     ]);
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-    let refused = lowered(&native, &p, &HashSet::new()).unwrap_err();
+    let refused = lowered(&native, &p, &HashSet::default()).unwrap_err();
     assert!(
         matches!(refused, ShaderError::Unsupported { what: "a hardware SGPR input", .. }),
         "{refused:?}"
@@ -213,7 +214,7 @@ fn vcc_read_on_entry_past_an_empty_exec_reads_as_zero_in_a_program_made_from_pie
         slot: u8::MAX,
     });
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-    let shader = lowered(&native, &p, &HashSet::new()).expect("lower");
+    let shader = lowered(&native, &p, &HashSet::default()).expect("lower");
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
         v.validate(&mut copy).expect("DXIL validation failed");
@@ -259,7 +260,7 @@ fn backward_permute_wraps_within_its_half_and_zeros_inactive_sources() {
         let native = native_of(&code, true, threads);
         let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
         for width in [32, 64] {
-            let shader = lowered_on(&native, &p, &HashSet::new(), width).expect("permute translation");
+            let shader = lowered_on(&native, &p, &HashSet::default(), width).expect("permute translation");
             if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
                 v.validate(&mut shader.dxil.clone()).expect("permute DXIL");
             }
@@ -323,7 +324,7 @@ fn a_sum_of_halves_over_the_wave_is_the_consoles_tree_bit_for_bit() {
     let native = native(&words);
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     assert_eq!(p.blocks.iter().flat_map(|b| &b.insts).filter(|i| i.name() == "v_add_f16").count(), 6);
-    let shader = lowered(&native, &p, &HashSet::new()).expect("lower");
+    let shader = lowered(&native, &p, &HashSet::default()).expect("lower");
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
         v.validate(&mut copy).expect("DXIL validation failed");
@@ -393,7 +394,7 @@ fn a_later_half_wave_exchange_preserves_an_earlier_unread_result() {
     }
     let native = native(&words);
     let p = ir::build(&native.code, true, native.vgprs).unwrap();
-    let shader = lowered(&native, &p, &HashSet::new()).unwrap();
+    let shader = lowered(&native, &p, &HashSet::default()).unwrap();
     let Some(text) = super::tests::dump_dxil(&shader.dxil) else {
         eprintln!("no DXC disassembler");
         return;
@@ -401,7 +402,7 @@ fn a_later_half_wave_exchange_preserves_an_earlier_unread_result() {
     // This group contains one logical wave and the guest declares no LDS. Each
     // broadcast uses word zero; the reduction writes the two partial results
     // to words zero and one. Take the arrays from the actual DXIL pointers.
-    let mut arrays = std::collections::HashMap::new();
+    let mut arrays = crate::structure::Map::default();
     let mut writes = Vec::new();
     let mut reads = Vec::new();
     for line in text.lines().map(str::trim) {
@@ -418,7 +419,7 @@ fn a_later_half_wave_exchange_preserves_an_earlier_unread_result() {
     let [first, second, reduction] = writes[..] else { panic!("exchange stores: {writes:?}") };
     let [a, b, lo, hi] = reads[..] else { panic!("exchange loads: {reads:?}") };
     // Fault injection: issue all three sites' writes before reading any site.
-    let mut lds = std::collections::HashMap::new();
+    let mut lds = crate::structure::Map::default();
     for (location, value) in [((first, 0), 5), ((second, 0), 40), ((reduction, 0), 31), ((reduction, 1), 63)] {
         lds.insert(location, value);
     }
@@ -614,7 +615,7 @@ fn a_sum_of_halves_where_lanes_have_left_is_the_consoles_tree_bit_for_bit() {
     words[1] = 0xBF88_0000 | (words.len() as u32 - 2);
     let native = native(&words);
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-    let shader = lowered_on(&native, &p, &HashSet::new(), 64).expect("lower");
+    let shader = lowered_on(&native, &p, &HashSet::default(), 64).expect("lower");
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
         v.validate(&mut copy).expect("DXIL validation failed");
@@ -679,7 +680,7 @@ fn a_16_bit_sum_rounds_to_nearest_when_asked_to() {
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     for nearest in [false, true] {
         let was = lower::TEST_F16_NEAREST.replace(Some(nearest));
-        let shader = lowered(&native, &p, &HashSet::new());
+        let shader = lowered(&native, &p, &HashSet::default());
         lower::TEST_F16_NEAREST.set(was);
         let shader = shader.expect("lower");
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
@@ -732,7 +733,7 @@ fn a_wave_or_inside(skip: u32, name: &str) {
         .expect("the branch");
     // per lane, the two host waves cannot meet inside the branch
     lower::take_needs();
-    let per_lane = lowered(&native, &p, &HashSet::new());
+    let per_lane = lowered(&native, &p, &HashSet::default());
     assert!(
         matches!(&per_lane, Err(ShaderError::Unsupported { what, .. }) if *what == "a wave reduction where not every lane runs"),
         "{:?}",
@@ -745,7 +746,7 @@ fn a_wave_or_inside(skip: u32, name: &str) {
     // (taken, past the body, when every lane's bit is clear)
     assert_eq!(st.wave_any[branch], Some(false));
     // wave-wide, every lane runs the reduction (EXEC stays a guard on what it does there)
-    let wide = HashSet::from([branch]);
+    let wide = HashSet::from_iter([branch]);
     let st = structure::structure_wide(&p, &wide).expect("structure");
     let inside = match p.blocks[branch].exit {
         ir::Exit::Branch { not_taken, .. } => not_taken,
@@ -846,7 +847,7 @@ fn lanes_past_32_take_the_high_dword_of_a_mask_held_as_a_number() {
     ];
     let native = native(&words);
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-    let shader = lowered_on(&native, &p, &HashSet::new(), 32).expect("lower");
+    let shader = lowered_on(&native, &p, &HashSet::default(), 32).expect("lower");
     for (lo, hi) in [(0x5555_0F0F, 0xA0F0_1234), (u32::MAX, 0), (0, u32::MAX)] {
         let Some(out) = dispatched_words(&shader, &[0, 0, lo, hi], 64) else {
             return;
@@ -884,7 +885,7 @@ fn a_lane_mask_joined_with_a_number_is_read_as_the_number_it_is() {
     ];
     let native = native_of(&words, false, 32);
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-    let shader = lowered(&native, &p, &HashSet::new()).expect("lower");
+    let shader = lowered(&native, &p, &HashSet::default()).expect("lower");
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
         v.validate(&mut copy).expect("DXIL validation failed");
@@ -925,7 +926,7 @@ fn scc_of_a_mask_operation_joined_with_a_scalar_test_needs_the_skip_wave_wide() 
         .find(|&b| p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz"))
         .expect("the skip");
     lower::take_needs();
-    let per_lane = lowered(&native, &p, &HashSet::new());
+    let per_lane = lowered(&native, &p, &HashSet::default());
     assert!(
         matches!(&per_lane, Err(ShaderError::Unsupported { what, .. }) if *what == "a lane mask read as data"),
         "{:?}",
@@ -933,7 +934,7 @@ fn scc_of_a_mask_operation_joined_with_a_scalar_test_needs_the_skip_wave_wide() 
     );
     let st = structure::structure(&p).expect("structure");
     assert_eq!(lower::branches_around(&st, &lower::take_needs()), Some(vec![branch]));
-    let shader = lowered(&native, &p, &HashSet::from([branch])).expect("lower");
+    let shader = lowered(&native, &p, &HashSet::from_iter([branch])).expect("lower");
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
         v.validate(&mut copy).expect("DXIL validation failed");
@@ -958,7 +959,7 @@ fn the_lanes_past_a_count_of_threads_do_not_run() {
         0xe0c8_1000, 0x8002_0201, // buffer_atomic_add v2, v1, s[8:11], 0 offen
     ]);
     let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
-    let shader = lowered_counted(&native, &p, &HashSet::new(), 64, true).unwrap();
+    let shader = lowered_counted(&native, &p, &HashSet::default(), 64, true).unwrap();
     let limit = shader
         .user_data
         .iter()
@@ -1072,13 +1073,13 @@ fn console_waves_of_one_group_meet_on_their_own_in_loops_of_their_own() {
     // per lane, the loop's LDS write and read stand where not every lane runs: still 64 lanes,
     // and the lowering names the loop
     lower::take_needs();
-    let (wave, _) = lower::with_pair_meetings(|| lowered_with_wave(&native, &p, &HashSet::new()));
+    let (wave, _) = lower::with_pair_meetings(|| lowered_with_wave(&native, &p, &HashSet::default()));
     assert_eq!(wave, Some(64));
     let needs = lower::take_needs();
     let st = structure::structure(&p).expect("structure");
     assert_eq!(lower::with_pair_meetings(|| lower::branches_around(&st, &needs)), Some(vec![back]));
     // the back edge taken per console wave: waves of 32, meeting per console wave
-    let wide = HashSet::from([back]);
+    let wide = HashSet::from_iter([back]);
     let (wave, shader) = lower::with_pair_meetings(|| lowered_with_wave(&native, &p, &wide));
     assert_eq!(wave, Some(32));
     assert!(lower::take_needs().is_empty());
@@ -1253,13 +1254,13 @@ fn one_console_wave_divergent_loop_lds_widens_for_one_and_two_block_loops() {
         assert_eq!(write_blk != latch, two_blocks);
 
         lower::take_needs();
-        let (wave, _) = lowered_with_wave(&native, &p, &HashSet::new());
+        let (wave, _) = lowered_with_wave(&native, &p, &HashSet::default());
         assert_eq!(wave, Some(64), "two_blocks={two_blocks}: un-widened loop must not split at wave32");
         let needs = lower::take_needs();
         let st = structure::structure(&p).expect("structure");
         assert_eq!(lower::branches_around(&st, &needs), Some(vec![latch]));
 
-        let wide = HashSet::from([latch]);
+        let wide = HashSet::from_iter([latch]);
         let (wave, shader) = lowered_with_wave(&native, &p, &wide);
         assert_eq!(wave, Some(32));
         assert!(lower::take_needs().is_empty());
@@ -1376,7 +1377,7 @@ fn one_console_wave_divergent_loop_wave_ops_widen_for_one_and_two_block_loops() 
                 .expect("latch block");
 
             lower::take_needs();
-            let per_lane = lowered(&native, &p, &HashSet::new());
+            let per_lane = lowered(&native, &p, &HashSet::default());
             let want_err = match kind {
                 "reduction" => "a wave reduction where not every lane runs",
                 "firstlane" => "a first-lane read where not every lane runs",
@@ -1392,7 +1393,7 @@ fn one_console_wave_divergent_loop_wave_ops_widen_for_one_and_two_block_loops() 
             let st = structure::structure(&p).expect("structure");
             assert_eq!(lower::branches_around(&st, &needs), Some(vec![latch]));
 
-            let shader = lowered(&native, &p, &HashSet::from([latch])).expect("widened lower");
+            let shader = lowered(&native, &p, &HashSet::from_iter([latch])).expect("widened lower");
             if let Some(v) = &mut validator {
                 let mut copy = shader.dxil.clone();
                 v.validate(&mut copy).expect("DXIL validation failed");
@@ -1499,7 +1500,7 @@ fn cs_sort_ray_tiles_divergent_loop_atomics_stay_wave32_with_fence_only() {
         }
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
         lower::take_needs();
-        let (wave, shader) = lowered_with_wave(&native, &p, &HashSet::new());
+        let (wave, shader) = lowered_with_wave(&native, &p, &HashSet::default());
         assert_eq!(wave, Some(32), "two_blocks={two_blocks}: looped atomics must stay wave32");
         assert!(lower::take_needs().is_empty());
         let modes = super::bitcode::census::barrier_modes(&shader.dxil).expect("barrier modes");
@@ -1599,11 +1600,8 @@ fn the_console_threads_of_a_two_dimensional_group_are_each_given_once() {
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let lower_with = |ticket: bool| {
-        // SAFETY: tests that read this switch hold ONE_AT_A_TIME
-        unsafe { std::env::set_var("VICTORY_THREAD_TICKET", if ticket { "1" } else { "0" }) };
-        let shader = lowered_on(&native, &p, &HashSet::new(), 32);
-        unsafe { std::env::remove_var("VICTORY_THREAD_TICKET") };
-        shader.expect("lower")
+        // the switch is read once per run: this thread answers as the test says
+        lower::with_test_ticket(ticket, || lowered_on(&native, &p, &HashSet::default(), 32)).expect("lower")
     };
     let shader = lower_with(true);
     let old = lower_with(false);
@@ -2300,7 +2298,7 @@ fn a_select_on_a_mask_held_as_a_number_keeps_the_consoles_lanes() {
     // 64 threads in waves of 32: two console waves, and no LDS
     let native = native_of(&words, false, 64);
     let p = crate::spill::build(&native).expect("build");
-    let (wave, _) = lowered_with_wave(&native, &p, &HashSet::new());
+    let (wave, _) = lowered_with_wave(&native, &p, &HashSet::default());
     assert_eq!(wave, Some(32));
 }
 
@@ -2837,7 +2835,7 @@ fn nv05d1_native_readlane_gpu_reference() {
         let shader = lowered_on(
             &native,
             &p,
-            &HashSet::new(),
+            &HashSet::default(),
             32,
         ).expect("ordinary lane-read lowering");
 
@@ -2906,7 +2904,7 @@ fn nv05d1_whole_wave_readlane_refusal() {
         match lowered_on(
             &native,
             &p,
-            &HashSet::new(),
+            &HashSet::default(),
             32,
         ) {
             Err(error) => {
@@ -2981,10 +2979,10 @@ fn lds_exchange_in_a_loop_inside_a_lane_skip_needs_the_skip_wave_wide() {
         .expect("the skip");
     // per lane: still 64 lanes (what the emitter then refuses at a 32-lane host)
     lower::take_needs();
-    let (wave, _) = lowered_with_wave(&native, &p, &HashSet::new());
+    let (wave, _) = lowered_with_wave(&native, &p, &HashSet::default());
     assert_eq!(wave, Some(64), "per lane, the exchange needs the console's whole wave");
     // the branches the lowering names, widened until it needs none ([`super::widen`]'s loop)
-    let mut wide = HashSet::new();
+    let mut wide = HashSet::default();
     let shader = loop {
         lower::take_needs();
         let (wave, shader) = lowered_with_wave(&native, &p, &wide);
@@ -3105,7 +3103,7 @@ fn a_ballot_before_a_first_lane_skip_is_exchanged_with_the_whole_group() {
         .expect("the skip");
     let ir::Exit::Branch { not_taken: inside, .. } = p.blocks[skip].exit else { unreachable!() };
     assert!(once[skip] && !once[inside], "{once:?}");
-    let (wave, shader) = lower::with_pair_meetings(|| lowered_with_wave(&native, &p, &HashSet::new()));
+    let (wave, shader) = lower::with_pair_meetings(|| lowered_with_wave(&native, &p, &HashSet::default()));
     assert_eq!(wave, Some(32));
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
@@ -3130,7 +3128,7 @@ fn a_ballot_inside_a_wave_wide_branch_of_several_console_waves_stays_refused() {
     let outer = (0..p.blocks.len())
         .find(|&b| p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz"))
         .expect("the outer skip");
-    let wide = HashSet::from([outer]);
+    let wide = HashSet::from_iter([outer]);
     let st = structure::structure_wide(&p, &wide).expect("structure");
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
     let io = io::raise(&p, &native).expect("io::raise");
@@ -3322,7 +3320,7 @@ fn halves_meet_inside_a_loop_whose_trip_count_differs_by_lane() {
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
         // (the loop's own branch, taken wave-wide: it is found by what the lowering names)
         lower::take_needs();
-        let _ = lower::with_pair_meetings(|| lowered(&native, &p, &HashSet::new()));
+        let _ = lower::with_pair_meetings(|| lowered(&native, &p, &HashSet::default()));
         let needs = lower::take_needs();
         let st = structure::structure(&p).expect("structure");
         let wide: HashSet<usize> =
@@ -3461,7 +3459,7 @@ fn a_pair_that_runs_out_stores_nothing_more_and_notes_its_program() {
         let native = native_of(&words, true, threads);
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
         let was = lower::pair::PROGRAM_KEY.replace(key);
-        let shader = in_the_pair_form(&native, &p, &HashSet::new());
+        let shader = in_the_pair_form(&native, &p, &HashSet::default());
         lower::pair::PROGRAM_KEY.set(was);
         assert!(shader.root_uavs.contains(&super::SLOT_PAIR_MISSES));
         // (the loop's trip count is under the translator's limit: a spin of 2^19 turns)

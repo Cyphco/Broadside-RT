@@ -92,7 +92,7 @@ fn half_meet_orders_a_128_thread_lds_region() {
         .iter()
         .position(|b| b.insts.iter().any(|i| i.name() == "s_cbranch_execz"))
         .unwrap();
-    let mut wide = std::collections::HashSet::new();
+    let mut wide = crate::structure::Set::default();
     wide.insert(branch);
     let st = structure::structure_wide(&p, &wide).unwrap();
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
@@ -1125,7 +1125,7 @@ fn divergent_broadcast_quad_read_is_guarded() {
         prims: vec![],
         mesh_stride: 0,
     };
-    let bad = std::collections::HashMap::new();
+    let bad = crate::structure::Map::default();
     let mut l = Lower::new(&parts, &bad, None);
     let ballot = "dx.op.waveActiveBallot";
 
@@ -1229,4 +1229,25 @@ fn a_compressed_export_is_unpacked_only_for_pieces() {
             "a program made from pieces, comp {comp}"
         );
     }
+}
+
+/// The group counter switch is read once per run; a test answers for its own
+/// thread alone and the answer goes back after it.
+#[test]
+fn the_thread_ticket_hook_answers_for_its_thread_and_restores() {
+    use super::{ticket_on, with_test_ticket};
+    let default = ticket_on();
+    assert!(default, "on unless VICTORY_THREAD_TICKET=0");
+    assert!(!with_test_ticket(false, ticket_on));
+    assert!(with_test_ticket(true, ticket_on));
+    // nested: the inner answer, then the outer again
+    with_test_ticket(false, || {
+        assert!(with_test_ticket(true, ticket_on));
+        assert!(!ticket_on());
+    });
+    assert_eq!(ticket_on(), default);
+    // another thread does not see this one's answer
+    with_test_ticket(false, || {
+        assert!(std::thread::spawn(ticket_on).join().expect("thread"));
+    });
 }

@@ -5,7 +5,9 @@
 //! it is written: functions, then constants (all at module level), then the
 //! instructions of `main` in block order.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+// fixed-seed tables (structure::Fx): same names as std's, no random order
+use crate::structure::Map as HashMap;
 
 pub mod census;
 pub mod opt;

@@ -80,6 +80,22 @@
 //!   shaders and draws triangle lists with the title's own vertex counts.
 //!   It binds nothing.
 
+/// The environment variable `$name` as it was the first time this line ran, for the rest of the
+/// run. The switches read this way are set before the process starts translating (the launcher
+/// sets them all first), and each read of one is a kernel call and an allocation on a path that
+/// every shader and every retry takes.
+macro_rules! env_once {
+    ($name:literal) => {{
+        static VALUE: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
+        VALUE.get_or_init(|| std::env::var_os($name)).as_deref()
+    }};
+}
+
+/// Whether `VICTORY_WAVE_WHY` is set: the retry ladder says why it took each step.
+pub(crate) fn wave_why() -> bool {
+    env_once!("VICTORY_WAVE_WHY").is_some()
+}
+
 mod bitcode;
 #[cfg(test)]
 mod census_tests;
@@ -128,6 +144,8 @@ mod waterfall_tests;
 mod wave64_tests;
 #[cfg(all(test, windows))]
 mod folded_tests;
+#[cfg(test)]
+mod exact_tests;
 mod wave;
 // (found before lowering: the walks that ask the card's ray tracing cores)
 mod walks;
@@ -839,10 +857,10 @@ pub fn emit(
         && lower::host_max_wave() == 32
         && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
         && known_write_only_kernel(c.digest)
-        && std::env::var_os("VICTORY_LDS_WRITE_ONLY_OK").is_none()
+        && env_once!("VICTORY_LDS_WRITE_ONLY_OK").is_none()
         && let Ok(shader) = lds::with_known_write_only_retry(|| emit_with_loop_retry(c, native, p, st, io, res))
     {
-        if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+        if wave_why() {
             eprintln!("WAVE64-RETRY known write-only LDS kernel: wave Some(32)");
         }
         return Ok(shader);
@@ -883,7 +901,7 @@ fn emit_with_loop_retry(
     LOOPS_OFF.with(|off| off.set(false));
     match again {
         Ok(shader) => {
-            if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+            if wave_why() {
                 eprintln!("WAVE-LOOPS left out: the program translates without them");
             }
             Ok(shader)
@@ -915,7 +933,7 @@ fn emit_once(
     };
     // First the wave-wide form ([`widen`]), which the listed scene kernels already take: tried
     // only for a program that would be dropped, so none that translates changes.
-    let strict = if refused(&strict) && wide_fallback_on() && !lower::wide_fallback_skipped() && std::env::var_os("VICTORY_WAVE_WIDE").is_none() {
+    let strict = if refused(&strict) && wide_fallback_on() && !lower::wide_fallback_skipped() && env_once!("VICTORY_WAVE_WIDE").is_none() {
         let wide = with_wide_fallback(|| emit_strict(c, native, p, st, io, res));
         if wide.is_ok() { wide } else { strict }
     } else {
@@ -980,7 +998,7 @@ fn emit_strict(
     // on its own)
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
     if stuck && native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32 {
-        let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+        let why = wave_why();
         if why {
             // (the digest names the program in `scene_kernel` below)
             eprintln!("WAVE64-SHADER digest={:02x?}", c.digest);
@@ -1014,13 +1032,13 @@ fn emit_strict(
         }
         // Each host wave as a wave of its own (`lower::with_local_waves`),
         // for programs still stopped where not every lane runs.
-        let local_on = std::env::var_os("VICTORY_WAVE_LOCAL").is_none_or(|v| v != "0");
+        let local_on = env_once!("VICTORY_WAVE_LOCAL").is_none_or(|v| v != "0");
         // Where the wave operations are the allocation idiom
         // ([`lower::wave_local`]) that is exact. Other programs are taken
         // the same way last of all, each half-wave giving its own results
         // (approximate: a tile-wide result becomes two half-tile ones);
         // `VICTORY_WAVE_LOCAL=idiom` refuses those instead.
-        let strict = std::env::var_os("VICTORY_WAVE_LOCAL").is_some_and(|v| v == "idiom");
+        let strict = env_once!("VICTORY_WAVE_LOCAL").is_some_and(|v| v == "idiom");
         let idiom = |p: &ir::Program, st: &structure::Structured| match lower::wave_local(p, st) {
             Ok(()) => true,
             Err((offset, what)) => {
@@ -1086,7 +1104,7 @@ fn emit_strict(
         // lost the card in a submission of two programs that had just moved to it
         // (`ptfx_CS_lightAtlas_Sprite` and `_Trail`). The 32-lane programs' form below, which
         // has no barrier, stays on.
-        let wide_option = std::env::var_os("VICTORY_WAVE_WIDE");
+        let wide_option = env_once!("VICTORY_WAVE_WIDE");
         // Both archived kernels use one logical wave per group and have
         // validated wave32 PSOs on RTX. Explicit policy wins.
         // The volumetric light's two tiled programs (`CS_TransmissionVolumetrics_Tiled`
@@ -1108,17 +1126,17 @@ fn emit_strict(
         // The preferred build validates this one additional 64-thread water
         // lighting program with its wave-wide route. Keep it isolated for a
         // matched trial on this renderer, where the lowering has diverged.
-        let water_portals = std::env::var_os("VICTORY_WATER_VOLUME_PORTALS").is_some_and(|v| v == "1")
+        let water_portals = env_once!("VICTORY_WATER_VOLUME_PORTALS").is_some_and(|v| v == "1")
             && c.digest == [0x4f, 0xa5, 0x83, 0x20, 0xd7, 0x61, 0xbf, 0x55, 0x81, 0x20, 0xf9, 0x2c, 0x19, 0xd3, 0x84, 0xaa]
             && threads == 64;
-        let wide_on = WIDE_FALLBACK.get() || wide_option.as_ref().map_or(scene_kernel || water_portals, |v| v == "1");
+        let wide_on = WIDE_FALLBACK.get() || wide_option.map_or(scene_kernel || water_portals, |v| v == "1");
         // CS_DefragHeap_ComputeRelocations: a group of two console waves. Its
         // divergent LDS is read and written in one region, so it only lowers
         // once that region is taken by both halves of a wave. The other wave
         // of the group does not wait (`with_half_meets`). Not the global switch.
         // `VICTORY_DEFRAG=0` leaves this compute untranslated, so its dispatches
         // are dropped and a run can be compared with one where it executes.
-        let defrag_off = std::env::var_os("VICTORY_DEFRAG").is_some_and(|v| v == "0");
+        let defrag_off = env_once!("VICTORY_DEFRAG").is_some_and(|v| v == "0");
         let defrag = !defrag_off
             && c.digest
                 == [
@@ -1143,7 +1161,7 @@ fn emit_strict(
         // `VICTORY_SAFE_SINGLE_WAVE=0` leaves these to the forms before #1006 (a test while
         // foliage flickered in the combined build only, 2026-11-28).
         let safe_single_wave = wide_option.is_none()
-            && std::env::var_os("VICTORY_SAFE_SINGLE_WAVE").is_none_or(|v| v != "0")
+            && env_once!("VICTORY_SAFE_SINGLE_WAVE").is_none_or(|v| v != "0")
             && !wide_on
             && !driver_loop
             && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64);
@@ -1156,7 +1174,7 @@ fn emit_strict(
                 // ([`ir::without_skips`], `deep`): most of the body is then code every
                 // lane runs, where the two host waves can exchange.
                 // (`VICTORY_WAVE_DEEP_SKIPS=0` and `VICTORY_WAVE_WIDE=0` turn the two off.)
-                let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
+                let deep_on = env_once!("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
                 let deep = if deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None };
                 if let Some((p, st, io, res)) = &deep {
                     let again = emit_program(c, native, p, st, io, res);
@@ -1248,9 +1266,9 @@ fn emit_strict(
         // and so does `VICTORY_WAVE_WIDE=0`, which turns the wave-wide forms off.
         let several = matches!(native.io, crate::native::StageIo::Cs(cs)
             if cs.threads.iter().product::<u32>() > 64 && cs.threads.iter().product::<u32>() % 64 == 0);
-        let wide_off = wide_option.as_ref().is_some_and(|v| v == "0");
+        let wide_off = wide_option.is_some_and(|v| v == "0");
         if several && !wide_on && !wide_off && lower::pair::pair_allowed() {
-            let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
+            let deep_on = env_once!("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
             let deep = if deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None };
             let bases = [
                 deep.as_ref().map(|f| &f.0),
@@ -1274,9 +1292,9 @@ fn emit_strict(
         Err(ShaderError::Unsupported { what, .. })
             if native.stage == HwStage::Cs
                 && what == lower::LANE_MASK
-                && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
+                && env_once!("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
         {
-            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), WidenMode::All, false);
+            let again = widen(c, native, p, wave_why(), WidenMode::All, false);
             match again {
                 Ok(_) => again,
                 Err(_) => emit_program(c, native, p, st, io, res),
@@ -1544,9 +1562,9 @@ fn shares_lanes(i: &ir::Inst) -> bool {
 
 /// The branches a folded program takes wave-wide (see `folded`): every branch on a lane mask
 /// when the program uses LDS or group barriers, else none.
-pub(crate) fn wave_wide_branches(p: &ir::Program, st: &structure::Structured) -> std::collections::HashSet<usize> {
+pub(crate) fn wave_wide_branches(p: &ir::Program, st: &structure::Structured) -> crate::structure::Set<usize> {
     if !p.blocks.iter().flat_map(|b| &b.insts).any(shares_lanes) {
-        return std::collections::HashSet::new();
+        return crate::structure::Set::default();
     }
     (0..p.blocks.len()).filter(|&b| st.wave_any.get(b).copied().flatten().is_some()).collect()
 }
@@ -1617,7 +1635,7 @@ fn folded(c: &Container, native: &NativeProgram, why: bool) -> Result<HostShader
     // The folded code's EXEC branches (`s_cbranch_execz` / `_execnz` on the console wave's
     // EXEC), which the wave takes together where it must (`structure_wide`), as the console
     // does: one host wave is one console wave.
-    let exec_branches: std::collections::HashSet<usize> = p
+    let exec_branches: crate::structure::Set<usize> = p
         .blocks
         .iter()
         .enumerate()
@@ -1639,7 +1657,7 @@ fn folded(c: &Container, native: &NativeProgram, why: bool) -> Result<HostShader
                 if more.is_subset(&exec_branches) {
                     Ok(st)
                 } else {
-                    let all: std::collections::HashSet<usize> = exec_branches.union(&more).copied().collect();
+                    let all: crate::structure::Set<usize> = exec_branches.union(&more).copied().collect();
                     if why {
                         eprintln!("WAVE64-FOLD LDS or barriers: {} lane-mask branches taken wave-wide", all.len());
                     }
@@ -1735,7 +1753,7 @@ fn widen(
         }
         idx
     });
-    let mut wide: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut wide: crate::structure::Set<usize> = crate::structure::Set::default();
     loop {
         let st = structure::structure_wide(p, &wide)?;
         let io = io::raise(p, native)?;
@@ -1834,7 +1852,7 @@ fn loops_wave(native: &NativeProgram) -> bool {
     if native.stage != HwStage::Cs || LOOPS_OFF.with(std::cell::Cell::get) {
         return false;
     }
-    match std::env::var("VICTORY_LOOPS_WAVE").ok().as_deref().map(str::trim) {
+    match env_once!("VICTORY_LOOPS_WAVE").and_then(|v| v.to_str()).map(str::trim) {
         Some("0") => false,
         Some("2") => true,
         _ => native.wave64 && lower::host_max_wave() == 32,
@@ -1885,7 +1903,7 @@ fn emit_program(
         let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
         emit_program_plain(c, native, p, &st, io, &res)
     });
-    let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+    let why = wave_why();
     match again {
         Ok((shader, Some(w))) if w <= *wave && !too_wide(Some(w)) => {
             if why {

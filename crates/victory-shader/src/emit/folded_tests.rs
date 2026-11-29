@@ -24,7 +24,7 @@ fn op(e: Encoding, name: &str) -> u32 {
 #[derive(Default)]
 struct Code {
     a: Asm,
-    labels: std::collections::HashMap<&'static str, usize>,
+    labels: crate::structure::Map<&'static str, usize>,
     jumps: Vec<(usize, &'static str)>,
 }
 

@@ -66,34 +66,122 @@ pub struct Bools {
     overflow: bool,
 }
 
-/// The tables below have small integer keys; SipHash dominated run time.
-type Map<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
+/// The crate's hash tables. SipHash (the std default) dominated run time on
+/// the small keys the translator uses (integers, short tuples, `Vec<u32>`),
+/// and its random seed made a table's iteration order differ from run to
+/// run. [`Fx`] has a fixed seed and takes eight bytes a step. Output must
+/// still never depend on the order a table iterates in.
+///
+/// Public because `Structured` and `structure_wide` expose tables of it.
+pub type Map<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
 
-/// FxHash's multiply-rotate step.
-#[derive(Default)]
-struct Fx(u64);
+/// The set form of [`Map`].
+pub type Set<K> = HashSet<K, BuildHasherDefault<Fx>>;
+
+/// Multiplier of [`Fx`] (an odd constant with well mixed bits).
+const FX_MUL: u64 = 0xf135_7aea_2e62_a9c5;
+
+/// Fixed-seed multiplicative hasher: add a word, multiply; `finish` folds the
+/// high half down, multiplies once more and rotates, so every input bit
+/// reaches the low bits a table indexes by and the high bits it tags by.
+///
+/// The first version of this type did a multiply per byte and had no final
+/// mix; `write` here takes eight bytes per step, so a `String` or a
+/// `Vec<u32>` key costs one multiply per eight bytes, not per byte.
+pub struct Fx(u64);
+
+impl Default for Fx {
+    fn default() -> Self {
+        Fx(seed())
+    }
+}
+
+/// The state a hasher starts from: zero, always, outside tests.
+#[cfg(not(test))]
+const fn seed() -> u64 {
+    0
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SEED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The state a hasher starts from: zero unless a test changed it on this
+/// thread ([`with_test_seed`]).
+#[cfg(test)]
+fn seed() -> u64 {
+    TEST_SEED.get()
+}
+
+/// Runs `f` with every table made on this thread starting from `seed`, which
+/// changes the order they iterate in and nothing a translation may depend on.
+#[cfg(test)]
+pub(crate) fn with_test_seed<R>(seed: u64, f: impl FnOnce() -> R) -> R {
+    let was = TEST_SEED.replace(seed);
+    let r = f();
+    TEST_SEED.set(was);
+    r
+}
+
+impl Fx {
+    #[inline]
+    fn add(&mut self, n: u64) {
+        self.0 = self.0.wrapping_add(n).wrapping_mul(FX_MUL);
+    }
+}
 
 impl Hasher for Fx {
+    #[inline]
     fn finish(&self) -> u64 {
-        self.0
+        // the multiply in `add` only carries a bit upward, so the top bits
+        // (the last bytes of a string, say) are folded down before the last
+        // multiply, and the product's well mixed middle is rotated to the
+        // bottom, where a table takes its index
+        let x = self.0;
+        (x ^ (x >> 32)).wrapping_mul(FX_MUL).rotate_left(26)
     }
 
+    #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.write_u64(u64::from(b));
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            // chunks_exact(8) gives slices of exactly 8 bytes
+            self.add(u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]));
+        }
+        // the tail, zero padded; every `Hash` impl that can end on a short
+        // tail (`str`, slices) also writes its length or a terminator
+        let tail = chunks.remainder();
+        if !tail.is_empty() {
+            let mut word = [0u8; 8];
+            word[..tail.len()].copy_from_slice(tail);
+            self.add(u64::from_le_bytes(word));
         }
     }
 
+    #[inline]
+    fn write_u8(&mut self, n: u8) {
+        self.add(u64::from(n));
+    }
+
+    #[inline]
+    fn write_u16(&mut self, n: u16) {
+        self.add(u64::from(n));
+    }
+
+    #[inline]
     fn write_u32(&mut self, n: u32) {
-        self.write_u64(u64::from(n));
+        self.add(u64::from(n));
     }
 
+    #[inline]
     fn write_u64(&mut self, n: u64) {
-        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x517c_c1b7_2722_0a95);
+        self.add(n);
     }
 
+    #[inline]
     fn write_usize(&mut self, n: usize) {
-        self.write_u64(n as u64);
+        self.add(n as u64);
     }
 }
 
@@ -454,33 +542,33 @@ pub struct Structured {
     /// edges; a loop header forgets what its loop redefines).
     pub reach: Vec<Bool>,
     /// The lane's bit of each lane-mask value, by its low dword's value.
-    pub masks: HashMap<Value, Bool>,
+    pub masks: Map<Value, Bool>,
     /// Exact Wave64 pairs for checking masks at their uses.
     paired_masks: Map<Key, Bool>,
     /// Wave64 masks: low dword's value by the high dword's.
-    pub highs: HashMap<Value, Value>,
+    pub highs: Map<Value, Value>,
     /// Masks (low dwords) set only in lanes whose EXEC bit is set where
     /// they are written: every such lane reaches the writing block, so a
     /// ballot there gives the mask as data. No split low dword, as in
     /// `masks`.
-    pub active: HashSet<Value>,
+    pub active: Set<Value>,
     /// Incoming lane boolean per predecessor edge (in block predecessor order)
     /// for each [`Atom::Phi`] id.
-    pub phi_masks: HashMap<Value, Vec<Bool>>,
+    pub phi_masks: Map<Value, Vec<Bool>>,
     /// Blocks whose closing branch the whole wave takes together ([`structure_wide`]): its
     /// `when` is still the lane's own bit; the wave goes by all of them.
-    pub wide: HashSet<usize>,
+    pub wide: Set<usize>,
     /// Those of [`Self::wide`] that each host wave decides for itself, from its own lanes
     /// ([`structure_wide_host`]): the branches that close or leave a loop. Two host waves of
     /// one console wave may then go different ways, so their blocks are not ones every lane
     /// of the console wave runs.
-    pub host_wide: HashSet<usize>,
+    pub host_wide: Set<usize>,
     /// Per block closed by a branch on a lane mask: whether the console takes it when some
     /// lane's `when` holds (`true`) or when every lane's does (`false`).
     pub wave_any: Vec<Option<bool>>,
     /// SCC values a mask operation sets when some lane's bit of its result is set, with that
     /// lane bit: as data such an SCC is "some lane of the wave has it".
-    pub scc_some: HashMap<Value, Bool>,
+    pub scc_some: Map<Value, Bool>,
     /// Masks that hold all lanes or none, set from a scalar condition
     /// (`s_cselect_b64 vcc, -1, 0`), by their dwords. They derive from
     /// no EXEC or VALU result, so `masks` leaves them out.
@@ -506,7 +594,7 @@ impl Structured {
 
 /// Builds the per-lane form of `program`.
 pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
-    structure_wide(program, &HashSet::new())
+    structure_wide(program, &Set::default())
 }
 
 /// [`structure`], with the branches that close the blocks of `wide` kept as the console has
@@ -517,8 +605,8 @@ pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
 /// stays a guard on every vector instruction, as it is on the console. For a console wave
 /// run as two host waves, which exchange that decision and can then meet (a group barrier)
 /// inside the branch.
-pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Structured, ShaderError> {
-    structure_wide_host(program, wide, &HashSet::new())
+pub fn structure_wide(program: &Program, wide: &Set<usize>) -> Result<Structured, ShaderError> {
+    structure_wide_host(program, wide, &Set::default())
 }
 
 /// [`structure_wide`], with the branches of `host` taken together too, but by each host wave
@@ -528,8 +616,8 @@ pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Struct
 /// would give the cross-lane code behind it a part of the wave.
 pub fn structure_wide_host(
     program: &Program,
-    wide: &HashSet<usize>,
-    host: &HashSet<usize>,
+    wide: &Set<usize>,
+    host: &Set<usize>,
 ) -> Result<Structured, ShaderError> {
     let mut l = Lanes::new(program)?;
     l.wide = wide.union(host).copied().collect();
@@ -566,10 +654,10 @@ struct Lanes<'a> {
     /// Block and index of each phi value.
     phis: Map<Value, (usize, usize)>,
     /// Mask joins found wrong when resolved to a constant: atoms instead.
-    unresolved: HashSet<Value>,
+    unresolved: Set<Value>,
     /// Phi ids whose joins depend on EXEC or VALU results (including along
     /// back edges), carried across resets so their joins stay in `masks`.
-    derived_phis: HashSet<Value>,
+    derived_phis: Set<Value>,
     b: Bools,
     /// Masks derived from EXEC and VALU results.
     masks: Map<Key, Bool>,
@@ -586,20 +674,20 @@ struct Lanes<'a> {
     /// [`Atom::Phi`] joins created in the current pass, resolved in
     /// `check_joins` and exported in `finish`.
     phi_joins: Vec<PhiJoin>,
-    phi_join_ids: HashSet<Value>,
+    phi_join_ids: Set<Value>,
     /// Per block: what a lane knows on entry, over forward edges only.
     first: Vec<Bool>,
     /// Per block ending in a branch: when a lane takes it.
     when: Vec<Option<Bool>>,
     /// See [`Structured::active`].
-    active: HashSet<Value>,
+    active: Set<Value>,
     /// See [`Structured::wide`].
-    wide: HashSet<usize>,
+    wide: Set<usize>,
     /// See [`Structured::host_wide`].
-    host: HashSet<usize>,
+    host: Set<usize>,
     /// SCC values of [`Self::scc_lane`] that are set when EVERY lane's bit is (`s_cmp_eq` of
     /// two masks: "no lane differs"); the others are set when some lane's is.
-    scc_every: HashSet<Value>,
+    scc_every: Set<Value>,
     /// See [`Structured::wave_any`].
     wave_any: Vec<Option<bool>>,
 }
@@ -666,8 +754,8 @@ impl<'a> Lanes<'a> {
             incoming,
             defs,
             phis,
-            unresolved: HashSet::new(),
-            derived_phis: HashSet::new(),
+            unresolved: Set::default(),
+            derived_phis: Set::default(),
             b: Bools::new(),
             masks: Map::default(),
             other: Map::default(),
@@ -675,13 +763,13 @@ impl<'a> Lanes<'a> {
             scc_lane: Map::default(),
             joins: Vec::new(),
             phi_joins: Vec::new(),
-            phi_join_ids: HashSet::new(),
+            phi_join_ids: Set::default(),
             first: vec![Bool::FALSE; blocks.len()],
             when: vec![None; blocks.len()],
-            active: HashSet::new(),
-            wide: HashSet::new(),
-            host: HashSet::new(),
-            scc_every: HashSet::new(),
+            active: Set::default(),
+            wide: Set::default(),
+            host: Set::default(),
+            scc_every: Set::default(),
             wave_any: vec![None; blocks.len()],
         })
     }
@@ -779,7 +867,7 @@ impl<'a> Lanes<'a> {
     fn check_joins(&mut self, cond: &[Bool]) -> (Vec<Value>, Vec<Value>) {
         let mut wrong = Vec::new();
         let mut new_derived = Vec::new();
-        let mut seen_derived = HashSet::new();
+        let mut seen_derived = Set::default();
         let mut j = 0;
         let mut p = 0;
         // Checking an argument can resolve another join; it is checked too.
@@ -837,7 +925,7 @@ impl<'a> Lanes<'a> {
         cond: &[Bool],
     ) -> Result<Structured, ShaderError> {
         let phi_joins = std::mem::take(&mut self.phi_joins);
-        let mut phi_masks = HashMap::with_capacity(phi_joins.len());
+        let mut phi_masks = Map::with_capacity_and_hasher(phi_joins.len(), Default::default());
         for pj in phi_joins {
             let incoming: Vec<Bool> = pj
                 .args
@@ -906,7 +994,7 @@ impl<'a> Lanes<'a> {
         // lowering refuses what reads it instead of taking the other
         // pair's lanes 32-63. Not where the low dword holds a number: see
         // the shortcut in `mask`.
-        let (mut high, mut split) = (Map::default(), HashSet::new());
+        let (mut high, mut split) = (Map::default(), Set::default());
         let keys = self.masks.keys().chain(self.other.keys());
         for &(lo, hi) in keys.chain(&self.seen) {
             if *high.entry(lo).or_insert(hi) != hi {
@@ -929,15 +1017,23 @@ impl<'a> Lanes<'a> {
             })
             .map(|(&k, &m)| (k, m))
             .collect();
+        // A high dword with several low dwords (the low one parked and
+        // restored alone) takes a fixed one, whatever the table's order:
+        // the low dword that is active, else the smallest.
+        let mut highs: Map<Value, Value> = Map::default();
+        for &(lo, hi) in self.masks.keys().filter(|(lo, hi)| lo != hi) {
+            let rank = |v: Value| (!self.active.contains(&v), v.0);
+            match highs.get(&hi) {
+                Some(&old) if rank(old) <= rank(lo) => {}
+                _ => {
+                    highs.insert(hi, lo);
+                }
+            }
+        }
         Ok(Structured {
             uniform_masks,
             masks: self.masks.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
-            highs: self
-                .masks
-                .keys()
-                .filter(|(lo, hi)| lo != hi)
-                .map(|&(lo, hi)| (hi, lo))
-                .collect(),
+            highs,
             paired_masks: if self.p.wave64 { self.masks } else { Map::default() },
             active: self.active,
             wide: self.wide,
@@ -2076,5 +2172,82 @@ mod tests {
                 .any(|&e| matches!(s.bools.support(e)[..], [Atom::Lane(_)])),
             "{edges:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod fx_tests {
+    use super::*;
+    use std::hash::{BuildHasher, Hash};
+
+    fn hash_of<K: Hash>(k: &K) -> u64 {
+        BuildHasherDefault::<Fx>::default().hash_one(k)
+    }
+
+    /// Hashes of `keys`: they must all differ (a 64-bit hash of a few
+    /// hundred thousand keys has no business colliding), and the bits a
+    /// table indexes by (the low 16) and tags by (the top 7) must be spread
+    /// as well as a random function spreads them.
+    fn spread<K: Hash>(keys: impl Iterator<Item = K>) {
+        let hashes: Vec<u64> = keys.map(|k| hash_of(&k)).collect();
+        let n = hashes.len();
+        let mut all = hashes.clone();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), n, "colliding 64-bit hashes");
+        let mut low: Vec<u64> = hashes.iter().map(|h| h & 0xFFFF).collect();
+        low.sort_unstable();
+        low.dedup();
+        // a random function fills 1 - e^-(n / 65536) of the 65536 slots
+        let expect = 65536.0 * (1.0 - (-(n as f64) / 65536.0).exp());
+        assert!(low.len() as f64 > 0.9 * expect, "low bits: {} of an expected {expect:.0}", low.len());
+        let mut top: Vec<u64> = hashes.iter().map(|h| h >> 57).collect();
+        top.sort_unstable();
+        top.dedup();
+        assert_eq!(top.len(), 128, "tag bits");
+    }
+
+    #[test]
+    fn dense_integers_spread() {
+        spread(0u32..200_000);
+        spread((0u32..200_000).map(|k| k * 64));
+        spread((0usize..200_000).map(|k| k << 20));
+    }
+
+    #[test]
+    fn tuples_spread() {
+        spread((0u32..400).flat_map(|a| (0u32..400).map(move |b| (a, b))));
+        spread((0u32..60).flat_map(|a| (0u32..60).flat_map(move |b| (0u32..60).map(move |c| (a, b, c)))));
+        spread((0usize..300).flat_map(|a| (0usize..300).map(move |b| (a, b))));
+    }
+
+    #[test]
+    fn strings_spread() {
+        spread((0..100_000).map(|k| format!("llvm.dx.op.{k}")));
+        // lengths on both sides of the eight bytes a step takes
+        spread((0..1000).flat_map(|k| (0..=17).map(move |len| format!("{}{k}", "a".repeat(len)))));
+    }
+
+    #[test]
+    fn vectors_spread() {
+        spread((0u32..300_000).map(|k| vec![k, k >> 3, 7]));
+        spread((0u32..200_000).map(|k| vec![k]));
+        // a prefix of another key is another key
+        let (a, b) = (hash_of(&vec![1u32, 2]), hash_of(&vec![1u32, 2, 0]));
+        assert_ne!(a, b);
+        assert_ne!(hash_of(&Vec::<u32>::new()), hash_of(&vec![0u32]));
+    }
+
+    #[test]
+    fn a_seed_changes_the_hash_and_a_table_still_finds_its_keys() {
+        let plain = hash_of(&(3u32, 9u32));
+        let seeded = with_test_seed(0x1234_5678_9ABC_DEF1, || hash_of(&(3u32, 9u32)));
+        assert_ne!(plain, seeded);
+        assert_eq!(plain, hash_of(&(3u32, 9u32)), "the seed is put back");
+        // a table lives under one seed; its hasher is made afresh per call
+        with_test_seed(77, || {
+            let m: Map<u32, u32> = (0..1000).map(|k| (k, k * 2)).collect();
+            assert!((0..1000).all(|k| m.get(&k) == Some(&(k * 2))));
+        });
     }
 }

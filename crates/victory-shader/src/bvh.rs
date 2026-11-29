@@ -1313,7 +1313,7 @@ pub(crate) mod tests {
         for (k, a) in states[..6].iter().enumerate() {
             assert!(states[k + 1..6].iter().all(|b| a != b));
         }
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = crate::structure::Set::default();
         for &state in &states {
             for (at_root, at_bottom) in [(false, false), (true, false), (false, true), (true, true)] {
                 for has_leaf in [false, true] {

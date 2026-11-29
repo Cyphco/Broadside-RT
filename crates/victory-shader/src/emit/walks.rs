@@ -20,7 +20,8 @@
 //!
 //! Anything else is refused with a reason, and the program's walks stay emulated.
 
-use std::collections::HashMap;
+// fixed-seed tables (structure::Fx): same names as std's, no random order
+use crate::structure::Map as HashMap;
 
 use crate::bvh;
 use crate::ir::Program;
