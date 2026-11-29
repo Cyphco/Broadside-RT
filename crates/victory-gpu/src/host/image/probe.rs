@@ -318,6 +318,7 @@ fn measure(host: &Host, copy: &CopyQueue, shape: Shape) -> Vec<Report> {
     // The private memory outlives the upload copy of it, and everything made
     // on it is gone by now.
     drop(private);
+    // SAFETY: a plain query on a live device.
     if let Err(e) = unsafe { device.GetDeviceRemovedReason() } {
         for report in reports.iter_mut() {
             report.note = Some(format!("device removed: {e}"));
@@ -418,6 +419,7 @@ fn rounds(
         let sent = unsafe {
             match list.cast::<ID3D12CommandList>() {
                 Ok(list) => {
+                    crate::host::before_send(&copy.queue);
                     copy.queue.ExecuteCommandLists(&[Some(list)]);
                     copy.queue.Signal(&fence, value)
                 }

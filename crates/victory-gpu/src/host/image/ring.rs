@@ -209,7 +209,8 @@ pub(in crate::host) fn capture(
                 .at
                 .checked_add(run.len)
                 .is_some_and(|end| end as u64 <= bytes);
-            if !inside {
+            // The merge pairs stage dwords with the copy's dwords at `at`.
+            if !inside || !run.at.is_multiple_of(4) {
                 tracing::warn!(
                     at = run.at,
                     len = run.len,
@@ -438,6 +439,9 @@ fn run(queue: &CopyQueue, job: Job) -> windows::core::Result<()> {
             list.CopyBufferRegion(&job.stage, *to, source, *from, *len);
         }
         list.Close()?;
+        // The stage may be made resident later (VICTORY_RESIDENT_LATER): the
+        // queue waits for that before the copy runs.
+        crate::host::before_send(&queue.queue);
         queue
             .queue
             .ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
@@ -577,7 +581,10 @@ mod tests {
         let base = words.as_ptr() as usize;
         // Three runs in two copies: (word, count) each. Over 64 KiB together, so the
         // stage is not the made-ahead buffer other tests of the host count on.
-        let picks = [vec![(10usize, 5000usize), (10_000, 12_000)], vec![(30_000, 9000)]];
+        let picks = [
+            vec![(10usize, 5000usize), (10_000, 12_000)],
+            vec![(30_000, 9000)],
+        ];
         let spans: Vec<Vec<(usize, usize)>> = picks
             .iter()
             .map(|runs| {

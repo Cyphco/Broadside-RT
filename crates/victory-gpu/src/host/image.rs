@@ -167,17 +167,26 @@ pub(super) fn on() -> bool {
 /// `VICTORY_IMAGE_PROBE` (`asked_for!`, off by default) runs the probe of
 /// `probe.rs` on the start thread and changes nothing else.
 pub(super) fn start() {
-    let mode = crate::shadow::image_mode();
-    let probe = crate::asked_for!("VICTORY_IMAGE_PROBE");
-    if mode != crate::shadow::ImageMode::On && !probe {
+    let Some((on, probe)) = wanted(
+        crate::shadow::image_mode(),
+        crate::asked_for!("VICTORY_IMAGE_PROBE"),
+    ) else {
         return;
-    }
+    };
     let spawned = std::thread::Builder::new()
         .name("victory-image-start".into())
-        .spawn(move || started(mode == crate::shadow::ImageMode::On, probe));
+        .spawn(move || started(on, probe));
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "no thread to start the image: the layer runs as before");
     }
+}
+
+/// What [`start`] is asked for: `(image, probe)`, or `None` when neither
+/// switch is set, in which case `start` returns before it spawns a thread or
+/// touches the queue.
+fn wanted(mode: crate::shadow::ImageMode, probe: bool) -> Option<(bool, bool)> {
+    let on = mode == crate::shadow::ImageMode::On;
+    (on || probe).then_some((on, probe))
 }
 
 /// The start thread, which runs once: waits for the host, makes the copy
@@ -207,15 +216,21 @@ fn started(on: bool, probe: bool) {
     // pairs are written into title memory on the relay thread), and the
     // checks that read a copy's CPU side or compare it have no side to read.
     if !crate::host::late() || !crate::host::relay() {
-        tracing::warn!("the image is off: it needs the relay (VICTORY_LATE_WAIT and VICTORY_RELAY on)");
+        tracing::warn!(
+            "the image is off: it needs the relay (VICTORY_LATE_WAIT and VICTORY_RELAY on)"
+        );
         return;
     }
     if crate::host::upcheck::on() {
-        tracing::warn!("the image is off: VICTORY_UPCOPY_CHECK=1 reads the CPU side of a copy, which an imaged copy has none of");
+        tracing::warn!(
+            "the image is off: VICTORY_UPCOPY_CHECK=1 reads the CPU side of a copy, which an imaged copy has none of"
+        );
         return;
     }
     if crate::picked::on() {
-        tracing::warn!("the image is off: VICTORY_PICKED_WRITES is on and it finds writes by comparing a copy's CPU side");
+        tracing::warn!(
+            "the image is off: VICTORY_PICKED_WRITES is on and it finds writes by comparing a copy's CPU side"
+        );
         return;
     }
     if passes::ensure(&host.device).is_none() {
@@ -242,22 +257,24 @@ fn started(on: bool, probe: bool) {
         return;
     }
     crate::shadow::IMAGE_READY.store(true, Ordering::Release);
-    tracing::info!(ms = began.elapsed().as_millis() as u64, "the image is ready: copies made from now on are imaged");
+    tracing::info!(
+        ms = began.elapsed().as_millis() as u64,
+        "the image is ready: copies made from now on are imaged"
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// With `VICTORY_IMAGE` unset the image is never on, whatever else holds.
+    /// With neither switch set `start` has nothing to do: no thread, no queue.
     #[test]
     fn the_image_is_off_unless_asked_for() {
-        if crate::shadow::image_mode() == crate::shadow::ImageMode::On {
-            return;
-        }
-        assert!(!on());
-        // `start` returns at once: no thread, no queue.
-        start();
-        assert!(queue::get().is_none() || crate::shadow::image_mode() != crate::shadow::ImageMode::On);
+        use crate::shadow::ImageMode;
+        assert_eq!(wanted(ImageMode::Off, false), None);
+        assert_eq!(wanted(ImageMode::Check, false), None);
+        assert_eq!(wanted(ImageMode::On, false), Some((true, false)));
+        assert_eq!(wanted(ImageMode::Off, true), Some((false, true)));
+        assert_eq!(wanted(ImageMode::On, true), Some((true, true)));
     }
 }

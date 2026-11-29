@@ -22,6 +22,7 @@
 //! `VICTORY_IMAGE_LOCK_MB` bounds how much of the PC's memory that can pin.
 
 use std::collections::HashMap;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Mutex, OnceLock};
@@ -89,6 +90,10 @@ pub(super) fn part_bytes() -> usize {
 fn parts_on() -> bool {
     crate::toggled!("VICTORY_IMAGE_PARTS")
 }
+
+/// Bytes of our view held open by heaps, exact. Written by the opener thread
+/// only; the budget is checked against it.
+static OPENED: AtomicU64 = AtomicU64::new(0);
 
 /// `VICTORY_IMAGE_LOCK_MB`: the most MiB of our view opened at once, 2048
 /// unless set. A heap, once open, is kept for the run, so this is also the
@@ -247,29 +252,36 @@ fn opener(asks: Receiver<(usize, usize)>) {
     }
 }
 
-/// Walks part `key` of our view with `VirtualQuery`, takes the longest
-/// committed stretch around `asked`, checks the budget, opens a heap on it and
-/// places a buffer over it. Refused (with the reason logged once a part) when
-/// the stretch is under 1 MiB, would pass the budget, or the driver says no.
-/// Never commits a page itself. The opener thread.
-fn open_part(device: &ID3D12Device, key: usize, asked: usize) -> State {
-    let size = part_bytes();
-    let Some(first) = key.checked_mul(size) else {
-        return refuse();
+/// The regions of `[first, last)` that belong to the allocation `asked` is in,
+/// as `stretch` takes them: (from, one past the end, committed and
+/// read-write). `VirtualQuery` cuts regions at allocation boundaries, and
+/// `stretch` joins every pair that touch, so a region of another allocation
+/// (another view, title heap memory) beside ours must never count as usable:
+/// only ours is opened, and what is beside it is not ours to pin. `None` if
+/// `asked` is not in an allocation of type `kind` (`MEM_MAPPED` for our view).
+/// The opener thread; reads no page.
+fn walk(first: usize, last: usize, asked: usize, kind: u32) -> Option<Vec<(usize, usize, bool)>> {
+    // SAFETY: plain data filled in by the query.
+    let mut info: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size; the query reads nothing
+    // of the memory itself.
+    let n = unsafe {
+        mem::VirtualQuery(
+            asked as *const std::ffi::c_void,
+            &mut info,
+            size_of_val(&info),
+        )
     };
-    let last = first.saturating_add(size);
-    if asked < first || asked >= last {
-        return refuse();
+    if n == 0 || info.Type != kind {
+        return None;
     }
-    // The part's regions, as Windows has them: committed and read-write is
-    // what a heap may be opened on, one protection all through.
+    let base = info.AllocationBase as usize;
     let mut regions: Vec<(usize, usize, bool)> = Vec::new();
     let mut at = first;
     while at < last {
         // SAFETY: plain data filled in by the query.
         let mut info: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: a valid out pointer of the right size; the query reads
-        // nothing of the memory itself.
+        // SAFETY: as above.
         let n = unsafe {
             mem::VirtualQuery(at as *const std::ffi::c_void, &mut info, size_of_val(&info))
         };
@@ -282,10 +294,35 @@ fn open_part(device: &ID3D12Device, key: usize, asked: usize) -> State {
         if end <= at {
             break;
         }
-        let usable = info.State == mem::MEM_COMMIT && info.Protect == mem::PAGE_READWRITE;
+        let usable = info.AllocationBase as usize == base
+            && info.Type == kind
+            && info.State == mem::MEM_COMMIT
+            && info.Protect == mem::PAGE_READWRITE;
         regions.push((at, end, usable));
         at = end;
     }
+    Some(regions)
+}
+
+/// Walks part `key` of our view with `VirtualQuery`, takes the longest
+/// committed stretch around `asked`, checks the budget, opens a heap on it and
+/// places a buffer over it. Refused when `asked` is not in a mapped view, the
+/// stretch is under 1 MiB (neither logged), would pass the budget, or the
+/// driver says no (both logged at info on every ask). Never commits a page itself. The opener thread.
+fn open_part(device: &ID3D12Device, key: usize, asked: usize) -> State {
+    let size = part_bytes();
+    let Some(first) = key.checked_mul(size) else {
+        return refuse();
+    };
+    let last = first.saturating_add(size);
+    if asked < first || asked >= last {
+        return refuse();
+    }
+    // The part's regions, as Windows has them, and only those of the
+    // allocation `asked` is in, a view of a section like ours.
+    let Some(regions) = walk(first, last, asked, mem::MEM_MAPPED) else {
+        return refuse();
+    };
     let Some((from, to)) = stretch(&regions, asked) else {
         return refuse();
     };
@@ -293,7 +330,8 @@ fn open_part(device: &ID3D12Device, key: usize, asked: usize) -> State {
     if bytes < SMALLEST_STRETCH {
         return refuse();
     }
-    let open_now = STATS[stat::MB_OPEN].load(Relaxed) << 20;
+    // Exact bytes, kept here: whole MiB per part would undercount the budget.
+    let open_now = OPENED.load(Relaxed);
     if open_now.saturating_add(bytes as u64) > lock_bytes() {
         tracing::info!(
             mb = bytes >> 20,
@@ -318,7 +356,8 @@ fn open_part(device: &ID3D12Device, key: usize, asked: usize) -> State {
         }
     };
     STATS[stat::PARTS_OPEN].fetch_add(1, Relaxed);
-    STATS[stat::MB_OPEN].fetch_add((bytes >> 20) as u64, Relaxed);
+    let opened = OPENED.fetch_add(bytes as u64, Relaxed) + bytes as u64;
+    STATS[stat::MB_OPEN].store(opened >> 20, Relaxed);
     tracing::info!(
         mb = bytes >> 20,
         ms = began.elapsed().as_millis() as u64,
@@ -432,22 +471,12 @@ mod tests {
             return;
         };
         const BYTES: usize = 2 << 20;
-        // SAFETY: a private allocation of the test's own, freed at the end.
-        let base = unsafe {
-            mem::VirtualAlloc(
-                std::ptr::null(),
-                BYTES,
-                mem::MEM_RESERVE | mem::MEM_COMMIT,
-                mem::PAGE_READWRITE,
-            )
-        } as usize;
-        assert_ne!(base, 0);
+        let (handle, base) = section_view(BYTES);
         let key = (base + K64) / part_bytes();
         let state = open_part(&host.device, key, base + K64);
         let State::Open(part) = &state else {
             // The adapter does not open parts: the memcpy path serves every run.
-            // SAFETY: the allocation above.
-            unsafe { mem::VirtualFree(base as *mut std::ffi::c_void, 0, mem::MEM_RELEASE) };
+            drop_section_view(handle, base);
             eprintln!("the adapter refused a heap on a part: nothing to serve");
             return;
         };
@@ -472,7 +501,88 @@ mod tests {
             .get_or_insert_with(HashMap::new)
             .remove(&key);
         drop(inside);
-        // SAFETY: the allocation above; the heap that locked it is gone.
-        unsafe { mem::VirtualFree(base as *mut std::ffi::c_void, 0, mem::MEM_RELEASE) };
+        // The heap that locked it is gone.
+        drop_section_view(handle, base);
+    }
+
+    /// A committed read-write view of a section of the test's own, as ours is:
+    /// (section handle, view address).
+    fn section_view(bytes: usize) -> (usize, usize) {
+        // SAFETY: a section of the test's own and a view of all of it,
+        // released by `drop_section_view`.
+        unsafe {
+            let handle = mem::CreateFileMappingW(
+                windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                mem::PAGE_READWRITE,
+                (bytes as u64 >> 32) as u32,
+                bytes as u32,
+                std::ptr::null(),
+            );
+            assert!(!handle.is_null());
+            let view = mem::MapViewOfFile(handle, mem::FILE_MAP_WRITE, 0, 0, bytes);
+            assert!(!view.Value.is_null());
+            (handle as usize, view.Value as usize)
+        }
+    }
+
+    /// Releases what `section_view` made.
+    fn drop_section_view(handle: usize, view: usize) {
+        // SAFETY: the view and the section from `section_view`, released once.
+        unsafe {
+            mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: view as *mut std::ffi::c_void,
+            });
+            windows_sys::Win32::Foundation::CloseHandle(handle as *mut std::ffi::c_void);
+        }
+    }
+
+    /// Two committed allocations that touch: the walk of the first stops at
+    /// the boundary, and a part of one kind is not walked as another.
+    #[test]
+    fn the_walk_stays_inside_the_allocation_asked() {
+        const HALF: usize = 2 << 20;
+        // Reserve 4 MiB to find a free aligned spot, release it, and take the
+        // two halves as separate allocations.
+        // SAFETY: private allocations of the test's own, freed at the end.
+        let (a, b) = unsafe {
+            let whole = mem::VirtualAlloc(
+                std::ptr::null(),
+                2 * HALF,
+                mem::MEM_RESERVE,
+                mem::PAGE_READWRITE,
+            ) as usize;
+            assert_ne!(whole, 0);
+            mem::VirtualFree(whole as *mut std::ffi::c_void, 0, mem::MEM_RELEASE);
+            let take = |at: usize| {
+                mem::VirtualAlloc(
+                    at as *const std::ffi::c_void,
+                    HALF,
+                    mem::MEM_RESERVE | mem::MEM_COMMIT,
+                    mem::PAGE_READWRITE,
+                ) as usize
+            };
+            (take(whole), take(whole + HALF))
+        };
+        if a == 0 || b == 0 {
+            // Someone took the address between the release and now.
+            eprintln!("the 4 MiB spot was taken: nothing to walk");
+        } else {
+            let regions = walk(a, a + 2 * HALF, a + K64, mem::MEM_PRIVATE).expect("walked");
+            // The second allocation is in the list but not usable, so the
+            // stretch ends where the first does.
+            assert!(regions.iter().any(|&(from, _, ok)| from >= b && !ok));
+            assert_eq!(stretch(&regions, a + K64), Some((a, a + HALF)));
+            // Asked as a mapped view, private memory is not walked at all.
+            assert!(walk(a, a + 2 * HALF, a + K64, mem::MEM_MAPPED).is_none());
+        }
+        // SAFETY: the allocations above, released once.
+        unsafe {
+            for at in [a, b] {
+                if at != 0 {
+                    mem::VirtualFree(at as *mut std::ffi::c_void, 0, mem::MEM_RELEASE);
+                }
+            }
+        }
     }
 }
