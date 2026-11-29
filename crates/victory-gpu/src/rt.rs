@@ -16,7 +16,9 @@
 //!
 //! Where the bytes are: nothing here moves any but the instance records.
 //! Geometry is read by the card where the host copies of title memory hold
-//! it; [`patch_instances`] reads the title's records where they lie (the
+//! it (the title's compressed geometry and every index decoded there first,
+//! into card memory of ours that the builds read: `rt_decode.rs`);
+//! [`patch_instances`] reads the title's records where they lie (the
 //! list's upload memory, written by the title's CPU) and writes them, with
 //! one qword changed, into the memory the top level is built from. That is
 //! the one move, 64 bytes an instance (some 300 KB a frame at the 4,768
@@ -36,6 +38,13 @@ use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock};
 // after each build and named by our instance records.
 #[path = "rt_leaves.rs"]
 mod leaves;
+
+// The title's own geometry formats (its cluster index streams, its
+// quantized positions, the stride's winding flip) and the pass that
+// decodes them, and every geometry's indices, on the card before our
+// bottom levels are built from them.
+#[path = "rt_decode.rs"]
+pub(crate) mod decode;
 
 // The top levels' instance records that lie on the card: the lookup table
 // of ours, the runs the records are read in, the pass that patches them and
@@ -76,16 +85,6 @@ const REFUSED_MOST: usize = 8192;
 /// The largest count of vertices, indices or triangles taken at its word (as
 /// the interposer's `plausible` takes): a larger one is a misread description.
 const COUNT_MOST: u32 = 1 << 26;
-/// The longest vertex stride taken: DXR reads only the low 32 bits of the
-/// field (`D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC.VertexBuffer`), so a
-/// longer one would be built as another stride than the title's. (A plan
-/// is made of a longer stride than [`WIDE_STRIDE`], so the missing trace
-/// can say where it reads, but no build is: [`stride_built`].)
-const STRIDE_MOST: u64 = u32::MAX as u64;
-/// The longest vertex stride built, in every mode ([`stride_built`]): run
-/// F's 0x8008 (vertex format 16) is the title's compressed geometry, not
-/// Direct3D's, and built it stalled the card.
-const WIDE_STRIDE: u64 = 4096;
 /// The box of the veto bottom level, min x, y, z then max x, y, z: one
 /// procedural box over everything, so a top level of it alone answers
 /// "something may be hit anywhere" and settles nothing.
@@ -195,12 +194,17 @@ pub(crate) fn guides(mode: Mode) -> bool {
 /// `plausible` and the stats line check in a run.
 ///
 /// The formats seen are read off traced calls (20 runs, 766 traced builds):
-/// every geometry of those named index format 53 (16-bit indices, typeless,
-/// in Direct3D's numbering), with vertex format 6 and a stride of 12 or
-/// vertex format 16 and a stride of 8. Run F's stats line, of all builds:
-/// v6/i53 some 312 a frame, v6/i57 some 47, v16/i53 0.2 (some 30 while
-/// streaming, with a stride of 0x8008, which is planned but never built: [`stride_built`]), geometry flags
-/// 1 (opaque).
+/// every geometry of those named index format 53 with vertex format 6 and a
+/// stride of 12 or vertex format 16 and a stride of 8. Run F's stats line,
+/// of all builds: v6/i53 some 312 a frame, v6/i57 some 47, v16/i53 0.2
+/// (some 30 while streaming, with a stride of 0x8008), geometry flags 1
+/// (opaque). The numbers are Direct3D's, but two of them are not what
+/// Direct3D means by them: the title's builder library reads index format
+/// 53 as a cluster stream of its own and vertex format 16 as a quantized
+/// position, and bit 15 of the stride as a winding flip
+/// ([`decode`]'s module comment). Until that was read off the library, every
+/// v6/i53 bottom level of ours was built from the stream's bytes taken as
+/// plain 16-bit indices.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GeometryDesc {
@@ -285,18 +289,22 @@ pub(crate) fn dxr_flags(title: u32, update_ok: bool) -> u32 {
 }
 
 /// The index format DXR is given for the title's (Direct3D's numbering):
-/// none (0), 32 bits (42) and 16 bits unsigned (57) as they are; 16 bits
-/// typeless (53), which is what the title names, as 16 bits unsigned, which
-/// is how the title's builder reads them. None for any other.
+/// none (0) as it is; every other the title's builder reads, 32 bits (42),
+/// 16 bits unsigned (57) and its cluster stream (53, Direct3D's 16 bits
+/// typeless), as the 32-bit indices the decode pass writes
+/// ([`decode::DECODED_INDEX_FORMAT`]): a stream is no index buffer DXR can
+/// read, and plain indices go through the pass so none past the vertex count
+/// reaches a build. None for any other.
 pub(crate) fn index_format(format: u32) -> Option<u32> {
     match format {
-        0 | 42 | 57 => Some(format),
-        53 => Some(57),
+        0 => Some(0),
+        42 | 53 | 57 => Some(decode::DECODED_INDEX_FORMAT),
         _ => None,
     }
 }
 
-/// Bytes an index of DXR's `format` ([`index_format`]'s answer) takes.
+/// Bytes an index of `format` takes: DXR's 32 bits ([`index_format`]'s
+/// answer for any indexed geometry) or the title's plain 16 bits.
 fn index_bytes(format: u32) -> Option<u64> {
     match format {
         42 => Some(4),
@@ -305,10 +313,11 @@ fn index_bytes(format: u32) -> Option<u64> {
     }
 }
 
-/// For a vertex format DXR builds from: the bytes of one component and of
-/// the position it reads. Three floats (6), two floats (16), four halves
-/// (10), four 16-bit signed normalised (13), two halves (34), two 16-bit
-/// signed normalised (37); DXR reads the first three of four.
+/// For a vertex format built from: the bytes of one component and of the
+/// position read. Three floats (6), the title's quantized position (16: two
+/// dwords, which the decode pass reads and DXR is given as three floats),
+/// four halves (10), four 16-bit signed normalised (13), two halves (34),
+/// two 16-bit signed normalised (37); DXR reads the first three of four.
 fn vertex_bytes(format: u32) -> Option<(u64, u64)> {
     match format {
         6 => Some((4, 12)),
@@ -319,32 +328,19 @@ fn vertex_bytes(format: u32) -> Option<(u64, u64)> {
     }
 }
 
-/// Whether DXR takes vertices of `format` at `stride` bytes apart: one of
-/// the formats it builds from ([`vertex_bytes`]), and a stride that is not
-/// zero, is a whole number of components and is no longer than
-/// [`STRIDE_MOST`] (run F's 0x8008 is planned; [`stride_built`] refuses
-/// to build it).
-pub(crate) fn vertex_ok(format: u32, stride: u64) -> bool {
-    vertex_bytes(format).is_some_and(|(component, _)| stride != 0 && stride.is_multiple_of(component) && stride <= STRIDE_MOST)
-}
-
-/// Whether a bottom level of `geometries` may be built for its strides: Err
-/// ([`Refused::Stride`]) when any vertex stride is past [`WIDE_STRIDE`], in
-/// every mode.
+/// Whether vertices of `format` are read at the title's `stride`: one of
+/// the formats built from ([`vertex_bytes`]), and a stride whose low 15 bits
+/// ([`decode::STRIDE_BITS`], what the title's loaders step by; bit 15 is the
+/// winding flip and nothing above is read) are not zero and a whole number
+/// of components. Run F's 0x8008 is a stride of 8, flipped.
 ///
-/// The one such stride seen, 0x8008 with vertex format 16, is the title's
-/// compressed geometry and not Direct3D's: its "indices" run to 63487 over
-/// 104 "vertices", and neither range lies in a title buffer. Built (as
-/// BOUND and the CHECK modes once did), DXR read some 2 GB past the copy
-/// of the vertices, the card never finished the frame, and the title's own
-/// 30 s watchdog ended the run with a write to 0. Refused, the top levels
-/// naming it are vetoed, which keeps their walks the title's own.
-pub(crate) fn stride_built(geometries: &[GeometryDesc]) -> Result<(), Refused> {
-    // (Every geometry is looked at: one wide stride refuses the build.)
-    if geometries.iter().any(|g| g.vertex_stride > WIDE_STRIDE) {
-        return Err(Refused::Stride);
-    }
-    Ok(())
+/// Before that was known, 0x8008 was taken as a stride and built as it
+/// stood (as BOUND and the CHECK modes once did): DXR read some 2 GB past
+/// the copy of the vertices, the card never finished the frame, and the
+/// title's own 30 s watchdog ended the run with a write to 0.
+pub(crate) fn vertex_ok(format: u32, stride: u64) -> bool {
+    let stride = stride & decode::STRIDE_BITS;
+    vertex_bytes(format).is_some_and(|(component, _)| stride != 0 && stride.is_multiple_of(component))
 }
 
 /// Why a structure of ours is not built (said by name on the stats line).
@@ -384,11 +380,19 @@ pub enum Refused {
     /// A top level's records not all patched: none read, or fewer than the
     /// title's count (the instance ring had less room).
     ShortRecords,
+    /// The title's indices do not read or do not check, at the builder's
+    /// call: a cluster stream's header, counts or any triangle (a group it
+    /// has not, an entry past its table, a vertex past the count:
+    /// [`decode::stream_checked`]), or plain indices past the vertex count
+    /// ([`decode::plain_checked`]). Or the decode pass found such a
+    /// triangle on the card (bytes changed after the call): the bottom level
+    /// is let go when that verdict is read, this its cause.
+    Stream,
 }
 
 impl Refused {
     /// Every reason, in the order [`Refused::index`] numbers them.
-    pub(crate) const ALL: [Refused; 13] = [
+    pub(crate) const ALL: [Refused; 14] = [
         Refused::Unread,
         Refused::Boxes,
         Refused::IndexFormat,
@@ -402,6 +406,7 @@ impl Refused {
         Refused::Instances,
         Refused::NotInUpload,
         Refused::ShortRecords,
+        Refused::Stream,
     ];
 
     /// Its place in [`Refused::ALL`], for counting by reason.
@@ -425,6 +430,7 @@ impl Refused {
             Refused::Instances => "instances",
             Refused::NotInUpload => "not in upload",
             Refused::ShortRecords => "short records",
+            Refused::Stream => "stream",
         }
     }
 }
@@ -434,14 +440,21 @@ impl Refused {
 /// (address, bytes); the device side finds the host copy of each.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Plan {
-    /// The indices, None without.
+    /// The indices, None without: the cluster stream whole, or the plain
+    /// indices, with every dword the decode pass loads of them
+    /// ([`decode::Part::read_range`]).
     pub indices: Option<(u64, u64)>,
-    /// The vertices, up to the last byte of the last vertex's position.
+    /// The vertices, up to the last byte of the last vertex's position
+    /// (quantized ones from their header on, 32 bytes before vertex 0).
     pub vertices: (u64, u64),
     /// The 3x4 matrix of floats the vertices are moved by, None without.
     pub transform: Option<(u64, u64)>,
-    /// DXR's index format ([`index_format`]; 0 without indices).
+    /// DXR's index format ([`index_format`]: the decode pass's 32 bits, 0
+    /// without indices).
     pub index_format: u32,
+    /// DXR's vertex format and stride: the decode pass's three floats 12
+    /// bytes apart for quantized positions, else the title's format at its
+    /// stride's low 15 bits.
     pub vertex_format: u32,
     pub vertex_stride: u64,
     /// 0 without indices.
@@ -449,6 +462,12 @@ pub(crate) struct Plan {
     pub vertex_count: u32,
     /// The geometry's flags, as Direct3D's (1 opaque, 2 any-hit once).
     pub flags: u32,
+    /// What the decode pass writes for DXR, with the title address it reads
+    /// it from: the indices of every indexed geometry (from the stream's
+    /// start or the first index), the positions of a quantized one (from
+    /// its header).
+    pub decode_indices: Option<(u64, decode::Part)>,
+    pub decode_positions: Option<(u64, decode::Part)>,
 }
 
 /// Bytes of a geometry's transform: a 3x4 matrix of floats.
@@ -457,11 +476,12 @@ const TRANSFORM_BYTES: u64 = 48;
 /// (`D3D12_RAYTRACING_TRANSFORM3X4_BYTE_ALIGNMENT`).
 const TRANSFORM_ALIGN: u64 = 16;
 
-/// Whether the addresses a geometry reads are aligned as DXR wants them:
+/// Whether the card addresses DXR is given are aligned as it wants them:
 /// vertices to a component, indices to an index, the transform to 16
-/// bytes. Asked of the title's addresses ([`geometry_plan`]) and again of
-/// the card's, which a host copy only keeps when it is placed so
-/// ([`geometry_fill`]).
+/// bytes, by DXR's formats of the plan (what the decode pass writes is
+/// placed so; a host copy keeps the title's alignment only when it is
+/// placed so: [`geometry_fill`]). The title's own addresses are checked
+/// for what reads them where they lie ([`geometry_plan`]).
 fn aligned(plan: &Plan, indices: u64, vertices: u64, transform: u64) -> bool {
     // (`geometry_plan` only makes plans of formats that have sizes.)
     let Some((component, _)) = vertex_bytes(plan.vertex_format) else {
@@ -477,10 +497,16 @@ fn aligned(plan: &Plan, indices: u64, vertices: u64, transform: u64) -> bool {
 
 /// What a geometry of the title's reads and how DXR is told about it, or
 /// why it is not built. Only triangles are: boxes are refused, and so is a
-/// description that does not read as Direct3D's, a format DXR does not build
-/// from, an address it wants aligned that is not, or counts that are not
-/// whole triangles.
-pub(crate) fn geometry_plan(g: &GeometryDesc) -> Result<Plan, Refused> {
+/// description that does not read as Direct3D's, a format the title's
+/// builder does not read the way it is built here, an address not aligned
+/// as what reads it wants, counts that are not whole triangles, or indices
+/// that do not read or check: a cluster stream's header or any of its
+/// triangles, plain indices past the vertex count (read through `read`,
+/// title address and bytes, false when they could not be read: the
+/// fault-safe reader on the card side; nothing is read of a geometry
+/// refused for any of the reasons checked before them).
+pub(crate) fn geometry_plan(g: &GeometryDesc, read: impl FnMut(u64, &mut [u8]) -> bool) -> Result<Plan, Refused> {
+    use decode::{CLUSTER_FORMAT, Part, QUANTIZED_FORMAT, QUANTIZED_HEADER};
     // Triangles only; any other kind is not one Direct3D has.
     match g.kind {
         0 => {}
@@ -492,55 +518,97 @@ pub(crate) fn geometry_plan(g: &GeometryDesc) -> Result<Plan, Refused> {
         return Err(Refused::Unread);
     }
     let format = index_format(g.index_format).ok_or(Refused::IndexFormat)?;
-    let Some((_, position)) = vertex_bytes(g.vertex_format) else {
+    let Some((component, position)) = vertex_bytes(g.vertex_format) else {
         return Err(Refused::VertexFormat);
     };
     if !vertex_ok(g.vertex_format, g.vertex_stride) {
         return Err(Refused::Stride);
     }
+    // The stride the title's loaders step by, and the winding flip above it
+    // (only a cluster stream's triangles are flipped by it).
+    let stride = g.vertex_stride & decode::STRIDE_BITS;
+    let flip = g.vertex_stride & decode::STRIDE_FLIP != 0;
     // The indices, if there are any: whole triangles of them.
-    let indices = match index_bytes(format) {
-        Some(bytes) => {
-            if g.indices == 0 || g.index_count == 0 || g.index_count > COUNT_MOST {
-                return Err(Refused::Unread);
-            }
-            if !g.index_count.is_multiple_of(3) {
-                return Err(Refused::Align);
-            }
-            Some((g.indices, bytes * u64::from(g.index_count)))
+    let indexed = format != 0;
+    if indexed {
+        if g.indices == 0 || g.index_count == 0 || g.index_count > COUNT_MOST {
+            return Err(Refused::Unread);
         }
+        if !g.index_count.is_multiple_of(3) {
+            return Err(Refused::Align);
+        }
+    } else if !g.vertex_count.is_multiple_of(3) {
         // (Without indices the vertices are the triangles, three each.)
-        None => {
-            if !g.vertex_count.is_multiple_of(3) {
-                return Err(Refused::Align);
-            }
-            None
+        return Err(Refused::Align);
+    }
+    // The title's own addresses aligned as what reads them where they lie
+    // wants: vertices to a component (dwords for quantized positions, whose
+    // stride `vertex_ok` keeps to dwords too), plain indices to an index,
+    // the transform to 16 bytes (DXR reads it in place). A stream's start
+    // is checked to a dword when its header is read.
+    let plain = (indexed && g.index_format != CLUSTER_FORMAT).then(|| index_bytes(g.index_format)).flatten();
+    let indices_ok = plain.is_none_or(|bytes| g.indices.is_multiple_of(bytes));
+    let transform_ok = g.transform == 0 || g.transform.is_multiple_of(TRANSFORM_ALIGN);
+    if !g.vertices.is_multiple_of(component) || !indices_ok || !transform_ok {
+        return Err(Refused::Align);
+    }
+    // Quantized positions: decoded from their header on, 32 bytes before
+    // vertex 0. (A header below address 0 is a misread description.)
+    let quantized = g.vertex_format == QUANTIZED_FORMAT;
+    let decode_positions = if quantized {
+        let header = g.vertices.checked_sub(QUANTIZED_HEADER).ok_or(Refused::Unread)?;
+        Some((header, Part::Positions { vertices: g.vertex_count, stride: stride as u32 }))
+    } else {
+        None
+    };
+    // The indices, decoded whatever their format, and read and checked here
+    // first, every triangle as the pass checks it (nothing is read of a
+    // geometry refused for anything above): a cluster stream whole, plain
+    // ones against the vertex count. A triangle the pass would write
+    // as vertex 0 alone is a hole the title's structure has not, walked
+    // until its verdict is read; refused here, its top levels get the veto
+    // instead ([`decode::stream_checked`]).
+    let decode_indices = match (indexed, plain) {
+        (false, _) => None,
+        (true, Some(bytes)) => {
+            let triangles = g.index_count / 3;
+            decode::plain_checked(g.indices, bytes as u32, triangles, g.vertex_count, read)?;
+            Some((g.indices, Part::Plain { bytes: bytes as u32, triangles, vertex_count: g.vertex_count }))
+        }
+        (true, None) => {
+            let stream = decode::stream_checked(g.indices, g.index_count, g.vertex_count, flip, read)?;
+            Some((g.indices, Part::Clusters { stream, flip, vertex_count: g.vertex_count }))
         }
     };
-    // The vertices, up to the last byte of the last one's position.
-    let vertices = (g.vertices, u64::from(g.vertex_count - 1) * g.vertex_stride + position);
+    // What each reads, every dword the pass loads inside it; vertices DXR
+    // reads in place up to the last byte of the last one's position.
+    let indices = match decode_indices {
+        Some((at, part)) => Some(part.read_range(at).ok_or(Refused::Unread)?),
+        None => None,
+    };
+    let vertices = match decode_positions {
+        Some((at, part)) => part.read_range(at).ok_or(Refused::Unread)?,
+        None => (g.vertices, u64::from(g.vertex_count - 1) * stride + position),
+    };
     let transform = (g.transform != 0).then_some((g.transform, TRANSFORM_BYTES));
     // (A range past the end of the address space is a misread one.)
     let ends = [indices, Some(vertices), transform].into_iter().flatten().all(|(at, len)| at.checked_add(len).is_some());
     if !ends {
         return Err(Refused::Unread);
     }
-    let plan = Plan {
+    Ok(Plan {
         indices,
         vertices,
         transform,
-        index_format: if indices.is_some() { format } else { 0 },
-        vertex_format: g.vertex_format,
-        vertex_stride: g.vertex_stride,
-        index_count: if indices.is_some() { g.index_count } else { 0 },
+        index_format: format,
+        vertex_format: if quantized { decode::DECODED_VERTEX_FORMAT } else { g.vertex_format },
+        vertex_stride: if quantized { decode::DECODED_STRIDE } else { stride },
+        index_count: if indexed { g.index_count } else { 0 },
         vertex_count: g.vertex_count,
         flags: g.flags,
-    };
-    // The title's own addresses aligned as DXR wants them.
-    if !aligned(&plan, g.indices, g.vertices, g.transform) {
-        return Err(Refused::Align);
-    }
-    Ok(plan)
+        decode_indices,
+        decode_positions,
+    })
 }
 
 /// One geometry's shape as far as an update has to keep it ([`Signature`]).
@@ -548,21 +616,29 @@ pub(crate) fn geometry_plan(g: &GeometryDesc) -> Result<Plan, Refused> {
 struct Shape {
     kind: u32,
     flags: u32,
-    /// DXR's index format where it has one (typeless and unsigned 16 bits
-    /// are the same build), else the title's number.
+    /// The title's index format: a cluster stream (53) is not plain 16-bit
+    /// indices (57) of the same count, nor are those 32-bit ones (42),
+    /// though all are built from the decode pass's 32-bit indices.
     index_format: u32,
     vertex_format: u32,
     index_count: u32,
     vertex_count: u32,
     transform: bool,
+    /// A cluster stream's winding flip (the stride's bit 15,
+    /// [`decode::STRIDE_FLIP`]): it swaps each triangle's first and third
+    /// index, so the decoded index values change with it. False for every
+    /// other format, which the bit does not touch.
+    flip: bool,
 }
 
 /// What a bottom level's geometry has to keep for DXR to update our
 /// structure in place instead of building it again: as many geometries, and
 /// each of the same kind, flags, formats and counts, with or without a
-/// transform alike. Addresses, strides and the vertices' positions may
-/// change. (DXR also wants the indices' values kept; they are not read here,
-/// and the title's builder refits by the same rule.)
+/// transform alike, and a cluster stream flipped alike. Addresses, the
+/// stride's low 15 bits and the vertices' positions may change; the stride's
+/// flip may not, as it changes a stream's decoded indices. (DXR also wants
+/// the indices' values kept; they are not read here, and the title's builder
+/// refits by the same rule.)
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub(crate) struct Signature {
     shapes: Vec<Shape>,
@@ -576,11 +652,13 @@ impl Signature {
             .map(|g| Shape {
                 kind: g.kind,
                 flags: g.flags,
-                index_format: index_format(g.index_format).unwrap_or(g.index_format),
+                index_format: g.index_format,
                 vertex_format: g.vertex_format,
                 index_count: g.index_count,
                 vertex_count: g.vertex_count,
                 transform: g.transform != 0,
+                // (Only a cluster stream is decoded by the flip.)
+                flip: g.index_format == decode::CLUSTER_FORMAT && g.vertex_stride & decode::STRIDE_FLIP != 0,
             })
             .collect();
         Signature { shapes }
@@ -665,6 +743,14 @@ pub(crate) struct Entry {
     /// update, moved with its memory when that is reused, and let go with
     /// it. None when it has none (not triangles, no room).
     pub leaves: Option<Alloc>,
+    /// The build of ours whose decoded geometry it holds, by the title's
+    /// address and the frame it was built in (what its verdict cell was
+    /// handed out for, `decode::cell`): kept when a compaction moves it,
+    /// copied by a clone. A verdict that says that build was wrong lets go
+    /// of every structure it went into, and of every later build at that
+    /// address ([`StructureMap::take_decoded`]). None for a build the pass
+    /// wrote nothing for.
+    pub decoded_in: Option<(u64, u64)>,
 }
 
 impl Entry {
@@ -690,6 +776,7 @@ impl Entry {
             named_by: 0,
             retried: false,
             leaves: None,
+            decoded_in: None,
         }
     }
 }
@@ -917,6 +1004,39 @@ impl StructureMap {
     /// the note of it is still kept ([`StructureMap::refused`]).
     pub(crate) fn refused_cause(&self, at: u64) -> Option<Refused> {
         self.refused_at.get(&at).copied()
+    }
+
+    /// Every structure of ours the decode pass's verdict on the build at the
+    /// title's `dest` in `frame` says may hold a hole the title's has not,
+    /// taken out by the title's address it is held for: each whose decoded
+    /// geometry ([`Entry::decoded_in`]) is that build's (where a compaction
+    /// moved it, a clone copied it) or a later build's at the same address.
+    ///
+    /// A later build there is taken too: the title rebuilds and refits most
+    /// of its bottom levels every frame, so by the time a verdict is read
+    /// ([`HOLD`] frames on) what is there is always newer than the build it
+    /// was of; it decoded the same stream at the same address, so is just as
+    /// suspect, and was not held back (the address was marked only now).
+    /// Matched by its own build alone, a stream wrong at every build would
+    /// never be let go. Nothing in the map at all for a verdict on an older
+    /// build, or one at another address.
+    pub(crate) fn take_decoded(&mut self, dest: u64, frame: u64) -> Vec<(u64, Entry)> {
+        if dest == 0 {
+            return Vec::new();
+        }
+        // (Rare, a whole walk of the map: only for a verdict that said
+        // something.)
+        let starts: Vec<u64> = self
+            .map
+            .iter()
+            .filter(|(_, e)| e.decoded_in.is_some_and(|(at, built)| at == dest && built >= frame))
+            .map(|(&start, _)| start)
+            .collect();
+        let gone: Vec<(u64, Entry)> = starts.into_iter().filter_map(|start| self.map.remove(&start).map(|e| (start, e))).collect();
+        if !gone.is_empty() {
+            self.generation += 1;
+        }
+        gone
     }
 
     /// Ours for `start` taken out (the title's structure there is gone, or
@@ -1891,18 +2011,23 @@ pub(crate) struct Geometry<C> {
     pub transform: Option<C>,
 }
 
-/// The geometries of a bottom level planned ([`geometry_plan`]), each range
-/// with the copy `find` has for it (asked by title address and bytes), or
-/// why not: the first geometry refused says why, a range no copy holds is
+/// The geometries of a bottom level planned ([`geometry_plan`], a cluster
+/// stream's header read through `read`), each range with the copy `find`
+/// has for it (asked by title address and bytes), or why not: the first
+/// geometry refused says why, a range no copy holds is
 /// [`Refused::NoCopy`], and a bottom level of no geometry is
 /// [`Refused::Layout`]. Nothing is kept: a refusal leaves nothing behind.
-pub(crate) fn planned<C>(geometries: &[GeometryDesc], mut find: impl FnMut(u64, u64) -> Option<C>) -> Result<Vec<Geometry<C>>, Refused> {
+pub(crate) fn planned<C>(
+    geometries: &[GeometryDesc],
+    mut find: impl FnMut(u64, u64) -> Option<C>,
+    mut read: impl FnMut(u64, &mut [u8]) -> bool,
+) -> Result<Vec<Geometry<C>>, Refused> {
     if geometries.is_empty() {
         return Err(Refused::Layout);
     }
     let mut planned = Vec::with_capacity(geometries.len());
     for g in geometries {
-        let plan = geometry_plan(g)?;
+        let plan = geometry_plan(g, &mut read)?;
         // Each range the plan has, from the copy that holds it.
         let mut copy = |range: Option<(u64, u64)>| -> Result<Option<C>, Refused> {
             match range {
@@ -2759,6 +2884,15 @@ const POOLS_MOST: u64 = 8 << 30;
 /// runs out is made again twice as large, up to [`SCRATCH_MOST`].
 const SCRATCH_FIRST: u64 = 64 << 20;
 const SCRATCH_MOST: u64 = 1 << 30;
+/// Bytes of one region of the decode ring (what the decode pass writes for
+/// a frame's builds: run F's rates would be some 5 MB a frame) to begin
+/// with; a region that runs out is made again twice as large, up to
+/// [`DECODE_MOST`].
+const DECODE_FIRST: u64 = 16 << 20;
+const DECODE_MOST: u64 = 256 << 20;
+/// What the decode pass's output is aligned to in its ring (DXR wants an
+/// index or a component's bytes; a dword store wants 4).
+const DECODE_ALIGN: u64 = 16;
 /// Bytes of one region of the instance ring: 65,536 records, two whole top
 /// levels of [`TOP_CAPACITY`] (run F: 4,768 instances a frame).
 const INSTANCES_BYTES: u64 = 4 << 20;
@@ -2819,9 +2953,16 @@ impl Bump {
 /// made again with: twice as large, or as large as `want` if that is more.
 /// None past [`SCRATCH_MOST`]: a build that wants more is refused.
 fn grown(now: u64, want: u64) -> Option<u64> {
+    grown_within(now, want, SCRATCH_FIRST, SCRATCH_MOST)
+}
+
+/// [`grown`] for a ring whose regions begin at `first` bytes and are made no
+/// larger than `most` (the decode ring's, [`DECODE_FIRST`] and
+/// [`DECODE_MOST`]).
+fn grown_within(now: u64, want: u64, first: u64, most: u64) -> Option<u64> {
     let want = want.max(1).checked_next_multiple_of(STRUCTURE_ALIGN)?;
-    let bytes = now.saturating_mul(2).max(want).max(SCRATCH_FIRST);
-    (bytes <= SCRATCH_MOST).then_some(bytes)
+    let bytes = now.saturating_mul(2).max(want).max(first);
+    (bytes <= most).then_some(bytes)
 }
 
 /// What pool to ask the worker for, if any: after an allocation that found
@@ -2885,10 +3026,12 @@ mod card {
     use windows::core::Interface;
 
     use super::{
-        Alloc, Bump, Geometry, HOLD, INSTANCE_ALIGN, INSTANCE_BYTES, INSTANCES_BYTES, InstanceRecord, PERFORM_UPDATE, POOL_BYTES,
-        POOLS_FIRST, POOLS_MOST, PREFER_FAST_TRACE, Placed, RING, Refused, SCRATCH_FIRST, STRUCTURE_ALIGN, Suballocator, TIER,
-        TOP_CAPACITY, TOP_FLAGS, TOP_SLOTS, geometry_fill, grown, on, pool_ask, tier_name, veto_box, walk_bound, walks_asked,
+        Alloc, Bump, DECODE_ALIGN, DECODE_FIRST, DECODE_MOST, Geometry, HOLD, INSTANCE_ALIGN, INSTANCE_BYTES, INSTANCES_BYTES, InstanceRecord,
+        PERFORM_UPDATE, POOL_BYTES, POOLS_FIRST, POOLS_MOST, PREFER_FAST_TRACE, Placed, RING, Refused, SCRATCH_FIRST, STRUCTURE_ALIGN,
+        Suballocator, TIER, TOP_CAPACITY, TOP_FLAGS, TOP_SLOTS, geometry_fill, grown, grown_within, on, pool_ask, tier_name, veto_box,
+        walk_bound, walks_asked,
     };
+    use super::decode::{self, ITEM_WORDS, Part};
     use super::{CHECK, CHECK_BYTES, CHECK_PROGRAMS, COUNTS, Check, RtCheck, TopAs, card_verdict, joined, risen};
     use super::records::{self, CELL_WORDS, RECORD_PAGES_MOST, UNREAD_WORD};
     use crate::host::HostList;
@@ -2905,6 +3048,8 @@ mod card {
         Pool(u64),
         /// Scratch region `at` again, of these bytes.
         Scratch { at: usize, bytes: u64 },
+        /// Decode region `at` again, of these bytes.
+        Decoded { at: usize, bytes: u64 },
     }
 
     /// The pools and what of them is handed out.
@@ -2930,7 +3075,7 @@ mod card {
         va: u64,
         data: usize,
         bump: Bump,
-        /// It is asked to be made larger (scratch only).
+        /// It is asked to be made larger (scratch and decode only).
         asked: bool,
     }
 
@@ -2975,6 +3120,15 @@ mod card {
         /// The pass over those records, made with the rings; unset when it
         /// could not be (the card path is off then, [`card_path`]).
         patch: OnceLock<(ID3D12RootSignature, ID3D12PipelineState)>,
+        /// The decode ring: what the decode pass writes for the builds of a
+        /// frame (indices and positions DXR reads in the same list), one
+        /// region a frame, in card memory (never mapped: `data` is 0), in
+        /// the common state between lists.
+        decoded: [Mutex<Region>; RING],
+        /// The decode pass, made with its ring; unset when either could not
+        /// be (then every geometry that needs decoding, every indexed or
+        /// quantized one, is refused for room: [`decode_space`]).
+        decode: OnceLock<(ID3D12RootSignature, ID3D12PipelineState)>,
         veto: OnceLock<Veto>,
         tops: OnceLock<Tops>,
         /// The pools, the rings and the veto are made: builds may be asked.
@@ -3084,6 +3238,8 @@ mod card {
             instances: std::array::from_fn(|_| Mutex::new(Region::default())),
             cards: std::array::from_fn(|_| Mutex::new(Region::default())),
             patch: OnceLock::new(),
+            decoded: std::array::from_fn(|_| Mutex::new(Region::default())),
+            decode: OnceLock::new(),
             veto: OnceLock::new(),
             tops: OnceLock::new(),
             ready: AtomicBool::new(false),
@@ -3175,6 +3331,11 @@ mod card {
                         tracing::warn!("host ray tracing: {why}; builds that want more scratch are refused");
                     }
                 }
+                Ask::Decoded { at, bytes } => {
+                    if let Err(why) = decode_region(hw, at, bytes) {
+                        tracing::warn!("host ray tracing: {why}; builds whose geometry wants more decoding room are refused");
+                    }
+                }
             }
         }
     }
@@ -3214,6 +3375,12 @@ mod card {
         // before; they are not needed for anything else.
         if let Err(why) = make_cards(hw) {
             tracing::warn!("host ray tracing: {why}; top levels whose records are not in upload memory are built as the veto");
+        }
+        // The decode ring and its pass: without them no indexed or quantized
+        // geometry is built (refused for room), which leaves only the
+        // geometry without indices of three floats or halves.
+        if let Err(why) = make_decode(hw) {
+            tracing::warn!("host ray tracing: {why}; bottom levels with indices or quantized positions are refused");
         }
         crate::host::mapped(&hw.device).map_err(|e| format!("the structures' memory is not mapped ({e})"))?;
         let veto = build_veto(hw, &tops)?;
@@ -3258,6 +3425,49 @@ mod card {
             r.buffer = Some(buffer);
         }
         let _ = hw.patch.set(pass);
+        Ok(())
+    }
+
+    /// The decode ring ([`DECODE_FIRST`] a region, card memory made to take
+    /// unordered access, in the common state) and the decode pass. Nothing
+    /// is set until all of it was made: a failure leaves decoding off and
+    /// nothing half made.
+    fn make_decode(hw: &Hw) -> Result<(), String> {
+        let pass = decode::compiled(&hw.device)?;
+        let mut made = Vec::with_capacity(RING);
+        for at in 0..RING {
+            let buffer = committed(&hw.device, D3D12_HEAP_TYPE_DEFAULT, DECODE_FIRST, D3D12_RESOURCE_STATE_COMMON, true)
+                .map_err(|e| format!("no decode ring ({e})"))?;
+            crate::host::name(&buffer, || format!("ray tracing decode ring {at}"));
+            // SAFETY: a live buffer.
+            let va = unsafe { buffer.GetGPUVirtualAddress() };
+            made.push((buffer, va));
+        }
+        for (region, (buffer, va)) in hw.decoded.iter().zip(made) {
+            let mut r = region.lock().unwrap_or_else(|e| e.into_inner());
+            r.va = va;
+            r.data = 0;
+            r.bump = Bump { bytes: DECODE_FIRST, ..Bump::default() };
+            r.buffer = Some(buffer);
+        }
+        let _ = hw.decode.set(pass);
+        Ok(())
+    }
+
+    /// Decode region `at` made again with `bytes`: what an old buffer handed
+    /// out this frame stays in it, kept by the lists that name it.
+    fn decode_region(hw: &Hw, at: usize, bytes: u64) -> Result<(), String> {
+        let Some(region) = hw.decoded.get(at) else { return Ok(()) };
+        let buffer = committed(&hw.device, D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_STATE_COMMON, true)
+            .and_then(|buffer| crate::host::mapped(&hw.device).map(|()| buffer))
+            .map_err(|e| format!("no decode region of {} MiB ({e})", bytes >> 20))?;
+        crate::host::name(&buffer, || format!("ray tracing decode ring {at}"));
+        let mut r = region.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: a live buffer.
+        r.va = unsafe { buffer.GetGPUVirtualAddress() };
+        r.bump = Bump { frame: r.bump.frame, used: 0, bytes };
+        r.buffer = Some(buffer);
+        r.asked = false;
         Ok(())
     }
 
@@ -3605,6 +3815,39 @@ mod card {
                 if !r.asked && r.bump.bytes < bytes {
                     r.asked = true;
                     let _ = hw.asks.send(Ask::Scratch { at: n, bytes });
+                }
+            }
+        }
+        Err(Refused::NoRoom)
+    }
+
+    /// `size` bytes of this frame's region of the decode ring, for what the
+    /// decode pass writes for one bottom level: the card address, the byte
+    /// offset in the region's buffer (what the pass's items name) and the
+    /// buffer. [`Refused::NoRoom`] without the ring or its pass, or when this
+    /// frame's region is used up; the region is then asked to be made twice
+    /// as large (every region of the ring, as the scratch ring's are).
+    pub(crate) fn decode_space(size: u64) -> Result<(u64, u32, ID3D12Resource), Refused> {
+        let hw = hw().filter(|hw| hw.decode.get().is_some()).ok_or(Refused::NoRoom)?;
+        let frame = crate::frame::current();
+        let at = (frame % HOLD) as usize;
+        let ask = {
+            let mut r = hw.decoded[at].lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(buffer) = r.buffer.clone()
+                && let Some(offset) = r.bump.take(frame, size, DECODE_ALIGN)
+            {
+                // (A region is no larger than DECODE_MOST, so its offsets fit 32 bits.)
+                let Ok(offset32) = u32::try_from(offset) else { return Err(Refused::NoRoom) };
+                return Ok((r.va + offset, offset32, buffer));
+            }
+            if r.asked { None } else { grown_within(r.bump.bytes, size, DECODE_FIRST, DECODE_MOST) }
+        };
+        if let Some(bytes) = ask {
+            for (n, region) in hw.decoded.iter().enumerate() {
+                let mut r = region.lock().unwrap_or_else(|e| e.into_inner());
+                if !r.asked && r.bump.bytes < bytes {
+                    r.asked = true;
+                    let _ = hw.asks.send(Ask::Decoded { at: n, bytes });
                 }
             }
         }
@@ -4159,11 +4402,17 @@ mod card {
     // -- recording --------------------------------------------------------
 
     /// A bottom level's geometries as DXR is given them, at the card
-    /// addresses of the host copies, and the title ranges those copies are
-    /// brought up to date over when the list is submitted.
+    /// addresses of the host copies (and of the decode ring, for what the
+    /// decode pass writes), the title ranges those copies are brought up to
+    /// date over when the list is submitted, and the decode pass that runs
+    /// before the build (None when nothing of it is decoded).
     pub(crate) struct Placement {
         pub descs: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
         reads: Vec<(Arc<Shadow>, u64, u64)>,
+        decode: Option<decode::Job>,
+        /// The verdict cell of the decode pass's part, None when it writes
+        /// nothing for this bottom level.
+        pub cell: Option<decode::Cell>,
     }
 
     /// Where `range` is on the card in `copy`, noted in `reads`: 0 for no
@@ -4176,20 +4425,122 @@ mod card {
         Ok(va)
     }
 
-    /// `geometries` placed for DXR, or why one cannot be: a range its copy
-    /// does not hold whole, or a copy not placed so that DXR's alignment
-    /// holds. On the title's thread, before anything is noted as built: a
-    /// refusal here leaves nothing behind.
-    pub(crate) fn place(geometries: Vec<Geometry<Arc<Shadow>>>) -> Result<Placement, Refused> {
-        let mut placement = Placement { descs: Vec::with_capacity(geometries.len()), reads: Vec::with_capacity(2 * geometries.len()) };
+    /// The byte offset of title address `at` in the buffer of `copy` (what
+    /// the decode pass's items name: a dispatch is bound to the buffer's
+    /// start), and the buffer's card address. [`Refused::Align`] when the
+    /// copy does not keep the address's place in its dword (the pass reads
+    /// dwords, and a 16-bit index with the dword it lies in, which the
+    /// plan's range holds only in the title's own alignment); [`Refused::NoCopy`]
+    /// for an offset past 32 bits, or one whose `len` bytes read from it
+    /// would be.
+    fn source_offset(copy: &Shadow, at: u64, len: u64) -> Result<(u32, u64), Refused> {
+        // SAFETY: a live buffer of the copy's.
+        let base = unsafe { copy.buffer.GetGPUVirtualAddress() };
+        let offset = copy.gpu(at).checked_sub(base).ok_or(Refused::NoCopy)?;
+        if offset % 4 != at % 4 {
+            return Err(Refused::Align);
+        }
+        // (The pass adds to the offset in 32 bits: all of its reads stay below.)
+        if offset.checked_add(len).is_none_or(|end| end > u64::from(u32::MAX)) {
+            return Err(Refused::NoCopy);
+        }
+        Ok((offset as u32, base))
+    }
+
+    /// `geometries` of the title's bottom level at `dest` placed for DXR,
+    /// or why one cannot be: a range its copy does not hold whole, a copy
+    /// not placed so that DXR's alignment (or the decode pass's) holds, or
+    /// no room for what the decode pass writes, its verdict cell or its job
+    /// list ([`Refused::NoRoom`]). What the pass writes is taken in one piece
+    /// of this frame's region of the decode ring for the whole bottom level,
+    /// each part 16-aligned; the pass's items are written into this frame's
+    /// region of the instance ring now (48 bytes an item, written once and
+    /// never read), side by side by the copy they read. On the title's
+    /// thread, before anything is noted as built: a refusal here leaves
+    /// nothing behind but ring room of this frame, which is not reused
+    /// before the ring comes round. `frame` is the builder call's, the one
+    /// the bottom level is noted as built in: its verdict cell is handed out
+    /// for that frame, so the verdict names the build it is of.
+    pub(crate) fn place(geometries: Vec<Geometry<Arc<Shadow>>>, dest: u64, frame: u64) -> Result<Placement, Refused> {
+        let mut placement = Placement {
+            descs: Vec::with_capacity(geometries.len()),
+            reads: Vec::with_capacity(2 * geometries.len()),
+            decode: None,
+            cell: None,
+        };
+        // What the pass writes for every geometry, in one piece (each part
+        // from a 16-byte step of it).
+        let parts = |g: &Geometry<Arc<Shadow>>| [g.plan.decode_indices, g.plan.decode_positions].into_iter().flatten().map(|(_, part)| part);
+        let out: u64 = geometries.iter().flat_map(parts).map(|p| p.out_bytes().next_multiple_of(DECODE_ALIGN)).sum();
+        let ring = if out != 0 {
+            let space = decode_space(out).inspect_err(|_| decode::count(decode::NO_ROOM, 1))?;
+            let cell = decode::cell(dest, frame).ok_or(Refused::NoRoom)?;
+            placement.cell = Some(cell);
+            Some((space, cell.index))
+        } else {
+            None
+        };
+        let mut items: Vec<(Arc<Shadow>, u64, [u32; ITEM_WORDS])> = Vec::new();
+        let mut counted = [0u64; 4];
+        let mut next = 0u64;
         for g in geometries {
             let reads = &mut placement.reads;
-            let at = Placed {
+            let (index_copy, vertex_copy) = (g.indices.clone(), g.vertices.clone());
+            let mut at = Placed {
                 indices: card_at(g.plan.indices, g.indices, reads)?,
                 vertices: card_at(Some(g.plan.vertices), Some(g.vertices), reads)?,
                 transform: card_at(g.plan.transform, g.transform, reads)?,
             };
+            // Each decoded part: read where its copy holds it, written into
+            // its step of the ring, which DXR is given instead.
+            let decoded = [(g.plan.decode_indices, g.plan.indices, index_copy), (g.plan.decode_positions, Some(g.plan.vertices), Some(vertex_copy))];
+            for (n, (part, range, copy)) in decoded.into_iter().enumerate() {
+                let Some((from, part)) = part else { continue };
+                let (Some(((va, offset, _), cell)), Some(copy), Some((start, len))) = (ring.as_ref(), copy, range) else {
+                    return Err(Refused::NoCopy);
+                };
+                // (The part's reads from `from` on stay inside its range.)
+                let (src, base) = source_offset(&copy, from, len - (from - start))?;
+                let dst = u32::try_from(u64::from(*offset) + next).map_err(|_| Refused::NoRoom)?;
+                if n == 0 {
+                    at.indices = va + next;
+                } else {
+                    at.vertices = va + next;
+                }
+                items.extend(part.items(src, dst, *cell).into_iter().map(|item| (copy.clone(), base, item)));
+                let kind = match part {
+                    Part::Clusters { .. } => decode::CLUSTERS,
+                    Part::Plain { .. } => decode::PLAIN,
+                    Part::Positions { .. } => decode::POSITIONS,
+                };
+                counted[kind] += 1;
+                counted[decode::BYTES] += part.out_bytes();
+                next += part.out_bytes().next_multiple_of(DECODE_ALIGN);
+            }
             placement.descs.push(geometry_fill(&g.plan, at)?);
+        }
+        // The job list, its items side by side by the copy they read (one
+        // dispatch a run), written once into this frame's instance ring.
+        if let Some(((_, _, ring), _)) = ring {
+            items.sort_by_key(|(copy, _, _)| copy.id());
+            let bytes = (items.len() * ITEM_WORDS * 4) as u64;
+            let Some(space) = job_space(bytes) else {
+                decode::count(decode::NO_ROOM, 1);
+                return Err(Refused::NoRoom);
+            };
+            let mut runs: Vec<(Arc<Shadow>, u64, u32, u32)> = Vec::new();
+            for (n, (copy, base, item)) in items.iter().enumerate() {
+                // SAFETY: item n of the `bytes` handed out from `space.data`
+                // for this bottom level alone, written in order, never read.
+                unsafe { std::ptr::copy_nonoverlapping(item.as_ptr(), space.data.add(n * ITEM_WORDS), ITEM_WORDS) };
+                match runs.last_mut() {
+                    Some(run) if run.0.id() == copy.id() => run.3 = n as u32 + 1,
+                    _ => runs.push((copy.clone(), *base, n as u32, n as u32 + 1)),
+                }
+            }
+            // SAFETY: a live buffer.
+            let ring_va = unsafe { ring.GetGPUVirtualAddress() };
+            placement.decode = Some(decode::Job { jobs: space.va, jobs_buffer: space.buffer, ring, ring_va, runs, parts: counted });
         }
         Ok(placement)
     }
@@ -4339,12 +4690,34 @@ mod card {
             turn_off("the host's command list cannot build structures (no ID3D12GraphicsCommandList4)");
             return false;
         };
+        // The decode passes of the bottom levels that have one, and the pass
+        // they are recorded with. Never a build without its pass: the pass
+        // and the cells were there when its geometry was placed and neither
+        // is ever let go, so their absence is a state that cannot be, and
+        // turns the structures off before anything is recorded.
+        let decodes: Vec<&decode::Job> = jobs.iter().filter_map(|j| if let Of::Bottom(p) = &j.of { p.decode.as_ref() } else { None }).collect();
+        let decode_pass = match (decodes.is_empty(), HW.get().and_then(|hw| hw.decode.get()), decode::verdicts_va()) {
+            (true, _, _) => None,
+            (false, Some(pass), Some(verdicts)) => Some((pass, verdicts)),
+            _ => {
+                turn_off("the decode pass or its verdicts are gone while builds that need them are recorded");
+                return false;
+            }
+        };
         // What the builds read is brought up to date when the list is
-        // submitted, and what they name lives until it is reset.
+        // submitted, and what they name lives until it is reset (the decode
+        // pass's job list, its ring and every copy it reads too).
         for job in jobs {
             if let Of::Bottom(p) = &job.of {
                 for (copy, at, len) in &p.reads {
                     copy.refresh(host, *at, *len);
+                }
+                if let Some(d) = &p.decode {
+                    host.keep(&d.jobs_buffer);
+                    host.keep(&d.ring);
+                    for (copy, _, _, _) in &d.runs {
+                        host.keep(&copy.buffer);
+                    }
                 }
             }
             for buffer in &job.keep {
@@ -4419,6 +4792,37 @@ mod card {
                 };
             }
         }
+        // The decode pass of every bottom level that has one (after the
+        // barrier above, which orders it after the title's writes of what it
+        // reads), then its ring moved to what the builds read it as, as the
+        // card's ring of records is.
+        let mut decoded: Vec<&ID3D12Resource> = Vec::new();
+        if let Some(((root, pso), verdicts)) = decode_pass {
+            let stamp = if stamped { stamp_here_keyed(host, CALL_STAMP_HW_BOTTOM, 0) } else { None };
+            // SAFETY: a list being recorded; our root signature and pipeline,
+            // and every buffer the jobs name, kept above; the cells are ours
+            // for the run.
+            unsafe { decode::recorded(&host.list, (root, pso), verdicts, &decodes) };
+            if let Some(stamp) = stamp {
+                stamp_done(host, stamp);
+            }
+            patched = true;
+            for job in &decodes {
+                if !decoded.iter().any(|r| r.as_raw() == job.ring.as_raw()) {
+                    decoded.push(&job.ring);
+                }
+            }
+            for ring in &decoded {
+                // SAFETY: a list being recorded; the ring's buffers are kept above.
+                unsafe {
+                    host.list.ResourceBarrier(&[crate::host::transition(
+                        ring,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    )])
+                };
+            }
+        }
         for (kind, bottom) in [(CALL_STAMP_HW_BOTTOM, true), (CALL_STAMP_HW_TOP, false)] {
             if !jobs.iter().any(|j| j.bottom() == bottom) {
                 continue;
@@ -4460,9 +4864,9 @@ mod card {
             // SAFETY: as above.
             unsafe { host.list.ResourceBarrier(&[uav_barrier()]) };
         }
-        // The card ring back in the common state: a read state is not
-        // promoted to a write state again within the same list.
-        for ring in &rings {
+        // The card ring and the decode ring back in the common state: a read
+        // state is not promoted to a write state again within the same list.
+        for ring in rings.iter().chain(&decoded) {
             // SAFETY: as above.
             unsafe {
                 host.list.ResourceBarrier(&[crate::host::transition(
@@ -4505,10 +4909,11 @@ mod mirror {
     };
     use super::records::UNREAD_UNRECORDED;
     use super::{
-        BottomBuild, Entry, GeometryDesc, INSTANCE_BYTES, MIRRORED, Mirror, Over, PERFORM_UPDATE, Patched, RETRIES_A_CALL, Refused, Signature,
+        BottomBuild, Entry, GeometryDesc, HOLD, INSTANCE_BYTES, MIRRORED, Mirror, Over, PERFORM_UPDATE, Patched, RETRIES_A_CALL, Refused, Signature,
         StaticBuild, TOP_FLAGS, Tally, TopAs, TopBuild, TopTally, bottom_how, guides, kept_title_len, mirror, mirrored_said, mode, named_from_after, on, patch_instances,
         planned, records_in_upload, reusable, top_as, top_asked, topped_said,
     };
+    use super::decode;
     use super::leaves::{self, Fill, NOT_TRIANGLES, ONCE, leaves_hw, table_free, table_memory};
     use super::missing_trace::{self, Kind};
 
@@ -4722,27 +5127,15 @@ mod mirror {
             Ok(g) => g,
             Err(why) => return refuse(held, why),
         };
-        // A vertex stride past 4096 is refused in every mode
-        // ([`super::stride_built`]): the one seen is the title's compressed
-        // geometry, and the runs that built it (BOUND, CHECK) ended at the
-        // title's 30 s watchdog. Checked before `planned`, which looks up
-        // (and may make) host copies of what each geometry reads: none is
-        // wanted for a build refused anyway. With the trace on, the first
-        // are said with their geometry.
-        if let Err(why) = super::stride_built(geometries) {
-            missing_trace::stride_refused(want.dest, want.title_len, geometries, super::WIDE_STRIDE);
-            return refuse(held, why);
-        }
-        let placement = match planned(geometries, crate::shadow::find_any).and_then(place) {
+        // (With the trace on, the first bottom levels of the title's
+        // compressed geometry are said, decoded on the CPU.)
+        missing_trace::compressed(want.dest, want.title_len, geometries);
+        // Planned (a cluster stream's header read through the fault-safe
+        // reader) and placed, with the decode pass's part of it.
+        let placed = planned(geometries, crate::shadow::find_any, crate::memory::read_title_memory).and_then(|g| place(g, want.dest, frame));
+        let placement = match placed {
             Ok(p) => p,
-            Err(why) => {
-                // (With the trace on, the first refused for their stride
-                // are said with their geometry.)
-                if why == Refused::Stride {
-                    missing_trace::stride_refused(want.dest, want.title_len, geometries, super::WIDE_STRIDE);
-                }
-                return refuse(held, why);
-            }
+            Err(why) => return refuse(held, why),
         };
         // (No extent of the title's to key ours by: after the geometry, so
         // a refusal says the geometry's reason first.)
@@ -4780,7 +5173,16 @@ mod mirror {
         // build there, so naming still waits the whole hold after the move.
         let moved = held.is_some() && reused.is_none();
         let kept = reused.and(held.as_ref().map(|e| e.named_from));
-        let named_from = named_from_after(want.retried, moved, kept, frame);
+        let mut named_from = named_from_after(want.retried, moved, kept, frame);
+        // (At an address the decode pass found wrong before, not named until
+        // its own verdict is read, `HOLD` frames on, and one more for a frame
+        // that moves on mid-call: one whose verdict says anything is let go
+        // before any top level names it, `decode::Marks`.)
+        let cell = placement.cell;
+        if cell.is_some_and(|c| c.held) {
+            named_from = named_from.max(frame.saturating_add(HOLD + 1));
+            decode::count(decode::HELD, 1);
+        }
         // (A retried static's memory reused before its frame: never, by
         // `reusable`; carried all the same so its build is never built over
         // early whatever that rule becomes.)
@@ -4856,6 +5258,8 @@ mod mirror {
         entry.named_from = named_from;
         entry.retried = retried;
         entry.leaves = table;
+        // (The build its verdict cell is of, which the verdict names.)
+        entry.decoded_in = cell.map(|_| (want.dest, frame));
         Ok((job, entry, over))
     }
 
@@ -4983,10 +5387,60 @@ mod mirror {
 
     /// [`publish`] as of this frame, first thing in every call: a slot
     /// built too long ago stops being traced before any memory of ours its
-    /// top level names can be let go and taken again in the call.
+    /// top level names can be let go and taken again in the call. First,
+    /// the bottom levels the decode pass found something wrong in
+    /// ([`decode::flagged`]) are let go: the build the verdict was of,
+    /// wherever a compaction moved it or a clone copied it, and every later
+    /// build at its address ([`StructureMap::take_decoded`]; the address is
+    /// marked, and its builds from now on are held back until their own
+    /// verdict is read, `decode::Marks`), the slots that named them not
+    /// traced until built again, the cause noted as [`Refused::Stream`].
+    ///
+    /// What the pass wrote for them was walked till now, a triangle of
+    /// vertex 0 alone where anything was wrong: memory-safe, but not the
+    /// title's, and a hole the title's structure has not, so a walk could
+    /// have ended at a miss (or taken a bound) where the title's would hit.
+    /// That window is only open for bytes that changed after the builder's
+    /// call: at the call, every triangle is checked on the CPU and a stream
+    /// with any wrong is refused (`geometry_plan`), and once an address is
+    /// marked none of its builds is named before its verdict.
     fn slots_now() {
         let frame = crate::frame::current();
-        publish(&mut mirror(), frame);
+        let flagged = decode::flagged();
+        let mut said = Vec::new();
+        let gone: Vec<Entry> = {
+            let mut m = mirror();
+            let mut gone = Vec::new();
+            for f in &flagged {
+                let taken = m.map.take_decoded(f.dest, f.frame);
+                if taken.is_empty() {
+                    continue;
+                }
+                // (Each address one was held for is noted for the veto's
+                // causes: nothing of ours is there now.)
+                for (start, entry) in taken {
+                    m.map.refused(start, Refused::Stream);
+                    gone.push(entry);
+                }
+                said.push(*f);
+            }
+            let named_by = gone.iter().fold(0u16, |bits, e| bits | e.named_by);
+            m.slots.stale(named_by);
+            publish(&mut m, frame);
+            gone
+        };
+        // (Said, counted and let go outside the mirror's lock.)
+        for f in &said {
+            tracing::debug!(
+                "host ray tracing: the decode pass found the bottom level at {:#x} built in frame {} wrong ({:#x}): let go, with what it went into and the builds there since",
+                f.dest,
+                f.frame,
+                f.bits
+            );
+        }
+        decode::count(decode::FLAGGED, gone.len() as u64);
+        MIRRORED.refused[Refused::Stream.index()].fetch_add(gone.len() as u64, Relaxed);
+        let_go(gone);
     }
 
     /// One top level of ours for the title's `top` built in `frame`: its
@@ -5585,6 +6039,9 @@ mod mirror {
             }
         };
         let mut entry = Entry::new(dest_len.unwrap_or(from.title_len), alloc, from.signature.clone(), from.flags, frame, from.static_);
+        // (A copy of its source's geometry: let go with it if the decode
+        // pass's verdict on the source's build says anything.)
+        entry.decoded_in = from.decoded_in;
         let kept = {
             let mut m = mirror();
             // (Named by every slot built on the card until a verdict says which.)
@@ -5617,7 +6074,7 @@ mod mirror {
             let mut m = mirror();
             (m.map.len(), m.map.bytes(), m.retry.len(), m.map.take_cuts())
         };
-        format!("{}; {}", mirrored_said(frames, held, bytes, waiting, cuts), leaves::said(frames))
+        format!("{}; {}; {}", mirrored_said(frames, held, bytes, waiting, cuts), leaves::said(frames), decode::said(frames))
     }
 
     /// The top levels' part of the builder's stats line over `frames`
@@ -5640,7 +6097,7 @@ mod tests {
             kind: 0,
             flags: 1,
             transform: 0,
-            index_format: 53,
+            index_format: 57,
             vertex_format: 6,
             index_count: 300,
             vertex_count: 120,
@@ -5648,6 +6105,14 @@ mod tests {
             vertices: 0x2_0010_0000,
             vertex_stride: 12,
         }
+    }
+
+    /// A reader of title memory that holds zeros everywhere: plain indices
+    /// all name vertex 0 (and check), a cluster stream's header has no
+    /// groups (and is refused).
+    fn zeros(_: u64, into: &mut [u8]) -> bool {
+        into.fill(0);
+        true
     }
 
     /// Pool memory at `va`, `size` bytes, for map entries.
@@ -5722,45 +6187,104 @@ mod tests {
         assert_eq!(dxr_flags(0xffff_ff40, true), 0);
     }
 
-    /// Index formats: typeless 16 bits as unsigned, the known ones as they
-    /// are; vertex formats and strides DXR builds from.
+    /// Index formats: every indexed one as the decode pass's 32 bits, none
+    /// as none; vertex formats and strides built from, a stride its low 15
+    /// bits.
     #[test]
-    fn formats_and_strides_dxr_builds_from() {
-        assert_eq!(index_format(53), Some(57));
+    fn formats_and_strides_built_from() {
         assert_eq!(index_format(0), Some(0));
-        assert_eq!(index_format(42), Some(42));
-        assert_eq!(index_format(57), Some(57));
+        for format in [42, 53, 57] {
+            assert_eq!(index_format(format), Some(42), "{format}");
+        }
         for bad in [1, 41, 54, 56, 58, 0xFFFF] {
             assert_eq!(index_format(bad), None);
         }
-        for (format, stride) in [(6, 12), (6, 16), (16, 8), (10, 8), (34, 4), (13, 10), (37, 6), (6, 4096), (16, 0x8008), (6, 4100)] {
-            assert!(vertex_ok(format, stride), "{format} {stride}");
+        // (Bit 15 is the flip and nothing above it is read.)
+        for (format, stride) in [(6, 12), (6, 16), (16, 8), (10, 8), (34, 4), (13, 10), (37, 6), (6, 4096), (16, 0x8008), (6, 0x800C), (6, 0x1_000C)] {
+            assert!(vertex_ok(format, stride), "{format} {stride:#x}");
         }
-        // No stride; part of a component; past 32 bits; unknown formats.
-        for (format, stride) in [(6, 0), (6, 14), (34, 3), (6, 1 << 32), (11, 8), (24, 4), (99, 12)] {
-            assert!(!vertex_ok(format, stride), "{format} {stride}");
+        // No stride; part of a component; nothing but the flip or high
+        // bits; quantized positions off a dword; unknown formats.
+        for (format, stride) in [(6, 0), (6, 14), (34, 3), (6, 1 << 32), (6, 0x8000), (16, 0x8006), (11, 8), (24, 4), (99, 12)] {
+            assert!(!vertex_ok(format, stride), "{format} {stride:#x}");
         }
     }
 
-    /// A stride past 4096 is planned but never built, in any mode: one such
-    /// geometry refuses the whole bottom level for its stride.
+    /// Quantized positions plan from their header on, 32 bytes before
+    /// vertex 0, at the stride's low 15 bits, and DXR is given the decode
+    /// pass's three floats 12 bytes apart.
     #[test]
-    fn wide_strides_are_never_built() {
-        let g = triangles();
-        // The plain strides, up to 4096: built.
-        assert_eq!(stride_built(&[g]), Ok(()));
-        assert_eq!(stride_built(&[GeometryDesc { vertex_stride: 4096, ..g }]), Ok(()));
-        // (No geometry at all is not this check's to refuse.)
-        assert_eq!(stride_built(&[]), Ok(()));
-        // Run F's 0x8008 and the first past 4096: refused, alone or among
-        // plain ones, wherever it lies.
-        let wide = GeometryDesc { vertex_format: 16, vertex_stride: 0x8008, ..g };
-        assert_eq!(stride_built(&[wide]), Err(Refused::Stride));
-        assert_eq!(stride_built(&[GeometryDesc { vertex_stride: 4100, ..g }]), Err(Refused::Stride));
-        assert_eq!(stride_built(&[g, g, wide]), Err(Refused::Stride));
-        assert_eq!(stride_built(&[wide, g]), Err(Refused::Stride));
-        // (Yet it still plans, so the missing trace can say where it reads.)
-        assert!(geometry_plan(&wide).is_ok());
+    fn quantized_positions_plan_their_header() {
+        let g = GeometryDesc { vertex_format: 16, vertex_stride: 0x8008, index_format: 0, indices: 0, index_count: 0, vertex_count: 9, ..triangles() };
+        let plan = geometry_plan(&g, zeros).unwrap();
+        assert_eq!(plan.vertices, (0x2_0010_0000 - 32, 32 + 8 * 8 + 8));
+        assert_eq!((plan.vertex_format, plan.vertex_stride, plan.vertex_count), (6, 12, 9));
+        assert_eq!(plan.decode_positions, Some((0x2_0010_0000 - 32, decode::Part::Positions { vertices: 9, stride: 8 })));
+        assert_eq!((plan.indices, plan.decode_indices), (None, None));
+        // With plain indices: those decoded too.
+        let indexed = geometry_plan(&GeometryDesc { vertex_format: 16, vertex_stride: 8, ..triangles() }, zeros).unwrap();
+        assert_eq!(indexed.decode_indices, Some((0x2_0000_1000, decode::Part::Plain { bytes: 2, triangles: 100, vertex_count: 120 })));
+        // A header below address 0, and vertices off a dword.
+        assert_eq!(geometry_plan(&GeometryDesc { vertices: 16, ..g }, zeros), Err(Refused::Unread));
+        assert_eq!(geometry_plan(&GeometryDesc { vertices: 0x2_0010_0002, ..g }, zeros), Err(Refused::Align));
+    }
+
+    /// A cluster stream plans as long as its header says, with the
+    /// stride's flip, read whole and every triangle checked; one that does
+    /// not read, is off a dword or has a triangle the pass would write as
+    /// vertex 0 alone is refused, and so are plain indices past the vertex
+    /// count.
+    #[test]
+    fn a_cluster_stream_plans_as_its_header_says() {
+        let entries: Vec<u16> = (0..120).collect();
+        let tris: Vec<(u32, [u32; 3])> = (0..100).map(|t| (0, [t, t + 1, t + 2])).collect();
+        let bytes = decode::tests::stream(&[0], &tris, &entries);
+        let g = GeometryDesc { index_format: 53, vertex_stride: 0x800C, ..triangles() };
+        let plan = geometry_plan(&g, decode::tests::memory(0x2_0000_1000, &bytes)).unwrap();
+        assert_eq!(plan.indices, Some((0x2_0000_1000, bytes.len() as u64)));
+        let stream = decode::Stream { groups: 1, triangles: 100, entries: 120 };
+        assert_eq!(plan.decode_indices, Some((0x2_0000_1000, decode::Part::Clusters { stream, flip: true, vertex_count: 120 })));
+        assert_eq!((plan.index_format, plan.index_count, plan.vertex_format, plan.vertex_stride), (42, 300, 6, 12));
+        assert_eq!(plan.vertices, (0x2_0010_0000, 119 * 12 + 12));
+        // Not readable, not this geometry's (another index count), off a dword.
+        assert_eq!(geometry_plan(&g, zeros), Err(Refused::Stream));
+        assert_eq!(geometry_plan(&GeometryDesc { index_count: 297, ..g }, decode::tests::memory(0x2_0000_1000, &bytes)), Err(Refused::Stream));
+        assert_eq!(geometry_plan(&GeometryDesc { indices: 0x2_0000_1002, ..g }, zeros), Err(Refused::Align));
+        // (A geometry refused for anything else reads nothing.)
+        let mut read = 0;
+        let counted = |_: u64, _: &mut [u8]| {
+            read += 1;
+            false
+        };
+        assert_eq!(geometry_plan(&GeometryDesc { vertex_format: 11, ..g }, counted), Err(Refused::VertexFormat));
+        assert_eq!(read, 0);
+        // A triangle the pass would write as vertex 0 alone, each way: a
+        // vertex past the count (entry 101, the last triangle's third,
+        // names vertex 120), an entry past the table, a group the stream has
+        // not. Refused at the call, so ours never holds the hole.
+        let mut past = entries.clone();
+        past[101] = 120;
+        let bad_vertex = decode::tests::stream(&[0], &tris, &past);
+        let mut bad_entry = tris.clone();
+        bad_entry[50] = (0, [0, 1, 127]);
+        let bad_entry = decode::tests::stream(&[0], &bad_entry, &entries);
+        let mut bad_group = tris.clone();
+        bad_group[99] = (1, [0, 1, 2]);
+        let bad_group = decode::tests::stream(&[0], &bad_group, &entries);
+        for bad in [&bad_vertex, &bad_entry, &bad_group] {
+            assert_eq!(geometry_plan(&g, decode::tests::memory(0x2_0000_1000, bad)), Err(Refused::Stream));
+        }
+        // (The same stream over one vertex more is whole again.)
+        assert!(geometry_plan(&GeometryDesc { vertex_count: 121, ..g }, decode::tests::memory(0x2_0000_1000, &bad_vertex)).is_ok());
+        // Plain indices: each below the vertex count, or refused; and ones
+        // that do not read.
+        let plain = triangles();
+        let indices = |last: u16| -> Vec<u8> { (0..300u16).map(|i| if i == 299 { last } else { i % 120 }).flat_map(u16::to_le_bytes).collect() };
+        let good = indices(119);
+        assert!(geometry_plan(&plain, decode::tests::memory(0x2_0000_1000, &good)).is_ok());
+        let past = indices(120);
+        assert_eq!(geometry_plan(&plain, decode::tests::memory(0x2_0000_1000, &past)), Err(Refused::Stream));
+        assert_eq!(geometry_plan(&plain, decode::tests::memory(0x2_0000_1000, &good[..598])), Err(Refused::Stream));
     }
 
     /// A plan's ranges are what the geometry reads; boxes and descriptions
@@ -5768,21 +6292,27 @@ mod tests {
     #[test]
     fn a_geometrys_plan_is_what_it_reads() {
         let g = triangles();
-        let plan = geometry_plan(&g).unwrap();
+        let plan = geometry_plan(&g, zeros).unwrap();
         assert_eq!(plan.indices, Some((0x2_0000_1000, 600)));
         assert_eq!(plan.vertices, (0x2_0010_0000, 119 * 12 + 12));
         assert_eq!(plan.transform, None);
-        assert_eq!((plan.index_format, plan.index_count, plan.vertex_count, plan.flags), (57, 300, 120, 1));
-        // Run F's v16 with a stride of 0x8008 plans as it reads.
-        let wide = geometry_plan(&GeometryDesc { vertex_format: 16, vertex_stride: 0x8008, ..g }).unwrap();
-        assert_eq!(wide.vertices, (0x2_0010_0000, 119 * 0x8008 + 8));
-        // With a transform, without indices, two floats with a longer stride.
-        let plain = GeometryDesc { transform: 0x3_0000_0040, index_format: 0, index_count: 7, indices: 0, vertex_count: 9, vertex_format: 16, vertex_stride: 24, ..g };
-        let plan = geometry_plan(&plain).unwrap();
+        assert_eq!((plan.index_format, plan.index_count, plan.vertex_count, plan.flags), (42, 300, 120, 1));
+        assert_eq!(plan.decode_indices, Some((0x2_0000_1000, decode::Part::Plain { bytes: 2, triangles: 100, vertex_count: 120 })));
+        assert_eq!(plan.decode_positions, None);
+        // Run F's v16 with a stride of 0x8008 plans as it reads: 8 apart
+        // from the header on.
+        let wide = geometry_plan(&GeometryDesc { vertex_format: 16, vertex_stride: 0x8008, ..g }, zeros).unwrap();
+        assert_eq!(wide.vertices, (0x2_0010_0000 - 32, 32 + 119 * 8 + 8));
+        // With a transform, without indices, three floats with a longer stride.
+        let plain = GeometryDesc { transform: 0x3_0000_0040, index_format: 0, index_count: 7, indices: 0, vertex_count: 9, vertex_stride: 24, ..g };
+        let plan = geometry_plan(&plain, zeros).unwrap();
         assert_eq!(plan.indices, None);
-        assert_eq!((plan.index_format, plan.index_count), (0, 0));
-        assert_eq!(plan.vertices, (0x2_0010_0000, 8 * 24 + 8));
+        assert_eq!((plan.index_format, plan.index_count, plan.decode_indices), (0, 0, None));
+        assert_eq!((plan.vertices, plan.vertex_stride), ((0x2_0010_0000, 8 * 24 + 12), 24));
         assert_eq!(plan.transform, Some((0x3_0000_0040, 48)));
+        // 16-bit indices from half a dword in: the dwords around them read.
+        let half = geometry_plan(&GeometryDesc { indices: 0x2_0000_1002, index_count: 3, ..g }, zeros).unwrap();
+        assert_eq!(half.indices, Some((0x2_0000_1000, 8)));
         // Each refusal for its own reason.
         let refused = [
             (GeometryDesc { kind: 1, ..g }, Refused::Boxes),
@@ -5795,11 +6325,12 @@ mod tests {
             (GeometryDesc { index_count: (1 << 26) + 3, ..g }, Refused::Unread),
             (GeometryDesc { index_format: 54, ..g }, Refused::IndexFormat),
             (GeometryDesc { vertex_format: 11, ..g }, Refused::VertexFormat),
-            (GeometryDesc { vertex_format: 16, vertex_stride: 0x1_0000_0008, ..g }, Refused::Stride),
+            (GeometryDesc { vertex_format: 16, vertex_stride: 0x8006, ..g }, Refused::Stride),
+            (GeometryDesc { vertex_stride: 0x8000, ..g }, Refused::Stride),
             (GeometryDesc { vertices: u64::MAX - 3, ..g }, Refused::Unread),
         ];
         for (desc, why) in refused {
-            assert_eq!(geometry_plan(&desc), Err(why), "{desc:?}");
+            assert_eq!(geometry_plan(&desc, zeros), Err(why), "{desc:?}");
         }
     }
 
@@ -5821,11 +6352,11 @@ mod tests {
             GeometryDesc { index_format: 0, indices: 0, vertex_count: 121, ..g },
         ];
         for desc in refused {
-            assert_eq!(geometry_plan(&desc), Err(Refused::Align), "{desc:?}");
+            assert_eq!(geometry_plan(&desc, zeros), Err(Refused::Align), "{desc:?}");
         }
         // Halves at two bytes and 32-bit indices at four are aligned.
-        assert!(geometry_plan(&GeometryDesc { vertex_format: 34, vertex_stride: 4, vertices: 0x2_0010_0002, ..g }).is_ok());
-        assert!(geometry_plan(&GeometryDesc { index_format: 42, indices: 0x2_0000_1004, ..g }).is_ok());
+        assert!(geometry_plan(&GeometryDesc { vertex_format: 34, vertex_stride: 4, vertices: 0x2_0010_0002, ..g }, zeros).is_ok());
+        assert!(geometry_plan(&GeometryDesc { index_format: 42, indices: 0x2_0000_1004, ..g }, zeros).is_ok());
     }
 
     /// Every reason has a name of its own and its place in `ALL`.
@@ -5842,16 +6373,18 @@ mod tests {
     }
 
     /// An update keeps the shape: positions and addresses may change,
-    /// counts, formats, flags and the transform's presence may not; typeless
-    /// and unsigned 16-bit indices are the same build.
+    /// counts, formats, flags and the transform's presence may not; a
+    /// cluster stream, 16-bit and 32-bit indices are each another shape,
+    /// though all are built from 32-bit ones.
     #[test]
     fn a_signature_says_when_an_update_may_be_done() {
         let g = triangles();
         let base = Signature::of(&[g, g]);
         let moved = Signature::of(&[GeometryDesc { vertices: 0x5_0000_0000, indices: 0x5_1000_0000, vertex_stride: 16, ..g }, g]);
         assert!(base.same(&moved));
-        assert!(base.same(&Signature::of(&[GeometryDesc { index_format: 57, ..g }, g])));
         for changed in [
+            Signature::of(&[GeometryDesc { index_format: 53, ..g }, g]),
+            Signature::of(&[GeometryDesc { index_format: 42, ..g }, g]),
             Signature::of(&[g]),
             Signature::of(&[g, g, g]),
             Signature::of(&[GeometryDesc { vertex_count: 121, ..g }, g]),
@@ -5862,6 +6395,14 @@ mod tests {
         ] {
             assert!(!base.same(&changed), "{changed:?}");
         }
+        // A cluster stream's flip is part of its shape (its decoded indices
+        // change with it); a stride's low bits are not, and plain indices
+        // are not touched by the flip.
+        let stream = GeometryDesc { index_format: 53, vertex_stride: 0x0008, ..g };
+        let flipped = GeometryDesc { vertex_stride: 0x8008, ..stream };
+        assert!(!Signature::of(&[stream]).same(&Signature::of(&[flipped])));
+        assert!(Signature::of(&[flipped]).same(&Signature::of(&[GeometryDesc { vertex_stride: 0x800C, ..flipped }])));
+        assert!(Signature::of(&[g]).same(&Signature::of(&[GeometryDesc { vertex_stride: g.vertex_stride | 0x8000, ..g }])));
         // (No geometry: nothing to update.)
         assert!(!Signature::of(&[]).same(&Signature::of(&[])));
     }
@@ -5922,6 +6463,54 @@ mod tests {
         // In place (a compaction into its own start): just shorter.
         assert_eq!(map.alias(0x8000, 0x180, 0x8000), Some(vec![]));
         assert_eq!(map.get(0x8000).unwrap().title_len, 0x180);
+    }
+
+    /// The decode pass's verdict on a build lets go of every structure that
+    /// build went into and of every later build at its address: the title
+    /// builds most bottom levels again every frame, so what is there when
+    /// the verdict is read (`HOLD` frames on) is always newer than the build
+    /// it is of. Builds older than it, and those at other addresses, stay.
+    #[test]
+    fn a_verdict_lets_go_of_its_build_wherever_it_went() {
+        let dest = 0x1000;
+        let decoded = |frame: u64, at: u64| {
+            let mut e = entry(0x400, frame, false);
+            e.decoded_in = Some((at, frame));
+            e
+        };
+        // Built in frame 10, then again in each of the next HOLD frames
+        // (the last is what stands there when frame 10's verdict is read).
+        let mut map = StructureMap::default();
+        map.insert(dest, decoded(10, dest)).unwrap();
+        for frame in 11..=10 + HOLD {
+            let dropped = map.insert(dest, decoded(frame, dest)).unwrap();
+            assert_eq!(dropped.len(), 1, "frame {frame}");
+        }
+        assert_eq!(map.get(dest).unwrap().built_frame, 10 + HOLD);
+        let gone = map.take_decoded(dest, 10);
+        assert_eq!(gone.iter().map(|(at, e)| (*at, e.built_frame)).collect::<Vec<_>>(), vec![(dest, 10 + HOLD)]);
+        assert!(map.get(dest).is_none());
+        // Moved by a compaction, copied by a clone (which keeps its source's
+        // build), and built again at the address after either: all go.
+        let mut map = StructureMap::default();
+        map.insert(dest, decoded(12, dest)).unwrap();
+        map.alias(0x8000, 0x200, dest).unwrap();
+        let mut cloned = entry(0x100, 14, false);
+        cloned.decoded_in = Some((dest, 10));
+        map.insert(0x9000, cloned).unwrap();
+        map.insert(dest, decoded(15, dest)).unwrap();
+        // Not: an older build's compacted copy, a build at another address
+        // in the same frame, one the pass wrote nothing for.
+        map.insert(0xA000, decoded(9, dest)).unwrap();
+        map.insert(0xB000, decoded(10, 0x2000)).unwrap();
+        map.insert(0xC000, entry(0x100, 11, false)).unwrap();
+        let mut gone: Vec<u64> = map.take_decoded(dest, 10).into_iter().map(|(at, _)| at).collect();
+        gone.sort_unstable();
+        assert_eq!(gone, vec![dest, 0x8000, 0x9000]);
+        assert!(map.get(0xA000).is_some() && map.get(0xB000).is_some() && map.get(0xC000).is_some());
+        // Nothing for a verdict at no address, or one nothing holds.
+        assert!(map.take_decoded(0, 10).is_empty());
+        assert!(map.take_decoded(0x5000, 10).is_empty());
     }
 
     /// Only what no top level named for `HOLD` frames goes, built ones before
@@ -6798,33 +7387,38 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_plan_fills_dxrs_description() {
-        let plan = geometry_plan(&GeometryDesc { transform: 0x3_0000_0040, ..triangles() }).unwrap();
-        let at = Placed { indices: 0x9_0000_0002, vertices: 0x9_1000_0004, transform: 0x9_2000_0010 };
+        let plan = geometry_plan(&GeometryDesc { transform: 0x3_0000_0040, ..triangles() }, zeros).unwrap();
+        let at = Placed { indices: 0x9_0000_0004, vertices: 0x9_1000_0004, transform: 0x9_2000_0010 };
         let desc = geometry_fill(&plan, at).unwrap();
         // SAFETY: a triangle description fills the union's triangles.
         let t = unsafe { desc.Anonymous.Triangles };
         assert_eq!((desc.Type.0, desc.Flags.0), (0, 1));
-        assert_eq!((t.IndexFormat.0, t.VertexFormat.0, t.IndexCount, t.VertexCount), (57, 6, 300, 120));
-        assert_eq!((t.IndexBuffer, t.VertexBuffer.StartAddress, t.VertexBuffer.StrideInBytes, t.Transform3x4), (0x9_0000_0002, 0x9_1000_0004, 12, 0x9_2000_0010));
-        for bad in [Placed { indices: 0x9_0000_0001, ..at }, Placed { vertices: 0x9_1000_0002, ..at }, Placed { transform: 0x9_2000_0008, ..at }, Placed { vertices: 0, ..at }] {
+        // (The indices are the decode pass's 32 bits.)
+        assert_eq!((t.IndexFormat.0, t.VertexFormat.0, t.IndexCount, t.VertexCount), (42, 6, 300, 120));
+        assert_eq!((t.IndexBuffer, t.VertexBuffer.StartAddress, t.VertexBuffer.StrideInBytes, t.Transform3x4), (0x9_0000_0004, 0x9_1000_0004, 12, 0x9_2000_0010));
+        for bad in [Placed { indices: 0x9_0000_0002, ..at }, Placed { vertices: 0x9_1000_0002, ..at }, Placed { transform: 0x9_2000_0008, ..at }, Placed { vertices: 0, ..at }] {
             assert!(matches!(geometry_fill(&plan, bad), Err(Refused::Align)));
         }
         let veto = veto_box();
         assert!(veto.MinX < -1e29 && veto.MaxZ > 1e29);
     }
 
-    /// DXR sizes a bottom level whose vertices are 0x8008 bytes apart (run
-    /// F's v16 geometry), on a card with ray tracing; nothing is built.
+    /// DXR sizes a bottom level of run F's v16 geometry (a stride of 0x8008)
+    /// as the decode pass hands it over: 32-bit indices and three floats 12
+    /// bytes apart, on a card with ray tracing; nothing is built.
     #[cfg(windows)]
     #[test]
-    fn dxr_sizes_a_stride_past_4096() {
+    fn dxr_sizes_a_decoded_geometry() {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::core::Interface;
         let g = GeometryDesc { vertex_format: 16, vertex_stride: 0x8008, ..triangles() };
-        let plan = geometry_plan(&g).unwrap();
+        let plan = geometry_plan(&g, zeros).unwrap();
         let at = Placed { indices: 0x9_0000_1000, vertices: 0x9_1000_0000, transform: 0 };
         let desc = geometry_fill(&plan, at).unwrap();
+        // SAFETY: a triangle description fills the union's triangles.
+        let t = unsafe { desc.Anonymous.Triangles };
+        assert_eq!((t.IndexFormat.0, t.VertexFormat.0, t.VertexBuffer.StrideInBytes), (42, 6, 12));
         // SAFETY: a device of our own, asked for its features and sizes; the
         // description lives for the call.
         unsafe {
@@ -6925,22 +7519,26 @@ mod tests {
         let geometries = [triangles(), moved];
         // Every range has a copy: the copies are what `find` was asked, in order.
         let mut asked = Vec::new();
-        let got = planned(&geometries, |at, len| {
-            asked.push((at, len));
-            Some(at)
-        })
+        let got = planned(
+            &geometries,
+            |at, len| {
+                asked.push((at, len));
+                Some(at)
+            },
+            zeros,
+        )
         .unwrap();
         assert_eq!(got.len(), 2);
         assert_eq!((got[0].indices, got[0].vertices, got[0].transform), (Some(0x2_0000_1000), 0x2_0010_0000, None));
         assert_eq!((got[1].indices, got[1].transform), (None, Some(0x3_0000_0040)));
         assert_eq!(asked, vec![(0x2_0000_1000, 600), (0x2_0010_0000, 119 * 12 + 12), (0x2_0010_0000, 5 * 12 + 12), (0x3_0000_0040, 48)]);
         // A range no copy holds: none of the level is built.
-        assert_eq!(planned(&geometries, |at, _| (at != 0x3_0000_0040).then_some(at)).err(), Some(Refused::NoCopy));
-        assert_eq!(planned(&geometries, |at, _| (at != 0x2_0010_0000).then_some(at)).err(), Some(Refused::NoCopy));
+        assert_eq!(planned(&geometries, |at, _| (at != 0x3_0000_0040).then_some(at), zeros).err(), Some(Refused::NoCopy));
+        assert_eq!(planned(&geometries, |at, _| (at != 0x2_0010_0000).then_some(at), zeros).err(), Some(Refused::NoCopy));
         // A geometry refused says its own reason; no geometry is the layout's.
         let boxes = GeometryDesc { kind: 1, ..triangles() };
-        assert_eq!(planned(&[triangles(), boxes], |at, _| Some(at)).err(), Some(Refused::Boxes));
-        assert_eq!(planned(&[], |at, _| Some(at)).err(), Some(Refused::Layout));
+        assert_eq!(planned(&[triangles(), boxes], |at, _| Some(at), zeros).err(), Some(Refused::Boxes));
+        assert_eq!(planned(&[], |at, _| Some(at), zeros).err(), Some(Refused::Layout));
     }
 
     /// The title's update is ours only over ours of the same flags and
@@ -6989,7 +7587,7 @@ mod tests {
         // The second's vertices have no copy any more: refused for good.
         let gone = 0x2_0011_0000;
         let replanned: Vec<Result<usize, Refused>> =
-            taken.iter().map(|b| planned(&b.geometries, |at, _| (at != gone).then_some(at)).map(|g| g.len())).collect();
+            taken.iter().map(|b| planned(&b.geometries, |at, _| (at != gone).then_some(at), zeros).map(|g| g.len())).collect();
         assert_eq!(replanned[0], Ok(1));
         assert_eq!(replanned[1], Err(Refused::NoCopy));
         assert!(replanned[2..].iter().all(|r| *r == Ok(1)));

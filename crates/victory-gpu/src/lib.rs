@@ -151,6 +151,10 @@ pub use host::call_stamps::{
 /// described once (`rt`), for the builder's interposer in victory-hle, with
 /// what it hands over of a bottom or top level and why one could not be read.
 pub use rt::{BottomBuild, GeometryDesc, InstanceRecord, Refused as RtRefused, TopBuild};
+/// How the title's builder library reads two of the formats it names
+/// (`rt`'s decode): the stride's bits that are stride, the quantized
+/// positions' header before vertex 0, and a cluster stream's bytes.
+pub use rt::decode::{QUANTIZED_HEADER as RT_QUANTIZED_HEADER, STRIDE_BITS as RT_STRIDE_BITS, stream_len as rt_cluster_stream_len};
 /// The hardware's bottom and top levels mirrored from the builder's calls
 /// (`rt`): builds and updates, unpacked statics, the title's copies, and the
 /// stats line's clauses of them.

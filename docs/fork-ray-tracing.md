@@ -52,10 +52,13 @@ no bytes they can read, and what the title shades after a hit is read from its
 own nodes (below, "The title's two walks" and "The hardware path"). The
 geometry is only partly hidden. At the builder's calls the title does
 describe its dynamic geometry and instances in Direct3D's own records:
-56-byte geometry descriptions with index format 53 (16-bit, typeless) or 57
-and vertex format 6 or 16, read as such in runs B, C and F (`unread` 0 in
-the world, 1 to 2 a frame while streaming), and 64-byte instance records for
-the top levels. What its builds
+56-byte geometry descriptions with index format 53 or 57 and vertex format
+6 or 16, read as such in runs B, C and F (`unread` 0 in the world, 1 to 2 a
+frame while streaming), and 64-byte instance records for the top levels.
+Two of those numbers are Direct3D's but not what the title's builder
+library reads them as: index format 53 is a cluster stream of the
+library's own and vertex format 16 a quantized position, with bit 15 of the
+stride a winding flip ("Compressed geometry", below). What its builds
 never describe are the static world's structures, which ship packed in the
 console's node format; their unpackings name geometry descriptions too, but
 whether those read as Direct3D's is not known yet (the `statics` clause of
@@ -496,20 +499,17 @@ In `crates/victory-gpu/src/rt.rs` and `rt_leaves.rs`, hooks in
    over (top-level slots no longer traced, waiting builds forgotten) is
    bounded by the same length (`StructureMap::compacted_len`), so a
    waiting static past the cut, never rebuilt by the title, is not lost.
-   A stride is planned up to DXR's 32 bits (`STRIDE_MOST`), but a bottom
-   level with a stride past 4096 is refused in every mode (`stride_built`,
-   `refused (stride)`). The one seen, v16 at 0x8008, is the title's
-   compressed geometry: its "indices" run to 63487 over 104 "vertices",
-   and neither range lies in a title buffer (`NoBuffer`, not the
-   `OneBuffer` expected). BOUND and the CHECK modes once built it, and DXR
-   would read some 2 GB past the copy of the vertices. Of the day's 8 runs,
-   the only two with such a build both ended 30-31 s after it (a write to 0
-   at the title's own 30 s watchdog), with the card's log lines stopping
-   some 3 s after the build: consistent with the card never finishing the
-   frame, though no fence wait was measured to show it. Refused, the top
-   levels naming it are vetoed, as in ON. A refusal (by
-   reason: unread, boxes, index or vertex format, stride, alignment, no host
-   copy, no room, ...) leaves nothing of ours at the address.
+   Every indexed or quantized geometry is decoded on the card before it is
+   built ("Compressed geometry", below). Before that, the stride 0x8008
+   (v16) was taken as it stood: BOUND and the CHECK modes built it, and DXR
+   would read some 2 GB past the copy of the vertices. Of that day's 8
+   runs, the only two with such a build both ended 30-31 s after it (a
+   write to 0 at the title's own 30 s watchdog), with the card's log lines
+   stopping some 3 s after the build: consistent with the card never
+   finishing the frame, though no fence wait was measured to show it. A
+   refusal (by reason: unread, boxes, index or vertex format, stride,
+   alignment, no host copy, no room, stream, ...) leaves nothing of ours at
+   the address.
 2. **When a top level may name ours** (`Entry::named_from`). A static from
    the retry queue, and ours moved to new memory, are named by top levels
    only 8 frames (`HOLD`) on: no build of the title's orders theirs ahead of
@@ -625,8 +625,93 @@ read, ours at the source moved by its own length) and after `dropped`
 compacted-size race), `trimmed T a frame
 (compactions cut to their source C)` (ours cut short where a structure put
 in begins instead of being dropped, and compactions keyed no longer than
-ours at their source). Bottom levels with a stride past 4096 are counted
-under `refused a frame` as `stride`.
+ours at their source). Bottom levels whose cluster stream does not read or
+check, whose indices name past their vertices, or that the decode pass
+found wrong (below), are counted under `refused a frame` as `stream`. The
+bottom clause ends with the decode pass's own: `decoded a frame: streams S,
+plain indices P, positions Q (M MiB), checked on the CPU C MiB in T ms, let
+go by the card's verdict F, held for it H, no room R`.
+
+### Compressed geometry
+
+Read off the triangle loaders of the title's builder library (its build
+and its update loader read alike), and checked against the headers a run
+of the missing trace said (`rt_decode.rs` describes it word by word):
+
+- **Index format 53 is a cluster stream.** A 12-byte header (the groups G
+  in bits 0-16 of dword 0, the triangles T, the entries E of the entry
+  table), G groups of 16 bytes (a group's first entry is the low 16 bits of
+  its dword 1, with bit 14 of its dword 0 as bit 16), T dwords a triangle
+  (three 7-bit entries of its group, the group in bits 21-31), then the
+  entry table of 16-bit vertex indices.
+- **Bit 15 of the stride is a winding flip**: every format steps by the
+  stride's low 15 bits, and a stream's triangles with the bit set have
+  their first and third vertex swapped. Run F's 0x8008 is a stride of 8,
+  flipped.
+- **Vertex format 16 is a quantized position.** 32 bytes before vertex 0
+  hold a base (three floats), an order (dword) and a scale (three floats);
+  a vertex is two dwords holding 24, 24 and 16 bits; a coordinate is the
+  bits times the scale, rounded, plus the base, rounded (the build loader's
+  two operations are not fused); order 0 swaps x and z, order 1 gives (y,
+  z, x).
+
+Until this was read off the library, every v6/i53 bottom level of ours was
+built from the stream's bytes taken as plain 16-bit indices, and the v16
+ones were refused for their stride.
+
+Now every indexed geometry, and every quantized one, is built from what a
+compute pass writes into card memory of ours (the decode ring, a 16 MiB
+region a frame to begin with, made twice as large when one runs out, up to
+256 MiB), recorded in the same list after the barrier that orders our
+builds after the title's work and before the builds: 32-bit indices for a
+stream or for plain 16- or 32-bit ones, and three floats 12 bytes apart for
+quantized positions. The CPU reads a stream's header and its groups,
+through the fault-safe reader, when the bottom level is planned; the
+stream is refused (`stream`) when those do not read or do not check (the
+groups 1 to 2048, three indices a triangle as the description counts them,
+an entry table of at least one entry that every group's first entry lies
+in and no longer than a triangle could reach). It then reads the rest of
+the stream, or the plain indices, and checks every triangle as the pass
+will: one that names a group the stream has not, an entry past its table or
+a vertex past the vertex count refuses the bottom level (`stream`), at the
+builder's call, so its top levels get the veto. (The pass's verdict comes 8
+frames late, and a top level can name the bottom level before then: a
+triangle written as vertex 0 alone is a hole the title's structure has not,
+where a walk of ours could end at a miss, or take a bound, where the
+title's would hit.) The pass reads the stream,
+the indices and the positions where the host copies of title memory hold
+them, each read inside the range planned for it (so inside what the
+submission brings up to date), and checks every index it writes against
+the geometry's vertex count: a triangle that names a group the stream has
+not, an entry past its table or a vertex past the vertex count is written
+as vertex 0 alone, and the bottom level's verdict cell is told. No build of
+ours is handed an index past its vertices, so none reads past its copy;
+plain indices go through the pass for that alone. The pass reads the copies
+as shader resources, the state the builds read them in (a copy holds a
+whole title buffer: a stream and vertices built from as they lie can share
+one), and is set up once a call's builds, its items over one copy that lie
+side by side in the instance ring dispatched together. After the CPU's check,
+the pass only finds anything for bytes that changed between the builder's
+call and the submission, when the card's copy is taken. A bottom level
+whose cell said anything is let go when its verdict is read, 8 frames on
+(`HOLD`), and so is every structure that build went into (a compaction's
+move, a clone's copy) and every later build at its address (the title
+builds most bottom levels again every frame, so what stands there by then
+is always newer than the build the verdict is of); the slots that named
+them are not traced until built again, and they are counted as `stream`.
+The address is marked: every build there from then on is held back from
+the top levels (`held for it`) until its own verdict has been read, and the
+mark goes at the first clean one. What the walks saw of a bottom level so
+let go, in between, was memory-safe but not the title's: there the veto's
+guarantee does not hold, for at most those 8 frames, and only for bytes
+that changed after the call.
+
+The pass is checked against a reference on the CPU, on the card, word for
+word (`rt_decode.rs`'s tests, over a stream of our own encoder, plain
+indices and the three orders). What is not checked: the update loader's
+multiply and add are ones its compiler was allowed to fuse, so where the
+title's updates of quantized geometry differ from its builds by a rounding,
+ours are built as its builds are.
 
 The other veto reasons are the build's own refusals; `instances` is a top
 level whose count is 0 or above the slot's 32,768, `not in upload` one whose
@@ -683,22 +768,22 @@ What is said:
   shader of the title wrote there may not be in it).
 - `inside another #N A: in ours for S (..) at offset O; ...`, with the
   memory line and the history of both A and S. For the first 32.
-- `wide stride #N D (L bytes): geometry g of n: kind .. stride .. ; refused
-  as ..; words [14 dwords]`, `wide stride D inferred: ...` (formats, the
-  indices' range and first values against the vertex count), `wide stride D
-  vertex 0 at V: [16 floats]` and one line a candidate stride (its own, its
-  low 12, 15 and 16 bits, its bits from 16 up, and 8, 12, 16, 24, 32, 48
-  bytes) with the vertices' range under it and among the title's buffers and
-  the 64 bytes of vertices 1 and 2 as floats. For the first 16 bottom levels
-  refused for their stride.
+- `compressed #N D (L bytes): geometry g of n: flags .. stride .. (step s,
+  flip f); words [14 dwords]`, then `compressed D stream at I: groups ..
+  triangles .. entries .. (B bytes); triangle 0 ..` (the stream's header
+  and its first triangle decoded on the CPU as the pass decodes it; or
+  `refused as ..`), or `compressed D plain indices at I: triangle 0 ..`,
+  and for quantized positions `compressed D positions: base (..) order ..
+  scale (..); v: (x, y, z); ...` (that triangle's three positions). For the
+  first 16 bottom levels with a cluster stream or quantized positions.
 - In the histories, `[trim fF A+L from S+M ours cut short, kept]`: ours at
   A cut to L bytes instead of being let go, S what begins inside it.
 
-The first run said what the wide strides are: stride 0x8008, vertex format
-16 (R32G32_FLOAT), index format 53, and index and vertex bytes that are not
-plain indices or floats (they read as a packed header: a vertex count of
-104, counts, offsets). That is the title's own compressed geometry, not
-Direct3D's; it is not decoded and is refused in every mode (`refused (stride)`).
+The first run of the old trace said what the wide strides were: stride
+0x8008, vertex format 16, index format 53, and index and vertex bytes that
+are not plain indices or floats (they read as a packed header: counts,
+offsets). That was the title's own compressed geometry, decoded since
+("Compressed geometry", above).
 
 ### The instance order
 

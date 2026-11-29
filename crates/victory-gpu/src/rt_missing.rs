@@ -1,6 +1,6 @@
 //! The trace of the bottom levels a top level names that we have none for
 //! (`VICTORY_RT_MISSING_TRACE=1`, off, read once): what the veto's causes on
-//! the stats line count ("inside another", "refused (stride)", "never
+//! the stats line count ("inside another", "refused (stream)", "never
 //! built"), said address by address, so one run shows what those addresses
 //! are.
 //!
@@ -30,11 +30,12 @@
 //! - "inside another": the first [`INSIDE_MOST`] of those ours below reaches
 //!   over ([`super::Missing::Inside`]): ours that holds it, the offset, and
 //!   the history of both addresses.
-//! - "wide stride": the first [`STRIDE_SAID_MOST`] bottom levels refused for
-//!   their stride ([`super::Refused::Stride`]): the geometry as the title
-//!   described it, word by word, what is inferred of it, and the first
-//!   bytes of vertices 0, 1 and 2 under its stride and under the candidate
-//!   strides ([`candidate_strides`]), as floats.
+//! - "compressed": the first [`COMPRESSED_SAID_MOST`] bottom levels with a
+//!   geometry of the title's own formats (a cluster stream or quantized
+//!   positions, `crate::rt::decode`): the geometry as the title described
+//!   it, word by word; the stream's header and its first triangle decoded
+//!   on the CPU as the decode pass decodes it; the quantized positions'
+//!   header and that triangle's three positions.
 //!
 //! Off, each place that notes asks [`on`] first: one relaxed load of a byte.
 
@@ -75,7 +76,7 @@ fn read_switch() -> bool {
     // (Two threads may read it at once: only the first one says so.)
     if STATE.compare_exchange(0, state, Relaxed, Relaxed).is_ok() && on {
         tracing::info!(
-            "rt missing trace: on ({SWITCH}=1): the first {NEVER_MOST} never built, {INSIDE_MOST} inside another and {STRIDE_SAID_MOST} wide strides are said, each address once"
+            "rt missing trace: on ({SWITCH}=1): the first {NEVER_MOST} never built, {INSIDE_MOST} inside another and {COMPRESSED_SAID_MOST} compressed bottom levels are said, each address once"
         );
     }
     on
@@ -479,17 +480,17 @@ impl History {
 pub(crate) const NEVER_MOST: usize = 64;
 /// Inside-another addresses said at most.
 pub(crate) const INSIDE_MOST: usize = 32;
-/// Bottom levels refused for their stride said at most.
-pub(crate) const STRIDE_SAID_MOST: usize = 16;
+/// Bottom levels of the title's compressed geometry said at most.
+pub(crate) const COMPRESSED_SAID_MOST: usize = 16;
 
 /// What was said so far: how many of each, and the addresses (each once).
 #[derive(Debug, Default)]
 pub(crate) struct Said {
     pub never: usize,
     pub inside: usize,
-    pub stride: usize,
+    pub compressed: usize,
     addrs: HashSet<u64>,
-    strides: HashSet<u64>,
+    compressed_at: HashSet<u64>,
     /// Never-built addresses said, with the frame each was first named in,
     /// waiting to be seen built later (at most [`NEVER_MOST`]).
     late: Vec<(u64, u64)>,
@@ -515,13 +516,13 @@ impl Said {
         true
     }
 
-    /// Whether a bottom level at `dest` refused for its stride is still to
+    /// Whether a bottom level of compressed geometry at `dest` is still to
     /// be said (counted as said from now on).
-    pub(crate) fn take_stride(&mut self, dest: u64) -> bool {
-        if self.stride >= STRIDE_SAID_MOST || !self.strides.insert(dest) {
+    pub(crate) fn take_compressed(&mut self, dest: u64) -> bool {
+        if self.compressed >= COMPRESSED_SAID_MOST || !self.compressed_at.insert(dest) {
             return false;
         }
-        self.stride += 1;
+        self.compressed += 1;
         true
     }
 
@@ -898,75 +899,41 @@ pub(crate) fn description_words(g: &GeometryDesc) -> [u32; 14] {
 }
 
 // ---------------------------------------------------------------------------
-// Strides
+// Compressed geometry
 // ---------------------------------------------------------------------------
 
-/// The strides a geometry's vertices are read under besides its own, each
-/// with what it is: the low 12, 15 and 16 bits of the title's, its high
-/// bits, and the strides vertices usually have. Zeros and repeats left out.
-pub(crate) fn candidate_strides(stride: u64) -> Vec<(u64, &'static str)> {
-    let all = [
-        (stride, "as given"),
-        (stride & 0xFFF, "low 12 bits"),
-        (stride & 0x7FFF, "low 15 bits"),
-        (stride & 0xFFFF, "low 16 bits"),
-        (stride >> 16, "bits 16 up"),
-        (8, "8"),
-        (12, "12"),
-        (16, "16"),
-        (24, "24"),
-        (32, "32"),
-        (48, "48"),
-    ];
-    let mut kept: Vec<(u64, &'static str)> = Vec::new();
-    for (s, why) in all {
-        if s != 0 && !kept.iter().any(|&(k, _)| k == s) {
-            kept.push((s, why));
-        }
-    }
-    kept
+/// The geometry of `geometries` in the title's own formats the trace says:
+/// the first with a cluster stream for indices or quantized positions.
+pub(crate) fn compressed_at(geometries: &[GeometryDesc]) -> Option<usize> {
+    use super::decode::{CLUSTER_FORMAT, QUANTIZED_FORMAT};
+    geometries.iter().position(|g| g.kind == 0 && (g.index_format == CLUSTER_FORMAT || g.vertex_format == QUANTIZED_FORMAT))
 }
 
-/// The geometry of `geometries` a refusal for stride is about: the first
-/// that DXR's rule refuses (planning stops there, so any before it passed),
-/// else the first with a stride past the old limit (`wide`).
-pub(crate) fn stride_refused_at(geometries: &[GeometryDesc], wide: u64) -> Option<usize> {
-    geometries
-        .iter()
-        .position(|g| super::geometry_plan(g) == Err(Refused::Stride))
-        .or_else(|| geometries.iter().position(|g| g.vertex_stride > wide))
-}
-
-/// A bottom level of the title's at `dest` (`title_len` bytes) refused for
-/// its stride (`geometries` as the title described them, `wide` the limit
-/// refused past in every mode): said for the first [`STRIDE_SAID_MOST`],
-/// each once. Nothing when the trace is off.
-pub(crate) fn stride_refused(dest: u64, title_len: u64, geometries: &[GeometryDesc], wide: u64) {
+/// A bottom level of the title's at `dest` (`title_len` bytes) with
+/// compressed geometry (`geometries` as the title described them), about to
+/// be planned: said for the first [`COMPRESSED_SAID_MOST`], each once.
+/// Nothing when the trace is off.
+pub(crate) fn compressed(dest: u64, title_len: u64, geometries: &[GeometryDesc]) {
     if !on() {
         return;
     }
-    let Some(at) = stride_refused_at(geometries, wide) else {
+    let Some(at) = compressed_at(geometries) else {
         return;
     };
     let n = {
         let mut t = trace();
-        if !t.said.take_stride(dest) {
+        if !t.said.take_compressed(dest) {
             return;
         }
-        t.said.stride
+        t.said.compressed
     };
     let g = geometries[at];
     // The title's 56 bytes as it laid them out (the description is a cast
     // of them, with no padding), word by word in their order.
     let raw = description_words(&g);
-    let why = match super::geometry_plan(&g) {
-        Err(why) => why.name(),
-        Ok(_) => "past 4096",
-    };
     tracing::info!(
-        "rt missing trace: wide stride #{n} {dest:#x} ({title_len:#x} bytes): geometry {at} of {}: kind {} flags {:#x} transform {:#x} index format {} vertex format {} index count {} vertex count {} indices {:#x} vertices {:#x} stride {:#x} ({}); refused as {why}; words {}",
+        "rt missing trace: compressed #{n} {dest:#x} ({title_len:#x} bytes): geometry {at} of {}: flags {:#x} transform {:#x} index format {} vertex format {} index count {} vertex count {} indices {:#x} vertices {:#x} stride {:#x} (step {}, flip {}); words {}",
         geometries.len(),
-        g.kind,
         g.flags,
         g.transform,
         g.index_format,
@@ -976,77 +943,101 @@ pub(crate) fn stride_refused(dest: u64, title_len: u64, geometries: &[GeometryDe
         g.indices,
         g.vertices,
         g.vertex_stride,
-        g.vertex_stride,
+        g.vertex_stride & super::decode::STRIDE_BITS,
+        g.vertex_stride & super::decode::STRIDE_FLIP != 0,
         words_said(&raw)
     );
-    stride_said(dest, &g);
+    compressed_said(dest, &g);
 }
 
-/// What is inferred of geometry `g` of the bottom level at `dest`, and its
-/// vertices 0, 1 and 2 under each candidate stride, as floats.
+/// Geometry `g` of the bottom level at `dest` decoded on the CPU, from
+/// title memory as the title's CPU sees it: the stream's header and its
+/// first triangle (or the first plain indices), the quantized positions'
+/// header and the first triangle's positions.
 #[cfg(windows)]
-fn stride_said(dest: u64, g: &GeometryDesc) {
-    // What its formats say: bytes of a component and of a position, of an
-    // index, and the indices' range.
-    let position = super::vertex_bytes(g.vertex_format);
-    let index = super::index_format(g.index_format).and_then(super::index_bytes);
-    let indices = index.map(|bytes| (g.indices, bytes * u64::from(g.index_count)));
-    let indices_in = indices.map(|(at, len)| crate::shadow::title_range_in_buffers(at, len));
-    // The first indices, with the largest of them against the vertex count.
-    let first_indices = match index {
-        Some(bytes) if g.indices != 0 => {
-            let mut buf = [0u8; 48];
-            if crate::memory::read_title_memory(g.indices, &mut buf) {
-                let values: Vec<u32> = if bytes == 4 {
-                    buf.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
-                } else {
-                    buf.chunks_exact(2).map(|c| u32::from(u16::from_le_bytes([c[0], c[1]]))).collect()
-                };
-                let shown = values.len().min(g.index_count as usize);
-                format!("{:?} (largest {})", &values[..shown], values[..shown].iter().max().copied().unwrap_or(0))
-            } else {
-                "unreadable".to_string()
+fn compressed_said(dest: u64, g: &GeometryDesc) {
+    use super::decode::{CLUSTER_FORMAT, QUANTIZED_FORMAT, QUANTIZED_HEADER, Quantized, STRIDE_BITS, STRIDE_FLIP, cluster_triangle, dequantized, stream_header};
+    let read = crate::memory::read_title_memory;
+    // The value of `len` bytes (2 or 4) at title address `at`.
+    let value = |at: u64, len: usize| {
+        let mut b = [0u8; 4];
+        read(at, &mut b[..len.min(4)]).then(|| u32::from_le_bytes(b))
+    };
+    // The first triangle's vertex indices, as the pass would write them.
+    let first: Option<[u32; 3]> = if g.index_format == CLUSTER_FORMAT {
+        match stream_header(g.indices, g.index_count, read) {
+            Ok(stream) => {
+                let flip = g.vertex_stride & STRIDE_FLIP != 0;
+                let one = cluster_triangle(&stream, 0, flip, g.vertex_count, |off, len| value(g.indices.wrapping_add(off), len));
+                tracing::info!(
+                    "rt missing trace: compressed {dest:#x} stream at {:#x}: groups {} triangles {} entries {} ({:#x} bytes); triangle 0 {one:?}",
+                    g.indices,
+                    stream.groups,
+                    stream.triangles,
+                    stream.entries,
+                    stream.bytes()
+                );
+                one.and_then(|d| d.indices.ok())
+            }
+            Err(why) => {
+                tracing::info!("rt missing trace: compressed {dest:#x} stream at {:#x} refused as {}", g.indices, why.name());
+                None
             }
         }
-        _ => "none".to_string(),
+    } else if g.index_format == 0 {
+        // No indices (quantized positions drawn as they lie): the vertices
+        // are the triangles, so triangle 0 is vertices 0, 1 and 2.
+        tracing::info!("rt missing trace: compressed {dest:#x} no indices: triangle 0 is vertices 0, 1, 2");
+        Some([0, 1, 2])
+    } else {
+        // Plain indices, 16 or 32 bits.
+        let bytes = if g.index_format == 42 { 4 } else { 2 };
+        let one: Option<Vec<u32>> = (0..3u64).map(|n| value(g.indices.wrapping_add(n * bytes), bytes as usize)).collect();
+        tracing::info!("rt missing trace: compressed {dest:#x} plain indices at {:#x}: triangle 0 {one:?}", g.indices);
+        one.map(|v| [v[0], v[1], v[2]])
     };
-    tracing::info!(
-        "rt missing trace: wide stride {dest:#x} inferred: component and position bytes {position:?}, index bytes {index:?}, indices {} ({indices_in:?}), first indices {first_indices}",
-        indices.map_or("none".to_string(), |(at, len)| format!("{at:#x}+{len:#x}"))
-    );
-    // Vertex 0 is where the vertices begin, whatever the stride.
-    tracing::info!("rt missing trace: wide stride {dest:#x} vertex 0 at {:#x}: {}", g.vertices, floats_at(g.vertices));
-    let last = u64::from(g.vertex_count.saturating_sub(1));
-    let tail = position.map_or(12, |(_, p)| p);
-    for (stride, why) in candidate_strides(g.vertex_stride) {
-        // The vertices' range under this stride, and where it lies.
-        let len = last.saturating_mul(stride).saturating_add(tail);
-        let range = crate::shadow::title_range_in_buffers(g.vertices, len);
-        let one = g.vertices.saturating_add(stride);
-        let two = g.vertices.saturating_add(stride.saturating_mul(2));
-        tracing::info!(
-            "rt missing trace: wide stride {dest:#x} stride {stride:#x} ({why}): vertices {:#x}+{len:#x} ({range:?}); vertex 1 at {one:#x}: {}; vertex 2 at {two:#x}: {}",
-            g.vertices,
-            floats_at(one),
-            floats_at(two)
-        );
+    if g.vertex_format != QUANTIZED_FORMAT {
+        return;
     }
+    // The positions' header, 32 bytes before vertex 0.
+    let mut head = [0u8; QUANTIZED_HEADER as usize];
+    if !read(g.vertices.wrapping_sub(QUANTIZED_HEADER), &mut head) {
+        tracing::info!("rt missing trace: compressed {dest:#x} positions' header at {:#x} unreadable", g.vertices.wrapping_sub(QUANTIZED_HEADER));
+        return;
+    }
+    let q = Quantized::of(&head);
+    let stride = g.vertex_stride & STRIDE_BITS;
+    // The first triangle's three positions (or vertices 0, 1 and 2).
+    let vertices = first.unwrap_or([0, 1, 2]);
+    let positions: Vec<String> = vertices
+        .iter()
+        .map(|&v| {
+            let at = g.vertices.wrapping_add(u64::from(v) * stride);
+            match (value(at, 4), value(at.wrapping_add(4), 4)) {
+                (Some(d0), Some(d1)) => {
+                    let p = dequantized(&q, d0, d1);
+                    format!("{v}: ({}, {}, {})", float(p[0]), float(p[1]), float(p[2]))
+                }
+                _ => format!("{v}: unreadable"),
+            }
+        })
+        .collect();
+    tracing::info!(
+        "rt missing trace: compressed {dest:#x} positions: base ({}, {}, {}) order {} scale ({}, {}, {}); {}",
+        float(q.base[0]),
+        float(q.base[1]),
+        float(q.base[2]),
+        q.order,
+        float(q.scale[0]),
+        float(q.scale[1]),
+        float(q.scale[2]),
+        positions.join("; ")
+    );
 }
 
 /// (Without Windows there is no title memory to read.)
 #[cfg(not(windows))]
-fn stride_said(_dest: u64, _g: &GeometryDesc) {}
-
-/// The 64 bytes at `at` as the title's CPU sees them, as sixteen floats.
-#[cfg(windows)]
-fn floats_at(at: u64) -> String {
-    let mut buf = [0u8; 64];
-    if !crate::memory::read_title_memory(at, &mut buf) {
-        return "unreadable".to_string();
-    }
-    let floats: Vec<String> = buf.chunks_exact(4).map(|c| float(f32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect();
-    format!("[{}]", floats.join(" "))
-}
+fn compressed_said(_dest: u64, _g: &GeometryDesc) {}
 
 #[cfg(test)]
 mod tests {
@@ -1151,10 +1142,11 @@ mod tests {
             assert!(said.take(0xA0_0000 + n * 0x100, Missing::Inside));
         }
         assert!(said.records_done());
-        for n in 0..STRIDE_SAID_MOST as u64 {
-            assert!(said.take_stride(n + 1));
+        for n in 0..COMPRESSED_SAID_MOST as u64 {
+            assert!(said.take_compressed(n + 1));
         }
-        assert!(!said.take_stride(0x77));
+        assert!(!said.take_compressed(0x77));
+        assert!(!said.take_compressed(1), "once an address");
     }
 
     #[test]
@@ -1200,20 +1192,12 @@ mod tests {
     }
 
     #[test]
-    fn candidate_strides_leave_out_zeros_and_repeats() {
-        let strides: Vec<u64> = candidate_strides(0x8008).into_iter().map(|(s, _)| s).collect();
-        assert_eq!(strides, [0x8008, 8, 12, 16, 24, 32, 48]);
-        let strides: Vec<u64> = candidate_strides(0x0003_000C).into_iter().map(|(s, _)| s).collect();
-        assert_eq!(strides, [0x0003_000C, 12, 3, 8, 16, 24, 32, 48]);
-    }
-
-    #[test]
-    fn the_stride_refused_is_found_in_its_geometry() {
+    fn the_compressed_geometry_is_found_in_its_bottom_level() {
         let g = GeometryDesc {
             kind: 0,
             flags: 1,
             transform: 0,
-            index_format: 53,
+            index_format: 57,
             vertex_format: 6,
             index_count: 3,
             vertex_count: 3,
@@ -1221,20 +1205,19 @@ mod tests {
             vertices: 0x2_0010_0000,
             vertex_stride: 12,
         };
-        let wide = GeometryDesc { vertex_format: 16, vertex_stride: 0x8008, ..g };
-        let odd = GeometryDesc { vertex_stride: 13, ..g };
-        assert_eq!(stride_refused_at(&[g, wide], 4096), Some(1));
-        assert_eq!(stride_refused_at(&[g, odd, wide], 4096), Some(1));
-        assert_eq!(stride_refused_at(&[g], 4096), None);
-        // A wide but valid stride before one DXR refuses: the refused one.
-        let refused = GeometryDesc { vertex_stride: 0x8006, ..wide };
-        assert_eq!(stride_refused_at(&[wide, refused], 4096), Some(1));
+        let stream = GeometryDesc { index_format: 53, ..g };
+        let quantized = GeometryDesc { vertex_format: 16, vertex_stride: 0x8008, ..g };
+        let boxes = GeometryDesc { kind: 1, index_format: 53, ..g };
+        assert_eq!(compressed_at(&[g, stream]), Some(1));
+        assert_eq!(compressed_at(&[g, quantized, stream]), Some(1));
+        assert_eq!(compressed_at(&[g, boxes]), None);
+        assert_eq!(compressed_at(&[g]), None);
         // The words are the title's bytes, in order (the cast's layout).
         // SAFETY: a description is 56 bytes of plain integers, no padding.
-        let bytes: &[u8] = unsafe { std::slice::from_raw_parts((&raw const wide).cast::<u8>(), size_of::<GeometryDesc>()) };
+        let bytes: &[u8] = unsafe { std::slice::from_raw_parts((&raw const quantized).cast::<u8>(), size_of::<GeometryDesc>()) };
         let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-        assert_eq!(description_words(&wide).to_vec(), words);
-        assert_eq!(description_words(&wide)[12], 0x8008);
+        assert_eq!(description_words(&quantized).to_vec(), words);
+        assert_eq!(description_words(&quantized)[12], 0x8008);
     }
 
     #[test]

@@ -171,10 +171,11 @@ pub(crate) fn layout(geometries: &[GeometryDesc]) -> Option<Layout> {
     layout_of(geometries.iter().map(|g| triangles(g.kind, index_format(g.index_format), g.index_count, g.vertex_count)))
 }
 
-/// The same layout from what ours was built of (its [`Signature`]), for one
-/// moved or cloned with the title's copy, whose descriptions are gone.
+/// The same layout from what ours was built of (its [`Signature`], which
+/// keeps the title's index format), for one moved or cloned with the
+/// title's copy, whose descriptions are gone.
 pub(crate) fn layout_signed(signature: &Signature) -> Option<Layout> {
-    layout_of(signature.shapes.iter().map(|s| triangles(s.kind, Some(s.index_format), s.index_count, s.vertex_count)))
+    layout_of(signature.shapes.iter().map(|s| triangles(s.kind, index_format(s.index_format), s.index_count, s.vertex_count)))
 }
 
 /// Whether some geometry of these `flags` asks its any-hit code once a hit

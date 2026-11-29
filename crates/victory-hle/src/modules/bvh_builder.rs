@@ -220,12 +220,16 @@ const PROGRAMS_SAID: usize = 8;
 // structures, follows.
 //
 // The formats `plausible` takes are read off traced calls (20 runs, 766
-// traced builds): every geometry of those named index format 53 (16-bit
-// indices, typeless, in Direct3D's numbering), with vertex format 6 and a
-// stride of 12 or vertex format 16 and a stride of 8 (or 0x8008, which DXR
-// reads as it is: only its low 32 bits). That is the first
-// builds of each run only, so it stays a guess until the stats line of a
-// run shows `unread` at zero.
+// traced builds): every geometry of those named index format 53 with vertex
+// format 6 and a stride of 12 or vertex format 16 and a stride of 8 (or
+// 0x8008). That is the first builds of each run only, so it stays a guess
+// until the stats line of a run shows `unread` at zero. Two of those
+// numbers are Direct3D's but not what the title's builder library reads
+// them as: index format 53 is a cluster stream of its own, vertex format 16
+// a quantized position with a 32-byte header before vertex 0, and bit 15 of
+// the stride a winding flip (only the low 15 bits are stride). The GPU side
+// decodes them (`victory_gpu`'s `rt` decode); the ranges counted here are
+// what that reads.
 
 /// Whether the fields of `d` read as Direct3D's (formats it knows, counts
 /// that are possible): a description of the console's own layout fails this.
@@ -266,17 +270,21 @@ fn box_count(d: &GeometryDesc) -> u64 {
 }
 
 /// The title memory a triangle geometry `d` reads, as (address, bytes): its
-/// indices (None without) and its vertices, up to the last byte of the
-/// last vertex. None for one that does not read as triangles.
-fn ranges_read(d: &GeometryDesc) -> Option<[Option<(u64, u64)>; 2]> {
+/// indices (None without: a cluster stream whole, its header read through
+/// `read`, None too for one that does not read) and its vertices, up to the
+/// last byte of the last vertex (quantized ones from their header on). None
+/// for one that does not read as triangles.
+fn ranges_read(d: &GeometryDesc, read: impl FnMut(u64, &mut [u8]) -> bool) -> Option<[Option<(u64, u64)>; 2]> {
     if d.kind != 0 || !plausible(d) {
         return None;
     }
-    // Bytes an index takes, by Direct3D's format (none, 32 bits, 16).
+    // Bytes an index takes, by Direct3D's format (none, 32 bits, 16), and
+    // the title's cluster stream as long as its header says.
     let index = match d.index_format {
         0 => None,
         42 => Some((d.indices, 4 * u64::from(d.index_count))),
-        53 | 57 => Some((d.indices, 2 * u64::from(d.index_count))),
+        57 => Some((d.indices, 2 * u64::from(d.index_count))),
+        53 => victory_gpu::rt_cluster_stream_len(d.indices, d.index_count, read).map(|len| (d.indices, len)),
         _ => return None,
     };
     // Bytes a vertex's position takes, by the formats `plausible` takes:
@@ -288,8 +296,14 @@ fn ranges_read(d: &GeometryDesc) -> Option<[Option<(u64, u64)>; 2]> {
         49 | 51 => 2,
         _ => return None,
     };
-    // (`plausible` holds the count at 1 or more.)
-    let last = u64::from(d.vertex_count.saturating_sub(1)) * d.vertex_stride;
+    // (`plausible` holds the count at 1 or more; the stride is its low 15
+    // bits, the flip above them.)
+    let last = u64::from(d.vertex_count.saturating_sub(1)) * (d.vertex_stride & victory_gpu::RT_STRIDE_BITS);
+    // Quantized positions are read from their header on.
+    if d.vertex_format == 16 {
+        let header = d.vertices.checked_sub(victory_gpu::RT_QUANTIZED_HEADER)?;
+        return Some([index, Some((header, victory_gpu::RT_QUANTIZED_HEADER + last + element))]);
+    }
     Some([index, Some((d.vertices, last + element))])
 }
 
@@ -484,7 +498,7 @@ impl Lie {
     /// none): what a copy of title memory could hand the card for it. Reads
     /// the GPU side's map of buffers and makes nothing.
     fn count(d: &GeometryDesc, into: &mut [u64; 3]) {
-        let Some(ranges) = ranges_read(d) else { return };
+        let Some(ranges) = ranges_read(d, victory_gpu::read_title_memory) else { return };
         for (at, len) in ranges.into_iter().flatten() {
             let place = match victory_gpu::title_range_in_buffers(at, len) {
                 victory_gpu::TitleRange::OneBuffer => 0,
@@ -1991,19 +2005,36 @@ mod tests {
     /// nothing.
     #[test]
     fn a_geometrys_ranges_are_what_it_reads() {
-        let indexed = triangles_of(53, 36, 20);
-        assert_eq!(ranges_read(&indexed), Some([Some((0x1_0000_0000, 72)), Some((0x2_0000_0000, 19 * 12 + 12))]));
+        // (Nothing to read: no geometry here names a cluster stream that is.)
+        let none = |_: u64, _: &mut [u8]| false;
+        let plain = triangles_of(57, 36, 20);
+        assert_eq!(ranges_read(&plain, none), Some([Some((0x1_0000_0000, 72)), Some((0x2_0000_0000, 19 * 12 + 12))]));
         let wide = triangles_of(42, 36, 20);
-        assert_eq!(ranges_read(&wide).map(|r| r[0]), Some(Some((0x1_0000_0000, 144))));
-        let packed = GeometryDesc { vertex_format: 16, vertex_stride: 8, ..triangles_of(0, 0, 9) };
-        assert_eq!(ranges_read(&packed), Some([None, Some((0x2_0000_0000, 8 * 8 + 8))]));
+        assert_eq!(ranges_read(&wide, none).map(|r| r[0]), Some(Some((0x1_0000_0000, 144))));
+        // Quantized positions from their 32-byte header on, at the stride's
+        // low 15 bits.
+        let packed = GeometryDesc { vertex_format: 16, vertex_stride: 0x8008, ..triangles_of(0, 0, 9) };
+        assert_eq!(ranges_read(&packed, none), Some([None, Some((0x2_0000_0000 - 32, 32 + 8 * 8 + 8))]));
         // A stride wider than the position: the last vertex ends at its position.
         let strided = GeometryDesc { vertex_stride: 32, ..triangles_of(57, 3, 3) };
-        assert_eq!(ranges_read(&strided).map(|r| r[1]), Some(Some((0x2_0000_0000, 2 * 32 + 12))));
+        assert_eq!(ranges_read(&strided, none).map(|r| r[1]), Some(Some((0x2_0000_0000, 2 * 32 + 12))));
+        // A cluster stream as long as its header says: one group whose
+        // first entry is 0, 12 triangles, 20 entries.
+        let mut stream = [0u8; 12 + 16];
+        for (n, w) in [0x8000_0001u32, 12, 20].into_iter().enumerate() {
+            stream[4 * n..4 * n + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let read = |at: u64, into: &mut [u8]| {
+            let off = at.wrapping_sub(0x1_0000_0000) as usize;
+            stream.get(off..off + into.len()).map(|b| into.copy_from_slice(b)).is_some()
+        };
+        let clusters = triangles_of(53, 36, 20);
+        assert_eq!(ranges_read(&clusters, read).map(|r| r[0]), Some(Some((0x1_0000_0000, 12 + 16 + 4 * 12 + 2 * 20))));
+        assert_eq!(ranges_read(&clusters, none).map(|r| r[0]), Some(None));
         // Boxes and what does not read as Direct3D's read nothing.
-        let boxes = GeometryDesc { kind: 1, transform: 5, index_format: 0x1000, ..indexed };
-        assert_eq!(ranges_read(&boxes), None);
-        assert_eq!(ranges_read(&GeometryDesc { vertex_stride: 0, ..indexed }), None);
+        let boxes = GeometryDesc { kind: 1, transform: 5, index_format: 0x1000, ..plain };
+        assert_eq!(ranges_read(&boxes, none), None);
+        assert_eq!(ranges_read(&GeometryDesc { vertex_stride: 0, ..plain }, none), None);
     }
 
     /// Unpackings are counted by what their descriptions read as: a bottom
