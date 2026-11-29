@@ -200,6 +200,16 @@ pub const RT_LEAF_VIEW: u32 = RT_SLOTS;
 pub const LEAF_TABLE_BYTES: u32 = 64 << 20;
 /// Bytes of the step a table of the [`RT_LEAF_VIEW`] is named by.
 pub const RT_LEAF_STEP: u32 = 256;
+/// The byte of the [`RT_LEAF_VIEW`] buffer at which the seal begins (the
+/// native walks, `native.rs`): just past the tables. The seal is on the card
+/// only, written by passes and read by passes and walks, one slot word of
+/// [`RT_SEAL_SLOT_BYTES`] for each of [`RT_SLOTS`]: `[whole, start low,
+/// start high, frame]`. A walk traces a slot only while its word says whole
+/// (1) with the row's start. (`victory-gpu`'s `rt_leaves.rs` makes the buffer
+/// that much longer.)
+pub const RT_SEAL_AT: u32 = LEAF_TABLE_BYTES;
+/// Bytes of one slot's word of the seal ([`RT_SEAL_AT`]).
+pub const RT_SEAL_SLOT_BYTES: u32 = 16;
 /// `RootType::Other` code of a user-data dword the host computes: the byte
 /// in the [`SLOT_RT_COUNTS`] buffer at which the counts of the dispatch's
 /// program begin (check mode only).
@@ -210,7 +220,7 @@ pub const USER_RT_COUNTS: u32 = 0x108;
 /// two dwords (the high one gets the carry of the low one's add, from the
 /// one wave whose add went past it). The host never zeroes them: it reads
 /// what they are and takes the last read away.
-pub const RT_COUNTS: u32 = 24;
+pub const RT_COUNTS: u32 = 31;
 /// Bytes of one count (a low and a high dword).
 pub const RT_COUNT_BYTES: u32 = 8;
 /// Bytes of one program's counts: the step between two programs'
@@ -308,8 +318,29 @@ pub mod rt_count {
     /// Guided walks past `bvh::LONG_WALK` node tests before done (a loop
     /// through the root handed back, or the title's restart).
     pub const LONG: u32 = 23;
+    /// Walks traced with the native query (`native.rs`): the card drives
+    /// them. Native modes only.
+    pub const NATIVE: u32 = 24;
+    /// Commits passed on to the card: the title's extent shortened at a
+    /// candidate it was handed, at `bvh::arrived`.
+    pub const COMMITS: u32 = 25;
+    /// Lanes that left the driven walk after its trace (an anomaly, or a node
+    /// they were not sent to): the title's own walk ran on from the origin.
+    pub const NAT_OWN: u32 = 26;
+    /// Instances the title entered that the recognised instance mask would
+    /// have hidden (`VICTORY_RT_HW_MASK`).
+    pub const MASK_WRONG: u32 = 27;
+    /// Box and triangle tests of a driven walk in one of its states past the
+    /// first test (`bvh::NAT_TOP`, `NAT_ENTER`, `NAT_LEAF`, `NAT_DONE`).
+    pub const ROUNDS: u32 = 28;
+    /// Walks whose row held the node and whose seal word said the slot is
+    /// not whole: they run as the console's.
+    pub const NOT_WHOLE: u32 = 29;
+    /// Title hits short of the extent in `bvh::NAT_AFTER` (check native):
+    /// an upper bound of what the driven walk lost.
+    pub const NATIVE_LOST: u32 = 30;
 }
-const _: () = assert!(rt_count::LONG + 1 == RT_COUNTS);
+const _: () = assert!(rt_count::NATIVE_LOST + 1 == RT_COUNTS);
 
 /// Ray flags of DXR (`RAY_FLAG_*`), for [`Shader::ray_query`] and
 /// [`Shader::trace_ray_inline`].

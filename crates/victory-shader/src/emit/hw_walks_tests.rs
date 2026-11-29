@@ -21,7 +21,7 @@ use crate::native::{ComputeIo, HwStage, NativeProgram, StageIo};
 use crate::{io, ir, resource, structure};
 
 /// Threads of the test programs' group: one wave of 32.
-const THREADS: u32 = 32;
+pub(super) const THREADS: u32 = 32;
 /// `SFI0`'s raytracing tier 1.1 bit: the module traces inline.
 const TIER_1_1: u64 = 0x10_0000;
 
@@ -43,7 +43,7 @@ fn native(code: Vec<u8>) -> NativeProgram {
 
 /// `native` lowered with the host's walks in `mode`; `plain`: without the walks asking
 /// (the lowering as it was before them), whatever the mode.
-fn lowered(native: &NativeProgram, mode: u32, plain: bool) -> lower::Lowered {
+pub(super) fn lowered(native: &NativeProgram, mode: u32, plain: bool) -> lower::Lowered {
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let st = structure::structure(&p).expect("structure");
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
@@ -71,7 +71,7 @@ fn validator() -> Option<validator::Validator> {
 }
 
 /// Validates `dxil` when the validator is there.
-fn validate(dxil: &[u8], what: &str) {
+pub(super) fn validate(dxil: &[u8], what: &str) {
     match validator() {
         Some(mut v) => v.validate(&mut dxil.to_vec()).unwrap_or_else(|e| panic!("{what}: {e:?}")),
         None => eprintln!("no dxil.dll; {what} is not validated"),
@@ -103,7 +103,7 @@ fn binds_views(l: &lower::Lowered) -> bool {
 }
 
 /// Asks the hardware: traces inline, reads the slot table and the slots' views.
-fn asks(l: &lower::Lowered, what: &str) {
+pub(super) fn asks(l: &lower::Lowered, what: &str) {
     assert_ne!(features(&l.dxil) & TIER_1_1, 0, "{what}: SFI0 says raytracing tier 1.1");
     assert!(l.root_srvs.contains(&SLOT_RT_TABLE), "{what}: the slot table t251, {:?}", l.root_srvs);
     assert!(binds_views(l), "{what}: the host word of the slots' views");
@@ -116,13 +116,13 @@ fn asks_nothing(l: &lower::Lowered, what: &str) {
     assert!(!binds_views(l), "{what}: no slots' views");
 }
 
-fn lane_program(l: Lane) -> NativeProgram {
+pub(super) fn lane_program(l: Lane) -> NativeProgram {
     let mut a = Asm::default();
     lane_walk(&mut a, l, "head");
     native(a.code())
 }
 
-fn wave_program() -> NativeProgram {
+pub(super) fn wave_program() -> NativeProgram {
     let mut a = Asm::default();
     wave_walk(&mut a, WAVE);
     native(a.code())
@@ -296,7 +296,7 @@ fn check_guided_counts_the_bound() {
 /// spells it in the value symbol table (each byte one 6-bit VBR operand, `bitcode.rs`), looked
 /// for bit by bit (a record starts at any bit, and the bitcode part on 4 bytes in the
 /// container keeps the bits' order).
-fn declares(dxil: &[u8], name: &str) -> bool {
+pub(super) fn declares(dxil: &[u8], name: &str) -> bool {
     // (the operands' bits, low first, each 6 bits: 5 of value and a continue bit)
     let mut want = Vec::new();
     for byte in name.bytes() {
@@ -316,14 +316,19 @@ fn declares(dxil: &[u8], name: &str) -> bool {
 
 /// The modes whose walks end on the card's miss: on and check guided, not the bound alone
 /// (the build first shipped) nor check mode (whose `ON_MISS` counts what the end loses), and
-/// nothing past the five modes.
+/// nothing past the eight modes (the native ones end their wave walks on it, the lane walks they
+/// drive have no use for it).
 #[test]
 fn on_and_check_guided_end_a_walk_on_the_cards_miss() {
     use super::lower::intersect::ends_on_miss;
     assert!(ends_on_miss(RAY_QUERY_ON));
     assert!(ends_on_miss(RAY_QUERY_CHECK_GUIDED));
-    for mode in [RAY_QUERY_OFF, RAY_QUERY_CHECK, RAY_QUERY_BOUND, 5, u32::MAX] {
+    for mode in [RAY_QUERY_OFF, RAY_QUERY_CHECK, RAY_QUERY_BOUND, 8, u32::MAX] {
         assert!(!ends_on_miss(mode), "mode {mode}");
+    }
+    // (the wave walks of the three native modes keep it, with the mask flag or without)
+    for mode in [5, 6, 7, 0x105] {
+        assert!(ends_on_miss(mode), "mode {mode}");
     }
 }
 
@@ -368,10 +373,10 @@ fn a_walk_that_ends_on_a_miss_declares_its_guide_and_validates() {
 }
 
 /// Where the card test's title memory puts its buffer: past 4 GiB, on 256 bytes.
-const CARD_BASE: u64 = 0x12_3456_7800;
+pub(super) const CARD_BASE: u64 = 0x12_3456_7800;
 /// Bytes of a lane's record in the card test's buffer: the node pointer (two dwords), the
 /// ray's extent, origin, direction and inverse direction, padded.
-const CARD_RECORD: u32 = 64;
+pub(super) const CARD_RECORD: u32 = 64;
 /// Where the card test's root node starts in its buffer: past the records.
 const CARD_NODES: u32 = THREADS * CARD_RECORD;
 
@@ -459,7 +464,7 @@ fn card_walk_shader(mode: u32) -> HostShader {
 
 /// A card test's walk `program` lowered in `mode` over its title memory, as the host binds
 /// it ([`card_walk_shader`]).
-fn card_shader(program: &NativeProgram, mode: u32) -> HostShader {
+pub(super) fn card_shader(program: &NativeProgram, mode: u32) -> HostShader {
     use super::lower::intersect::TEST_MEMORY;
     TEST_MEMORY.set(Some((0, CARD_BASE)));
     let l = lowered(program, mode, false);
@@ -599,7 +604,7 @@ fn a_walk_whose_trace_misses_ends_at_its_root_on_the_card() {
 
 /// The states of the ray query a lowering of `program` in `mode` reads (`shader.rs`
 /// `TEST_QUERIES`), with the lowering.
-fn lowered_reading(program: &NativeProgram, mode: u32) -> (lower::Lowered, Vec<super::shader::Query>) {
+pub(super) fn lowered_reading(program: &NativeProgram, mode: u32) -> (lower::Lowered, Vec<super::shader::Query>) {
     super::shader::TEST_QUERIES.with_borrow_mut(Vec::clear);
     let l = lowered(program, mode, false);
     let read = super::shader::TEST_QUERIES.with_borrow_mut(std::mem::take);
@@ -613,8 +618,12 @@ fn on_and_check_guided_guide_a_lane_walk_to_its_leaf() {
     use super::lower::intersect::guides_to_leaves;
     assert!(guides_to_leaves(RAY_QUERY_ON));
     assert!(guides_to_leaves(RAY_QUERY_CHECK_GUIDED));
-    for mode in [RAY_QUERY_OFF, RAY_QUERY_CHECK, RAY_QUERY_BOUND, 5, u32::MAX] {
+    for mode in [RAY_QUERY_OFF, RAY_QUERY_CHECK, RAY_QUERY_BOUND, 8, u32::MAX] {
         assert!(!guides_to_leaves(mode), "mode {mode}");
+    }
+    // (the native modes make the guide's variables and the leaves' view, the driven walk is built of them)
+    for mode in [5, 6, 7] {
+        assert!(guides_to_leaves(mode), "mode {mode}");
     }
 }
 
@@ -669,7 +678,7 @@ const GUIDED_ROUNDS: u32 = 3;
 /// (`s6`, a round's records after the last's), its answers after the last round's (`s7`).
 /// The rounds stand for the steps of a walk the title's code would take; the walk is one
 /// nest, reset once.
-fn guided_walk_program(rounds: u32) -> NativeProgram {
+pub(super) fn guided_walk_program(rounds: u32) -> NativeProgram {
     assert!((1..=64).contains(&rounds), "an inline constant");
     let mut program = card_walk_program();
     let mut a = Asm::default();

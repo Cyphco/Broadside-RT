@@ -1987,6 +1987,8 @@ mod tests {
             facing_off: 0,
             visits: 3300,
             long: 0,
+            // (the native counts: said by the line once it carries them)
+            ..Default::default()
         };
         let said = check_said(&c);
         assert_eq!(

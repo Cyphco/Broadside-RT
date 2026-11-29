@@ -125,6 +125,39 @@ use crate::bvh;
 use crate::emit::shader::{LEAF_TABLE_BYTES, RT_LEAF_STEP};
 use crate::resource::Site;
 
+/// Which hit of the query a resolve reads ([`Lower::hw_resolve`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum HitOf {
+    /// The committed hit (`Committed*`): a guided walk's trace.
+    Committed,
+    /// The candidate at hand (`Candidate*`): a driven walk's step.
+    Candidate,
+}
+
+/// What the title's own structure says of a hit of the card's
+/// ([`Lower::hw_resolve`]); every value is of the block the resolve ends in.
+#[derive(Clone, Copy)]
+pub(super) struct Resolved {
+    /// The instance node is the hit's and the walk's root is the top level's.
+    pub(super) checked: V,
+    /// `checked`, and `first` where one was given.
+    pub(super) valid: V,
+    /// The hit's distance.
+    pub(super) t: V,
+    /// The instance's pointer as the title's box nodes hold it (kind 6).
+    pub(super) instance: V,
+    /// The top level's root pointer.
+    pub(super) root_pointer: V,
+    /// The bottom level's root: its address, low and high dwords.
+    pub(super) bottom: [V; 2],
+    /// The bottom level's root pointer as the title's box nodes hold it.
+    pub(super) bottom_pointer: V,
+    /// The leaf's pointer, or `bvh::NONE`.
+    pub(super) leaf: V,
+    /// The leaf's node address, the half or'ed into the low dword; where asked for.
+    pub(super) triangle: Option<[V; 2]>,
+}
+
 impl<'a> Lower<'a> {
     /// Whether the node test `site` is of a lane walk the card guides
     /// ([`super::HardwareWalks::guide`]): its walk is of the lane shape and
@@ -389,15 +422,93 @@ impl<'a> Lower<'a> {
     /// Each node is read through title memory as the walk reads it; a page
     /// with no copy fails the check, as does any number out of place.
     pub(super) fn hw_guide(&mut self, kept: HardwareGuide, guide: V, q: V, at: [V; 4], first: V, extent: V) {
+        let [_, _, node_lo, node_hi] = at;
+        let resolved = self.hw_resolve(kept, q, at, Some(first), HitOf::Committed, kept.check.is_some());
+        let Resolved { checked, valid, t, instance, root_pointer, bottom, leaf, triangle, .. } = resolved;
+        let k = self.cur;
+        let (zero, none) = (self.s.m.i32(0), self.s.m.i32(bvh::NONE));
+        let leaf_phi = leaf;
+        let [bottom_lo, bottom_hi] = bottom;
+        self.s.m.store(k, kept.t, t);
+        self.s.m.store(k, kept.extent, extent);
+        self.s.m.store(k, kept.root[0], node_lo);
+        self.s.m.store(k, kept.root[1], node_hi);
+        self.s.m.store(k, kept.instance, instance);
+        self.s.m.store(k, kept.root_pointer, root_pointer);
+        self.s.m.store(k, kept.bottom[0], bottom_lo);
+        self.s.m.store(k, kept.bottom[1], bottom_hi);
+        self.s.m.store(k, kept.leaf, leaf_phi);
+        let (rooted, nothing) = (self.s.m.i32(bvh::GUIDE_ROOT), self.s.m.i32(bvh::GUIDE_NONE));
+        let state = self.s.m.select(k, valid, rooted, nothing);
+        self.s.m.store(k, guide, state);
+        // Check guided: the card's hit kept for the title's test of its
+        // triangle, the guided part's node tests from 0, and the first
+        // trace counted by how the title's structure took it.
+        if let (Some(gc), Some(triangle), Some(check)) = (kept.check, triangle, self.hw_check()) {
+            // (only the guided trace names the walk's triangle: a later one
+            // of the same walk leaves it, for its second test to be seen)
+            for (var, named) in gc.triangle.into_iter().zip(triangle) {
+                let was = self.s.m.load(k, var);
+                let named = self.s.m.select(k, valid, named, was);
+                self.s.m.store(k, var, named);
+            }
+            for (n, var) in gc.uv.iter().enumerate() {
+                let w = self.s.query_vector(k, q, QueryVector::CommittedTriangleBarycentrics, n as u8);
+                self.s.m.store(k, *var, w);
+            }
+            let front = self.s.query(k, q, Query::CommittedTriangleFrontFace);
+            let one = self.s.m.i32(1);
+            let front = self.s.m.select(k, front, one, zero);
+            self.s.m.store(k, gc.front, front);
+            let was = self.s.m.load(k, gc.visits);
+            let visits = self.s.m.select(k, valid, zero, was);
+            self.s.m.store(k, gc.visits, visits);
+            let on = self.s.m.bool(true);
+            let unchecked = self.s.m.bin(k, Bin::Xor, checked, on);
+            let bad = self.s.m.bin(k, Bin::And, first, unchecked);
+            let leafless = self.s.m.cmp(k, pred::EQ, leaf_phi, none);
+            let refused = self.s.m.bin(k, Bin::And, valid, leafless);
+            self.hw_count(check, &[(rt_count::GUIDED, valid), (rt_count::INSTANCE_BAD, bad), (rt_count::LEAF_REFUSED, refused)]);
+        }
+    }
+
+    /// What the title's own structure says of a hit of the card's, in the
+    /// current block, every lane in it running: the checks and loads of
+    /// [`Lower::hw_guide`], for the committed hit of a guided walk's trace
+    /// ([`HitOf::Committed`]) or the candidate a driven walk's step stopped
+    /// at ([`HitOf::Candidate`], `native.rs`). `at`: the start of the slot's
+    /// row (the top level's header) and the node the walk tests, low and
+    /// high dwords; `first`: where given, the hit counts only as the walk's
+    /// first trace; `names`: the leaf's node address is made as well. Reads
+    /// the title's nodes through title memory (a page with no copy fails the
+    /// check) and the table of leaves on the card; runs on the thread of the
+    /// shader's lane. Leaves `self.cur` at the block it ends in.
+    pub(super) fn hw_resolve(&mut self, kept: HardwareGuide, q: V, at: [V; 4], first: Option<V>, hit: HitOf, names: bool) -> Resolved {
         let [row_lo, row_hi, node_lo, node_hi] = at;
         let i64t = self.s.m.int(64);
         self.s.flags |= flags::INT64;
         let c = self.cur;
-        let index = self.s.query(c, q, Query::CommittedInstanceIndex);
-        let t = self.s.query(c, q, Query::CommittedRayT);
-        let contribution = self.s.query(c, q, Query::CommittedInstanceContribution);
-        let geometry = self.s.query(c, q, Query::CommittedGeometryIndex);
-        let primitive = self.s.query(c, q, Query::CommittedPrimitiveIndex);
+        let (index_q, t_q, contribution_q, geometry_q, primitive_q) = match hit {
+            HitOf::Committed => (
+                Query::CommittedInstanceIndex,
+                Query::CommittedRayT,
+                Query::CommittedInstanceContribution,
+                Query::CommittedGeometryIndex,
+                Query::CommittedPrimitiveIndex,
+            ),
+            HitOf::Candidate => (
+                Query::CandidateInstanceIndex,
+                Query::CandidateTriangleRayT,
+                Query::CandidateInstanceContribution,
+                Query::CandidateGeometryIndex,
+                Query::CandidatePrimitiveIndex,
+            ),
+        };
+        let index = self.s.query(c, q, index_q);
+        let t = self.s.query(c, q, t_q);
+        let contribution = self.s.query(c, q, contribution_q);
+        let geometry = self.s.query(c, q, geometry_q);
+        let primitive = self.s.query(c, q, primitive_q);
         // The top level's header: its root pointer and where its instances
         // begin.
         let (header, header_there) = self.hw_node(row_lo, row_hi);
@@ -467,7 +578,9 @@ impl<'a> Lower<'a> {
         // (what the title's structure says of the hit, whichever trace of
         // the walk this is: check guided counts a first one that fails it)
         let checked = valid;
-        valid = self.s.m.bin(c, Bin::And, valid, first);
+        if let Some(first) = first {
+            valid = self.s.m.bin(c, Bin::And, valid, first);
+        }
         // The leaf: the instance's table (its 256-byte step, none past the
         // tables' buffer), its geometries and the geometry's place in the
         // prefix (reads past the buffer are zeros).
@@ -566,14 +679,14 @@ impl<'a> Lower<'a> {
         // Check guided: the triangle the card hit as the title's walk will
         // name it, the leaf's node and the kind of the half that holds the
         // primitive (a node is on 64 bytes: its low bits are free).
-        let triangle = kept.check.map(|_| {
+        let triangle = names.then(|| {
             let one = self.s.m.i32(1);
             let half = self.s.m.select(r, first_same, zero, one);
             let named = self.s.m.bin(r, Bin::Or, leaf_lo, half);
             (self.s.m.select(r, found, named, none), leaf_hi)
         });
         self.s.m.terminate(r, Term::Br(kept_block));
-        // What the guided walk keeps, and its guide.
+        // What the walk keeps of it: the values of the block the check ends in.
         let k = kept_block;
         self.cur = k;
         let leaf_phi = self.s.m.phi(k, self.s.t.i32);
@@ -584,52 +697,22 @@ impl<'a> Lower<'a> {
             self.s.m.set_phi(hi, vec![(zero, before_read), (high, r)]);
             [lo, hi]
         });
-        self.s.m.store(k, kept.t, t);
-        self.s.m.store(k, kept.extent, extent);
-        self.s.m.store(k, kept.root[0], node_lo);
-        self.s.m.store(k, kept.root[1], node_hi);
-        self.s.m.store(k, kept.instance, instance);
-        self.s.m.store(k, kept.root_pointer, root_pointer);
-        self.s.m.store(k, kept.bottom[0], bottom_lo);
-        self.s.m.store(k, kept.bottom[1], bottom_hi);
-        self.s.m.store(k, kept.leaf, leaf_phi);
-        let (rooted, nothing) = (self.s.m.i32(bvh::GUIDE_ROOT), self.s.m.i32(bvh::GUIDE_NONE));
-        let state = self.s.m.select(k, valid, rooted, nothing);
-        self.s.m.store(k, guide, state);
-        // Check guided: the card's hit kept for the title's test of its
-        // triangle, the guided part's node tests from 0, and the first
-        // trace counted by how the title's structure took it.
-        if let (Some(gc), Some(triangle), Some(check)) = (kept.check, triangle, self.hw_check()) {
-            // (only the guided trace names the walk's triangle: a later one
-            // of the same walk leaves it, for its second test to be seen)
-            for (var, named) in gc.triangle.into_iter().zip(triangle) {
-                let was = self.s.m.load(k, var);
-                let named = self.s.m.select(k, valid, named, was);
-                self.s.m.store(k, var, named);
-            }
-            for (n, var) in gc.uv.iter().enumerate() {
-                let w = self.s.query_vector(k, q, QueryVector::CommittedTriangleBarycentrics, n as u8);
-                self.s.m.store(k, *var, w);
-            }
-            let front = self.s.query(k, q, Query::CommittedTriangleFrontFace);
-            let one = self.s.m.i32(1);
-            let front = self.s.m.select(k, front, one, zero);
-            self.s.m.store(k, gc.front, front);
-            let was = self.s.m.load(k, gc.visits);
-            let visits = self.s.m.select(k, valid, zero, was);
-            self.s.m.store(k, gc.visits, visits);
-            let on = self.s.m.bool(true);
-            let unchecked = self.s.m.bin(k, Bin::Xor, checked, on);
-            let bad = self.s.m.bin(k, Bin::And, first, unchecked);
-            let leafless = self.s.m.cmp(k, pred::EQ, leaf_phi, none);
-            let refused = self.s.m.bin(k, Bin::And, valid, leafless);
-            self.hw_count(check, &[(rt_count::GUIDED, valid), (rt_count::INSTANCE_BAD, bad), (rt_count::LEAF_REFUSED, refused)]);
+        Resolved {
+            checked,
+            valid,
+            t,
+            instance,
+            root_pointer,
+            bottom: [bottom_lo, bottom_hi],
+            bottom_pointer: bottom_root,
+            leaf: leaf_phi,
+            triangle,
         }
     }
 
     /// Check mode's counts, where the program keeps them
     /// ([`super::HardwareMade::check`]).
-    fn hw_check(&self) -> Option<HardwareCheck> {
+    pub(super) fn hw_check(&self) -> Option<HardwareCheck> {
         self.hw.as_ref().and_then(|h| h.made).and_then(|m| m.check)
     }
 
@@ -780,14 +863,14 @@ impl<'a> Lower<'a> {
     /// there, read through title memory as the walk's nodes are
     /// ([`Lower::bvh_memory`]), every lane in the block running. Goes on in
     /// another block.
-    fn hw_node(&mut self, low: V, high: V) -> (NodeAt, V) {
+    pub(super) fn hw_node(&mut self, low: V, high: V) -> (NodeAt, V) {
         let (handle, byte, mapped) = self.bvh_memory(low, high, None, false);
         (NodeAt::Memory { handle, byte, low, high, mapped }, mapped)
     }
 
     /// [`bvh::hw_end`] of `t`, in the current block, the same float
     /// operations in the same order.
-    fn hw_end(&mut self, t: V) -> V {
+    pub(super) fn hw_end(&mut self, t: V) -> V {
         let c = self.cur;
         let slack = self.s.m.f32(bvh::HW_START_SLACK.to_bits());
         let near = self.s.m.f32(bvh::HW_START_NEAR.to_bits());

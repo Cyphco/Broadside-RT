@@ -2883,6 +2883,18 @@ pub struct RtCheck {
     /// `bvh::LONG_WALK` of them.
     pub visits: u64,
     pub long: u64,
+    /// Native modes (`victory_shader::emit` `rt_count` from `NATIVE` on, each
+    /// said there): walks the card drove, commits passed on, lanes that left
+    /// the driven walk, instances the recognised mask would have hidden, box
+    /// and triangle tests past a driven walk's first, walks whose seal said
+    /// not whole, and title hits short of the driven walk's extent.
+    pub native: u64,
+    pub commits: u64,
+    pub nat_own: u64,
+    pub mask_wrong: u64,
+    pub rounds: u64,
+    pub not_whole: u64,
+    pub native_lost: u64,
 }
 
 impl RtCheck {
@@ -2916,6 +2928,13 @@ impl RtCheck {
             facing_off: at(FACING_OFF),
             visits: at(VISITS),
             long: at(LONG),
+            native: at(NATIVE),
+            commits: at(COMMITS),
+            nat_own: at(NAT_OWN),
+            mask_wrong: at(MASK_WRONG),
+            rounds: at(ROUNDS),
+            not_whole: at(NOT_WHOLE),
+            native_lost: at(NATIVE_LOST),
         }
     }
 }
@@ -7890,8 +7909,8 @@ mod tests {
         assert_eq!(last, 25);
         assert_eq!(risen((1 << 32) + 3, &mut last), (1 << 32) + 3 - 25);
         // The card's order of counts, every one of them mapped once.
-        assert_eq!(COUNTS, 24);
-        assert_eq!(CHECK_BYTES, (CHECK_PROGRAMS * 24 * 8) as u64);
+        assert_eq!(COUNTS, 31);
+        assert_eq!(CHECK_BYTES, (CHECK_PROGRAMS * 31 * 8) as u64);
         let counts: [u64; COUNTS] = std::array::from_fn(|n| n as u64 + 1);
         let c = RtCheck::of(7, &counts);
         let got = [
@@ -7919,6 +7938,13 @@ mod tests {
             c.facing_off,
             c.visits,
             c.long,
+            c.native,
+            c.commits,
+            c.nat_own,
+            c.mask_wrong,
+            c.rounds,
+            c.not_whole,
+            c.native_lost,
         ];
         assert_eq!(got, std::array::from_fn::<u64, COUNTS, _>(|n| n as u64 + 1));
         assert_eq!(c.key, 7);

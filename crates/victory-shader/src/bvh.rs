@@ -496,6 +496,166 @@ pub fn guide_visit(state: u32) -> bool {
 /// round (the root it was handed back to it, or the title's restart).
 pub const LONG_WALK: u32 = 64;
 
+// ---------------------------------------------------------------------------
+// The walk the card drives (`emit/native.rs`, `VICTORY_RT_HW=native`)
+// ---------------------------------------------------------------------------
+
+/// A driven lane walk's state ([`native_box`]): the walk was reset and has
+/// tested no node.
+pub const NAT_START: u32 = 0;
+/// A candidate is waiting; the title is on its way back to the top level's
+/// root.
+pub const NAT_TOP: u32 = 1;
+/// The candidate's instance was handed over at the top level's root.
+pub const NAT_ENTER: u32 = 2;
+/// The candidate's leaf was handed over at the bottom level's root.
+pub const NAT_LEAF: u32 = 3;
+/// The card has no more candidates.
+pub const NAT_DONE: u32 = 4;
+/// The title's own walk, untouched, from the origin.
+pub const NAT_OWN: u32 = 5;
+/// Check native only: the driven walk is done and the title's own walk runs
+/// on to be counted.
+pub const NAT_AFTER: u32 = 6;
+
+/// What the card's step gave a box test that took one ([`native_box`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NatNext {
+    /// `Proceed` found no candidate.
+    None,
+    /// A candidate of the instance the title is inside.
+    Same,
+    /// A candidate of another instance (a candidate of the instance the
+    /// title declined is passed over by the step itself, never given).
+    Other,
+    /// A procedural candidate, or one that does not resolve to a leaf of the
+    /// title's: the walk cannot go on driven.
+    Anomaly,
+}
+
+/// What a box test of a driven lane walk answers ([`native_box`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NatBox {
+    /// The title's own box test, from the origin.
+    Own,
+    /// Four [`NONE`]: no child.
+    Nothing,
+    /// The candidate's instance and the top level's root pointer, then two
+    /// [`NONE`].
+    Instance,
+    /// The candidate's leaf and the bottom level's root pointer, then two
+    /// [`NONE`].
+    Leaf,
+}
+
+/// A driven walk's box test: what it answers, the state it leaves the lane
+/// in and what it asks of the card ([`native_box`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct NatStep {
+    /// The four result dwords.
+    pub answer: NatBox,
+    /// The lane's state after the test.
+    pub state: u32,
+    /// The test takes a step of the card's (`next` is read only then).
+    pub steps: bool,
+    /// The candidate at hand is committed before the step.
+    pub commit: bool,
+    /// The candidate's instance is passed over from here on.
+    pub skip: bool,
+}
+
+/// The box test of a lane walk the card drives, as a table: the lane's
+/// `state`, where its node is against the top level's root (`at_root`) and
+/// the bottom level's (`at_bottom`; a node that is both counts as the top
+/// level's), in `START` whether the first test traced (`traced`), `arrived`
+/// the [`arrived`] of the extents at a root of the instance the title is in,
+/// the card's step (`next`, read only where the test steps), and `checking`
+/// (check native: the walk goes on as the title's own once the card has no
+/// more candidates, [`NAT_AFTER`]).
+///
+/// ```text
+/// START   not traced                    Own, OWN
+///         traced, step at the root      candidate: Instance, ENTER (skip: no)
+///                                       none: Nothing, DONE (checking: Own, AFTER)
+///                                       anomaly: Own, OWN
+/// TOP     at the root                   Instance, ENTER
+/// ENTER   at the bottom level's root    Leaf, LEAF
+///         at the root                   the title would not enter: skip, step as START's
+/// LEAF    at either root                (arrived: commit) step; at the bottom level's root
+///                                       Same: Leaf, LEAF; Other: Nothing, TOP;
+///                                       none: Nothing, DONE; anomaly: Nothing, OWN;
+///                                       at the root as START's
+/// DONE    at the root, checking         Own, AFTER
+///         else                          Nothing, DONE
+/// OWN, AFTER                            Own, same state
+/// anything else (a node not sent to)    Own, OWN
+/// ```
+///
+/// The walk never infers a miss from anything but `Proceed` returning false
+/// ([`NAT_DONE`] is reached only so).
+pub fn native_box(state: u32, at_root: bool, at_bottom: bool, traced: bool, arrived: bool, next: NatNext, checking: bool) -> NatStep {
+    // (a node that is both roots is the top level's)
+    let at_bottom = at_bottom && !at_root;
+    let quiet = |answer: NatBox, state: u32| NatStep { answer, state, steps: false, commit: false, skip: false };
+    // After a step of the card's: `root` the test is at the top level's root
+    // (the trace's own at START), `back` it is at a root of the instance the
+    // title is inside, so a candidate of it is its next leaf.
+    let stepped = |next: NatNext, root: bool, back: bool, commit: bool, skip: bool| {
+        let (answer, state) = match next {
+            NatNext::Same if back && !root => (NatBox::Leaf, NAT_LEAF),
+            NatNext::Same | NatNext::Other if root => (NatBox::Instance, NAT_ENTER),
+            NatNext::Same | NatNext::Other => (NatBox::Nothing, NAT_TOP),
+            NatNext::None if root && checking => (NatBox::Own, NAT_AFTER),
+            NatNext::None => (NatBox::Nothing, NAT_DONE),
+            NatNext::Anomaly if root => (NatBox::Own, NAT_OWN),
+            NatNext::Anomaly => (NatBox::Nothing, NAT_OWN),
+        };
+        NatStep { answer, state, steps: true, commit, skip }
+    };
+    match state {
+        NAT_START if !traced => quiet(NatBox::Own, NAT_OWN),
+        // (the first test is at the top level's root by construction: the
+        // trace is of the row that holds it)
+        NAT_START => stepped(next, true, false, false, false),
+        NAT_TOP if at_root => quiet(NatBox::Instance, NAT_ENTER),
+        NAT_ENTER if at_bottom => quiet(NatBox::Leaf, NAT_LEAF),
+        NAT_ENTER if at_root => stepped(next, true, false, false, true),
+        NAT_LEAF if at_root || at_bottom => stepped(next, at_root, true, arrived, false),
+        NAT_DONE if at_root && checking => quiet(NatBox::Own, NAT_AFTER),
+        NAT_DONE => quiet(NatBox::Nothing, NAT_DONE),
+        NAT_OWN | NAT_AFTER => quiet(NatBox::Own, state),
+        _ => quiet(NatBox::Own, NAT_OWN),
+    }
+}
+
+/// What a triangle test of a driven lane walk answers ([`native_triangle`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NatTriangle {
+    /// The title's own test.
+    Own,
+    /// The answer made from the card's distance, barycentrics and face
+    /// (`native-card`): `(s*t, s, s*u, s*v)`, `s` +1.0 for a front face, else
+    /// -1.0.
+    Card,
+    /// [`MISS`].
+    Miss,
+}
+
+/// The triangle test of a lane walk the card drives: `handed` is the test of
+/// the leaf's node, the half the card presented, in [`NAT_LEAF`]; `card`
+/// the mode that answers it from the card. The other half of a pair is a
+/// miss: the title tests a pair's second triangle itself after the first,
+/// and the card presents each triangle on its own.
+pub fn native_triangle(state: u32, handed: bool, card: bool) -> NatTriangle {
+    match state {
+        NAT_START | NAT_OWN | NAT_AFTER => NatTriangle::Own,
+        NAT_LEAF if handed => {
+            if card { NatTriangle::Card } else { NatTriangle::Own }
+        }
+        _ => NatTriangle::Miss,
+    }
+}
+
 /// How far the title's barycentrics of the triangle the card hit may be
 /// from the card's and still be the same ([`uv_off`]): far coarser than
 /// either side's rounding, far finer than a vertex order that differs,
@@ -1398,5 +1558,317 @@ pub(crate) mod tests {
         // the largest table's last entry: its byte still fits a dword
         let last = leaf_word((1 << 24) - 1, 0, (1 << 24) - 1, 0, (1 << 24) - 2).expect("an entry");
         assert!(u64::from(last) * 4 < u64::from(u32::MAX));
+    }
+
+    // -----------------------------------------------------------------------
+    // The walk the card drives (`native_box`, `native_triangle`)
+    // -----------------------------------------------------------------------
+
+    /// Every state, place, `traced`, `arrived`, step result and `checking`
+    /// against the table of the walk written out the way the lowering works
+    /// it out (`emit/native.rs`: the booleans of its `driven`, `quiet`, `ask`
+    /// and `step` blocks), not the way [`native_box`] reads it.
+    #[test]
+    fn a_driven_walks_box_test_is_the_table_the_lowering_works_out() {
+        // The `step` block: a candidate came (or not) at a test whose place is
+        // `root` (the top level's root; at the trace it is) and `back` (a root
+        // of the instance the title is inside).
+        fn stepped(root: bool, back: bool, next: NatNext, checking: bool) -> (NatBox, u32) {
+            let found = matches!(next, NatNext::Same | NatNext::Other);
+            let (nothing, anomaly) = (next == NatNext::None, next == NatNext::Anomaly);
+            let same = found && back && !root && next == NatNext::Same;
+            let give_instance = found && !same && root;
+            let resume = checking && nothing && root;
+            let own = (anomaly && root) || resume;
+            let mut state = NAT_TOP;
+            for (holds, then) in [(give_instance, NAT_ENTER), (same, NAT_LEAF), (nothing, NAT_DONE), (resume, NAT_AFTER), (anomaly, NAT_OWN)] {
+                if holds {
+                    state = then;
+                }
+            }
+            let answer = if give_instance {
+                NatBox::Instance
+            } else if same {
+                NatBox::Leaf
+            } else if own {
+                NatBox::Own
+            } else {
+                NatBox::Nothing
+            };
+            (answer, state)
+        }
+        let nexts = [NatNext::None, NatNext::Same, NatNext::Other, NatNext::Anomaly];
+        for state in 0..=8u32 {
+            for (at_root, bottom) in [(false, false), (false, true), (true, false), (true, true)] {
+                // (a node that is both roots is the top level's)
+                let at_bottom = bottom && !at_root;
+                for (traced, arrived, checking) in [(false, false, false), (false, false, true), (true, false, false), (true, true, false), (true, false, true), (true, true, true), (false, true, true)] {
+                    for next in nexts {
+                        let got = native_box(state, at_root, bottom, traced, arrived, next, checking);
+                        let what = format!("state {state}, root {at_root}, bottom {bottom}, traced {traced}, arrived {arrived}, {next:?}, checking {checking}");
+                        let (topped, entered, leafed) = (state == NAT_TOP, state == NAT_ENTER, state == NAT_LEAF);
+                        let (done, owned) = (state == NAT_DONE, state == NAT_OWN || state == NAT_AFTER);
+                        let want = if state == NAT_START {
+                            if traced {
+                                let (answer, state) = stepped(true, false, next, checking);
+                                NatStep { answer, state, steps: true, commit: false, skip: false }
+                            } else {
+                                NatStep { answer: NatBox::Own, state: NAT_OWN, steps: false, commit: false, skip: false }
+                            }
+                        } else if (entered && at_root) || (leafed && (at_root || at_bottom)) {
+                            // the title took or declined what it was handed
+                            let (declined, back) = (entered && at_root, leafed);
+                            let (answer, state) = stepped(at_root, back, next, checking);
+                            NatStep { answer, state, steps: true, commit: back && arrived, skip: declined }
+                        } else {
+                            let give_instance = topped && at_root;
+                            let give_leaf = entered && at_bottom;
+                            let strayed = !(give_instance || give_leaf || done || owned);
+                            let resume = checking && done && at_root;
+                            let mut next_state = state;
+                            for (holds, then) in [(give_instance, NAT_ENTER), (give_leaf, NAT_LEAF), (resume, NAT_AFTER), (strayed, NAT_OWN)] {
+                                if holds {
+                                    next_state = then;
+                                }
+                            }
+                            let answer = if give_instance {
+                                NatBox::Instance
+                            } else if give_leaf {
+                                NatBox::Leaf
+                            } else if owned || strayed || resume {
+                                NatBox::Own
+                            } else {
+                                NatBox::Nothing
+                            };
+                            NatStep { answer, state: next_state, steps: false, commit: false, skip: false }
+                        };
+                        assert_eq!(got, want, "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The rows of the walk's table, as the module's doc gives them.
+    #[test]
+    fn a_driven_walks_rows_read_as_documented() {
+        let step = |answer, state, steps, commit, skip| NatStep { answer, state, steps, commit, skip };
+        // START: not traced, or traced and the first candidate
+        assert_eq!(native_box(NAT_START, true, false, false, false, NatNext::None, false), step(NatBox::Own, NAT_OWN, false, false, false));
+        assert_eq!(native_box(NAT_START, true, false, true, false, NatNext::Other, false), step(NatBox::Instance, NAT_ENTER, true, false, false));
+        assert_eq!(native_box(NAT_START, true, false, true, false, NatNext::None, false), step(NatBox::Nothing, NAT_DONE, true, false, false));
+        assert_eq!(native_box(NAT_START, true, false, true, false, NatNext::None, true), step(NatBox::Own, NAT_AFTER, true, false, false));
+        assert_eq!(native_box(NAT_START, true, false, true, false, NatNext::Anomaly, false), step(NatBox::Own, NAT_OWN, true, false, false));
+        // TOP and ENTER: the instance, then the leaf; a declined instance asks the card
+        assert_eq!(native_box(NAT_TOP, true, false, true, false, NatNext::None, false), step(NatBox::Instance, NAT_ENTER, false, false, false));
+        assert_eq!(native_box(NAT_ENTER, false, true, true, false, NatNext::None, false), step(NatBox::Leaf, NAT_LEAF, false, false, false));
+        assert_eq!(native_box(NAT_ENTER, true, false, true, false, NatNext::Other, false), step(NatBox::Instance, NAT_ENTER, true, false, true));
+        // LEAF at the bottom level's root: the instance's next leaf, another instance's, none, an anomaly
+        assert_eq!(native_box(NAT_LEAF, false, true, true, true, NatNext::Same, false), step(NatBox::Leaf, NAT_LEAF, true, true, false));
+        assert_eq!(native_box(NAT_LEAF, false, true, true, false, NatNext::Other, false), step(NatBox::Nothing, NAT_TOP, true, false, false));
+        assert_eq!(native_box(NAT_LEAF, false, true, true, false, NatNext::None, false), step(NatBox::Nothing, NAT_DONE, true, false, false));
+        assert_eq!(native_box(NAT_LEAF, false, true, true, false, NatNext::Anomaly, false), step(NatBox::Nothing, NAT_OWN, true, false, false));
+        // LEAF at the top level's root
+        assert_eq!(native_box(NAT_LEAF, true, false, true, true, NatNext::Other, false), step(NatBox::Instance, NAT_ENTER, true, true, false));
+        assert_eq!(native_box(NAT_LEAF, true, false, true, false, NatNext::None, true), step(NatBox::Own, NAT_AFTER, true, false, false));
+        // DONE, OWN, AFTER and a node the walk was not sent to
+        assert_eq!(native_box(NAT_DONE, true, false, true, false, NatNext::None, false), step(NatBox::Nothing, NAT_DONE, false, false, false));
+        assert_eq!(native_box(NAT_DONE, true, false, true, false, NatNext::None, true), step(NatBox::Own, NAT_AFTER, false, false, false));
+        assert_eq!(native_box(NAT_DONE, false, false, true, false, NatNext::None, true), step(NatBox::Nothing, NAT_DONE, false, false, false));
+        assert_eq!(native_box(NAT_OWN, true, false, true, false, NatNext::None, false), step(NatBox::Own, NAT_OWN, false, false, false));
+        assert_eq!(native_box(NAT_AFTER, false, true, true, false, NatNext::None, true), step(NatBox::Own, NAT_AFTER, false, false, false));
+        assert_eq!(native_box(NAT_TOP, false, false, true, false, NatNext::None, false), step(NatBox::Own, NAT_OWN, false, false, false));
+        assert_eq!(native_box(NAT_LEAF, false, false, true, false, NatNext::None, false), step(NatBox::Own, NAT_OWN, false, false, false));
+        assert_eq!(native_box(NAT_AFTER + 1, true, false, true, false, NatNext::None, false), step(NatBox::Own, NAT_OWN, false, false, false));
+    }
+
+    /// The triangle test: the title's own in the walk's own states, the
+    /// handed leaf answered by the title (or the card's in `native-card`),
+    /// a miss for everything else.
+    #[test]
+    fn a_driven_walks_triangle_test_is_the_title_s_where_the_walk_is_its_own() {
+        for card in [false, true] {
+            for handed in [false, true] {
+                for state in 0..=8u32 {
+                    let want = match state {
+                        NAT_START | NAT_OWN | NAT_AFTER => NatTriangle::Own,
+                        NAT_LEAF if handed && card => NatTriangle::Card,
+                        NAT_LEAF if handed => NatTriangle::Own,
+                        _ => NatTriangle::Miss,
+                    };
+                    assert_eq!(native_triangle(state, handed, card), want, "state {state}, handed {handed}, card {card}");
+                }
+            }
+        }
+    }
+
+    /// A candidate the card presents: the title's index of its instance and
+    /// its distance.
+    #[derive(Clone, Copy)]
+    struct Candidate {
+        instance: u32,
+        t: f32,
+    }
+
+    /// What a scripted walk came to.
+    #[derive(Debug, Default, PartialEq)]
+    struct Script {
+        /// Node tests the title made (a box, an instance, a triangle).
+        tests: u32,
+        /// The candidates handed over as a leaf, in order.
+        handed: Vec<usize>,
+        /// The candidates the card was told were committed, in order.
+        commits: Vec<usize>,
+        /// The walk ended on the title's own box test.
+        own: bool,
+        /// The lane's state at the end.
+        state: u32,
+    }
+
+    /// A small model of the title's loop run against [`native_box`] and
+    /// [`native_triangle`]: take the first answer of a box test and push the
+    /// second, a triangle before a box, enter an instance (`enters`, by index)
+    /// unless told to decline it, and on a triangle `accepts` shorten the
+    /// extent to its distance; the card presents `candidates` in their order
+    /// while they are nearer than its last commit, and `Proceed` after a
+    /// commit goes on from where it was.
+    fn script(candidates: &[Candidate], enters: &[bool], accepts: &[bool], checking: bool) -> Script {
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Pointer {
+            Instance(u32),
+            Top,
+            Bottom,
+            Leaf(usize),
+        }
+        let mut out = Script::default();
+        // the card: the distance it was traced to and the next candidate
+        let (mut tmax, mut cursor) = (1000.0f32, 0usize);
+        // the lane: its state, the instance the title is in and declined, the
+        // candidate waiting, and the extent it was handed with
+        let (mut state, mut cur, mut skip, mut waiting) = (NAT_START, None::<u32>, None::<u32>, None::<usize>);
+        let (mut extent, mut kept) = (1000.0f32, 1000.0f32);
+        let (mut stack, mut node) = (Vec::<Pointer>::new(), Pointer::Top);
+        for _ in 0..200 {
+            out.tests += 1;
+            // What this test answers: up to two pointers, or the end of the model.
+            let answer: Option<[Option<Pointer>; 2]> = match node {
+                // answered all ones: the title enters the instance or goes on
+                Pointer::Instance(i) => Some([enters[i as usize].then_some(Pointer::Bottom), None]),
+                Pointer::Leaf(c) => {
+                    assert_eq!(native_triangle(state, true, false), NatTriangle::Own, "the handed leaf is tested by the title");
+                    if accepts[c] {
+                        extent = candidates[c].t;
+                    }
+                    Some([None, None])
+                }
+                Pointer::Top | Pointer::Bottom => {
+                    let (at_root, at_bottom) = (node == Pointer::Top, node == Pointer::Bottom);
+                    let arrived = state == NAT_LEAF && waiting.is_some_and(|c| arrived(extent, kept, hw_end(candidates[c].t)));
+                    // (what the test asks of the card does not depend on its answer)
+                    let first = native_box(state, at_root, at_bottom, true, arrived, NatNext::None, checking);
+                    if first.skip {
+                        skip = waiting.map(|c| candidates[c].instance);
+                    }
+                    if first.commit {
+                        let c = waiting.expect("a candidate waits");
+                        tmax = candidates[c].t;
+                        out.commits.push(c);
+                    }
+                    let mut next = NatNext::None;
+                    if first.steps {
+                        // the card's next candidate, past those of the declined instance
+                        waiting = loop {
+                            let Some(c) = (cursor < candidates.len()).then_some(cursor) else { break None };
+                            cursor += 1;
+                            if candidates[c].t < tmax && Some(candidates[c].instance) != skip {
+                                break Some(c);
+                            }
+                        };
+                        next = match waiting {
+                            None => NatNext::None,
+                            Some(c) if Some(candidates[c].instance) == cur => NatNext::Same,
+                            Some(_) => NatNext::Other,
+                        };
+                    }
+                    let step = native_box(state, at_root, at_bottom, true, arrived, next, checking);
+                    assert_eq!((step.steps, step.commit, step.skip), (first.steps, first.commit, first.skip));
+                    state = step.state;
+                    match step.answer {
+                        NatBox::Own => {
+                            out.own = true;
+                            None
+                        }
+                        NatBox::Nothing => Some([None, None]),
+                        NatBox::Instance => {
+                            let c = waiting.expect("a candidate waits");
+                            Some([Some(Pointer::Instance(candidates[c].instance)), Some(Pointer::Top)])
+                        }
+                        NatBox::Leaf => {
+                            let c = waiting.expect("a candidate waits");
+                            // (handed once: each candidate comes with its own step)
+                            out.handed.push(c);
+                            cur = Some(candidates[c].instance);
+                            kept = extent;
+                            Some([Some(Pointer::Leaf(c)), Some(Pointer::Bottom)])
+                        }
+                    }
+                }
+            };
+            let Some([first, second]) = answer else { break };
+            // The title's loop: the first answer next, the second pushed; none: pop.
+            node = match first {
+                Some(f) => {
+                    stack.extend(second);
+                    f
+                }
+                None => match stack.pop() {
+                    Some(p) => p,
+                    None => break,
+                },
+            };
+        }
+        out.state = state;
+        out
+    }
+
+    /// The model walk against the table: the node tests a walk costs are
+    /// `2c + 3k + 1` for `c` candidates handed in `k` instances, 1 for a
+    /// miss; every candidate nearer than the last commit is handed exactly
+    /// once; the later candidates of a declined instance are passed over.
+    #[test]
+    fn a_scripted_walk_is_handed_every_candidate_once_and_costs_two_a_candidate() {
+        let at = |instance, t| Candidate { instance, t };
+        // A miss: one test, and the card's word for it.
+        let miss = script(&[], &[], &[], false);
+        assert_eq!((miss.tests, miss.state, miss.own), (1, NAT_DONE, false));
+        assert!(miss.handed.is_empty() && miss.commits.is_empty());
+        // One candidate in one instance, taken.
+        let one = script(&[at(0, 5.0)], &[true], &[true], false);
+        assert_eq!(one, Script { tests: 6, handed: vec![0], commits: vec![0], own: false, state: NAT_DONE });
+        // Three candidates in two instances, all declined by the title's
+        // any-hit code: no commit, so all three are presented, in order.
+        let three = [at(0, 5.0), at(0, 3.0), at(1, 4.0)];
+        let declined = script(&three, &[true, true], &[false; 3], false);
+        assert_eq!(declined, Script { tests: 13, handed: vec![0, 1, 2], commits: vec![], own: false, state: NAT_DONE });
+        // The same taken: the second commit (3.0) hides the third (4.0).
+        let taken = script(&three, &[true, true], &[true; 3], false);
+        assert_eq!(taken, Script { tests: 8, handed: vec![0, 1], commits: vec![0, 1], own: false, state: NAT_DONE });
+        // The first instance declined (its mask): its candidates are passed
+        // over, the second instance is handed and taken.
+        let masked = script(&three, &[false, true], &[true; 3], false);
+        assert_eq!(masked, Script { tests: 8, handed: vec![2], commits: vec![2], own: false, state: NAT_DONE });
+        // Check native: where the card has no more candidates the title's own
+        // walk runs on (a miss: at its first test).
+        let counted = script(&[], &[], &[], true);
+        assert_eq!((counted.tests, counted.state, counted.own), (1, NAT_AFTER, true));
+        let counted = script(&[at(0, 5.0)], &[true], &[true], true);
+        assert_eq!((counted.state, counted.own, counted.handed.clone()), (NAT_AFTER, true, vec![0]));
+        // For any candidate list a walk costs 2c + 3k + 1 where every one is
+        // handed (none committed, every instance entered).
+        for (list, instances) in [(vec![at(0, 9.0)], 1), (vec![at(0, 9.0), at(0, 8.0), at(0, 7.0), at(0, 6.0)], 1), (vec![at(0, 9.0), at(1, 8.0), at(2, 7.0)], 3)] {
+            let s = script(&list, &[true; 3], &[false; 4], false);
+            assert_eq!(s.handed, (0..list.len()).collect::<Vec<_>>(), "every candidate once, in order");
+            assert_eq!(s.tests, 2 * list.len() as u32 + 3 * instances + 1, "{} candidates in {instances} instances", list.len());
+        }
     }
 }

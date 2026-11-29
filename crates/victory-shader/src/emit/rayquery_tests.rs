@@ -195,6 +195,67 @@ fn program(fixed: u32) -> Shader {
     s
 }
 
+/// [`program`]'s twin that commits nothing: lane `i` traces ray `i` as `program` does and
+/// counts the candidates `Proceed` presents (each one stepped over, never committed); its answer
+/// is that count, `CommittedStatus` and `CommittedRayT` in the first three dwords of the
+/// [`ANSWER`] a lane has.
+fn counting_program(fixed: u32) -> Shader {
+    let mut s = Shader::new(false);
+    s.threads = Some([LANES, 1, 1]);
+    s.user_data = 2;
+    let (i32t, ret, cbuf) = (s.t.i32, s.t.res_ret, s.t.cbuf_ret);
+    let b = s.entry;
+    let zero = s.m.i32(0);
+    let lane = s.op(b, "threadId.i32", Attr::ReadNone, i32t, 93, &[zero]);
+    let user = s.user_data_handle();
+    let words = s.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, cbuf, 59, &[user, zero]);
+    let (slot, trace_flags) = (s.m.extract(b, words, 0), s.m.extract(b, words, 1));
+    let rays = s.heap_handle(b, zero, false, false, (11, 0));
+    let ray_bytes = s.m.i32(RAY_BYTES);
+    let at = s.m.bin(b, Bin::Mul, lane, ray_bytes);
+    let sixteen = s.m.i32(16);
+    let at_second = s.m.bin(b, Bin::Add, at, sixteen);
+    let (undef, all, align) = (s.m.undef(i32t), s.m.i8(15), s.m.i32(4));
+    let low = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, ret, 139, &[rays, at, undef, all, align]);
+    let high = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, ret, 139, &[rays, at_second, undef, all, align]);
+    let part = |s: &mut Shader, v: V, k: u32| s.m.extract(b, v, k);
+    let ray = RayDesc {
+        origin: [part(&mut s, low, 0), part(&mut s, low, 1), part(&mut s, low, 2)],
+        t_min: part(&mut s, low, 3),
+        direction: [part(&mut s, high, 0), part(&mut s, high, 1), part(&mut s, high, 2)],
+        t_max: part(&mut s, high, 3),
+    };
+    let structure = s.structure_handle(b, slot, false);
+    let q = s.ray_query(fixed);
+    let mask = s.m.i32(0xFF);
+    s.trace_ray_inline(b, q, structure, trace_flags, mask, &ray);
+    // The loop: a candidate is stepped over, the count one more, until `Proceed` says no more.
+    let (step, body, done) = (s.m.new_block(), s.m.new_block(), s.m.new_block());
+    s.m.terminate(b, Term::Br(step));
+    let count = s.m.phi(step, i32t);
+    let more = s.proceed(step, q);
+    s.m.terminate(step, Term::CondBr(more, body, done));
+    let one = s.m.i32(1);
+    let counted = s.m.bin(body, Bin::Add, count, one);
+    s.m.terminate(body, Term::Br(step));
+    s.m.set_phi(count, vec![(zero, b), (counted, body)]);
+    let status = s.query(done, q, Query::CommittedStatus);
+    let t = s.query(done, q, Query::CommittedRayT);
+    let t = s.m.cast(done, Cast::Bitcast, t, i32t);
+    let two = s.m.i32(2);
+    let out = s.heap_handle(done, two, false, false, (11 | 0x1000, 0));
+    let answer_bytes = s.m.i32(ANSWER as u32 * 4);
+    let at = s.m.bin(done, Bin::Mul, lane, answer_bytes);
+    let at_second = s.m.bin(done, Bin::Add, at, sixteen);
+    let void = s.t.void;
+    for (at, values) in [(at, [count, status, t, zero]), (at_second, [zero, zero, zero, zero])] {
+        let [a, b2, c, d] = values;
+        s.op(done, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[out, at, undef, a, b2, c, d, all, align]);
+    }
+    s.m.terminate(done, Term::Ret);
+    s
+}
+
 /// [`program`] finished, with its two user dwords.
 fn host_shader(s: Shader) -> HostShader {
     let user = |dword| UserData { index: dword, slot: 0, root: RootType::Constants, dword };
@@ -360,29 +421,47 @@ fn walks_say_whether_they_run_guided_or_bound() {
 }
 
 #[test]
-fn the_host_fact_is_one_of_five_and_keys_the_cache() {
-    use super::{RAY_QUERY_BOUND, RAY_QUERY_CHECK, RAY_QUERY_CHECK_GUIDED, RAY_QUERY_OFF, RAY_QUERY_ON};
+fn the_host_fact_is_one_of_eight_and_keys_the_cache() {
+    use super::{
+        RAY_QUERY_BOUND, RAY_QUERY_CHECK, RAY_QUERY_CHECK_GUIDED, RAY_QUERY_CHECK_NATIVE, RAY_QUERY_MASKED, RAY_QUERY_NATIVE, RAY_QUERY_NATIVE_CARD, RAY_QUERY_OFF,
+        RAY_QUERY_ON,
+    };
     for (asked, kept) in [
         (0, RAY_QUERY_OFF),
         (1, RAY_QUERY_ON),
         (2, RAY_QUERY_CHECK),
         (3, RAY_QUERY_BOUND),
         (4, RAY_QUERY_CHECK_GUIDED),
-        (5, RAY_QUERY_OFF),
+        (5, RAY_QUERY_NATIVE),
+        (6, RAY_QUERY_NATIVE_CARD),
+        (7, RAY_QUERY_CHECK_NATIVE),
+        (8, RAY_QUERY_OFF),
+        // (the mask flag rides on a native mode only, and keeps the whole word)
+        (0x105, RAY_QUERY_NATIVE | RAY_QUERY_MASKED),
+        (0x106, RAY_QUERY_NATIVE_CARD | RAY_QUERY_MASKED),
+        (0x107, RAY_QUERY_CHECK_NATIVE | RAY_QUERY_MASKED),
+        (0x101, RAY_QUERY_OFF),
+        (0x104, RAY_QUERY_OFF),
+        (0x205, RAY_QUERY_OFF),
+        (0x108, RAY_QUERY_OFF),
         (u32::MAX, RAY_QUERY_OFF),
     ] {
-        assert_eq!(lower::ray_query_mode(asked), kept, "{asked}");
+        assert_eq!(lower::ray_query_mode(asked), kept, "{asked:#x}");
     }
-    // Only the two check modes count the bound.
+    // Only the three check modes count the bound, with or without the flag.
     for (mode, counts) in [
         (RAY_QUERY_OFF, false),
         (RAY_QUERY_ON, false),
         (RAY_QUERY_CHECK, true),
         (RAY_QUERY_BOUND, false),
         (RAY_QUERY_CHECK_GUIDED, true),
-        (5, false),
+        (RAY_QUERY_NATIVE, false),
+        (RAY_QUERY_NATIVE_CARD, false),
+        (RAY_QUERY_CHECK_NATIVE, true),
+        (RAY_QUERY_CHECK_NATIVE | RAY_QUERY_MASKED, true),
+        (RAY_QUERY_NATIVE | RAY_QUERY_MASKED, false),
     ] {
-        assert_eq!(lower::counts_bound(mode), counts, "mode {mode}");
+        assert_eq!(lower::counts_bound(mode), counts, "mode {mode:#x}");
     }
     let before = super::translation_fingerprint();
     lower::TEST_RAY_QUERY.set(Some(RAY_QUERY_ON));
@@ -415,7 +494,13 @@ fn card() -> Option<(Host, std::sync::MutexGuard<'static, ()>)> {
 /// Traces `rays` through a top level of `instances` with the query's own
 /// flags `fixed` and the trace's `trace_flags`.
 fn trace(host: &Host, fixed: u32, trace_flags: u32, instances: &[Instance], rays: &[Ray]) -> Vec<Answer> {
-    let shader = host_shader(program(fixed));
+    trace_with(host, program(fixed), trace_flags, instances, rays)
+}
+
+/// [`trace`] of a program of the caller's ([`program`]'s or [`counting_program`]'s: the same
+/// buffers and answer).
+fn trace_with(host: &Host, program: Shader, trace_flags: u32, instances: &[Instance], rays: &[Ray]) -> Vec<Answer> {
+    let shader = host_shader(program);
     if let Some(mut v) = validator() {
         v.validate(&mut shader.dxil.clone()).expect("the validator accepts the test program");
     }
@@ -528,6 +613,48 @@ fn a_procedural_candidate_committed_at_zero_ends_at_zero() {
         assert_eq!(a.t.to_bits(), 0, "{ray:?}: CommittedRayT is 0");
         assert_eq!(a.id, 9, "{ray:?}");
     }
+}
+
+/// A query forced non-opaque (`FORCE_NON_OPAQUE`, the driven walk's, `native.rs`) commits nothing
+/// by itself: a ray through two parallel squares is presented both, as two candidates one
+/// `Proceed` each, with nothing committed (`CommittedStatus` nothing, `CommittedRayT` the TMax) when
+/// the program commits none; and when each is committed as it is presented, the committed
+/// distance is the nearer square's, whichever the card presented first. A ray past both squares
+/// is presented none.
+#[test]
+fn a_non_opaque_query_presents_every_triangle_the_ray_crosses() {
+    let Some((host, _one)) = card() else { return };
+    // Two squares across the z axis, at z = 3 and z = 7, each of two triangles.
+    let square = |z: f32| [[-1.0, -1.0, z], [1.0, -1.0, z], [1.0, 1.0, z], [-1.0, -1.0, z], [1.0, 1.0, z], [-1.0, 1.0, z]];
+    let (near, far) = (square(3.0), square(7.0));
+    let instances = [
+        instance(0, 0, Geometry::Triangles { vertices: &near, opaque: true }),
+        instance(1, 0, Geometry::Triangles { vertices: &far, opaque: true }),
+    ];
+    let rays = [
+        // through both squares, in the middle of their lower triangle
+        Ray::new([0.5, -0.5, 0.0], [0.0, 0.0, 1.0], 100.0),
+        // the same, the other way round (the far square first)
+        Ray::new([0.5, -0.5, 20.0], [0.0, 0.0, -1.0], 100.0),
+        // through none
+        Ray::new([5.0, 5.0, 0.0], [0.0, 0.0, 1.0], 100.0),
+        // short of the far one
+        Ray::new([0.5, -0.5, 0.0], [0.0, 0.0, 1.0], 5.0),
+    ];
+    let counted = trace_with(&host, counting_program(ray_flags::FORCE_NON_OPAQUE), 0, &instances, &rays);
+    assert_eq!(counted.iter().map(|a| a.first).collect::<Vec<_>>(), [2, 2, 0, 1], "the candidates presented: {counted:?}");
+    for (ray, a) in rays.iter().zip(&counted) {
+        assert_eq!(a.status, committed::NOTHING, "{ray:?}: nothing is committed by the card");
+        assert_eq!(a.t.to_bits(), ray.t_max.to_bits(), "{ray:?}: CommittedRayT is TMax");
+    }
+    // Each committed as presented: the nearer square's distance, 3 from the first ray's origin, 13
+    // from the second's.
+    let committed_all = trace(&host, ray_flags::FORCE_NON_OPAQUE, 0, &instances, &rays);
+    for (ray, want, a) in [(rays[0], 3.0f32, committed_all[0]), (rays[1], 13.0, committed_all[1]), (rays[3], 3.0, committed_all[3])] {
+        assert_eq!(a.status, committed::TRIANGLE_HIT, "{ray:?}");
+        assert!((a.t - want).abs() < 1e-4, "{ray:?}: the nearer square's distance {want}, got {}", a.t);
+    }
+    assert_eq!(committed_all[2].status, committed::NOTHING, "past both squares nothing is presented");
 }
 
 /// The console's nearest hit of `ray` among `triangles`, each tested with

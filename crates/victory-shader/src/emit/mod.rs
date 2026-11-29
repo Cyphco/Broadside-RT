@@ -119,6 +119,8 @@ mod lds;
 #[cfg(test)]
 mod lds_loop_tests;
 mod lower;
+#[cfg(all(test, windows))]
+mod native_tests;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
@@ -161,7 +163,7 @@ pub use bitcode::census;
 pub use container::hash as container_hash;
 pub use sampler::StaticSampler;
 pub use lower::{
-    RAY_QUERY_BOUND, RAY_QUERY_CHECK, RAY_QUERY_CHECK_GUIDED, RAY_QUERY_OFF, RAY_QUERY_ON, host_settings, lds_clamped, lds_clamped_mesh,
+    RAY_QUERY_BOUND, RAY_QUERY_CHECK, RAY_QUERY_CHECK_GUIDED, RAY_QUERY_CHECK_NATIVE, RAY_QUERY_MASKED, RAY_QUERY_NATIVE, RAY_QUERY_NATIVE_CARD, RAY_QUERY_OFF, RAY_QUERY_ON, host_settings, lds_clamped, lds_clamped_mesh,
     sampled_marks_on, set_host_max_wave, set_host_ray_query, set_host_rdna, with_pixel_mask, with_program,
 };
 pub use rect::rect_list_gs;
@@ -172,7 +174,7 @@ pub use shader::{
 };
 // The card's ray tracing cores for the title's walks (`VICTORY_RT_HW`).
 pub use shader::{
-    LEAF_TABLE_BYTES, RT_COUNT_BYTES, RT_COUNTS, RT_LEAF_STEP, RT_LEAF_VIEW, RT_PROGRAM_BYTES, RT_ROW_BYTES, RT_SLOTS, SLOT_RT_COUNTS,
+    LEAF_TABLE_BYTES, RT_COUNT_BYTES, RT_COUNTS, RT_LEAF_STEP, RT_LEAF_VIEW, RT_PROGRAM_BYTES, RT_ROW_BYTES, RT_SEAL_AT, RT_SEAL_SLOT_BYTES, RT_SLOTS, SLOT_RT_COUNTS,
     SLOT_RT_TABLE, USER_RT_COUNTS, USER_RT_VIEWS, candidate, committed, ray_flags, rt_count,
 };
 

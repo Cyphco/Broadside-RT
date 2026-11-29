@@ -68,6 +68,16 @@
 //! card's hit is in, the bottom level's root hands it the leaf, and once
 //! the title's own hit is in, the root, come back to, ends the walk.
 //!
+//! # Walks the card drives
+//!
+//! In the native modes ([`RAY_QUERY_NATIVE`], [`RAY_QUERY_NATIVE_CARD`] and
+//! [`RAY_QUERY_CHECK_NATIVE`]) a lane walk is not asked where to begin but
+//! driven: its first box test traces once with every triangle a candidate, and
+//! its box tests then hand the title the instance and leaf of each candidate in
+//! turn, so that the title's own loop decides what is hit (`native.rs`, with
+//! [`bvh::native_box`] as its reference). A wave walk keeps what the guided
+//! modes give it, and is traced only where the seal says its slot is whole.
+//!
 //! # Check mode
 //!
 //! With the host's walks in check mode (`RAY_QUERY_CHECK`) the walks trace
@@ -97,6 +107,13 @@ use crate::resource::{BvhNodes, Site};
 /// of this module so it reaches the node test's own pieces.
 #[path = "guide.rs"]
 mod guide;
+
+/// The lane walk the card drives, one candidate at a time (`native.rs`): a
+/// child of this module for the same reason.
+#[path = "native.rs"]
+mod native;
+#[cfg(test)]
+pub(in crate::emit) use native::TEST_SEAL_AT;
 
 /// The slot a lane's walk is marked with once it is known to run without a
 /// trace (-2: neither a slot's number nor -1, none traced): its first node
@@ -131,12 +148,33 @@ pub const RAY_QUERY_BOUND: u32 = 3;
 /// the walks shaped as in [`RAY_QUERY_ON`] beside them, so a run proves the
 /// walks the card ends or guides answer as the title's full walk does.
 pub const RAY_QUERY_CHECK_GUIDED: u32 = 4;
+/// [`set_host_ray_query`] (`VICTORY_RT_HW=native`): the lane walks are driven
+/// by the card (`native.rs`): a second ray query with every triangle a
+/// candidate, each handed to the title's own loop as its instance and leaf
+/// by scripting the answers of its box tests, so the title's own mask test,
+/// transform, culling, opacity rule and commit decide, and no lane tests a
+/// box of the title's tree. Wave walks keep the miss end and the bound.
+pub const RAY_QUERY_NATIVE: u32 = 5;
+/// [`set_host_ray_query`] (`VICTORY_RT_HW=native-card`): as
+/// [`RAY_QUERY_NATIVE`], the handed leaf's triangle answer made from the
+/// card's distance, barycentrics and face instead of the title's own test.
+pub const RAY_QUERY_NATIVE_CARD: u32 = 6;
+/// [`set_host_ray_query`] (`VICTORY_RT_HW=check-native`): as
+/// [`RAY_QUERY_NATIVE`], then the title's whole walk runs behind the driven
+/// one, and both are counted (`shader.rs` `rt_count` from `NATIVE` on). Slow.
+pub const RAY_QUERY_CHECK_NATIVE: u32 = 7;
+/// Or'ed into a native mode ([`RAY_QUERY_NATIVE`] to
+/// [`RAY_QUERY_CHECK_NATIVE`]): the trace uses the walk's own instance mask
+/// where one is recognised (`VICTORY_RT_HW_MASK=1`).
+pub const RAY_QUERY_MASKED: u32 = 0x100;
 
 static HOST_RAY_QUERY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(RAY_QUERY_OFF);
 
 /// Tells the translator whether the title's walks ask the card's ray
 /// tracing cores: [`RAY_QUERY_OFF`], [`RAY_QUERY_ON`], [`RAY_QUERY_CHECK`],
-/// [`RAY_QUERY_BOUND`] or [`RAY_QUERY_CHECK_GUIDED`]. The host says so once
+/// [`RAY_QUERY_BOUND`], [`RAY_QUERY_CHECK_GUIDED`], [`RAY_QUERY_NATIVE`],
+/// [`RAY_QUERY_NATIVE_CARD`] or [`RAY_QUERY_CHECK_NATIVE`] (a native one with
+/// [`RAY_QUERY_MASKED`] or'ed in). The host says so once
 /// its device is made: on only
 /// with `VICTORY_RT_HW` asked for and the device at raytracing tier 1.1.
 /// Any other value is taken as off. Part of the translation: the shader
@@ -145,10 +183,29 @@ pub fn set_host_ray_query(mode: u32) {
     HOST_RAY_QUERY.store(ray_query_mode(mode), std::sync::atomic::Ordering::Relaxed);
 }
 
-/// The mode [`set_host_ray_query`] keeps for `mode`: itself when it is one
-/// of the five, else [`RAY_QUERY_OFF`]. Pure, for testing.
-pub(crate) fn ray_query_mode(mode: u32) -> u32 {
-    if mode <= RAY_QUERY_CHECK_GUIDED { mode } else { RAY_QUERY_OFF }
+/// The mode [`set_host_ray_query`] keeps for `word`: itself when it is one
+/// of the eight, or a native one with [`RAY_QUERY_MASKED`] or'ed in, else
+/// [`RAY_QUERY_OFF`]. Pure, for testing.
+pub(crate) fn ray_query_mode(word: u32) -> u32 {
+    let (mode, flags) = (word & 0xFF, word & !0xFF);
+    if mode > RAY_QUERY_CHECK_NATIVE {
+        return RAY_QUERY_OFF;
+    }
+    if flags == 0 {
+        return mode;
+    }
+    if flags == RAY_QUERY_MASKED && mode >= RAY_QUERY_NATIVE { word } else { RAY_QUERY_OFF }
+}
+
+/// The mode of a host word without its flags ([`RAY_QUERY_MASKED`]).
+pub(in crate::emit) fn base(mode: u32) -> u32 {
+    mode & 0xFF
+}
+
+/// Whether the host word is one of the native modes ([`RAY_QUERY_NATIVE`],
+/// [`RAY_QUERY_NATIVE_CARD`], [`RAY_QUERY_CHECK_NATIVE`]), flags or none.
+pub(in crate::emit) fn native(mode: u32) -> bool {
+    (RAY_QUERY_NATIVE..=RAY_QUERY_CHECK_NATIVE).contains(&base(mode))
 }
 
 #[cfg(test)]
@@ -186,6 +243,11 @@ pub(super) struct HardwareWalks<'a> {
     /// trace hit a triangle is guided to the title's instance and leaf
     /// (`guide.rs`, [`guides_to_leaves`]); wave walks are not.
     pub(super) guide: bool,
+    /// The native modes ([`native`]): lane walks are driven by the card
+    /// (`native.rs`), wave walks read the seal before they trace.
+    pub(super) native: bool,
+    /// [`RAY_QUERY_NATIVE_CARD`]: the handed leaf's answer is the card's.
+    pub(super) card: bool,
     /// Made in the entry block before the first IR block is lowered.
     pub(super) made: Option<HardwareMade>,
 }
@@ -195,7 +257,9 @@ impl<'a> HardwareWalks<'a> {
     /// query `mode` ([`set_host_ray_query`]): every mode but off traces,
     /// the two check modes count the bound, and on and check guided end a
     /// walk on the card's miss. [`RAY_QUERY_BOUND`] is the bound alone.
-    pub(super) fn new(walks: &'a super::super::walks::Walks, mode: u32) -> Self {
+    pub(super) fn new(walks: &'a super::super::walks::Walks, word: u32) -> Self {
+        // (the flags of the word do not change the modes compared below)
+        let mode = base(word);
         HardwareWalks {
             walks,
             // (a lane starts a new walk at the end of each of these blocks)
@@ -203,31 +267,37 @@ impl<'a> HardwareWalks<'a> {
             check: counts_bound(mode),
             miss_end: ends_on_miss(mode),
             guide: guides_to_leaves(mode),
+            native: native(word),
+            card: mode == RAY_QUERY_NATIVE_CARD,
             made: None,
         }
     }
 }
 
 /// Whether walks lowered for the host's `mode` count the bound into the
-/// counts buffer: both check modes, and no other. Pure, for testing.
+/// counts buffer: the three check modes, and no other. Pure, for testing.
 pub(crate) fn counts_bound(mode: u32) -> bool {
-    mode == RAY_QUERY_CHECK || mode == RAY_QUERY_CHECK_GUIDED
+    let mode = base(mode);
+    mode == RAY_QUERY_CHECK || mode == RAY_QUERY_CHECK_GUIDED || mode == RAY_QUERY_CHECK_NATIVE
 }
 
 /// Whether walks lowered for the host's `mode` end where the card's trace
-/// hit nothing (`guide.rs`): [`RAY_QUERY_ON`] and [`RAY_QUERY_CHECK_GUIDED`].
-/// Not [`RAY_QUERY_BOUND`], the bound exactly as it first shipped, nor
+/// hit nothing (`guide.rs`): [`RAY_QUERY_ON`] and [`RAY_QUERY_CHECK_GUIDED`],
+/// and the native modes, whose wave walks keep the miss end. Not
+/// [`RAY_QUERY_BOUND`], the bound exactly as it first shipped, nor
 /// [`RAY_QUERY_CHECK`], whose `ON_MISS` count is the title's hits such an
 /// end would lose. Pure, for testing.
 pub(in crate::emit) fn ends_on_miss(mode: u32) -> bool {
-    mode == RAY_QUERY_ON || mode == RAY_QUERY_CHECK_GUIDED
+    let mode = base(mode);
+    mode == RAY_QUERY_ON || mode == RAY_QUERY_CHECK_GUIDED || (RAY_QUERY_NATIVE..=RAY_QUERY_CHECK_NATIVE).contains(&mode)
 }
 
 /// Whether lane walks lowered for the host's `mode` are guided to the
 /// title's instance and leaf the card's trace hit (`guide.rs`): the modes
 /// that end a walk on the card's miss ([`ends_on_miss`]), whose guide the
-/// guided walk's states share. Check guided's walks go on past their end
-/// to be counted. Pure, for testing.
+/// guided walk's states share (in the native modes the leaves' view and the
+/// guide's variables are made, and the driven walk is made of them). Check
+/// guided's walks go on past their end to be counted. Pure, for testing.
 pub(in crate::emit) fn guides_to_leaves(mode: u32) -> bool {
     ends_on_miss(mode)
 }
@@ -256,8 +326,38 @@ pub(super) struct HardwareMade {
     /// Where lane walks are guided ([`HardwareWalks::guide`]): what a
     /// guided walk keeps of its trace's hit. None in the other modes.
     pub(super) guided: Option<HardwareGuide>,
+    /// Where lane walks are driven by the card ([`HardwareWalks::native`]):
+    /// the query and the state a lane keeps (`native.rs`). None otherwise.
+    pub(super) native: Option<HardwareNative>,
     /// In check mode, what the counts need ([`RAY_QUERY_CHECK`]).
     pub(super) check: Option<HardwareCheck>,
+}
+
+/// What a lane keeps of a walk the card drives (`native.rs`, `bvh::NAT_*`),
+/// made in the entry block beside [`HardwareGuide`], whose `extent`, `root`,
+/// `instance`, `root_pointer`, `bottom`, `leaf` and `leaves` it shares: per
+/// lane, kept across blocks, private globals like the slot (12 dwords).
+#[derive(Clone, Copy)]
+pub(super) struct HardwareNative {
+    /// The ray query the driven walks trace with: `FORCE_NON_OPAQUE`, so the
+    /// card commits nothing by itself and every triangle is a candidate.
+    pub(super) query: V,
+    /// The lane's state (`bvh::NAT_START` to `NAT_AFTER`; an `i32`).
+    pub(super) state: V,
+    /// The instance index the title is inside (-1 for none; an `i32`).
+    pub(super) cur: V,
+    /// The instance index the title declined last (-1 for none; an `i32`).
+    pub(super) skip: V,
+    /// The waiting candidate's instance index (-1 for none; an `i32`).
+    pub(super) index: V,
+    /// The bottom level's root pointer as the title pushes it (`bvh::NONE`
+    /// for none; an `i32`).
+    pub(super) bottom_ptr: V,
+    /// The top level's header address, the row's start, low and high dwords.
+    pub(super) head: [V; 2],
+    /// The handed leaf's node address: the low dword with the half (0 or 1)
+    /// or'ed in (`bvh::NONE` for none), then the high dword.
+    pub(super) tri: [V; 2],
 }
 
 /// What a guided lane walk keeps of its trace's hit (`guide.rs`), made in
@@ -542,11 +642,14 @@ impl<'a> Lower<'a> {
         };
         let zero = self.s.m.i32(0);
         let gate = self.begin_guarded(guard);
+        // A lane walk the card drives (`native.rs`): no bound and no world
+        // test of its own.
+        let native = self.nat_site(site);
         // A walk asking the hardware: where along the ray its boxes are
         // tested from (lanes that run the instruction only).
         let start = match at {
-            NodeAt::Memory { low, high, .. } => self.hw_bound(site, low, high, &ray),
-            NodeAt::Buffer { .. } => None,
+            NodeAt::Memory { low, high, .. } if native.is_none() => self.hw_bound(site, low, high, &ray),
+            _ => None,
         };
         // Check guided: the node test counted as one of a guided walk's, and
         // a nearer commit than the one a done walk ended on (`guide.rs`).
@@ -571,11 +674,17 @@ impl<'a> Lower<'a> {
         // (a walk the card said misses enters no box, one it guides is
         // handed its instance and leaf: `guide.rs`)
         let guided = self.hw_guides(site);
-        let boxes = self.hw_boxes(at, kind, &ray, sort, start, guided);
+        let boxes = match (native, at) {
+            (Some(n), NodeAt::Memory { low, high, .. }) => self.nat_boxes(n, site, at, [low, high], kind, &ray, sort),
+            _ => self.hw_boxes(at, kind, &ray, sort, start, guided),
+        };
         let box_end = self.cur;
         self.s.m.terminate(box_end, Term::Br(join));
         self.cur = triangle_block;
-        let triangle = self.bvh_triangle(at, kind, &ray);
+        let triangle = match (native, at) {
+            (Some(n), NodeAt::Memory { low, high, .. }) => self.nat_triangle(n, at, [low, high], kind, &ray),
+            _ => self.bvh_triangle(at, kind, &ray),
+        };
         // Check mode: the title's own hits against the bound the walk had.
         if start.is_some() {
             self.hw_candidates(&triangle, &ray);
@@ -1086,6 +1195,11 @@ impl<'a> Lower<'a> {
             return;
         }
         let (check_mode, miss_end, guiding) = (hw.check, hw.miss_end, hw.guide);
+        // The native modes: lane walks are driven by the card, so the guide's
+        // own counts (check guided's) are not made, and a lane walk's state
+        // is (`native.rs`).
+        let native_mode = hw.native;
+        let lanes = hw.walks.nests.iter().any(|n| matches!(n.shape, Shape::Lane { .. }));
         // FORCE_OPAQUE: every triangle is committed as the card finds it,
         // without a step; only the veto's box is a candidate.
         let query = self.s.ray_query(ray_flags::FORCE_OPAQUE);
@@ -1116,7 +1230,7 @@ impl<'a> Lower<'a> {
             let (word, far) = (self.s.m.i32(0), self.s.m.f32(0));
             let none = self.s.m.i32(bvh::NONE);
             // Check guided: what the counts of the guided walk keep.
-            let check = check_mode.then(|| GuideCheck {
+            let check = (check_mode && !native_mode).then(|| GuideCheck {
                 visits: self.s.m.private_global("walk_visits", word),
                 done_extent: self.s.m.private_global("walk_done_extent", far),
                 triangle: [self.s.m.private_global("walk_tri_lo", none), self.s.m.private_global("walk_tri_hi", word)],
@@ -1133,6 +1247,24 @@ impl<'a> Lower<'a> {
                 bottom: [self.s.m.private_global("walk_blas_lo", word), self.s.m.private_global("walk_blas_hi", word)],
                 leaf: self.s.m.private_global("walk_leaf", none),
                 check,
+            }
+        });
+        // A lane walk the card drives (`native.rs`): its own query, with every
+        // triangle a candidate, and the state a lane keeps (per thread: HLSL's
+        // `static`). Made after the guide's variables, whose `extent`, `root`,
+        // `instance`, `root_pointer`, `bottom` and `leaf` it shares.
+        let native = (native_mode && lanes && guided.is_some()).then(|| {
+            let query = self.s.ray_query(ray_flags::FORCE_NON_OPAQUE);
+            let (start, minus, word, none) = (self.s.m.i32(bvh::NAT_START), self.s.m.i32(u32::MAX), self.s.m.i32(0), self.s.m.i32(bvh::NONE));
+            HardwareNative {
+                query,
+                state: self.s.m.private_global("walk_nat_state", start),
+                cur: self.s.m.private_global("walk_nat_cur", minus),
+                skip: self.s.m.private_global("walk_nat_skip", minus),
+                index: self.s.m.private_global("walk_nat_index", minus),
+                bottom_ptr: self.s.m.private_global("walk_nat_bottom", none),
+                head: [self.s.m.private_global("walk_nat_head_lo", word), self.s.m.private_global("walk_nat_head_hi", word)],
+                tri: [self.s.m.private_global("walk_nat_tri_lo", none), self.s.m.private_global("walk_nat_tri_hi", word)],
             }
         });
         // Check mode: the counts buffer, where this program's counts begin,
@@ -1153,6 +1285,7 @@ impl<'a> Lower<'a> {
                 from,
                 guide,
                 guided,
+                native,
                 check,
             });
         }
@@ -1179,6 +1312,15 @@ impl<'a> Lower<'a> {
         if let Some(check) = made.check {
             let hit = self.s.m.i32(0);
             self.s.m.store(c, check.missed, hit);
+        }
+        // (native: the new walk has tested no node, has no instance entered
+        // or declined, and hands no leaf)
+        if let Some(n) = made.native {
+            let (start, minus, none) = (self.s.m.i32(bvh::NAT_START), self.s.m.i32(u32::MAX), self.s.m.i32(bvh::NONE));
+            self.s.m.store(c, n.state, start);
+            self.s.m.store(c, n.cur, minus);
+            self.s.m.store(c, n.skip, minus);
+            self.s.m.store(c, n.tri[0], none);
         }
         // (check guided: the new walk has no triangle of the card's yet, so
         // a test of the last walk's is not counted as one of its own; only
@@ -1251,45 +1393,39 @@ impl<'a> Lower<'a> {
             None
         };
         let c = self.cur;
-        let (i32t, i64t, i1, res) = (self.s.t.i32, self.s.m.int(64), self.s.t.i1, self.s.t.res_ret);
+        let i1 = self.s.t.i1;
         self.s.flags |= flags::INT64;
         let node = self.join64(low, high);
-        // The rows, last to first so the first that holds the node is kept:
-        // the start, the length and whether it may be traced (a row of
-        // zeros holds nothing; a row being rewritten is not traced until its
-        // last dword is set again).
-        let (undef, all, align) = (self.s.m.undef(i32t), self.s.m.i8(0xF), self.s.m.i32(4));
+        // (native: the starts too, for the seal's comparison below)
+        let native = made.guided.filter(|_| self.hw.as_ref().is_some_and(|h| h.native));
+        let (mut k, header) = self.hw_rows(made.table, node, guided || native.is_some());
         let (zero, none) = (self.s.m.i32(0), self.s.m.i32(u32::MAX));
-        let mut k = none;
-        // (a guided walk: the start of the row kept, its top level's header)
-        let mut header = [zero; 2];
-        for r in (0..RT_SLOTS).rev() {
-            let at = self.s.m.i32(r * RT_ROW_BYTES);
-            let row = self.s.op(
-                c,
-                "rawBufferLoad.f32",
-                Attr::ReadOnly,
-                res,
-                139,
-                &[made.table, at, undef, all, align],
-            );
-            let words: [V; 4] = std::array::from_fn(|n| {
-                let f = self.s.m.extract(c, row, n as u32);
-                self.as_int(f)
-            });
-            let start = self.join64(words[0], words[1]);
-            let len = self.s.m.cast(c, Cast::ZExt, words[2], i64t);
-            // (node - start) < len, unsigned: inside, past the start
-            let past = self.s.m.bin(c, Bin::Sub, node, start);
-            let inside = self.s.m.cmp(c, pred::IULT, past, len);
-            let traced = self.s.m.cmp(c, pred::NE, words[3], zero);
-            let here = self.s.m.bin(c, Bin::And, inside, traced);
-            let slot = self.s.m.i32(r);
-            k = self.s.m.select(c, here, slot, k);
-            if guided {
-                header = [self.s.m.select(c, here, words[0], header[0]), self.s.m.select(c, here, words[1], header[1])];
+        // Native: a wave walk, like a lane's, is traced only where the seal
+        // says the slot is whole (`native.rs`); else it has no slot and runs
+        // as the console's. Where the bytes are: the seal is in the leaf
+        // tables' buffer on the card, read here by the lane.
+        let c = match native {
+            Some(kept) => {
+                let found = self.s.m.cmp(c, pred::SGE, k, zero);
+                let whole = self.nat_sealed(kept.leaves, k, found, header);
+                if let Some(check) = made.check {
+                    let (c, on) = (self.cur, self.s.m.bool(true));
+                    let unsealed = self.s.m.bin(c, Bin::Xor, whole, on);
+                    let not_whole = self.s.m.bin(c, Bin::And, found, unsealed);
+                    // Once a walk, as UNASSISTED is: only at its first world
+                    // test, where the slot is still -1 (a not-whole walk's
+                    // slot is marked unassisted after that test).
+                    let last = self.s.m.load(c, made.slot);
+                    let fresh = self.s.m.cmp(c, pred::EQ, last, none);
+                    let not_whole = self.s.m.bin(c, Bin::And, not_whole, fresh);
+                    self.hw_count(check, &[(rt_count::NOT_WHOLE, not_whole)]);
+                }
+                let c = self.cur;
+                k = self.s.m.select(c, whole, k, none);
+                c
             }
-        }
+            None => c,
+        };
         let mirrored = self.s.m.cmp(c, pred::SGE, k, zero);
         // Is the query this walk's trace of slot k? Only then is it read:
         // the lane has traced it, with this ray or another.
@@ -1381,30 +1517,7 @@ impl<'a> Lower<'a> {
         let (none, at_origin) = (self.s.m.i32(u32::MAX), self.s.m.f32(0));
         let untraced = if made.check.is_some() { none } else { self.s.m.i32(UNASSISTED) };
         self.cur = trace;
-        // Finite: below the infinities' exponent once the sign is gone (in
-        // integers, as `is_nan_f32`).
-        let (sign, infinity, zero) = (self.s.m.i32(0x7FFF_FFFF), self.s.m.i32(0x7F80_0000), self.s.m.i32(0));
-        let mut fine = self.s.m.bool(true);
-        let mut moving = self.s.m.bool(false);
-        for a in 0..3 {
-            for (x, direction) in [(ray.origin[a], false), (ray.direction[a], true)] {
-                let bits = self.as_int(x);
-                let size = self.s.m.bin(trace, Bin::And, bits, sign);
-                let finite = self.s.m.cmp(trace, pred::IULT, size, infinity);
-                fine = self.s.m.bin(trace, Bin::And, fine, finite);
-                if direction {
-                    let some = self.s.m.cmp(trace, pred::NE, size, zero);
-                    moving = self.s.m.bin(trace, Bin::Or, moving, some);
-                }
-            }
-        }
-        // The extent: above +0, +infinity at most (DXR's TMax may be it).
-        let extent = self.as_int(ray.extent);
-        let positive = self.s.m.cmp(trace, pred::SGT, extent, zero);
-        let number = self.s.m.cmp(trace, pred::IULE, extent, infinity);
-        fine = self.s.m.bin(trace, Bin::And, fine, moving);
-        fine = self.s.m.bin(trace, Bin::And, fine, positive);
-        fine = self.s.m.bin(trace, Bin::And, fine, number);
+        let fine = self.hw_finite(trace, ray);
         let (cast, refused) = (self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(trace, Term::CondBr(fine, cast, refused));
         // Not traced: the walk is the title's alone.
@@ -1515,6 +1628,79 @@ impl<'a> Lower<'a> {
         }
         let end = self.cur;
         self.s.m.terminate(end, Term::Br(join));
+    }
+
+    /// Whether the card can be given `ray`, made in `block`: an origin and a
+    /// direction of finite floats, the direction not all zeros, and an extent
+    /// above +0 that is a number or +infinity (DXR's TMax may be it). Shared
+    /// by the guided trace and the driven walk's (`native.rs`). Every lane
+    /// in the block runs it, in the shader of the title's thread.
+    fn hw_finite(&mut self, block: usize, ray: &Ray) -> V {
+        // Finite: below the infinities' exponent once the sign is gone (in
+        // integers, as `is_nan_f32`).
+        let (sign, infinity, zero) = (self.s.m.i32(0x7FFF_FFFF), self.s.m.i32(0x7F80_0000), self.s.m.i32(0));
+        let mut fine = self.s.m.bool(true);
+        let mut moving = self.s.m.bool(false);
+        for a in 0..3 {
+            for (x, direction) in [(ray.origin[a], false), (ray.direction[a], true)] {
+                let bits = self.as_int(x);
+                let size = self.s.m.bin(block, Bin::And, bits, sign);
+                let finite = self.s.m.cmp(block, pred::IULT, size, infinity);
+                fine = self.s.m.bin(block, Bin::And, fine, finite);
+                if direction {
+                    let some = self.s.m.cmp(block, pred::NE, size, zero);
+                    moving = self.s.m.bin(block, Bin::Or, moving, some);
+                }
+            }
+        }
+        // The extent: above +0, +infinity at most (DXR's TMax may be it).
+        let extent = self.as_int(ray.extent);
+        let positive = self.s.m.cmp(block, pred::SGT, extent, zero);
+        let number = self.s.m.cmp(block, pred::IULE, extent, infinity);
+        fine = self.s.m.bin(block, Bin::And, fine, moving);
+        fine = self.s.m.bin(block, Bin::And, fine, positive);
+        self.s.m.bin(block, Bin::And, fine, number)
+    }
+
+    /// The slot table's rows (`table`, the buffer of [`SLOT_RT_TABLE`])
+    /// searched for the one that holds `node`, a 64-bit title address, in
+    /// the current block `self.cur`: the slot's number (-1 for none) and,
+    /// where `starts`, the row's start, low and high dwords (zeros else).
+    /// The rows are read last to first so the first that holds the node is
+    /// kept: the start, the length and whether it may be traced (a row of
+    /// zeros holds nothing; a row being rewritten is not traced until its
+    /// last dword is set again). Sixteen loads of four dwords from the
+    /// table, which the host keeps in an upload buffer; the title's thread
+    /// runs it, in the lanes the node test's guard lets through.
+    fn hw_rows(&mut self, table: V, node: V, starts: bool) -> (V, [V; 2]) {
+        let c = self.cur;
+        let (i32t, i64t, res) = (self.s.t.i32, self.s.m.int(64), self.s.t.res_ret);
+        let (undef, all, align) = (self.s.m.undef(i32t), self.s.m.i8(0xF), self.s.m.i32(4));
+        let (zero, none) = (self.s.m.i32(0), self.s.m.i32(u32::MAX));
+        let mut k = none;
+        // (a guided walk: the start of the row kept, its top level's header)
+        let mut header = [zero; 2];
+        for r in (0..RT_SLOTS).rev() {
+            let at = self.s.m.i32(r * RT_ROW_BYTES);
+            let row = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[table, at, undef, all, align]);
+            let words: [V; 4] = std::array::from_fn(|n| {
+                let f = self.s.m.extract(c, row, n as u32);
+                self.as_int(f)
+            });
+            let start = self.join64(words[0], words[1]);
+            let len = self.s.m.cast(c, Cast::ZExt, words[2], i64t);
+            // (node - start) < len, unsigned: inside, past the start
+            let past = self.s.m.bin(c, Bin::Sub, node, start);
+            let inside = self.s.m.cmp(c, pred::IULT, past, len);
+            let traced = self.s.m.cmp(c, pred::NE, words[3], zero);
+            let here = self.s.m.bin(c, Bin::And, inside, traced);
+            let slot = self.s.m.i32(r);
+            k = self.s.m.select(c, here, slot, k);
+            if starts {
+                header = [self.s.m.select(c, here, words[0], header[0]), self.s.m.select(c, here, words[1], header[1])];
+            }
+        }
+        (k, header)
     }
 
     /// Check mode, in the triangle test's block of a walk asking the
