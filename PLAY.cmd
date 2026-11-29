@@ -308,7 +308,7 @@ rem launcher's own above, so they are dropped from the file here: the
 rem arguments are then the one source of them at a start, and a restart from
 rem F1 carries them. Every other F1 choice is kept and applies as saved.
 if exist "%SETS%" (
-  findstr /v /b /i /c:"VICTORY_MENU_RES=" /c:"VICTORY_MENU_DLSS=" /c:"VICTORY_DLSS_RR=" /c:"VICTORY_MENU_FRAMEGEN=" /c:"VICTORY_MENU_FPS=" /c:"VICTORY_MENU_CONSOLE=" /c:"VICTORY_HDR=" /c:"VICTORY_HDR_WHITE=" /c:"VICTORY_DISPLAY_WIDE=" /c:"VICTORY_RT_NATIVE=" /c:"VICTORY_RT_HW=" /c:"VICTORY_UI_LETTERBOX=" /c:"VICTORY_FULLSCREEN=" /c:"VICTORY_REFLEX=" "%SETS%" > "%SETS%.tmp" 2>nul
+  "%SystemRoot%\System32\findstr.exe" /v /b /i /c:"VICTORY_MENU_RES=" /c:"VICTORY_MENU_DLSS=" /c:"VICTORY_DLSS_RR=" /c:"VICTORY_MENU_FRAMEGEN=" /c:"VICTORY_MENU_FPS=" /c:"VICTORY_MENU_CONSOLE=" /c:"VICTORY_HDR=" /c:"VICTORY_HDR_WHITE=" /c:"VICTORY_DISPLAY_WIDE=" /c:"VICTORY_RT_NATIVE=" /c:"VICTORY_RT_HW=" /c:"VICTORY_UI_LETTERBOX=" /c:"VICTORY_FULLSCREEN=" /c:"VICTORY_REFLEX=" "%SETS%" > "%SETS%.tmp" 2>nul
   if exist "%SETS%.tmp" move /y "%SETS%.tmp" "%SETS%" >nul
 )
 
@@ -483,7 +483,7 @@ if not exist "%HERE%D3D12\D3D12Core.dll" (
   "%SystemRoot%\System32\tar.exe" -xf "!PKG!\d3d12.nupkg" -C "!PKG!" build/native/bin/x64/D3D12Core.dll
   rem only Microsoft's file goes in: its SHA-256 is checked first
   set "SUM="
-  for /f "skip=1 delims=" %%H in ('certutil -hashfile "!PKG!\build\native\bin\x64\D3D12Core.dll" SHA256 2^>nul') do if not defined SUM set "SUM=%%H"
+  for /f "skip=1 delims=" %%H in ('%SystemRoot%\System32\certutil.exe -hashfile "!PKG!\build\native\bin\x64\D3D12Core.dll" SHA256 2^>nul') do if not defined SUM set "SUM=%%H"
   set "SUM=!SUM: =!"
   if /i "!SUM!"=="70a6d47d335b4a15180544c01a35b84474522a369dc582d85fe057313a3aeaa0" (
     if not exist "%HERE%D3D12" mkdir "%HERE%D3D12"

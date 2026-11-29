@@ -5,15 +5,16 @@ rem   PLAY_FRAMEGEN.cmd 1..6     start that mode directly
 rem   PLAY_FRAMEGEN.cmd check    only show paths and what is ready
 setlocal
 set "PS1=%~dp0scripts\play-framegen.ps1"
-set "PSH=powershell"
-where pwsh >nul 2>nul && set "PSH=pwsh"
+set "PSH=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
+rem pwsh only by the full path "where" prints from PATH (not the current folder), never by a bare name.
+for /f "delims=" %%P in ('where $PATH:pwsh 2^>nul') do if exist "%%P" set "PSH=%%P"
 if not exist "%PS1%" (
   echo Not found: %PS1%
   pause
   exit /b 1
 )
 if /i not "%~1"=="check" goto :menu
-%PSH% -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Check
+"%PSH%" -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Check
 pause
 rem The check's answer is what callers read: a failed check says so.
 exit /b %errorlevel%
@@ -39,7 +40,7 @@ if errorlevel 6 (set "PICK=6") else if errorlevel 5 (set "PICK=5") else if error
 
 :run
 echo.
-%PSH% -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Mode %PICK%
+"%PSH%" -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Mode %PICK%
 
 :end
 echo.

@@ -1382,8 +1382,14 @@ pub fn ram_and_page_files() -> Option<(u64, Vec<String>)> {
 /// Windows' own in System32, or Microsoft's newer one from `D3D12\` beside the
 /// program); `None` before a device is made.
 pub fn d3d12_core_path() -> Option<PathBuf> {
+    loaded_module_path("D3D12Core.dll")
+}
+
+/// The file of the module called `name` that this process has loaded; `None` when it has none
+/// of that name.
+pub fn loaded_module_path(name: &str) -> Option<PathBuf> {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
-    let name = wide(Path::new("D3D12Core.dll"));
+    let name = wide(Path::new(name));
     // SAFETY: a module of this process by name, its file name into a buffer of the given size.
     unsafe {
         let module = GetModuleHandleW(name.as_ptr());
@@ -1418,6 +1424,136 @@ pub fn load_mod(what: &str, path: &Path) -> Result<(), u32> {
     }
 }
 
+/// SHA-256 of `bytes` as upper-case hex (the way `Get-FileHash` prints it), by Windows' own
+/// CNG (`BCryptHash`: no extra crate, no extra import DLL). `None`: more than 4 GiB, or CNG
+/// refused.
+pub fn sha256_hex(bytes: &[u8]) -> Option<String> {
+    use windows_sys::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
+    let len = u32::try_from(bytes.len()).ok()?;
+    let mut out = [0u8; 32];
+    // SAFETY: a pseudo-handle for SHA-256, no key (null, 0), the input slice, a 32-byte output.
+    let status = unsafe {
+        BCryptHash(BCRYPT_SHA256_ALG_HANDLE, std::ptr::null(), 0, bytes.as_ptr(), len, out.as_mut_ptr(), out.len() as u32)
+    };
+    if status != 0 {
+        tracing::warn!(status, "SHA-256: BCryptHash refused");
+        return None;
+    }
+    Some(out.iter().map(|b| format!("{b:02X}")).collect())
+}
+
+/// Why [`load_pinned_mod`] did not load a file.
+#[derive(Debug)]
+pub enum PinnedModError {
+    /// The file could not be opened or read.
+    Unreadable(std::io::Error),
+    /// The file's SHA-256 (upper-case hex) is not the pinned one; nothing was loaded.
+    Mismatch { found: String },
+    /// The hash matched and Windows refused the load (its error code).
+    Load(u32),
+}
+
+/// The final path of an open file, resolved from its handle (junctions and symlinks followed),
+/// in the plain `C:\...` form when it has one; `None` when Windows gives none.
+fn final_path_of(file: &std::fs::File) -> Option<PathBuf> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW, VOLUME_NAME_DOS};
+    let handle = file.as_raw_handle();
+    let mut buf = vec![0u16; 512];
+    for _ in 0..2 {
+        // SAFETY: an open file handle and a writable buffer of the length given.
+        let len = unsafe {
+            GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS)
+        } as usize;
+        if len == 0 {
+            return None;
+        }
+        if len < buf.len() {
+            let text = String::from_utf16_lossy(&buf[..len]);
+            // `\?\C:\x` loads the same as `C:\x`; a `\?\UNC\` path keeps its prefix.
+            let plain = match text.strip_prefix(r"\?\") {
+                Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.to_owned(),
+                _ => text,
+            };
+            return Some(PathBuf::from(plain));
+        }
+        // Too small: `len` is the size needed, with the terminator.
+        buf = vec![0u16; len + 1];
+    }
+    None
+}
+
+/// [`load_mod`] for a file whose SHA-256 is pinned: the file is opened with share-read only (so
+/// nobody can write, rename or delete it), read through that handle, hashed, and only loaded
+/// when the hash is `sha256` (hex, either case). The handle stays open until the load is done,
+/// and the load names the path the handle resolves to (not the caller's spelling), so a
+/// junction or a relative path cannot send the load to another file than the one hashed.
+/// A file without an extension is refused: Windows would load `<name>.dll` instead of it.
+pub fn load_pinned_mod(what: &str, path: &Path, sha256: &str) -> Result<(), PinnedModError> {
+    use std::io::{Error, ErrorKind, Read};
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)
+        .map_err(PinnedModError::Unreadable)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(PinnedModError::Unreadable)?;
+    let found = sha256_hex(&bytes).ok_or_else(|| PinnedModError::Unreadable(Error::other("SHA-256 could not be computed")))?;
+    if !found.eq_ignore_ascii_case(sha256.trim()) {
+        tracing::warn!(dll = %path.display(), found, expected = sha256, "{what}: not loaded: its SHA-256 is not the pinned one");
+        return Err(PinnedModError::Mismatch { found });
+    }
+    // The file that was hashed, by its final path from the open handle.
+    let Some(target) = final_path_of(&file) else {
+        return Err(PinnedModError::Unreadable(Error::other("the file's final path could not be resolved")));
+    };
+    if target.extension().is_none() {
+        tracing::warn!(dll = %target.display(), "{what}: not loaded: the file has no extension, Windows would load another file");
+        return Err(PinnedModError::Unreadable(Error::new(ErrorKind::InvalidInput, "the file has no extension")));
+    }
+    // `file` is still open here, held until the load returns.
+    let loaded = load_mod(what, &target).map_err(PinnedModError::Load);
+    // Belt and braces: the module Windows now holds under that file name is the hashed file.
+    if loaded.is_ok() {
+        let name = target.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        if let Some(got) = loaded_module_path(name)
+            && !got.to_string_lossy().eq_ignore_ascii_case(&target.to_string_lossy())
+        {
+            tracing::warn!(wanted = %target.display(), got = %got.display(), "{what}: the loaded module is not at the hashed file's path");
+        }
+    }
+    drop(file);
+    loaded
+}
+
+/// The System32 folder (`GetSystemDirectoryW`); `None` when Windows gives none.
+pub fn system_dir() -> Option<PathBuf> {
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut buf = vec![0u16; 260];
+    for _ in 0..2 {
+        // SAFETY: a writable buffer of the length given.
+        let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if len == 0 {
+            return None;
+        }
+        if len < buf.len() {
+            return Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
+        }
+        // Too small: `len` is the size needed, with the terminator.
+        buf = vec![0u16; len + 1];
+    }
+    None
+}
+
+/// Windows PowerShell by its full path under System32; `None` when that file is not there. There
+/// is no fallback to a bare name: a bare name is searched for in the program's own folder first.
+pub fn windows_powershell() -> Option<PathBuf> {
+    let exe = system_dir()?.join("WindowsPowerShell").join("v1.0").join("powershell.exe");
+    exe.is_file().then_some(exe)
+}
+
 /// The Authenticode signature of `path` (NVIDIA signs its DLLs), checked
 /// without going online.
 pub fn verify_signature(path: &Path) -> Result<(), String> {
@@ -1431,7 +1567,7 @@ pub fn verify_signature(path: &Path) -> Result<(), String> {
 
 /// `WinVerifyTrust`'s answer for `path`: 0 for a valid signature, else the code that says
 /// why not (a digest that no longer matches, no signature, an untrusted chain).
-fn signature_status(path: &Path) -> i32 {
+pub fn signature_status(path: &Path) -> i32 {
     use windows_sys::Win32::Security::WinTrust::*;
     let file = wide(path);
     let mut info = WINTRUST_FILE_INFO {
@@ -4979,6 +5115,24 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// FIPS 180-2 vector for "abc".
+    #[test]
+    fn sha256_known_vector() {
+        assert_eq!(
+            sha256_hex(b"abc").as_deref(),
+            Some("BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD")
+        );
+    }
+
+    /// Windows PowerShell comes from System32 by absolute path.
+    #[test]
+    fn powershell_is_an_absolute_system32_path() {
+        let exe = windows_powershell().expect("Windows PowerShell is installed");
+        assert!(exe.is_absolute());
+        assert!(exe.starts_with(system_dir().unwrap()));
+        assert!(exe.ends_with(r"WindowsPowerShell\v1.0\powershell.exe"));
+    }
 
     static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 

@@ -885,7 +885,7 @@ fn fetch(to: &Path, rr: bool) -> Result<()> {
     std::fs::create_dir_all(to).with_context(|| format!("creating {}", to.display()))?;
     let script = to.join("get-nvidia-sdks.ps1");
     std::fs::write(&script, FETCH).with_context(|| format!("writing {}", script.display()))?;
-    let mut fetcher = std::process::Command::new("powershell.exe");
+    let mut fetcher = std::process::Command::new(powershell()?);
     fetcher.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(&script).arg("-To").arg(to);
     if rr {
         fetcher.arg("-RayReconstruction");
@@ -995,7 +995,7 @@ fn fetch_fsr(to: &Path) -> Result<()> {
     std::fs::create_dir_all(to).with_context(|| format!("creating {}", to.display()))?;
     let script = to.join("get-amd-fsr.ps1");
     std::fs::write(&script, FETCH_FSR).with_context(|| format!("writing {}", script.display()))?;
-    let status = std::process::Command::new("powershell.exe")
+    let status = std::process::Command::new(powershell()?)
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(&script)
         .arg("-To")
@@ -1046,6 +1046,18 @@ fn offer_fsr(card: &str) {
     }
 }
 
+/// Windows PowerShell by its full path under System32. A bare `powershell.exe` is searched for
+/// beside this program first, so a file of that name planted in the game folder would run.
+fn powershell() -> Result<PathBuf> {
+    victory_hle::streamline::windows_powershell().context(
+        "Windows PowerShell is not where Windows keeps it (System32\\WindowsPowerShell\\v1.0\\powershell.exe); nothing is downloaded",
+    )
+}
+
+/// SHA-256 of MFGUnlocker.dll v1.7.2: the value scripts\get-mfg-unlocker.ps1 (`$module`) and
+/// get-mfg-unlocker.sh (`module=`) pin; victory.exe loads no other file under this option.
+const MFG_SHA256: &str = "A9B1C01727FA72763BEF8F604E44EC165CE1C98272DE00719572B766A11CF28F";
+
 /// `scripts\get-mfg-unlocker.ps1`, run by Windows PowerShell.
 const FETCH_MFG: &str = include_str!("../../../scripts/get-mfg-unlocker.ps1");
 
@@ -1071,7 +1083,7 @@ fn fetch_mfg(to: &Path) -> Result<()> {
     std::fs::create_dir_all(to).with_context(|| format!("creating {}", to.display()))?;
     let script = to.join("get-mfg-unlocker.ps1");
     std::fs::write(&script, FETCH_MFG).with_context(|| format!("writing {}", script.display()))?;
-    let status = std::process::Command::new("powershell.exe")
+    let status = std::process::Command::new(powershell()?)
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(&script)
         .arg("-To")
@@ -1171,9 +1183,16 @@ fn mfg_loaded(s: &BTreeMap<String, String>) -> bool {
 /// place of `winmm.dll`. It writes its own logs and settings (`RTXMFG-...`) beside the program;
 /// Backspace opens its menu.
 fn load_mfg_dll(dll: &Path) {
-    match victory_hle::streamline::load_mod("MFG Unlocker (F1, MFG UNLOCKER)", dll) {
+    use victory_hle::streamline::{PinnedModError, load_pinned_mod};
+    // The bytes decide, not the place: the file is hashed and loaded through one open handle.
+    match load_pinned_mod("MFG Unlocker (F1, MFG UNLOCKER)", dll, MFG_SHA256) {
         Ok(()) => println!("MFG Unlocker loaded ({}). Backspace opens its menu.", dll.display()),
-        Err(code) => println!("MFG Unlocker did not load (Windows error {code}): running without it."),
+        Err(PinnedModError::Mismatch { found }) => println!(
+            "MFG Unlocker NOT loaded: {} is not the v1.7.2 file (SHA-256 {found}, pinned {MFG_SHA256}). `victory get-mfg` fetches the checked file again; the game runs without it.",
+            dll.display()
+        ),
+        Err(PinnedModError::Unreadable(e)) => println!("MFG Unlocker NOT loaded: {} could not be read ({e}): running without it.", dll.display()),
+        Err(PinnedModError::Load(code)) => println!("MFG Unlocker did not load (Windows error {code}): running without it."),
     }
 }
 
@@ -1278,7 +1297,7 @@ fn fetch_d3d12(to: &Path) -> Result<()> {
     std::fs::create_dir_all(to).with_context(|| format!("creating {} (beside victory.exe)", to.display()))?;
     let script = std::env::temp_dir().join(format!("victory-get-d3d12-{}.ps1", std::process::id()));
     std::fs::write(&script, FETCH_D3D12).with_context(|| format!("writing {}", script.display()))?;
-    let status = std::process::Command::new("powershell.exe")
+    let status = std::process::Command::new(powershell()?)
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(&script)
         .arg("-To")
@@ -1429,6 +1448,80 @@ fn runtime_in_place_advice(build: Option<u32>) -> String {
 fn mod_dlls(here: &Path) -> Vec<String> {
     const NAMES: [&str; 7] = ["winmm.dll", "version.dll", "dxgi.dll", "d3d12.dll", "xinput1_4.dll", "dinput8.dll", "winhttp.dll"];
     NAMES.iter().filter(|n| here.join(n).is_file()).map(|n| (*n).to_owned()).collect()
+}
+
+/// Names Windows looks for beside victory.exe before System32: its own imports that are not
+/// KnownDLLs (import table of the test 13 build), d3d12.dll (delay-loaded), the proxy names
+/// mods use, and DXC's two (hlsl.rs looks beside the program for them).
+const BESIDE: &[&str] = &[
+    "bcrypt.dll",
+    "bcryptprimitives.dll",
+    "d3d12.dll",
+    "d3dcompiler_47.dll",
+    "dbghelp.dll",
+    "dinput8.dll",
+    "dwmapi.dll",
+    "dxcompiler.dll",
+    "dxgi.dll",
+    "dxil.dll",
+    "hid.dll",
+    "vcruntime140.dll",
+    "version.dll",
+    "winhttp.dll",
+    "winmm.dll",
+    "wintrust.dll",
+    "xinput1_4.dll",
+];
+
+/// The names of [`BESIDE`] (and `D3D12Core.dll`) that load on first use, after the report is
+/// made: the report cannot say whether they were loaded from here.
+const LOADED_LATE: &[&str] = &["d3d12.dll", "d3d12core.dll", "dxcompiler.dll", "dxil.dll"];
+
+/// Says, one line per file, which DLLs sit beside this program under a name Windows would take
+/// in place of its own (and Microsoft's `D3D12\D3D12Core.dll`, loaded with no check): SHA-256,
+/// signature, whether System32 holds the same bytes, whether this process loaded it from here.
+/// Nothing is blocked; it is for reports. A DLL that has already run could hide from it.
+pub(crate) fn report_dlls_beside() {
+    let Some(here) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) else {
+        return;
+    };
+    let system = victory_hle::streamline::system_dir();
+    let mut files: Vec<(String, PathBuf)> =
+        BESIDE.iter().map(|n| ((*n).to_owned(), here.join(n))).filter(|(_, p)| p.is_file()).collect();
+    let core = here.join("D3D12").join("D3D12Core.dll");
+    if core.is_file() {
+        files.push(("D3D12Core.dll".to_owned(), core));
+    }
+    for (name, path) in files {
+        let bytes = std::fs::read(&path).ok();
+        let sha256 = bytes.as_deref().and_then(victory_hle::streamline::sha256_hex).unwrap_or_else(|| "unreadable".to_owned());
+        let code = victory_hle::streamline::signature_status(&path);
+        let signature = if code == 0 { "validly signed".to_owned() } else { format!("no valid signature ({:#x})", code as u32) };
+        // The System32 copy of the same name, compared by hash.
+        let same_as_system32 = match system.as_ref().map(|s| s.join(&name)).and_then(|p| std::fs::read(p).ok()) {
+            None => "none there",
+            Some(theirs) => {
+                if victory_hle::streamline::sha256_hex(&theirs).is_some_and(|h| h == sha256) {
+                    "yes"
+                } else {
+                    "no"
+                }
+            }
+        };
+        // Loaded from this very file, not from somewhere else. Only for the names that can be
+        // loaded before main; the others are not loaded yet when this runs.
+        let loaded = if LOADED_LATE.contains(&name.to_ascii_lowercase().as_str()) {
+            "not yet (loaded on first use)".to_owned()
+        } else {
+            victory_hle::streamline::loaded_module_path(&name)
+                .is_some_and(|p| p.to_string_lossy().eq_ignore_ascii_case(&path.to_string_lossy()))
+                .to_string()
+        };
+        println!(
+            "DLL beside the game: {name}: SHA-256 {sha256}, {signature}, same as System32: {same_as_system32}, loaded from here: {loaded}"
+        );
+        tracing::warn!(dll = %path.display(), sha256, signature, same_as_system32, loaded, "DLL beside the program");
+    }
 }
 
 /// RAM and page file together, in GB, that the game needs at least: while it runs
@@ -1875,6 +1968,47 @@ pub(crate) fn hold_window() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pinned hash in the code is the one the fetch scripts check.
+    #[test]
+    fn mfg_pin_matches_the_fetch_scripts() {
+        assert!(FETCH_MFG.contains(&format!("$module = '{MFG_SHA256}'")));
+        assert!(
+            include_str!("../../../scripts/get-mfg-unlocker.sh")
+                .contains(&format!("module={}", MFG_SHA256.to_ascii_lowercase()))
+        );
+    }
+
+    /// The call sites keep their guarded form: no bare `powershell.exe` start, and the MFG
+    /// Unlocker goes through the pinned loader.
+    #[test]
+    fn call_sites_keep_their_guards() {
+        let src = include_str!("play.rs");
+        let bare = ["Command::new(\"power", "shell.exe\")"].concat();
+        assert!(!src.contains(&bare), "a bare powershell.exe start is back");
+        let from = src.find("fn load_mfg_dll(").expect("load_mfg_dll");
+        let body = &src[from..from + 900];
+        assert!(body.contains("load_pinned_mod("), "load_mfg_dll must hash before it loads");
+        assert!(!body.contains("load_mod("), "load_mfg_dll must not load unchecked");
+    }
+
+    /// The loaded-late names are in the list they refine.
+    #[test]
+    fn late_names_are_beside_names() {
+        for n in LOADED_LATE.iter().filter(|n| **n != "d3d12core.dll") {
+            assert!(BESIDE.contains(n), "{n}");
+        }
+    }
+
+    /// The list of names beside the program: lower case, no repeats.
+    #[test]
+    fn beside_names_are_lower_case_and_unique() {
+        let mut seen = std::collections::BTreeSet::new();
+        for n in BESIDE {
+            assert_eq!(*n, n.to_ascii_lowercase());
+            assert!(seen.insert(*n), "{n} twice");
+        }
+    }
 
     #[test]
     fn clearing_the_shader_cache_leaves_the_translated_title() {

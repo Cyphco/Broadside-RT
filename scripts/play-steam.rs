@@ -56,7 +56,10 @@ fn main() -> ExitCode {
         return fail(&usage(&here));
     }
 
-    let powershell = powershell();
+    let powershell = match powershell() {
+        Ok(path) => path,
+        Err(message) => return fail(&message),
+    };
     println!("Starting {SCRIPT} with {}", powershell.display());
     println!("  arguments: {}", args.join(" "));
     let status = Command::new(&powershell)
@@ -115,9 +118,10 @@ fn script_args(given: Vec<String>) -> Vec<String> {
     args
 }
 
-/// Where Windows PowerShell is: its own folder, which no `powershell.exe` of another program
-/// beside this one can stand in for; else whatever `powershell.exe` the PATH finds.
-fn powershell() -> PathBuf {
+/// Where Windows PowerShell is: its own folder under %SystemRoot%, which no `powershell.exe` of
+/// another program beside this one can stand in for. `Err` (text for the player) when it is not
+/// there: a bare `powershell.exe` is never started, it would be looked for beside this program first.
+fn powershell() -> Result<PathBuf, String> {
     let system = std::env::var_os("SystemRoot")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
@@ -127,9 +131,12 @@ fn powershell() -> PathBuf {
         .join("v1.0")
         .join("powershell.exe");
     if windows_powershell.is_file() {
-        windows_powershell
+        Ok(windows_powershell)
     } else {
-        PathBuf::from("powershell.exe")
+        Err(format!(
+            "Windows PowerShell is not in {}",
+            windows_powershell.parent().unwrap_or(&system).display()
+        ))
     }
 }
 
@@ -225,6 +232,6 @@ mod tests {
     fn the_script_is_beside_the_program() {
         let here = std::env::current_dir().unwrap();
         assert_eq!(here.join(SCRIPT).file_name().unwrap(), "play-foxhound.ps1");
-        assert!(powershell().is_absolute());
+        assert!(powershell().unwrap().is_absolute());
     }
 }

@@ -828,21 +828,24 @@ pub(crate) fn warmup_notice(seconds: u64) -> Vec<String> {
 /// (`std::process::Command` always hands its child this process's standard handles: the restarted
 /// launcher then wrote into the old launcher's pipe and log, not its own window, and kept the old
 /// launcher waiting on that pipe.)
-fn new_console(command_line: &str, cwd: Option<&std::ffi::OsStr>) -> std::io::Result<()> {
+fn new_console(application: &std::path::Path, command_line: &str, cwd: Option<&std::ffi::OsStr>) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{CREATE_NEW_CONSOLE, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW};
     let mut line: Vec<u16> = command_line.encode_utf16().chain(Some(0)).collect();
+    // The program by its full path: with a name given, CreateProcessW does not search for it
+    // (a NULL name searched this program's own folder first).
+    let application: Vec<u16> = application.as_os_str().encode_wide().chain(Some(0)).collect();
     let cwd = cwd.map(|p| p.encode_wide().chain(Some(0)).collect::<Vec<_>>());
     // SAFETY: plain structs, zero is their empty value.
     let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
     startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
     let mut process: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: `line` is a writable, terminated UTF-16 string; no handles inherited; this
-    // process's environment. The optional directory stays alive through the call.
+    // process's environment. The program name and the optional directory stay alive through the call.
     let made = unsafe {
         CreateProcessW(
-            std::ptr::null(),
+            application.as_ptr(),
             line.as_mut_ptr(),
             std::ptr::null(),
             std::ptr::null(),
@@ -1584,15 +1587,22 @@ impl Menu {
         // preload is `--preload`, the script's `-Preload`: the script's flag given to victory.exe
         // was refused, and the window closed before it could be read, 2026-11-27). A launcher that
         // fails keeps its window until Enter.
+        // Windows PowerShell by its full path, never by a bare name searched for beside this exe.
+        let Some(powershell) = crate::streamline::windows_powershell() else {
+            tracing::warn!("settings menu: Windows PowerShell is not at System32\\WindowsPowerShell\\v1.0\\powershell.exe; not restarting");
+            self.note = "SAVED, BUT WINDOWS POWERSHELL IS MISSING: START AGAIN YOURSELF".to_owned();
+            return;
+        };
         let command = format!(
             "Start-Sleep 3; {}& {play} {args}; if ($LASTEXITCODE) {{ Read-Host 'The start failed (see above). Press Enter to close this window' }}",
             then.switch()
         );
         let shell = format!(
-            "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"{}\"",
+            "\"{}\" -NoProfile -ExecutionPolicy Bypass -Command \"{}\"",
+            powershell.display(),
             command.replace('"', "\\\"")
         );
-        match new_console(&shell, cwd.as_deref()) {
+        match new_console(&powershell, &shell, cwd.as_deref()) {
             Ok(()) => {
                 tracing::info!(command, ?then, "settings menu: restarting");
                 // Ended at once: std::process::exit runs the DLLs' unloading, which with
@@ -2167,6 +2177,18 @@ mod binds {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The restart start names its program: a Windows PowerShell by its full path, and the
+    /// application name given to `CreateProcessW` is not NULL (a NULL one searches the exe's
+    /// own folder first for the name on the command line).
+    #[test]
+    fn the_restart_names_its_program() {
+        let src = include_str!("menu.rs");
+        let bare = ["\"power", "shell.exe -NoProfile"].concat();
+        assert!(!src.contains(&bare), "a bare powershell.exe command line is back");
+        let from = src.find("fn new_console(").expect("new_console");
+        assert!(src[from..from + 1500].contains("application.as_ptr()"));
+    }
     use crate::keybinds::control as bind;
 
     /// The tests that change where the settings file is
