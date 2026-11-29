@@ -489,7 +489,6 @@ pub(crate) mod card {
     /// the seal's card address (its byte 0) and the slot of the top level
     /// the records are for.
     #[derive(Clone, Copy, Debug)]
-    #[allow(dead_code)] // (called from rt.rs once the native modes are mapped)
     pub(crate) struct NativeBinds {
         pub seals: u64,
         pub slot: u32,
@@ -781,7 +780,6 @@ void main(uint3 group : SV_GroupID, uint gi : SV_GroupIndex) {
     /// The native variant of the pass, [`source`]`(true)`, compiled the
     /// same way: its root signature has the seal's view (`u4`) and two more
     /// constants than the veto's.
-    #[allow(dead_code)] // (called from rt.rs once the native modes are mapped)
     pub(crate) fn compiled_native(device: &ID3D12Device) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
         compile(device, true)
     }
@@ -862,7 +860,6 @@ void main(uint3 group : SV_GroupID, uint gi : SV_GroupIndex) {
     ///
     /// As [`dispatched`], and `native.seals` names the seal's memory, able
     /// to take unordered access, alive until the list has run.
-    #[allow(dead_code)] // (called from rt.rs once the native modes are mapped)
     pub(crate) unsafe fn dispatched_native<C>(
         list: &ID3D12GraphicsCommandList,
         pass: (&ID3D12RootSignature, &ID3D12PipelineState),

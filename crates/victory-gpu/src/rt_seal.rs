@@ -48,27 +48,20 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use super::HOLD;
 
 /// The seal's bytes: slot words, a gap, and the bottom words.
-#[allow(dead_code)] // (called from rt.rs once the native modes are mapped)
 pub(crate) const SEAL_BYTES: u64 = 1 << 20;
 /// Slots, as many as `crate::rt`'s top levels have.
-#[allow(dead_code)] // (called from rt.rs once the native modes are mapped)
 pub(crate) const SLOTS: u32 = 16;
 /// A slot word's bytes: whole, start low, start high, frame.
-#[allow(dead_code)] // (called from rt.rs once the native modes are mapped)
 pub(crate) const SLOT_BYTES: u32 = 16;
 /// Where the bottom words begin.
-#[allow(dead_code)] // (called from rt.rs once the native modes are mapped)
 pub(crate) const BOTTOMS_AT: u32 = 4096;
 /// A bottom word's bytes: generation, named_by.
-#[allow(dead_code)] // (called from rt.rs once the native modes are mapped)
 pub(crate) const BOTTOM_BYTES: u32 = 8;
 /// An item's decode cell when it has none.
-#[allow(dead_code)] // (called from rt.rs once the native modes are mapped)
 pub(crate) const NO_CELL: u32 = u32::MAX;
 /// Items a dispatch takes: a 16-byte header and this many items of 16 bytes
 /// are [`ROOT_CONSTANTS`] dwords, and with two root descriptors the
 /// signature is 60 of the 64 dwords Direct3D allows.
-#[allow(dead_code)] // (called from rt.rs once the native modes are mapped)
 pub(crate) const ITEMS: usize = 13;
 /// The root constants of the pass: `count`, three spare, then the items.
 const ROOT_CONSTANTS: usize = 4 + 4 * ITEMS;
@@ -89,7 +82,6 @@ const ROW: u32 = 3;
 
 /// One thing the pass does.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[allow(dead_code)] // (called from rt.rs once the native modes are mapped)
 pub(crate) enum Item {
     /// A bottom level built, updated or moved: its id, the generation to seal
     /// it with (0 lets it go), its decode cell's byte or `NO_CELL`.
@@ -121,7 +113,6 @@ impl Item {
     ///
     /// A row's slot beyond what a byte holds is written as 255, which the
     /// pass ignores like any slot at or past [`SLOTS`].
-    #[allow(dead_code)] // (called from rt.rs once the native modes are mapped)
     pub(crate) fn words(&self) -> [u32; 4] {
         match *self {
             Item::Bottom {
@@ -185,7 +176,6 @@ struct IdState {
 /// The ids of bottom levels and their generations. Not thread-safe: its
 /// owner keeps it under its own lock.
 #[derive(Default, Debug)]
-#[allow(dead_code)] // (called from rt.rs once the native modes are mapped)
 pub(crate) struct Ids {
     /// Ids 1 up to this one have been handed out at least once.
     fresh: u32,
@@ -223,7 +213,6 @@ impl Ids {
 
     /// An id never handed out or free again; None when all 65,535 are out.
     /// Ids never handed out go first, then those let go whose frame has come.
-    #[allow(dead_code)] // (called from rt.rs once the native modes are mapped)
     pub(crate) fn take(&mut self, frame: u64) -> Option<u16> {
         let id = if (self.fresh as usize) < IDS_MOST {
             self.fresh += 1;
@@ -241,7 +230,6 @@ impl Ids {
 
     /// Free again [`HOLD`] frames on. An id not handed out (0, or one given
     /// back already) is ignored.
-    #[allow(dead_code)] // (called from rt.rs once the native modes are mapped)
     pub(crate) fn let_go(&mut self, id: u16, frame: u64) {
         if id == 0 {
             return;
@@ -257,7 +245,6 @@ impl Ids {
 
     /// The id's next generation: never 0, kept across [`Ids::let_go`], 1 to
     /// 65,535 and round again. 0 for the id 0, which is none.
-    #[allow(dead_code)] // (called from rt.rs once the native modes are mapped)
     pub(crate) fn next(&mut self, id: u16) -> u16 {
         if id == 0 {
             return 0;
@@ -279,19 +266,13 @@ impl Ids {
 /// here for an item recorded with a cell and no cells to read), those that
 /// let go, rows recorded whole and not whole.
 static COUNTED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
-#[allow(dead_code)] // (called from rt.rs once the native modes are mapped)
 pub(crate) const SEALED: usize = 0;
-#[allow(dead_code)] // (called from rt.rs once the native modes are mapped)
 pub(crate) const REFUSED: usize = 1;
-#[allow(dead_code)] // (called from rt.rs once the native modes are mapped)
 pub(crate) const LET_GO: usize = 2;
-#[allow(dead_code)] // (called from rt.rs once the native modes are mapped)
 pub(crate) const ROWS_WHOLE: usize = 3;
-#[allow(dead_code)] // (called from rt.rs once the native modes are mapped)
 pub(crate) const ROWS_OPEN: usize = 4;
 
 /// `n` more of count `what`.
-#[allow(dead_code)] // (called from rt.rs once the native modes are mapped)
 pub(crate) fn count(what: usize, n: u64) {
     if n != 0
         && let Some(sum) = COUNTED.get(what)
@@ -302,7 +283,6 @@ pub(crate) fn count(what: usize, n: u64) {
 
 /// The seal's part of the hardware's clause over `frames`, a frame each,
 /// and the counts back to zero. The ids out are a level, not a rate.
-#[allow(dead_code)] // (called from rt.rs once the native modes are mapped)
 pub(crate) fn said(frames: f64) -> String {
     let frames = frames.max(1.0);
     let [sealed, refused, let_go, whole, open] =
@@ -320,6 +300,7 @@ pub(crate) fn said(frames: f64) -> String {
 /// A bottom level's word set to `generation`, and every slot that named it
 /// taken back (the pass's `sealed`). An id of 0, or a seal too short to hold
 /// the word, is left alone.
+#[cfg(test)]
 fn sealed(seal: &mut [u32], id: u32, generation: u32) {
     if id == 0 || id as usize > IDS_MOST {
         return;
@@ -347,7 +328,7 @@ fn sealed(seal: &mut [u32], id: u32, generation: u32) {
 ///
 /// A cell the verdicts do not hold reads as flagged here; on the card that
 /// read is undefined, so a caller names only cells that exist.
-#[allow(dead_code)] // (called from rt.rs once the native modes are mapped)
+#[cfg(test)]
 pub(crate) fn reference(seal: &mut [u32], verdicts: &[u32], items: &[Item]) {
     for item in &plan(items).0 {
         let a = item.words();
@@ -511,7 +492,6 @@ void main(uint3 group : SV_GroupID) {
     /// The pass compiled from [`source`] (its root signature inside it):
     /// the root signature and the pipeline. Root parameter 0 is the 56
     /// constants, 1 the seal (`u0`), 2 the cells (`u1`).
-    #[allow(dead_code)] // (called from rt.rs once the native modes are mapped)
     pub(crate) fn compiled(
         device: &ID3D12Device,
     ) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
@@ -581,7 +561,6 @@ void main(uint3 group : SV_GroupID) {
     /// sealed with generation 0 instead, which is always safe, and counted as
     /// refused). Whether anything was recorded (then the title's root
     /// signature and pipeline are set again). No memory is taken.
-    #[allow(dead_code)] // (called from rt.rs once the native modes are mapped)
     pub(crate) fn record(
         host: &HostList,
         pass: (&ID3D12RootSignature, &ID3D12PipelineState),

@@ -431,6 +431,9 @@ fn rays_said(asked: bool, hw: Option<crate::rt::Mode>) -> Option<&'static str> {
         Some(Mode::Bound) => "RTX CORES (BOUND ONLY)",
         Some(Mode::Check) => "RTX CORES (CHECK)",
         Some(Mode::CheckGuided) => "RTX CORES (CHECK GUIDED)",
+        Some(Mode::Native) => "RTX CORES (NATIVE)",
+        Some(Mode::NativeCard) => "RTX CORES (NATIVE CARD)",
+        Some(Mode::CheckNative) => "RTX CORES (CHECK NATIVE)",
         Some(Mode::Off) | None => "EMULATED",
     })
 }

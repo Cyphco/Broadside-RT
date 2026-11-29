@@ -706,8 +706,6 @@ void main(uint3 group : SV_GroupID, uint gi : SV_GroupIndex) {
     /// tables, where the seal lives; None without the buffer or when it was
     /// made with no extra. The buffer is the one the walks' view covers, so
     /// the passes that write the seal bind it as they bind the tables.
-    // (called from rt.rs once the native modes are mapped)
-    #[allow(dead_code)]
     pub(crate) fn seal_memory() -> Option<(ID3D12Resource, u64)> {
         let t = TABLES.get()?;
         let at = super::extra_at(t.va, t.bytes.checked_sub(LEAF_TABLE_BYTES)?)?;

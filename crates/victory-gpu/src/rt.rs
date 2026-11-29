@@ -28,6 +28,18 @@
 //! place in the list, by a pass that writes them patched into a ring of the
 //! card's own (`rt_records.rs`): the card holds them at the build's place,
 //! where the title's own build reads them.
+//!
+//! The native modes (`VICTORY_RT_HW=native`, `native-card`, `check-native`)
+//! add one thing: the card, not the CPU, says which top levels may be traced.
+//! Every bottom level has an id and a generation, every build and let go is
+//! an item of the seal's pass on the card (`rt_seal.rs`), and the records
+//! pass writes a slot's word whole only when each record that can be hit
+//! names a bottom level sealed with the generation the lookup table's tag
+//! carries. The CPU writes the rows the walks look a top level up by
+//! ([`TopSlots::table_native`]) and never reads the seal; a walk traces a
+//! slot only when its row and the slot's word on the card agree. Each call is
+//! recorded in one order, at its place in the title's list
+//! (`card::record_native`).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -43,6 +55,12 @@ mod leaves;
 // on the card alone, in the leaf tables' buffer (`rt_seal.rs`).
 #[path = "rt_seal.rs"]
 mod seal;
+
+// (The translator's walks read the seal where the leaf tables' buffer ends,
+// a slot word every `RT_SEAL_SLOT_BYTES`: the same bytes the passes write.)
+const _: () = assert!(
+    victory_shader::emit::RT_SEAL_AT as u64 == leaves::LEAF_TABLE_BYTES && victory_shader::emit::RT_SEAL_SLOT_BYTES == seal::SLOT_BYTES
+);
 
 // The title's own geometry formats (its cluster index streams, its
 // quantized positions, the stride's winding flip) and the pass that
@@ -117,13 +135,26 @@ pub(crate) enum Mode {
     /// guides beside them (`check-guided`), to prove their answers are the
     /// title's full walk's.
     CheckGuided,
+    /// The lane walks are driven by the card (`native`): one trace with
+    /// every triangle a candidate, each handed to the title's own loop, which
+    /// tests and commits as it does. Whether a top level may be traced is
+    /// decided on the card, by the seal ([`seal`]).
+    Native,
+    /// As `Native`, the handed leaf's triangle answer made from the card's
+    /// distance, barycentrics and face (`native-card`).
+    NativeCard,
+    /// As `Native`, then the title's whole walk runs behind the driven one
+    /// and both are counted (`check-native`). Slow.
+    CheckNative,
 }
 
 /// `VICTORY_RT_HW` (`hw`, unset: None) with `VICTORY_RT_NATIVE=1` (`native`):
 /// `1` or `on` is [`Mode::On`], `check` is [`Mode::Check`], `bound` is
-/// [`Mode::Bound`], `check-guided` is [`Mode::CheckGuided`], anything else
-/// [`Mode::Off`]. Without the title's ray tracing running there is nothing
-/// to mirror, so it is Off then whatever `hw` says.
+/// [`Mode::Bound`], `check-guided` is [`Mode::CheckGuided`], `native` is
+/// [`Mode::Native`], `native-card` is [`Mode::NativeCard`], `check-native`
+/// is [`Mode::CheckNative`] (case ignored), anything else [`Mode::Off`].
+/// Without the title's ray tracing running there is nothing to mirror, so it
+/// is Off then whatever `hw` says.
 pub(crate) fn parse_mode(hw: Option<&str>, native: bool) -> Mode {
     // (No native ray tracing: no builder calls, no walks.)
     if !native {
@@ -134,12 +165,22 @@ pub(crate) fn parse_mode(hw: Option<&str>, native: bool) -> Mode {
         Some(v) if v.eq_ignore_ascii_case("check") => Mode::Check,
         Some(v) if v.eq_ignore_ascii_case("bound") => Mode::Bound,
         Some(v) if v.eq_ignore_ascii_case("check-guided") => Mode::CheckGuided,
+        Some(v) if v.eq_ignore_ascii_case("native") => Mode::Native,
+        Some(v) if v.eq_ignore_ascii_case("native-card") => Mode::NativeCard,
+        Some(v) if v.eq_ignore_ascii_case("check-native") => Mode::CheckNative,
         _ => Mode::Off,
     }
 }
 
-/// The switch, read once: `VICTORY_RT_HW=1` (or `on`, `check`, `bound` or
-/// `check-guided`) builds the
+/// Whether `mode` is one of the three native modes: the card drives the lane
+/// walks and the seal, not the CPU's rows and verdicts, says which top
+/// levels may be traced.
+pub(crate) fn native(mode: Mode) -> bool {
+    matches!(mode, Mode::Native | Mode::NativeCard | Mode::CheckNative)
+}
+
+/// The switch, read once: `VICTORY_RT_HW=1` (or `on`, `check`, `bound`,
+/// `check-guided`, `native`, `native-card` or `check-native`) builds the
 /// hardware's structures from the title's build calls and lets the walks use
 /// them; it needs `VICTORY_RT_NATIVE=1`, and says so once when that is
 /// missing. Unset: off, and nothing of this file runs.
@@ -162,28 +203,39 @@ pub(crate) fn mode() -> Mode {
 /// inline ray tracing or not (`inline`), and whether the table of no slots
 /// was made for the walks that cannot have ours (`no_slots`): the switch's
 /// own mode only with all three, else off, and the walks are lowered as
-/// before.
-fn walks_asked(mode: Mode, inline: bool, no_slots: bool) -> u32 {
-    use victory_shader::emit::{RAY_QUERY_BOUND, RAY_QUERY_CHECK, RAY_QUERY_CHECK_GUIDED, RAY_QUERY_OFF, RAY_QUERY_ON};
+/// before. `masked` (`VICTORY_RT_HW_MASK=1`) or's the translator's mask bit
+/// into a native mode (the trace uses the walk's own instance mask) and is
+/// dropped for every other.
+fn walks_asked(mode: Mode, inline: bool, no_slots: bool, masked: bool) -> u32 {
+    use victory_shader::emit::{
+        RAY_QUERY_BOUND, RAY_QUERY_CHECK, RAY_QUERY_CHECK_GUIDED, RAY_QUERY_CHECK_NATIVE, RAY_QUERY_MASKED, RAY_QUERY_NATIVE, RAY_QUERY_NATIVE_CARD, RAY_QUERY_OFF,
+        RAY_QUERY_ON,
+    };
     // (No tier, or nothing to bind where ours cannot be: no walk asks.)
     if !inline || !no_slots {
         return RAY_QUERY_OFF;
     }
-    match mode {
+    let asked = match mode {
         Mode::Off => RAY_QUERY_OFF,
         Mode::On => RAY_QUERY_ON,
         Mode::Check => RAY_QUERY_CHECK,
         Mode::Bound => RAY_QUERY_BOUND,
         Mode::CheckGuided => RAY_QUERY_CHECK_GUIDED,
-    }
+        Mode::Native => RAY_QUERY_NATIVE,
+        Mode::NativeCard => RAY_QUERY_NATIVE_CARD,
+        Mode::CheckNative => RAY_QUERY_CHECK_NATIVE,
+    };
+    // (The walk's own mask on the trace is for the native modes alone.)
+    if masked && native(mode) { asked | RAY_QUERY_MASKED } else { asked }
 }
 
 /// Whether the walks of `mode` read the tables of the title's leaves: only
-/// those the card guides to the title's leaf (on and check guided, as the
-/// translator's `guides_to_leaves`). In the others no table is made, filled
-/// or named, so bound and check cost what they did before the tables.
+/// those the card guides to the title's leaf (on, check guided and the three
+/// native modes, as the translator's `guides_to_leaves`). In the others no
+/// table is made, filled or named, so bound and check cost what they did
+/// before the tables.
 pub(crate) fn guides(mode: Mode) -> bool {
-    matches!(mode, Mode::On | Mode::CheckGuided)
+    matches!(mode, Mode::On | Mode::CheckGuided | Mode::Native | Mode::NativeCard | Mode::CheckNative)
 }
 
 // ---------------------------------------------------------------------------
@@ -828,6 +880,15 @@ pub(crate) struct Entry {
     /// The CPU's checks of the indices it was built from, kept for an update
     /// ([`Kept`]).
     pub checked: Kept,
+    /// Its id in the seal ([`seal`], native modes alone): 1 to 65,535, kept
+    /// by every build over the same title start; 0 for none (an older mode,
+    /// or no id was left), and then it is never sealed, so its records read
+    /// as not ours.
+    pub seal: u16,
+    /// Its generation in the seal: new with every build that is not an
+    /// update in place, never 0 while it has an id. Rides with the id in the
+    /// lookup table's word 7 ([`StructureMap::card_table`]).
+    pub generation: u16,
 }
 
 impl Entry {
@@ -856,6 +917,8 @@ impl Entry {
             decoded_in: None,
             sizes: None,
             checked: Kept::default(),
+            seal: 0,
+            generation: 0,
         }
     }
 }
@@ -1417,17 +1480,24 @@ impl StructureMap {
     /// card address and contribution once it may be named, else why not
     /// yet), and every refused address, each sorted. Says what
     /// [`StructureMap::named`] and `missing` would say of each address.
-    pub(crate) fn card_table(&self, frame: u64) -> records::LookupTable {
+    ///
+    /// `native`: every row of ours is `OURS` whatever `named_from` says (the
+    /// seal answers "not yet" on the card, in list order, from the build's
+    /// own generation), and word 7 carries the tag the pass checks the seal
+    /// against: the id, and the generation in the high half. A row with no
+    /// id has tag 0, which the pass reads as not ours.
+    pub(crate) fn card_table(&self, frame: u64, native: bool) -> records::LookupTable {
         let rows = self
             .map
             .iter()
             .map(|(&start, e)| {
-                let (status, va, contribution) = if frame >= e.named_from {
+                let (status, va, contribution) = if native || frame >= e.named_from {
                     (records::OURS, e.alloc.va, leaves::contribution(e.leaves.map(|t| t.offset)))
                 } else {
                     (Missing::NotYet { retried: e.retried }.index() as u32, 0, 0)
                 };
-                [start as u32, (start >> 32) as u32, e.title_len.min(u64::from(u32::MAX)) as u32, status, va as u32, (va >> 32) as u32, contribution, 0]
+                let tag = if native { u32::from(e.seal) | u32::from(e.generation) << 16 } else { 0 };
+                [start as u32, (start >> 32) as u32, e.title_len.min(u64::from(u32::MAX)) as u32, status, va as u32, (va >> 32) as u32, contribution, tag]
             })
             .collect();
         let mut refused: Vec<[u32; 4]> =
@@ -1765,6 +1835,40 @@ impl TopSlots {
         self.slots.iter().any(|s| s.traced(frame) && s.whole_build())
     }
 
+    /// The table the walks read in `frame` in the native modes, a row a
+    /// slot as [`TopSlots::table`] has it: a row for a slot that is tied,
+    /// whose last recorded build was made on the card (`card`), whose trust
+    /// is not lost ([`TopSlot::trusted_from`] is not `UNTRUSTED`) and that was
+    /// built less than `HOLD - 1` frames ago; zeros for every other. The row
+    /// says only where a top level may be looked for: whether it may be
+    /// traced is the card's own word of the slot ([`seal`]), compared with
+    /// the row's start in the walk.
+    ///
+    /// Not waited for, against [`TopSlots::table`]: `trusted_from` (the slot
+    /// word carries the start the walk compares), `stale` (every bottom
+    /// level's seal item takes the slots that named it back, in list order)
+    /// and the late verdict (the records pass writes the slot word itself).
+    /// Kept: `trusted_from` is lost for a build that was not recorded
+    /// ([`TopSlots::unrecorded`]) or a spoiled address, and the seal cannot
+    /// see a build that never ran; and the build's age, which is the one rule
+    /// left between a slot and bottom levels let go without a seal item
+    /// (they are free again [`HOLD`] frames after the build that named them).
+    pub(crate) fn table_native(&self, frame: u64) -> [[u32; 4]; TOP_SLOTS] {
+        let mut table = [[0u32; 4]; TOP_SLOTS];
+        for (row, s) in table.iter_mut().zip(&self.slots) {
+            if s.native_row(frame) {
+                // (`tie` keeps the length within 32 bits.)
+                *row = [s.start as u32, (s.start >> 32) as u32, s.len as u32, 1];
+            }
+        }
+        table
+    }
+
+    /// Whether, in `frame`, some row of [`TopSlots::table_native`] is set.
+    pub(crate) fn assisting_native(&self, frame: u64) -> bool {
+        self.slots.iter().any(|s| s.native_row(frame))
+    }
+
     /// How many slots, in `frame`, would be traced but hold no whole build
     /// (the veto, or a build on the card before its verdict): the rows
     /// [`TopSlots::table`] leaves out. Only the stats line reads it.
@@ -1781,6 +1885,14 @@ impl TopSlot {
     fn traced(&self, frame: u64) -> bool {
         let fresh = frame.saturating_sub(self.built_frame) < HOLD - 1;
         self.tied && frame >= self.trusted_from && fresh && !self.stale
+    }
+
+    /// Its row in the native modes' table ([`TopSlots::table_native`]): tied,
+    /// last built on the card, trusted at all, and built less than `HOLD - 1`
+    /// frames ago.
+    fn native_row(&self, frame: u64) -> bool {
+        let fresh = frame.saturating_sub(self.built_frame) < HOLD - 1;
+        self.tied && self.card && self.trusted_from != UNTRUSTED && fresh
     }
 
     /// Whether its last build recorded is the title's top level whole: by
@@ -3012,6 +3124,78 @@ struct Mirror {
     retry: StaticRetry,
     slots: TopSlots,
     table: [[u32; 4]; TOP_SLOTS],
+    /// The ids and generations of the seal (native modes alone: nothing is
+    /// taken in the others).
+    seals: seal::Ids,
+    /// Seal items that no list carries yet (a bottom level let go: its word
+    /// goes to generation 0 and the slots that named it are taken back),
+    /// recorded by the next builder call's seal pass or the next copy's
+    /// ([`card::structures_hw`], [`card::seal_hw`]), ahead of that call's own
+    /// items so a call that gives the id out again seals it last.
+    sealing: Vec<seal::Item>,
+}
+
+impl Mirror {
+    /// The id and generation a bottom level just built in `frame` is sealed
+    /// with: the replaced entry's id (`carried`, its id and generation) with
+    /// the same generation for an update in place and the id's next for any
+    /// other build; else a new id and its first generation. (0, 0) when all
+    /// 65,535 ids are out: such a bottom level is never sealed and its
+    /// records read as not ours.
+    fn seal_built(&mut self, carried: Option<(u16, u16)>, update: bool, frame: u64) -> (u16, u16) {
+        match carried {
+            Some((id, generation)) if id != 0 && update && generation != 0 => (id, generation),
+            Some((id, _)) if id != 0 => (id, self.seals.next(id)),
+            _ => match self.seals.take(frame) {
+                Some(id) => (id, self.seals.next(id)),
+                None => (0, 0),
+            },
+        }
+    }
+
+    /// The id of a bottom level of ours that is let go as of `frame`: a
+    /// seal item that sets its word to generation 0 (and takes back every
+    /// slot that named it) is queued, and the id is free again [`HOLD`]
+    /// frames on. No id: nothing.
+    fn seal_gone(&mut self, id: u16, frame: u64) {
+        if id == 0 {
+            return;
+        }
+        self.sealing.push(seal::Item::Bottom { id, generation: 0, cell: seal::NO_CELL });
+        self.seals.let_go(id, frame);
+    }
+
+    /// [`Mirror::seal_gone`] for each entry of `gone` that has an id, in the
+    /// native modes (`sealing`) alone: one that has none queues nothing.
+    fn gone_items(&mut self, gone: &[Entry], sealing: bool, frame: u64) {
+        if !sealing {
+            return;
+        }
+        for entry in gone.iter().filter(|e| e.seal != 0) {
+            self.seal_gone(entry.seal, frame);
+        }
+    }
+}
+
+/// The id and generation the replaced entry `held` carries into its
+/// replacement, taken out of it so that whatever lets go of it lets go of no
+/// id; None outside the native modes (`sealing` false) or when it has none.
+fn carried_seal(held: &mut Option<Entry>, sealing: bool) -> Option<(u16, u16)> {
+    held.as_mut().filter(|_| sealing).and_then(|e| (e.seal != 0).then(|| (std::mem::take(&mut e.seal), e.generation)))
+}
+
+/// The bottom item that seals a bottom level built with `id` and
+/// `generation`: its decode cell's byte (a dword each in the decode cells)
+/// or [`seal::NO_CELL`]. None for no id: never sealed.
+fn bottom_item(id: u16, generation: u16, cell: Option<decode::Cell>) -> Option<seal::Item> {
+    (id != 0).then(|| seal::Item::Bottom { id, generation, cell: cell.map_or(seal::NO_CELL, |c| c.index.saturating_mul(4)) })
+}
+
+/// The copy item of a bottom level of ours moved (a compaction put it where
+/// it stands): its own word onto itself, which the pass writes only if it is
+/// sealed now. None for one with no id or no generation: never sealed.
+fn moved_item(entry: &Entry) -> Option<seal::Item> {
+    (entry.seal != 0 && entry.generation != 0).then(|| seal::Item::Copy { id: entry.seal, generation: entry.generation, from: entry.seal, from_generation: entry.generation })
 }
 
 static MIRROR: LazyLock<Mutex<Mirror>> = LazyLock::new(Default::default);
@@ -3027,6 +3211,20 @@ static ASSISTING: AtomicBool = AtomicBool::new(false);
 /// ([`TopSlots::rows_left_out`]). Only the stats line reads it, through
 /// [`walk_bound`].
 static ROWS_LEFT_OUT: AtomicBool = AtomicBool::new(false);
+
+/// Whether the native modes are on for the run (`VICTORY_RT_HW=native`,
+/// `native-card` or `check-native`, on a card of tier 1.1): false until the
+/// host's device is made, so asked each time.
+pub fn native_on() -> bool {
+    on() && native(mode())
+}
+
+/// The seal's part of the builder's stats line over `frames`
+/// ([`seal::said`]), and its counts back to zero; empty outside the native
+/// modes, where the seal is never written.
+pub fn seal_said(frames: f64) -> String {
+    if native(mode()) { seal::said(frames) } else { String::new() }
+}
 
 /// The mirror's state, locked (held for map work only, never across a call
 /// of the driver's).
@@ -3249,6 +3447,7 @@ mod card {
     use super::Sizes;
     use super::{CHECK, CHECK_BYTES, CHECK_PROGRAMS, COUNTS, Check, RtCheck, TopAs, card_verdict, joined, risen};
     use super::records::{self, CELL_WORDS, RECORD_PAGES_MOST, UNREAD_WORD};
+    use super::seal;
     use crate::host::HostList;
     use crate::host::call_stamps::{CALL_STAMP_HW_BOTTOM, CALL_STAMP_HW_TOP, stamp_done, stamp_here_keyed};
     use crate::shadow::Shadow;
@@ -3335,6 +3534,13 @@ mod card {
         /// The pass over those records, made with the rings; unset when it
         /// could not be (the card path is off then, [`card_path`]).
         patch: OnceLock<(ID3D12RootSignature, ID3D12PipelineState)>,
+        /// The native modes' variant of that pass (the seal bound, no veto
+        /// box written), made where the leaves' tables are; unset outside the
+        /// native modes and when it could not be made.
+        patch_native: OnceLock<(ID3D12RootSignature, ID3D12PipelineState)>,
+        /// The seal's pass ([`seal`]), made with the native variant; unset
+        /// outside the native modes and when it could not be made.
+        seal: OnceLock<(ID3D12RootSignature, ID3D12PipelineState)>,
         /// The decode ring: what the decode pass writes for the builds of a
         /// frame (indices and positions DXR reads in the same list), one
         /// region a frame, in card memory (never mapped: `data` is 0), in
@@ -3404,7 +3610,11 @@ mod card {
                     false
                 }
             };
-        victory_shader::emit::set_host_ray_query(walks_asked(super::mode(), inline, no_slots));
+        // `VICTORY_RT_HW_MASK=1` (read once here, off by default): a native
+        // mode's trace uses the instance mask the walk's own code tests, where
+        // one is recognised; the other modes ignore it.
+        let masked = super::native(super::mode()) && crate::asked_for!("VICTORY_RT_HW_MASK");
+        victory_shader::emit::set_host_ray_query(walks_asked(super::mode(), inline, no_slots, masked));
         if let (true, Some(device5)) = (walks, device5) {
             start(device5);
         }
@@ -3453,6 +3663,8 @@ mod card {
             instances: std::array::from_fn(|_| Mutex::new(Region::default())),
             cards: std::array::from_fn(|_| Mutex::new(Region::default())),
             patch: OnceLock::new(),
+            patch_native: OnceLock::new(),
+            seal: OnceLock::new(),
             decoded: std::array::from_fn(|_| Mutex::new(Region::default())),
             decode: OnceLock::new(),
             veto: OnceLock::new(),
@@ -3608,13 +3820,49 @@ mod card {
         // once, at its first walk dispatch once the slots are there
         // (`views_base`), so tables made after it would leave that heap's
         // view of them a view of nothing for the run.
-        if super::guides(super::mode())
-            && let Err(why) = super::leaves::make(&hw.device)
-        {
-            tracing::warn!("host ray tracing: {why}; no bottom level has a table of the title's leaves");
+        // In the native modes the buffer is made longer by the seal
+        // (`seal::SEAL_BYTES`, after the tables), which the walks' one view
+        // of it reaches, and the seal's passes are made with it.
+        if super::guides(super::mode()) {
+            let native = super::native(super::mode());
+            let made = if native { super::leaves::make_with(&hw.device, seal::SEAL_BYTES) } else { super::leaves::make(&hw.device) };
+            match made {
+                Err(why) => tracing::warn!("host ray tracing: {why}; no bottom level has a table of the title's leaves"),
+                Ok(()) if native => make_seal(hw),
+                Ok(()) => {}
+            }
         }
         let _ = hw.tops.set(tops);
         Ok(())
+    }
+
+    /// The native modes' two passes: the seal's and the records' native
+    /// variant. A failure of either is safe without a fallback: a slot word
+    /// is written by one and checked against by both, so with either missing
+    /// no slot word is ever set (the memory is the card's new memory, zeros;
+    /// guess), no walk traces, and every walk runs as the console's. Said
+    /// once, here, and a call is then recorded as in the older modes
+    /// ([`native_ready`]).
+    fn make_seal(hw: &Hw) {
+        match seal::card::compiled(&hw.device) {
+            Ok(pass) => {
+                let _ = hw.seal.set(pass);
+            }
+            Err(why) => tracing::warn!("host ray tracing: {why}; no top level is ever whole in the native modes, every walk runs as the console's"),
+        }
+        match records::card::compiled_native(&hw.device) {
+            Ok(pass) => {
+                let _ = hw.patch_native.set(pass);
+            }
+            Err(why) => tracing::warn!("host ray tracing: {why}; no top level is ever whole in the native modes, every walk runs as the console's"),
+        }
+    }
+
+    /// Whether a call is recorded in the order of the native modes
+    /// ([`record_native`]): the mode, the seal's pass, the records pass's
+    /// native variant and the seal's memory, all made.
+    fn native_ready(hw: &Hw) -> bool {
+        super::native(super::mode()) && hw.seal.get().is_some() && hw.patch_native.get().is_some() && super::leaves::seal_memory().is_some()
     }
 
     /// The card's ring of records ([`INSTANCES_BYTES`] a region, card memory
@@ -4353,7 +4601,7 @@ mod card {
     pub(crate) fn veto_job(dest: u64, slots: ID3D12Resource) -> Option<Job> {
         let veto = hw()?.veto.get()?;
         let pool = pool_buffer(veto.top.pool)?;
-        Some(Job { dest, flags: 0, scratch: 0, of: Of::Clone { source: veto.top.va }, keep: vec![slots, pool], leaves: None })
+        Some(Job { dest, flags: 0, scratch: 0, of: Of::Clone { source: veto.top.va }, keep: vec![slots, pool], leaves: None, seal: None })
     }
 
     /// Held while the slot table's mapped rows are written ([`write_table`])
@@ -4786,6 +5034,12 @@ mod card {
         pub verdict_data: usize,
         pub veto_bottom: u64,
         pub veto_top: u64,
+        /// The slot the top level is built into, the title's top level's
+        /// address and the frame, for the native variant of the pass and the
+        /// row item of the seal ([`seal::Item::Row`]).
+        pub slot: u32,
+        pub start: u64,
+        pub frame: u32,
     }
 
     /// One build of ours, owning all it names: into `dest` (pool memory,
@@ -4802,6 +5056,9 @@ mod card {
         /// A bottom level's table of leaves, filled by the pass recorded
         /// after the builds ([`super::leaves::record`]).
         pub leaves: Option<super::leaves::Fill>,
+        /// The seal's item for this build (native modes alone): a bottom
+        /// level's id, generation and decode cell, or a top level's row.
+        pub seal: Option<seal::Item>,
     }
 
     impl Job {
@@ -4832,13 +5089,31 @@ mod card {
     /// nothing recorded, when builds are not working or the list records
     /// nowhere. A build changes no pipeline or root state; the pass does,
     /// and then what the title set is set again.
+    ///
+    /// In the native modes the call is recorded in the order of
+    /// [`record_native`] (the seal's items of the bottom levels let go since
+    /// the last call taken from the mirror first, under its lock for that one
+    /// move), when the seal's passes and memory were made; if they were not,
+    /// the call is recorded as in the older modes and the queue is dropped
+    /// (no slot word is ever set then).
     pub(crate) fn structures_hw(list: *const c_void, jobs: Vec<Job>) -> bool {
         if list.is_null() || jobs.is_empty() || !working() {
             return false;
         }
-        crate::list::external(
+        // The let-go queue is emptied here, on the thread that records the
+        // call, so it holds what was let go before this place of the list:
+        // with thin lists the closure below runs later on a translating
+        // thread while the title keeps recording, and takes no lock of the
+        // mirror's.
+        let native = super::native(super::mode());
+        let queued = if native { std::mem::take(&mut super::mirror().sealing) } else { Vec::new() };
+        let kept = queued.clone();
+        let done = crate::list::external(
             list.cast(),
             Box::new(move |host| {
+                if native && hw().is_some_and(native_ready) {
+                    return record_native(host, &jobs, &queued);
+                }
                 // (Both change the pipeline when they record anything: the
                 // title's is set again if either did.)
                 let patched = record(host, &jobs);
@@ -4846,7 +5121,57 @@ mod card {
                 let filled = super::leaves::record(host, &fills);
                 patched | filled
             }),
-        )
+        );
+        if !done {
+            // Nothing recorded: the items stay queued, ahead of any since.
+            requeue(kept);
+        }
+        done
+    }
+
+    /// Puts seal items that were taken from the queue but not recorded back
+    /// at its front.
+    fn requeue(kept: Vec<seal::Item>) {
+        if kept.is_empty() {
+            return;
+        }
+        let mut m = super::mirror();
+        let later = std::mem::replace(&mut m.sealing, kept);
+        m.sealing.extend(later);
+    }
+
+    /// Records the seal's `items` alone at this place of title list `list`
+    /// (a compaction that moved ours, or a clone of ours, after the copy
+    /// itself), with the items of bottom levels let go since the last call
+    /// ahead of them, as [`structures_hw`] takes them. False when there is no
+    /// seal to write (not the native modes, or its passes or memory are not
+    /// made), the list records nowhere, or there is nothing to record. An
+    /// item not recorded leaves its bottom level unsealed, which the walks
+    /// read as not ours: safe, and counted by the records pass.
+    ///
+    /// Threads: where the list's calls are translated.
+    pub(crate) fn seal_hw(list: *const c_void, items: Vec<seal::Item>) -> bool {
+        if list.is_null() || items.is_empty() || !hw().is_some_and(native_ready) {
+            return false;
+        }
+        // The queue is emptied here, at the call's place (see
+        // [`structures_hw`]), ahead of this call's own items.
+        let mut all = std::mem::take(&mut super::mirror().sealing);
+        let queued = all.len();
+        all.extend(items.iter().copied());
+        let kept = all[..queued].to_vec();
+        let done = crate::list::external(
+            list.cast(),
+            Box::new(move |host| {
+                let Some(hw) = hw() else { return false };
+                let (Some(pass), Some((buffer, seals))) = (hw.seal.get(), super::leaves::seal_memory()) else { return false };
+                seal::card::record(host, (&pass.0, &pass.1), (&buffer, seals), decode::verdicts_va(), &all)
+            }),
+        );
+        if !done {
+            requeue(kept);
+        }
+        done
     }
 
     /// Records a clone of our structure at card address `source` into ours
@@ -4886,33 +5211,32 @@ mod card {
         )
     }
 
-    /// [`structures_hw`]'s work on the host list: the pass over the records
-    /// of each top level built on the card first (the title's own builder
-    /// wrote them before this place of the list), then the builds. Whether
-    /// the pass was recorded for any (it sets a root signature and a
-    /// pipeline of its own: the title's are set again).
-    fn record(host: &HostList, jobs: &[Job]) -> bool {
-        let Ok(list) = host.list.cast::<ID3D12GraphicsCommandList4>() else {
-            turn_off("the host's command list cannot build structures (no ID3D12GraphicsCommandList4)");
-            return false;
-        };
-        // The decode passes of the bottom levels that have one, and the pass
-        // they are recorded with. Never a build without its pass: the pass
-        // and the cells were there when its geometry was placed and neither
-        // is ever let go, so their absence is a state that cannot be, and
-        // turns the structures off before anything is recorded.
+    /// What a call's passes share, found by [`begin`]: the decode passes of
+    /// its bottom levels and the pass they are recorded with.
+    struct Passes<'a> {
+        decodes: Vec<&'a decode::Job>,
+        decode_pass: Option<(&'static (ID3D12RootSignature, ID3D12PipelineState), u64)>,
+    }
+
+    /// The first part of a call's recording, in every mode: the decode
+    /// passes of the bottom levels that have one, and the pass they are
+    /// recorded with. Never a build without its pass: the pass
+    /// and the cells were there when its geometry was placed and neither
+    /// is ever let go, so their absence is a state that cannot be, and
+    /// turns the structures off before anything is recorded (None). What the
+    /// builds read is brought up to date when the list is
+    /// submitted, and what they name lives until it is reset (the decode
+    /// pass's job list, its ring and every copy it reads too).
+    fn begin<'a>(host: &HostList, jobs: &'a [Job]) -> Option<Passes<'a>> {
         let decodes: Vec<&decode::Job> = jobs.iter().filter_map(|j| if let Of::Bottom(p) = &j.of { p.decode.as_ref() } else { None }).collect();
         let decode_pass = match (decodes.is_empty(), HW.get().and_then(|hw| hw.decode.get()), decode::verdicts_va()) {
             (true, _, _) => None,
             (false, Some(pass), Some(verdicts)) => Some((pass, verdicts)),
             _ => {
                 turn_off("the decode pass or its verdicts are gone while builds that need them are recorded");
-                return false;
+                return None;
             }
         };
-        // What the builds read is brought up to date when the list is
-        // submitted, and what they name lives until it is reset (the decode
-        // pass's job list, its ring and every copy it reads too).
         for job in jobs {
             if let Of::Bottom(p) = &job.of {
                 for (copy, at, len) in &p.reads {
@@ -4930,15 +5254,64 @@ mod card {
                 host.keep(buffer);
             }
         }
-        let stamped = crate::host::call_stamps::on();
-        // SAFETY: a list being recorded; a global barrier names no resource.
-        unsafe { host.list.ResourceBarrier(&[uav_barrier()]) };
-        // The pass over the records on the card, one run of dispatches a top
-        // level (the barrier above orders them after the title's writes).
-        // A top level whose records have no place on the card is built as a
-        // clone of the veto instead, its cell told so.
-        let mut vetoed = vec![false; jobs.len()];
-        // The card ring's buffers dispatched into, once each.
+        Some(Passes { decodes, decode_pass })
+    }
+
+    /// Where the title's records of a card top level of `count` records are
+    /// on the card, now: what its own builder's dispatch before this place
+    /// reads, as the runs a dispatch of the pass reads them in. None when
+    /// they have no place (no run, or none that a root view of dwords can
+    /// read).
+    fn card_runs(count: u32, patch: &CardPatch) -> Option<Vec<records::Run<std::sync::Arc<Shadow>>>> {
+        let pages = crate::memory::card_pages(patch.at, u64::from(count) * INSTANCE_BYTES as u64, RECORD_PAGES_MOST);
+        records::runs(patch.at, count, crate::memory::PAGE, pages, |c| c.id()).filter(|r| !r.is_empty())
+    }
+
+    /// What a dispatch of the records pass is bound to for a card top level.
+    fn card_binds(instances: u64, count: u32, patch: &CardPatch) -> records::card::Binds {
+        records::card::Binds {
+            at: patch.at,
+            count,
+            instances,
+            table: patch.table,
+            rows: patch.rows,
+            refused: patch.refused,
+            verdict: patch.verdict,
+            veto_bottom: patch.veto_bottom,
+        }
+    }
+
+    /// The card ring's buffers dispatched into, once each.
+    fn ring_noted<'a>(rings: &mut Vec<&'a ID3D12Resource>, ring: &'a ID3D12Resource) {
+        if !rings.iter().any(|r| r.as_raw() == ring.as_raw()) {
+            rings.push(ring);
+        }
+    }
+
+    /// The records are read by the builds as a shader resource: the ring
+    /// moves from what the pass wrote it in (promoted from the common state)
+    /// and goes back to it after the builds, so the next pass over it in this
+    /// list is promoted again.
+    fn rings_to_read(host: &HostList, rings: &[&ID3D12Resource]) {
+        for ring in rings {
+            // SAFETY: a list being recorded; the ring's buffers are kept by the jobs.
+            unsafe {
+                host.list.ResourceBarrier(&[crate::host::transition(
+                    ring,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                )])
+            };
+        }
+    }
+
+    /// The pass over the records on the card, one run of dispatches a top
+    /// level (the barrier before it orders them after the title's writes), of
+    /// the older modes. A top level whose records have no place on the card
+    /// is built as a clone of the veto instead, its cell told so (`vetoed`).
+    /// The card ring's buffers dispatched into come back, and whether
+    /// anything was recorded.
+    fn records_part<'a>(host: &HostList, jobs: &'a [Job], vetoed: &mut [bool], stamped: bool) -> (Vec<&'a ID3D12Resource>, bool) {
         let mut rings: Vec<&ID3D12Resource> = Vec::new();
         let mut patched = false;
         if jobs.iter().any(|j| matches!(j.of, Of::Card { .. })) {
@@ -4948,9 +5321,8 @@ mod card {
                 let Of::Card { instances, count, ring, patch } = &job.of else { continue };
                 // Where the title's records are on the card, now: what its
                 // own builder's dispatch before this place reads.
-                let pages = crate::memory::card_pages(patch.at, u64::from(*count) * INSTANCE_BYTES as u64, RECORD_PAGES_MOST);
-                let runs = records::runs(patch.at, *count, crate::memory::PAGE, pages, |c| c.id());
-                let (Some(runs), Some((root, pso))) = (runs.filter(|r| !r.is_empty()), pass) else {
+                let runs = card_runs(*count, patch);
+                let (Some(runs), Some((root, pso))) = (runs, pass) else {
                     cell_unread(patch.verdict_data, records::UNREAD_NO_COPY);
                     vetoed[n] = true;
                     continue;
@@ -4959,16 +5331,7 @@ mod card {
                 for run in &runs {
                     host.keep(&run.copy.buffer);
                 }
-                let binds = records::card::Binds {
-                    at: patch.at,
-                    count: *count,
-                    instances: *instances,
-                    table: patch.table,
-                    rows: patch.rows,
-                    refused: patch.refused,
-                    verdict: patch.verdict,
-                    veto_bottom: patch.veto_bottom,
-                };
+                let binds = card_binds(*instances, *count, patch);
                 // SAFETY: a list being recorded; our root signature and
                 // pipeline, the table, the card ring's region and the cell
                 // kept above (by the job), every copy kept just now.
@@ -4976,50 +5339,41 @@ mod card {
                     records::card::dispatched(&host.list, (root, pso), &binds, &runs, |c| c.buffer.GetGPUVirtualAddress());
                 }
                 patched = true;
-                if !rings.iter().any(|r| r.as_raw() == ring.as_raw()) {
-                    rings.push(ring);
-                }
+                ring_noted(&mut rings, ring);
             }
             if let Some(stamp) = stamp {
                 stamp_done(host, stamp);
             }
-            // The records are read by the builds as a shader resource: the
-            // ring moves from what the pass wrote it in (promoted from the
-            // common state) and goes back to it after the builds, so the
-            // next pass over it in this list is promoted again.
-            for ring in &rings {
-                // SAFETY: a list being recorded; the ring's buffers are kept above.
-                unsafe {
-                    host.list.ResourceBarrier(&[crate::host::transition(
-                        ring,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    )])
-                };
-            }
+            rings_to_read(host, &rings);
         }
-        // The decode pass of every bottom level that has one (after the
-        // barrier above, which orders it after the title's writes of what it
-        // reads), then its ring moved to what the builds read it as, as the
-        // card's ring of records is.
+        (rings, patched)
+    }
+
+    /// The decode pass of every bottom level that has one (after the
+    /// barrier that orders it after the title's writes of what it
+    /// reads), then its ring moved to what the builds read it as, as the
+    /// card's ring of records is. The rings moved, and whether anything was
+    /// recorded.
+    fn decode_part<'a>(host: &HostList, passes: &Passes<'a>, stamped: bool) -> (Vec<&'a ID3D12Resource>, bool) {
         let mut decoded: Vec<&ID3D12Resource> = Vec::new();
-        if let Some(((root, pso), verdicts)) = decode_pass {
+        let mut patched = false;
+        if let Some(((root, pso), verdicts)) = passes.decode_pass {
             let stamp = if stamped { stamp_here_keyed(host, CALL_STAMP_HW_BOTTOM, 0) } else { None };
             // SAFETY: a list being recorded; our root signature and pipeline,
-            // and every buffer the jobs name, kept above; the cells are ours
+            // and every buffer the jobs name, kept by `begin`; the cells are ours
             // for the run.
-            unsafe { decode::recorded(&host.list, (root, pso), verdicts, &decodes) };
+            unsafe { decode::recorded(&host.list, (root, pso), verdicts, &passes.decodes) };
             if let Some(stamp) = stamp {
                 stamp_done(host, stamp);
             }
             patched = true;
-            for job in &decodes {
+            for job in &passes.decodes {
                 if !decoded.iter().any(|r| r.as_raw() == job.ring.as_raw()) {
                     decoded.push(&job.ring);
                 }
             }
             for ring in &decoded {
-                // SAFETY: a list being recorded; the ring's buffers are kept above.
+                // SAFETY: a list being recorded; the ring's buffers are kept by `begin`.
                 unsafe {
                     host.list.ResourceBarrier(&[crate::host::transition(
                         ring,
@@ -5029,51 +5383,60 @@ mod card {
                 };
             }
         }
-        for (kind, bottom) in [(CALL_STAMP_HW_BOTTOM, true), (CALL_STAMP_HW_TOP, false)] {
-            if !jobs.iter().any(|j| j.bottom() == bottom) {
+        (decoded, patched)
+    }
+
+    /// The builds of one kind (the bottom levels, or the top levels after a
+    /// barrier: a top level may name a bottom level built in the same call),
+    /// between a card stamp of the kind's own when they are on, and a
+    /// barrier after. `vetoed` top levels are cloned from the veto instead.
+    fn builds_part(host: &HostList, list: &ID3D12GraphicsCommandList4, jobs: &[Job], vetoed: &[bool], stamped: bool, kind: usize, bottom: bool) {
+        if !jobs.iter().any(|j| j.bottom() == bottom) {
+            return;
+        }
+        let stamp = if stamped { stamp_here_keyed(host, kind, 0) } else { None };
+        for (n, job) in jobs.iter().enumerate().filter(|(_, j)| j.bottom() == bottom) {
+            // A top level whose records have no place: the veto's.
+            if vetoed[n]
+                && let Of::Card { patch, .. } = &job.of
+            {
+                // SAFETY: both structures are memory of ours, kept
+                // by the jobs, in the structures' state.
+                unsafe { list.CopyRaytracingAccelerationStructure(job.dest, patch.veto_top, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE) };
                 continue;
             }
-            let stamp = if stamped { stamp_here_keyed(host, kind, 0) } else { None };
-            for (n, job) in jobs.iter().enumerate().filter(|(_, j)| j.bottom() == bottom) {
-                // A top level whose records have no place: the veto's.
-                if vetoed[n]
-                    && let Of::Card { patch, .. } = &job.of
-                {
+            // A clone of ours (the veto into a top level's slot).
+            let Some(inputs) = job.inputs() else {
+                if let Of::Clone { source } = job.of {
                     // SAFETY: both structures are memory of ours, kept
-                    // above, in the structures' state.
-                    unsafe { list.CopyRaytracingAccelerationStructure(job.dest, patch.veto_top, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE) };
-                    continue;
+                    // by the jobs, in the structures' state.
+                    unsafe { list.CopyRaytracingAccelerationStructure(job.dest, source, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE) };
                 }
-                // A clone of ours (the veto into a top level's slot).
-                let Some(inputs) = job.inputs() else {
-                    if let Of::Clone { source } = job.of {
-                        // SAFETY: both structures are memory of ours, kept
-                        // above, in the structures' state.
-                        unsafe { list.CopyRaytracingAccelerationStructure(job.dest, source, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE) };
-                    }
-                    continue;
-                };
-                let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
-                    DestAccelerationStructureData: job.dest,
-                    Inputs: inputs,
-                    SourceAccelerationStructureData: if job.flags & PERFORM_UPDATE != 0 { job.dest } else { 0 },
-                    ScratchAccelerationStructureData: job.scratch,
-                };
-                // SAFETY: pool memory, scratch and records of ours, and host
-                // copies refreshed and kept above; the inputs point into `job`,
-                // alive for the call.
-                unsafe { list.BuildRaytracingAccelerationStructure(&desc, None) };
-            }
-            if let Some(stamp) = stamp {
-                stamp_done(host, stamp);
-            }
-            // SAFETY: as above.
-            unsafe { host.list.ResourceBarrier(&[uav_barrier()]) };
+                continue;
+            };
+            let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                DestAccelerationStructureData: job.dest,
+                Inputs: inputs,
+                SourceAccelerationStructureData: if job.flags & PERFORM_UPDATE != 0 { job.dest } else { 0 },
+                ScratchAccelerationStructureData: job.scratch,
+            };
+            // SAFETY: pool memory, scratch and records of ours, and host
+            // copies refreshed and kept by `begin`; the inputs point into `job`,
+            // alive for the call.
+            unsafe { list.BuildRaytracingAccelerationStructure(&desc, None) };
         }
-        // The card ring and the decode ring back in the common state: a read
-        // state is not promoted to a write state again within the same list.
-        for ring in rings.iter().chain(&decoded) {
-            // SAFETY: as above.
+        if let Some(stamp) = stamp {
+            stamp_done(host, stamp);
+        }
+        // SAFETY: a list being recorded; a global barrier names no resource.
+        unsafe { host.list.ResourceBarrier(&[uav_barrier()]) };
+    }
+
+    /// The card ring and the decode ring back in the common state: a read
+    /// state is not promoted to a write state again within the same list.
+    fn rings_to_common(host: &HostList, rings: &[&ID3D12Resource], decoded: &[&ID3D12Resource]) {
+        for ring in rings.iter().chain(decoded) {
+            // SAFETY: a list being recorded; the rings' buffers are kept by the jobs.
             unsafe {
                 host.list.ResourceBarrier(&[crate::host::transition(
                     ring,
@@ -5082,6 +5445,153 @@ mod card {
                 )])
             };
         }
+    }
+
+    /// [`structures_hw`]'s work on the host list in the older modes: the pass
+    /// over the records of each top level built on the card first (the
+    /// title's own builder wrote them before this place of the list), then
+    /// the decode passes, then the builds. Whether
+    /// the pass was recorded for any (it sets a root signature and a
+    /// pipeline of its own: the title's are set again).
+    fn record(host: &HostList, jobs: &[Job]) -> bool {
+        let Ok(list) = host.list.cast::<ID3D12GraphicsCommandList4>() else {
+            turn_off("the host's command list cannot build structures (no ID3D12GraphicsCommandList4)");
+            return false;
+        };
+        let Some(passes) = begin(host, jobs) else { return false };
+        let stamped = crate::host::call_stamps::on();
+        // SAFETY: a list being recorded; a global barrier names no resource.
+        unsafe { host.list.ResourceBarrier(&[uav_barrier()]) };
+        // A top level whose records have no place on the card is built as a
+        // clone of the veto instead, its cell told so.
+        let mut vetoed = vec![false; jobs.len()];
+        let (rings, mut patched) = records_part(host, jobs, &mut vetoed, stamped);
+        let (decoded, decode_patched) = decode_part(host, &passes, stamped);
+        patched |= decode_patched;
+        for (kind, bottom) in [(CALL_STAMP_HW_BOTTOM, true), (CALL_STAMP_HW_TOP, false)] {
+            builds_part(host, &list, jobs, &vetoed, stamped, kind, bottom);
+        }
+        rings_to_common(host, &rings, &decoded);
+        patched
+    }
+
+    /// [`structures_hw`]'s work on the host list in the native modes, all at
+    /// the call's place in the title's list, so no walk runs between its
+    /// steps: a global barrier after the title's own writes; the decode pass
+    /// of every bottom level that has one, and its ring to the read state; the
+    /// bottom builds, a barrier; the leaves' pass; the runs of the title's
+    /// records of each card top level worked out (one with none is the
+    /// veto's clone, its row item not whole); the seal pass (the bottom items
+    /// of this call and the queued let-go items, a barrier, the row items, a
+    /// barrier); the records pass of each card top level with the seal bound
+    /// and its slot, its ring to the read state; the top builds; the rings
+    /// back to the common state.
+    ///
+    /// Today's order differs in one thing: the records pass runs before the
+    /// bottom builds. In the native modes it must come after the seal pass,
+    /// which must come after the builds' decode pass (a bottom level is
+    /// sealed only once its cell says clean). `queued` are the items of
+    /// bottom levels let go since the last call, which go first so that an id
+    /// given out again is sealed last. Whether anything was recorded (then
+    /// the title's root signature and pipeline are set again).
+    ///
+    /// Threads: where the list's calls are translated.
+    fn record_native(host: &HostList, jobs: &[Job], queued: &[seal::Item]) -> bool {
+        let Ok(list) = host.list.cast::<ID3D12GraphicsCommandList4>() else {
+            turn_off("the host's command list cannot build structures (no ID3D12GraphicsCommandList4)");
+            return false;
+        };
+        // (`structures_hw` asked `native_ready`: the passes and the seal's
+        // memory are made together and never let go.)
+        let Some(hw) = HW.get() else { return false };
+        let (Some(seal_pass), Some((records_root, records_pso)), Some((seal_buffer, seals))) = (hw.seal.get(), hw.patch_native.get(), super::leaves::seal_memory())
+        else {
+            return false;
+        };
+        let Some(passes) = begin(host, jobs) else { return false };
+        let stamped = crate::host::call_stamps::on();
+        // 1. A global barrier: after the title's own writes.
+        // SAFETY: a list being recorded; a global barrier names no resource.
+        unsafe { host.list.ResourceBarrier(&[uav_barrier()]) };
+        // 2. The decode passes, and the decode ring to the read state.
+        let (decoded, mut patched) = decode_part(host, &passes, stamped);
+        // 3. The bottom builds, then a barrier.
+        let mut vetoed = vec![false; jobs.len()];
+        builds_part(host, &list, jobs, &vetoed, stamped, CALL_STAMP_HW_BOTTOM, true);
+        // 4. The tables of the title's leaves, filled from the title's
+        // structures as in the older modes.
+        let fills: Vec<&super::leaves::Fill> = jobs.iter().filter_map(|j| j.leaves.as_ref()).collect();
+        patched |= super::leaves::record(host, &fills);
+        // 5. Where the title's records are now, for each card top level. One
+        // with no place on the card, or that the pass cannot be bound for, is
+        // the veto's clone (its cell told so) and its row item says not whole.
+        let slot_ok = |slot: u32| slot < seal::SLOTS && seals != 0 && seals % 4 == 0;
+        let runs: Vec<Option<Vec<records::Run<std::sync::Arc<Shadow>>>>> = jobs
+            .iter()
+            .enumerate()
+            .map(|(n, job)| {
+                let Of::Card { count, patch, .. } = &job.of else { return None };
+                let runs = card_runs(*count, patch).filter(|_| slot_ok(patch.slot));
+                if runs.is_none() {
+                    cell_unread(patch.verdict_data, records::UNREAD_NO_COPY);
+                    vetoed[n] = true;
+                }
+                runs
+            })
+            .collect();
+        // 6. The seal pass: the bottom items (let go since the last call
+        // first, then this call's builds and updates), a barrier, the row
+        // items, a barrier. No walk reads a slot word between them.
+        let mut items: Vec<seal::Item> = queued.to_vec();
+        items.extend(jobs.iter().filter(|j| j.bottom()).filter_map(|j| j.seal));
+        for (n, job) in jobs.iter().enumerate().filter(|(_, j)| !j.bottom()) {
+            match (&job.of, job.seal) {
+                // (A card top level is whole unless its records had no place.)
+                (Of::Card { patch, .. }, _) => items.push(seal::Item::Row { slot: patch.slot, whole: !vetoed[n], start: patch.start, frame: patch.frame }),
+                (_, Some(item)) => items.push(item),
+                (_, None) => {}
+            }
+        }
+        patched |= seal::card::record(host, (&seal_pass.0, &seal_pass.1), (&seal_buffer, seals), decode::verdicts_va(), &items);
+        // 7. The records pass of each card top level, with the seal bound and
+        // its slot; the card ring to the read state.
+        let mut rings: Vec<&ID3D12Resource> = Vec::new();
+        if runs.iter().any(Option::is_some) {
+            host.keep(&seal_buffer);
+            let stamp = if stamped { stamp_here_keyed(host, CALL_STAMP_HW_TOP, 0) } else { None };
+            for (n, job) in jobs.iter().enumerate() {
+                let (Of::Card { instances, count, ring, patch }, Some(runs)) = (&job.of, &runs[n]) else { continue };
+                // (Each copy a dispatch reads lives until the list is reset.)
+                for run in runs {
+                    host.keep(&run.copy.buffer);
+                }
+                let binds = card_binds(*instances, *count, patch);
+                let native = records::card::NativeBinds { seals, slot: patch.slot };
+                // SAFETY: a list being recorded; our root signature and
+                // pipeline, the table, the card ring's region and the cell
+                // kept by the job, every copy kept just now, the seal's
+                // buffer kept above.
+                let recorded = unsafe {
+                    records::card::dispatched_native(&host.list, (records_root, records_pso), &binds, &native, runs, |c| c.buffer.GetGPUVirtualAddress())
+                };
+                if !recorded {
+                    // (Cannot be: `slot_ok` held. The clone of the veto stands.)
+                    cell_unread(patch.verdict_data, records::UNREAD_NO_COPY);
+                    vetoed[n] = true;
+                    continue;
+                }
+                patched = true;
+                ring_noted(&mut rings, ring);
+            }
+            if let Some(stamp) = stamp {
+                stamp_done(host, stamp);
+            }
+            rings_to_read(host, &rings);
+        }
+        // 8. The top builds, or the veto's clone, then a barrier.
+        builds_part(host, &list, jobs, &vetoed, stamped, CALL_STAMP_HW_TOP, false);
+        // 9. The rings back to the common state.
+        rings_to_common(host, &rings, &decoded);
         patched
     }
 }
@@ -5110,13 +5620,14 @@ mod mirror {
 
     use super::card::{
         CARD_BUILT, CardPatch, Job, Of, card_instance_space, card_path, cell_table, cell_unread, clone_hw, growing, instance_space, job_space, place, pool_buffer, scratch,
-        sizes_bottom, sizes_top, slot, slot_bytes, structure_free, structure_memory, structures_hw, verdict_cell, veto_job, veto_parts, working,
+        seal_hw, sizes_bottom, sizes_top, slot, slot_bytes, structure_free, structure_memory, structures_hw, verdict_cell, veto_job, veto_parts, working,
         write_table,
     };
     use super::records::UNREAD_UNRECORDED;
+    use super::seal;
     use super::{
-        ALLOW_UPDATE, BottomBuild, Entry, GeometryDesc, HOLD, INSTANCE_BYTES, KeptIndices, MIRRORED, Mirror, Over, PERFORM_UPDATE, Patched, RETRIES_A_CALL, Refused, Reuse, Signature,
-        StaticBuild, TOP_FLAGS, Tally, TopAs, TopBuild, TopTally, bottom_how, guides, kept_title_len, mirror, mirrored_said, mode, named_from_after, on, patch_instances,
+        ALLOW_UPDATE, BottomBuild, bottom_item, carried_seal, moved_item, Entry, GeometryDesc, HOLD, INSTANCE_BYTES, KeptIndices, MIRRORED, Mirror, Over, PERFORM_UPDATE, Patched, RETRIES_A_CALL, Refused, Reuse, Signature,
+        StaticBuild, TOP_FLAGS, Tally, TopAs, TopBuild, TopTally, bottom_how, guides, kept_title_len, mirror, mirrored_said, mode, named_from_after, native, on, patch_instances,
         kept_after, kept_checks, planned, range_unwritten, sizes_kept, records_in_upload, reusable, top_as, top_asked, topped_said, untouched_since,
     };
     use super::decode;
@@ -5142,8 +5653,17 @@ mod mirror {
     }
 
     /// Lets go of every structure of ours in `gone`, and of its table of
-    /// leaves with it.
+    /// leaves with it. In the native modes the seal's id of each goes too: a
+    /// seal item that sets its word to generation 0 (taking back the slots
+    /// that named it) is queued for the next call's pass, and the id is free
+    /// again [`HOLD`] frames on, as its memory is. (Called with the mirror
+    /// unlocked: it is taken here, once, in the native modes alone.)
     fn let_go(gone: impl IntoIterator<Item = Entry>) {
+        let sealing = native(mode());
+        let gone: Vec<Entry> = gone.into_iter().collect();
+        if sealing {
+            mirror().gone_items(&gone, sealing, crate::frame::current());
+        }
         for entry in gone {
             leaves::freed(
                 entry,
@@ -5318,12 +5838,46 @@ mod mirror {
         }
     }
 
+    /// [`built`], and in the native modes the seal's id and generation of
+    /// what it built ([`Mirror::seal_built`]): the replaced entry's id
+    /// (taken out of it first, so that whatever lets go of it lets go of no
+    /// id), the same generation for an update in place and the next for any
+    /// other build, else a new id; the entry carries them and the job the
+    /// bottom item that seals it once its decode cell says clean. A refusal
+    /// gives the replaced entry's id back. No id left: never sealed, its
+    /// records read as not ours.
+    fn made(want: &Want<'_>, held: Option<Entry>, frame: u64) -> Result<(Job, Entry, Over), Refused> {
+        let sealing = native(mode());
+        let mut held = held;
+        let carried = carried_seal(&mut held, sealing);
+        match built(want, held, frame) {
+            Ok((mut job, mut entry, over)) if sealing => {
+                let (id, generation) = mirror().seal_built(carried, over == Over::Update, frame);
+                entry.seal = id;
+                entry.generation = generation;
+                let cell = match &job.of {
+                    Of::Bottom(p) => p.cell,
+                    _ => None,
+                };
+                job.seal = bottom_item(id, generation, cell);
+                Ok((job, entry, over))
+            }
+            Ok(got) => Ok(got),
+            Err(why) => {
+                if let Some((id, _)) = carried {
+                    mirror().seal_gone(id, frame);
+                }
+                Err(why)
+            }
+        }
+    }
+
     /// [`bottom_job`]'s build: planned with the host copies of what it
     /// reads (`crate::shadow::find_any`, which makes the copy of a buffer on
     /// first use), placed, sized by DXR, its memory (ours that stood there,
     /// when it is updated or still fits; else new) and scratch. `held` is
     /// taken: kept in what is built, or let go.
-    fn made(want: &Want<'_>, held: Option<Entry>, frame: u64) -> Result<(Job, Entry, Over), Refused> {
+    fn built(want: &Want<'_>, held: Option<Entry>, frame: u64) -> Result<(Job, Entry, Over), Refused> {
         // (A refusal lets go of what stood there.)
         let refuse = |held: Option<Entry>, why: Refused| -> Result<(Job, Entry, Over), Refused> {
             let_go(held);
@@ -5526,7 +6080,7 @@ mod mirror {
             (true, Some(table), Some(layout)) => Some(Fill { table, dest: want.dest, title_len: want.title_len, layout }),
             _ => None,
         };
-        let job = Job { dest: alloc.va, flags, scratch: scratch_va, of: Of::Bottom(placement), keep: vec![pool, scratch_buffer], leaves: fill };
+        let job = Job { dest: alloc.va, flags, scratch: scratch_va, of: Of::Bottom(placement), keep: vec![pool, scratch_buffer], leaves: fill, seal: None };
         let mut entry = Entry::new(want.title_len, alloc, signature, flags, frame, want.static_);
         entry.named_from = named_from;
         entry.retried = retried;
@@ -5645,18 +6199,23 @@ mod mirror {
     /// be traced: [`super::TopSlots::table`]), with the mirror locked as
     /// `m`. Not written until the table is made; then written whole.
     fn publish(m: &mut Mirror, frame: u64) {
-        let now = m.slots.table(frame);
+        // (The native modes' rows say where a top level may be looked for;
+        // the card's own word of each slot, the seal, says whether it may be
+        // traced: `TopSlots::table_native`.)
+        let sealed = native(mode());
+        let now = if sealed { m.slots.table_native(frame) } else { m.slots.table(frame) };
         if now != m.table && write_table(&now, &m.table) {
             m.table = now;
         }
         // (Whether a traced row holds a whole build: it changes with what is
         // built into a slot as well as with the rows.)
-        let assisting = m.table == now && m.slots.assisting(frame);
+        let assisting = m.table == now && if sealed { m.slots.assisting_native(frame) } else { m.slots.assisting(frame) };
         super::ASSISTING.store(assisting, Relaxed);
         // (And whether a slot's row was left out of what is written, for its
         // veto or a pending verdict,
-        // for the stats line.)
-        let left_out = m.table == now && m.slots.rows_left_out(frame) != 0;
+        // for the stats line. No row is left out in the native modes: the
+        // seal decides.)
+        let left_out = !sealed && m.table == now && m.slots.rows_left_out(frame) != 0;
         super::ROWS_LEFT_OUT.store(left_out, Relaxed);
     }
 
@@ -5776,10 +6335,19 @@ mod mirror {
             },
         };
         // Else the veto into its slot: one build for every one of the title's.
-        let job = match (as_, job) {
+        let mut job = match (as_, job) {
             (TopAs::Whole(_) | TopAs::Card(_), Some(job)) => job,
             _ => veto_job(dest, slots).ok_or(Some(tie.slot))?,
         };
+        // The slot's row item for the seal (native modes). A top level built
+        // from records in upload memory, or the veto's clone, is never traced
+        // in those modes: its row says not whole. One built on the card from
+        // its records there is the only one the walks trace; its row is made
+        // where its records pass is recorded, from its `CardPatch` (whole
+        // unless the records had no place, `card::record_native`).
+        if native(mode()) && !matches!(job.of, Of::Card { .. }) {
+            job.seal = Some(seal::Item::Row { slot: tie.slot as u32, whole: false, start: top.dest, frame: frame as u32 });
+        }
         Ok((tie.slot, job, as_))
     }
 
@@ -5835,6 +6403,7 @@ mod mirror {
             of: Of::Top { instances: space.va, count },
             keep: vec![slots.clone(), space.buffer, scratch_buffer],
             leaves: None,
+            seal: None,
         };
         Ok((job, patched))
     }
@@ -5929,7 +6498,7 @@ mod mirror {
                 .map(|t| (t.va, t.rows, t.refused, t.buffer.clone(), t.starts.clone()));
             match held {
                 Some(held) => Ok((held, verdict, verdict_data)),
-                None => Err((m.map.card_table(frame), generation, verdict, verdict_data)),
+                None => Err((m.map.card_table(frame, super::native(mode())), generation, verdict, verdict_data)),
             }
         };
         // A table to write: room for it in the upload ring, written once.
@@ -5971,7 +6540,7 @@ mod mirror {
                 missing_trace::said(found, &format!("read on the CPU for the card's pass, top level {start:#x}"));
             }
         }
-        let patch = CardPatch { at, table: table_va, rows, refused, verdict, verdict_data, veto_bottom, veto_top };
+        let patch = CardPatch { at, table: table_va, rows, refused, verdict, verdict_data, veto_bottom, veto_top, slot: slot as u32, start, frame: frame as u32 };
         Ok(Job {
             dest,
             flags: TOP_FLAGS,
@@ -5979,6 +6548,7 @@ mod mirror {
             of: Of::Card { instances, count, ring: ring.clone(), patch },
             keep: vec![slots.clone(), ring, scratch_buffer, table_buffer, veto_pool],
             leaves: None,
+            seal: None,
         })
     }
 
@@ -6019,11 +6589,12 @@ mod mirror {
         // The title's own builds that are not updates are not built again by
         // the title either: one refused for room waits like a static, built
         // of its descriptions, owned (an update is the title's to repeat).
-        // Only in the modes that count a difference (not ON): the build is
-        // read from the host copies when tried, frames later, and the title
-        // may have reused its vertex memory since; ON would trace the
+        // Only in the modes that count a difference (not ON, nor the native
+        // modes that trace without counting one, native and native-card): the
+        // build is read from the host copies when tried, frames later, and the
+        // title may have reused its vertex memory since; those would trace the
         // difference unseen, so there a refused build stays refused (veto).
-        let waits_ok = super::mode() != super::Mode::On;
+        let waits_ok = !matches!(super::mode(), super::Mode::On | super::Mode::Native | super::Mode::NativeCard);
         let owned = |b: BottomBuild| {
             (waits_ok && b.flags & PERFORM_UPDATE == 0)
                 .then_some(b)
@@ -6095,9 +6666,20 @@ mod mirror {
                     // (Its slot is not traced until a build into it is
                     // recorded: said to the walks at once.)
                     Err(Some(slot)) => {
-                        let mut m = mirror();
-                        m.slots.unrecorded(slot);
-                        publish(&mut m, frame);
+                        {
+                            let mut m = mirror();
+                            m.slots.unrecorded(slot);
+                            publish(&mut m, frame);
+                        }
+                        // In the native modes the slot's word on the card says
+                        // not whole from this place of the list on, until a
+                        // recorded build's row item writes it again: a later
+                        // build at the same start would else bring the row
+                        // back while the word still says whole. (The lock is
+                        // not held: the item is taken at the call's place.)
+                        if native(mode()) {
+                            seal_hw(list, vec![seal::Item::Row { slot: slot as u32, whole: false, start: top.dest, frame: frame as u32 }]);
+                        }
                     }
                 }
             }
@@ -6215,6 +6797,7 @@ mod mirror {
                         // (The title's compacted copy may lay its nodes out
                         // apart from where they were: read again.)
                         refill(list, dest);
+                        sealed_moved(list, dest);
                     }
                     // (Nothing of ours to move: what stood at `dest` is stale.
                     // A build still waiting at `source` moves with the
@@ -6262,6 +6845,7 @@ mod mirror {
                         MIRRORED.unsized_moved.fetch_add(1, Relaxed);
                         // (Read again, as a sized compaction's is.)
                         refill(list, dest);
+                        sealed_moved(list, dest);
                     }
                     None => {
                         noted(missing_trace::COPY_UNSIZED);
@@ -6275,6 +6859,25 @@ mod mirror {
                 noted(missing_trace::COPY_OTHER);
                 dropped([dest]);
             }
+        }
+    }
+
+    /// A compaction moved ours to the title's `dest` (native modes): the
+    /// slots whose top levels named it by its old address name what is no
+    /// longer there, so its word is written again at this place of `list`,
+    /// which takes every slot that named it back. The item is a copy of
+    /// itself (its own id and generation both the target and the source),
+    /// not a bottom item with no cell: the pass seals it only if it is
+    /// sealed now, so a build whose decode cell said wrong stays unsealed
+    /// (it is let go when the CPU reads that verdict) instead of being sealed
+    /// clean by a move.
+    fn sealed_moved(list: *const c_void, dest: u64) {
+        if !native(mode()) {
+            return;
+        }
+        let item = mirror().map.get(dest).and_then(moved_item);
+        if let Some(item) = item {
+            seal_hw(list, vec![item]);
         }
     }
 
@@ -6317,11 +6920,17 @@ mod mirror {
         // (A copy of its source's geometry: let go with it if the decode
         // pass's verdict on the source's build says anything.)
         entry.decoded_in = from.decoded_in;
-        let kept = {
+        let (kept, sealed_as) = {
             let mut m = mirror();
             // (Named by every slot built on the card until a verdict says which.)
             entry.named_by = m.slots.card_mask();
-            m.map.insert(dest, entry)
+            // (Native modes: its own id and generation; sealed below, after
+            // the clone, only if its source is sealed then.)
+            if native(mode()) {
+                (entry.seal, entry.generation) = m.seal_built(None, false, frame);
+            }
+            let sealed_as = (entry.seal, entry.generation);
+            (m.map.insert(dest, entry), sealed_as)
         };
         match kept {
             Ok(gone) => let_go(gone),
@@ -6335,6 +6944,11 @@ mod mirror {
             MIRRORED.cloned.fetch_add(1, Relaxed);
             // Its own table, read from the title's clone.
             refill(list, dest);
+            // Its word in the seal, after the clone: sealed only if its
+            // source's word is, as the pass reads it then.
+            if sealed_as.0 != 0 {
+                seal_hw(list, vec![seal::Item::Copy { id: sealed_as.0, generation: sealed_as.1, from: from.seal, from_generation: from.generation }]);
+            }
         } else {
             drop_at(dest);
             MIRRORED.refused[Refused::NoRoom.index()].fetch_add(1, Relaxed);
@@ -6412,6 +7026,20 @@ mod tests {
         assert_eq!(parse_mode(Some(" BOUND "), true), Mode::Bound);
         assert_eq!(parse_mode(Some("check-guided"), true), Mode::CheckGuided);
         assert_eq!(parse_mode(Some("Check-Guided"), true), Mode::CheckGuided);
+        // The native modes, case ignored, with the dash as the menu writes it.
+        assert_eq!(parse_mode(Some("native"), true), Mode::Native);
+        assert_eq!(parse_mode(Some(" Native "), true), Mode::Native);
+        assert_eq!(parse_mode(Some("native-card"), true), Mode::NativeCard);
+        assert_eq!(parse_mode(Some("NATIVE-CARD"), true), Mode::NativeCard);
+        assert_eq!(parse_mode(Some("check-native"), true), Mode::CheckNative);
+        assert_eq!(parse_mode(Some("Check-Native"), true), Mode::CheckNative);
+        assert_eq!(parse_mode(Some("native card"), true), Mode::Off);
+        assert_eq!(parse_mode(Some("native_card"), true), Mode::Off);
+        assert_eq!(parse_mode(Some("check native"), true), Mode::Off);
+        assert_eq!(parse_mode(Some("native-"), true), Mode::Off);
+        assert_eq!(parse_mode(Some("native"), false), Mode::Off);
+        assert_eq!(parse_mode(Some("native-card"), false), Mode::Off);
+        assert_eq!(parse_mode(Some("check-native"), false), Mode::Off);
         // (only with the dash: the menu writes it so)
         assert_eq!(parse_mode(Some("check guided"), true), Mode::Off);
         assert_eq!(parse_mode(Some("check_guided"), true), Mode::Off);
@@ -6430,17 +7058,51 @@ mod tests {
     /// tier and the table of no slots made; anything less lowers as before.
     #[test]
     fn the_walks_ask_the_hardware_only_with_the_tier_and_a_table_of_no_slots() {
-        use victory_shader::emit::{RAY_QUERY_BOUND, RAY_QUERY_CHECK, RAY_QUERY_CHECK_GUIDED, RAY_QUERY_OFF, RAY_QUERY_ON};
-        assert_eq!(walks_asked(Mode::On, true, true), RAY_QUERY_ON);
-        assert_eq!(walks_asked(Mode::Check, true, true), RAY_QUERY_CHECK);
-        assert_eq!(walks_asked(Mode::Bound, true, true), RAY_QUERY_BOUND);
-        assert_eq!(walks_asked(Mode::CheckGuided, true, true), RAY_QUERY_CHECK_GUIDED);
-        assert_eq!(walks_asked(Mode::Off, true, true), RAY_QUERY_OFF);
+        use victory_shader::emit::{
+            RAY_QUERY_BOUND, RAY_QUERY_CHECK, RAY_QUERY_CHECK_GUIDED, RAY_QUERY_CHECK_NATIVE, RAY_QUERY_MASKED, RAY_QUERY_NATIVE, RAY_QUERY_NATIVE_CARD, RAY_QUERY_OFF,
+            RAY_QUERY_ON,
+        };
+        assert_eq!(walks_asked(Mode::On, true, true, false), RAY_QUERY_ON);
+        assert_eq!(walks_asked(Mode::Check, true, true, false), RAY_QUERY_CHECK);
+        assert_eq!(walks_asked(Mode::Bound, true, true, false), RAY_QUERY_BOUND);
+        assert_eq!(walks_asked(Mode::CheckGuided, true, true, false), RAY_QUERY_CHECK_GUIDED);
+        assert_eq!(walks_asked(Mode::Native, true, true, false), RAY_QUERY_NATIVE);
+        assert_eq!(walks_asked(Mode::NativeCard, true, true, false), RAY_QUERY_NATIVE_CARD);
+        assert_eq!(walks_asked(Mode::CheckNative, true, true, false), RAY_QUERY_CHECK_NATIVE);
+        assert_eq!(walks_asked(Mode::Off, true, true, false), RAY_QUERY_OFF);
+        assert_eq!((RAY_QUERY_NATIVE, RAY_QUERY_NATIVE_CARD, RAY_QUERY_CHECK_NATIVE), (5, 6, 7));
+        // The mask bit rides on a native mode alone.
+        assert_eq!(walks_asked(Mode::Native, true, true, true), RAY_QUERY_NATIVE | RAY_QUERY_MASKED);
+        assert_eq!(walks_asked(Mode::NativeCard, true, true, true), RAY_QUERY_NATIVE_CARD | RAY_QUERY_MASKED);
+        assert_eq!(walks_asked(Mode::CheckNative, true, true, true), RAY_QUERY_CHECK_NATIVE | RAY_QUERY_MASKED);
         for mode in [Mode::Off, Mode::On, Mode::Check, Mode::Bound, Mode::CheckGuided] {
-            assert_eq!(walks_asked(mode, false, true), RAY_QUERY_OFF);
-            assert_eq!(walks_asked(mode, true, false), RAY_QUERY_OFF);
-            assert_eq!(walks_asked(mode, false, false), RAY_QUERY_OFF);
+            assert_eq!(walks_asked(mode, true, true, true), walks_asked(mode, true, true, false), "{mode:?}");
         }
+        for mode in [Mode::Off, Mode::On, Mode::Check, Mode::Bound, Mode::CheckGuided, Mode::Native, Mode::NativeCard, Mode::CheckNative] {
+            for masked in [false, true] {
+                assert_eq!(walks_asked(mode, false, true, masked), RAY_QUERY_OFF);
+                assert_eq!(walks_asked(mode, true, false, masked), RAY_QUERY_OFF);
+                assert_eq!(walks_asked(mode, false, false, masked), RAY_QUERY_OFF);
+            }
+        }
+    }
+
+    /// The three native modes, and only they, are native; those and the two
+    /// older ones that hand the title's walk its leaf read the leaf tables.
+    #[test]
+    fn the_native_modes_read_the_tables_and_the_seal() {
+        for mode in [Mode::Native, Mode::NativeCard, Mode::CheckNative] {
+            assert!(native(mode), "{mode:?}");
+            assert!(guides(mode), "{mode:?}");
+        }
+        for mode in [Mode::Off, Mode::On, Mode::Check, Mode::Bound, Mode::CheckGuided] {
+            assert!(!native(mode), "{mode:?}");
+        }
+        assert!(guides(Mode::On) && guides(Mode::CheckGuided));
+        assert!(!guides(Mode::Off) && !guides(Mode::Check) && !guides(Mode::Bound));
+        // (The test process sets neither variable.)
+        assert!(!native_on());
+        assert!(seal_said(1.0).is_empty());
     }
 
     /// The title's build flags as DXR takes them: compaction and unknown
@@ -6993,6 +7655,182 @@ mod tests {
         // (Out of range: nothing.)
         slots.recorded(TOP_SLOTS, 0, true, false);
         slots.unrecorded(TOP_SLOTS);
+    }
+
+    /// The native table has a row for a slot that is tied, built on the
+    /// card, trusted and built less than `HOLD - 1` frames ago, and for no
+    /// other; it does not wait for the hold, nor read `stale`, nor the late
+    /// verdict.
+    #[test]
+    fn the_native_table_has_a_row_for_a_slot_built_on_the_card_and_trusted() {
+        let mut slots = TopSlots::default();
+        let (start, len) = (0x10_0000, 0x4000);
+        let row = [0x10_0000, 0, 0x4000, 1];
+        // Untied, then tied and never recorded: nothing.
+        assert_eq!(slots.table_native(100), [[0; 4]; TOP_SLOTS]);
+        assert!(!slots.assisting_native(100));
+        slots.tie(start, len, 100).unwrap();
+        assert_eq!(slots.table_native(100)[0], [0; 4]);
+        assert!(!slots.assisting_native(100));
+        // Recorded on the CPU's path (a top level from upload memory, or the
+        // veto): never traced natively, however whole the older table says.
+        slots.recorded(0, 100, true, false);
+        assert_eq!(slots.table_native(100 + HOLD)[0], [0; 4]);
+        slots.tie(start, len, 100 + HOLD).unwrap();
+        assert_eq!(slots.table(100 + HOLD)[0], row, "the older table traces it");
+        assert_eq!(slots.table_native(100 + HOLD)[0], [0; 4]);
+        // Recorded on the card: a row at once, with no hold and no verdict.
+        let frame = 200;
+        slots.tie(start, len, frame).unwrap();
+        slots.recorded(0, frame, false, true);
+        assert_eq!(slots.table(frame)[0], [0; 4], "the older table waits");
+        assert_eq!(slots.table_native(frame)[0], row);
+        assert!(slots.assisting_native(frame));
+        assert_eq!(slots.table_native(frame)[1], [0; 4]);
+        // A bottom level it named built again: the older table drops it, the
+        // native one keeps the row (the seal takes the slot back on the card).
+        assert_eq!(slots.stale(1), 1);
+        assert_eq!(slots.table_native(frame)[0], row);
+        assert!(slots.assisting_native(frame));
+        // Built again (as the seal's row item says), then not built for
+        // `HOLD - 1` frames: the row goes, as the older one does.
+        slots.tie(start, len, frame + 1).unwrap();
+        slots.recorded(0, frame + 1, false, true);
+        assert_eq!(slots.table_native(frame + HOLD - 1)[0], row);
+        assert_eq!(slots.table_native(frame + HOLD)[0], [0; 4]);
+        assert!(!slots.assisting_native(frame + HOLD));
+        // A build not recorded loses its trust; recorded again, it is back
+        // at once.
+        slots.tie(start, len, frame + HOLD).unwrap();
+        slots.unrecorded(0);
+        assert_eq!(slots.table_native(frame + HOLD)[0], [0; 4]);
+        slots.recorded(0, frame + HOLD, false, true);
+        assert_eq!(slots.table_native(frame + HOLD)[0], row);
+        // Something else built over its address spoils it.
+        assert_eq!(slots.spoil(0x10_3000, 0x2000), 1);
+        assert_eq!(slots.table_native(frame + HOLD)[0], [0; 4]);
+        // A veto's build on the CPU's path takes the card mark away.
+        slots.tie(start, len, frame + HOLD + 1).unwrap();
+        slots.recorded(0, frame + HOLD + 1, false, true);
+        slots.recorded(0, frame + HOLD + 2, false, false);
+        assert_eq!(slots.table_native(frame + HOLD + 2)[0], [0; 4]);
+    }
+
+    /// The seal's ids: a build over the same title start keeps the id and
+    /// steps the generation, an update in place keeps both, a new start takes
+    /// a new id, and none is left when all are out; let go gives the id back
+    /// a hold later and queues one bottom item of generation 0.
+    #[test]
+    fn a_build_keeps_its_id_and_an_update_keeps_its_generation() {
+        let mut m = Mirror::default();
+        // A new start: a new id and its first generation.
+        let (a, ga) = m.seal_built(None, false, 100);
+        assert_eq!((a, ga), (1, 1));
+        let (b, gb) = m.seal_built(None, false, 100);
+        assert_eq!((b, gb), (2, 1));
+        // The same start built again: the id stays, the generation steps.
+        assert_eq!(m.seal_built(Some((a, ga)), false, 101), (a, 2));
+        assert_eq!(m.seal_built(Some((a, 2)), false, 102), (a, 3));
+        // An update in place keeps both.
+        assert_eq!(m.seal_built(Some((a, 3)), true, 103), (a, 3));
+        // (An update of what has no id takes one; an id of 0 is none.)
+        assert_eq!(m.seal_built(Some((0, 0)), true, 103), (3, 1));
+        assert_eq!(m.seal_built(None, true, 103), (4, 1));
+        // The generation is never 0.
+        let mut g = 3u16;
+        for _ in 0..70_000 {
+            g = m.seal_built(Some((a, g)), false, 104).1;
+            assert_ne!(g, 0);
+        }
+        // Let go: one bottom item of generation 0, and the id comes back
+        // only a hold later; an entry with no id queues nothing.
+        assert!(m.sealing.is_empty());
+        m.seal_gone(b, 110);
+        m.seal_gone(0, 110);
+        assert_eq!(m.sealing, [seal::Item::Bottom { id: b, generation: 0, cell: seal::NO_CELL }]);
+        // (Ids never handed out go first; every id past the fresh ones comes
+        // from those let go.)
+        let mut full = Mirror::default();
+        let taken: Vec<u16> = (0..65_535).map(|_| full.seal_built(None, false, 100).0).collect();
+        assert_eq!(taken.first(), Some(&1));
+        assert_eq!(taken.last(), Some(&65_535));
+        assert_eq!(full.seal_built(None, false, 100), (0, 0), "none left");
+        full.seal_gone(9, 100);
+        assert_eq!(full.seal_built(None, false, 100 + HOLD - 1), (0, 0), "not before a hold");
+        let (again, generation) = full.seal_built(None, false, 100 + HOLD);
+        assert_eq!(again, 9);
+        assert_eq!(generation, 2, "the generation is kept across a let go");
+    }
+
+    /// The native wiring around the ids: the replaced entry's id is taken
+    /// out of it (so its own let go releases none), a refusal gives the id
+    /// back as one generation 0 item and frees it a hold later, and an entry
+    /// with no id queues nothing.
+    #[test]
+    fn the_id_carry_releases_an_id_once() {
+        let mut m = Mirror::default();
+        let mut held = Some(entry(0x1000, 10, false));
+        held.as_mut().unwrap().seal = 7;
+        held.as_mut().unwrap().generation = 3;
+        // Not the native modes: nothing taken.
+        assert_eq!(carried_seal(&mut held, false), None);
+        assert_eq!(held.as_ref().unwrap().seal, 7);
+        // The native modes: taken out, and the entry has none left.
+        assert_eq!(carried_seal(&mut held, true), Some((7, 3)));
+        assert_eq!(held.as_ref().unwrap().seal, 0);
+        // Letting go of the replaced entry now queues nothing.
+        let gone = [held.take().unwrap()];
+        m.gone_items(&gone, true, 11);
+        assert!(m.sealing.is_empty());
+        // A refusal gives the carried id back: one item of generation 0.
+        m.seal_gone(7, 11);
+        assert_eq!(m.sealing, [seal::Item::Bottom { id: 7, generation: 0, cell: seal::NO_CELL }]);
+        // (Every id out but that one: it comes back only a hold later.)
+        let mut full = Mirror::default();
+        for _ in 0..65_535 {
+            full.seal_built(None, false, 20);
+        }
+        full.seal_gone(7, 20);
+        assert_eq!(full.seals.take(20 + HOLD - 1), None);
+        assert_eq!(full.seals.take(20 + HOLD), Some(7));
+    }
+
+    /// Let go queues one generation 0 item for each entry that has an id,
+    /// in the native modes alone.
+    #[test]
+    fn let_go_queues_only_entries_with_an_id() {
+        let (mut with, without) = (entry(0x1000, 10, false), entry(0x2000, 10, false));
+        with.seal = 5;
+        with.generation = 2;
+        let gone = [with, without];
+        let mut off = Mirror::default();
+        off.gone_items(&gone, false, 30);
+        assert!(off.sealing.is_empty());
+        let mut m = Mirror::default();
+        m.gone_items(&gone, true, 30);
+        assert_eq!(m.sealing, [seal::Item::Bottom { id: 5, generation: 0, cell: seal::NO_CELL }]);
+    }
+
+    /// The build's bottom item names its decode cell's byte (a dword each)
+    /// or none, and no id means no item.
+    #[test]
+    fn the_bottom_item_names_the_cell_byte() {
+        let cell = Some(decode::Cell { index: 5, held: false });
+        assert_eq!(bottom_item(3, 2, cell), Some(seal::Item::Bottom { id: 3, generation: 2, cell: 20 }));
+        assert_eq!(bottom_item(3, 2, None), Some(seal::Item::Bottom { id: 3, generation: 2, cell: seal::NO_CELL }));
+        assert_eq!(bottom_item(0, 0, cell), None);
+    }
+
+    /// A bottom level moved is sealed by a copy onto itself, only when it
+    /// has an id and a generation.
+    #[test]
+    fn a_move_copies_the_word_onto_itself() {
+        let mut moved = entry(0x1000, 10, false);
+        assert_eq!(moved_item(&moved), None);
+        moved.seal = 4;
+        assert_eq!(moved_item(&moved), None);
+        moved.generation = 6;
+        assert_eq!(moved_item(&moved), Some(seal::Item::Copy { id: 4, generation: 6, from: 4, from_generation: 6 }));
     }
 
     /// A top level built where another slot's stood spoils that slot (its
@@ -8101,7 +8939,7 @@ mod tests {
         assert_eq!(Missing::from_index(u32::MAX), Missing::Never);
         for frame in [101, 100 + HOLD] {
             let mut map = a_map_of_every_answer();
-            let table = map.card_table(frame);
+            let table = map.card_table(frame, false);
             // Sorted, one row an entry and one a refusal.
             assert_eq!((table.rows.len(), table.refused.len()), (5, 3));
             assert!(table.rows.windows(2).all(|w| (w[0][1], w[0][0]) < (w[1][1], w[1][0])));
@@ -8117,11 +8955,48 @@ mod tests {
         }
         // The one with a table of leaves says its contribution.
         let map = a_map_of_every_answer();
-        assert_eq!(records::looked_up(&map.card_table(101), 0x1000), Ok((0x1_0000_1000, 0x203)));
+        assert_eq!(records::looked_up(&map.card_table(101, false), 0x1000), Ok((0x1_0000_1000, 0x203)));
         // A length past 32 bits is clamped, not wrapped.
         let mut big = StructureMap::default();
         ours_at(&mut big, 0x10_0000, 0x2_0000_0000, 0x1_0000_1000);
-        assert_eq!(big.card_table(100).rows[0][2], u32::MAX);
+        assert_eq!(big.card_table(100, false).rows[0][2], u32::MAX);
+    }
+
+    /// The native table says every row of ours is ours whatever `named_from`
+    /// says, and carries the id and the generation in word 7; the older
+    /// table is as it was (word 7 zero, a structure not yet named says why).
+    #[test]
+    fn the_native_table_gives_the_tag_before_named_from() {
+        let mut map = a_map_of_every_answer();
+        map.get_mut(0x1000).unwrap().seal = 7;
+        map.get_mut(0x1000).unwrap().generation = 0x0102;
+        // (Held back from the top levels until 100 + HOLD: a row not yet.)
+        map.get_mut(0x3000).unwrap().seal = 65_535;
+        map.get_mut(0x3000).unwrap().generation = 3;
+        let old = map.card_table(101, false);
+        let native = map.card_table(101, true);
+        assert_eq!(old.rows.len(), native.rows.len());
+        assert!(old.rows.iter().all(|r| r[7] == 0), "no tag in the older table");
+        let row = |t: &records::LookupTable, start: u32| *t.rows.iter().find(|r| r[0] == start && r[1] == 0).unwrap();
+        // Not yet in the older table, ours in the native one, with its address.
+        assert_eq!(row(&old, 0x3000)[3], Missing::NotYet { retried: false }.index() as u32);
+        assert_eq!(row(&old, 0x3000)[4], 0);
+        assert_eq!(row(&native, 0x3000)[3], records::OURS);
+        assert_eq!((row(&native, 0x3000)[4], row(&native, 0x3000)[5]), (0x4000, 1));
+        assert_eq!(row(&native, 0x3000)[7], 65_535 | 3 << 16);
+        assert_eq!(row(&native, 0x4000)[3], records::OURS);
+        // The tag: the id low, the generation high; none for one with no id.
+        assert_eq!(row(&native, 0x1000)[7], 7 | 0x0102 << 16);
+        assert_eq!(row(&native, 0x2000)[7], 0);
+        // Everything else of a row, and the refusals, are the older table's.
+        for (a, b) in old.rows.iter().zip(&native.rows) {
+            if a[3] == records::OURS {
+                assert_eq!(a[..7], b[..7]);
+            }
+        }
+        assert_eq!(old.refused, native.refused);
+        // From 100 + HOLD the older table agrees on the status as well.
+        assert_eq!(row(&map.card_table(100 + HOLD, false), 0x3000)[3], records::OURS);
     }
 
     /// Tables built on the card name nothing until their verdicts come in:
@@ -8140,7 +9015,7 @@ mod tests {
         assert!(map.evict(120, 1 << 40).is_empty());
         // The verdict of the table of 105 into slot 3: its rows are the
         // map's, and its pass named the first row (0x1000) and the last.
-        let rows: Vec<u64> = map.card_table(105).rows.iter().map(|r| u64::from(r[0]) | u64::from(r[1]) << 32).collect();
+        let rows: Vec<u64> = map.card_table(105, false).rows.iter().map(|r| u64::from(r[0]) | u64::from(r[1]) << 32).collect();
         assert_eq!(rows, [0x1000, 0x2000, 0x3000, 0x4000, 0xd_5d19_b300]);
         map.get_mut(0x2000).unwrap().named_by = 1 << 3;
         map.card_named(105, 3, &rows, &[0b1_0001]);
@@ -8215,7 +9090,7 @@ mod tests {
             m.card_marks(101);
             m.card_resolved(101);
         }));
-        assert!(!moved(&mut map, |m| drop(m.card_table(101))));
+        assert!(!moved(&mut map, |m| drop(m.card_table(101, false))));
         // What takes one out or moves it.
         assert!(moved(&mut map, |m| assert!(m.take_overlapping(0x2000, 0x2100).len() == 1)));
         assert!(moved(&mut map, |m| assert!(m.alias(0x8000, 0x100, 0x1080).is_some())));

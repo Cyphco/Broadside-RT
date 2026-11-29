@@ -293,6 +293,13 @@ pub use rt::rt_check_taken;
 /// (`VICTORY_RT_HW` with `VICTORY_RT_NATIVE=1`, on a card of tier 1.1): false
 /// until the host's device is made, so asked each time.
 pub use rt::on as rt_on;
+/// Whether the native modes (`VICTORY_RT_HW=native`, `native-card` or
+/// `check-native`) are on for the run: [`rt_on`] and one of those values.
+pub use rt::native_on as rt_native;
+/// The seal's part of the builder's stats line over the frames given (what
+/// was sealed, refused, let go, the rows whole and not, the ids out), its
+/// counts back to zero; empty outside the native modes.
+pub use rt::seal_said as rt_seal_said;
 /// The trace of what the veto's causes count (`VICTORY_RT_MISSING_TRACE=1`):
 /// whether it is on, and the title's unpacking calls as the interposer sees
 /// them.
