@@ -1039,12 +1039,13 @@ fn check_said(c: &victory_gpu::RtCheck) -> String {
 /// the walks whose own walk after the card's end committed nearer than the extent
 /// it began with, at a node test after the commit (a lower bound: a commit in the
 /// walk's last node is not seen). The own walk's causes carry the empty and conflicting places
-/// (with those past the header's count) and the later steps' causes; the card's
+/// (with those past the header's count), the no entries at the first step that are
+/// in a static's bottom level and the later steps' causes; the card's
 /// triangle clause says what the title's test of the presented triangle disagreed
 /// on (in statics, with the test a miss, with the ray off or the same, on the face
 /// alone), the instances offered with another id and the declines the mask would
-/// have hidden. `mask wrong` and the declines are not counted without
-/// `VICTORY_RT_HW_MASK=1`, which the line says. The parts a walk are over the
+/// have hidden. `mask wrong` and the declines are not counted with
+/// `VICTORY_RT_HW_MASK=0`, which the line says. The parts a walk are over the
 /// walks driven (1 for none), the lost part over the walks that were not left to
 /// the title's own (1 for none). Totals since the last line.
 fn native_said(c: &victory_gpu::RtCheck) -> String {
@@ -1081,7 +1082,7 @@ fn native_said(c: &victory_gpu::RtCheck) -> String {
          nearer commits after the end {}; mask wrong {}; \
          own walk by cause: stray {}, later {} (by cause: {}), procedural {}, no copy {}, names itself in 16 bits {}, \
          names another {}, names none {}, place empty {} (past {}), place conflict {}, not at root {}, no table {}, \
-         outside table {}, no entry {}, not an element {}, other leaf {}; places moved {}; \
+         outside table {}, no entry {} (statics {}), not an element {}, other leaf {}; places moved {}; \
          the card's triangle: statics {} (t off {}), title missed {}, ray off {} (t off with the ray the same {}), \
          facing only {}; instances offered with another id {}; declines the mask hides {}",
         program_name(c.key),
@@ -1118,6 +1119,7 @@ fn native_said(c: &victory_gpu::RtCheck) -> String {
         c.own_no_table,
         c.own_entry_out,
         c.own_no_entry,
+        c.own_no_entry_static,
         c.own_not_element,
         c.own_other_leaf,
         c.place_moved,
@@ -2188,6 +2190,7 @@ mod tests {
             own_no_table: 0,
             own_entry_out: 0,
             own_no_entry: 1,
+            own_no_entry_static: 1,
             own_not_element: 1,
             own_other_leaf: 0,
             ..Default::default()
@@ -2223,7 +2226,7 @@ mod tests {
              own walk by cause: stray 1, later 2 (by cause: procedural 1, no copy 0, names itself in 16 bits 0, names another 0, \
              names none 0, place empty 0, place conflict 0, not at root 0, no table 0, outside table 0, no entry 1, \
              not an element 0, other leaf 0), procedural 0, no copy 1, names itself in 16 bits 3, names another 5, \
-             names none 0, place empty 4 (past 2), place conflict 1, not at root 0, no table 0, outside table 0, no entry 1, \
+             names none 0, place empty 4 (past 2), place conflict 1, not at root 0, no table 0, outside table 0, no entry 1 (statics 1), \
              not an element 1, other leaf 0; places moved 7; \
              the card's triangle: statics 9 (t off 8), title missed 7, ray off 6 (t off with the ray the same 5), \
              facing only 4; instances offered with another id 3; declines the mask hides 2"

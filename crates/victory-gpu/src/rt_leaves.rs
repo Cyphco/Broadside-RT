@@ -344,6 +344,9 @@ pub(crate) struct Places {
 ///
 /// `unread` counts the tables whose header was in no copy (filled, but no
 /// leaf of theirs is read), `places_unread` the same for the places.
+/// `uncopied` counts the pages of a structure past its header's that hold
+/// nodes of it and are in no copy (or past [`PAGES_MOST`]): their nodes are
+/// never scanned, so their leaves (or places) stay [`NO_LEAF`].
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Planned<C> {
     pub fills: Vec<[u32; ITEM_WORDS]>,
@@ -351,6 +354,7 @@ pub(crate) struct Planned<C> {
     pub scatters: Vec<(C, C, [u32; ITEM_WORDS])>,
     pub unread: u64,
     pub places_unread: u64,
+    pub uncopied: u64,
 }
 
 impl<C> Planned<C> {
@@ -393,7 +397,7 @@ pub(crate) fn planned_with<C: Clone>(
     mut pages: impl FnMut(u64, u64) -> Vec<Option<(C, u64)>>,
     key: impl Fn(&C) -> u64,
 ) -> Planned<C> {
-    let mut planned = Planned { fills: Vec::new(), prefixes: Vec::new(), scatters: Vec::new(), unread: 0, places_unread: 0 };
+    let mut planned = Planned { fills: Vec::new(), prefixes: Vec::new(), scatters: Vec::new(), unread: 0, places_unread: 0, uncopied: 0 };
     if page_bytes == 0 || !page_bytes.is_multiple_of(NODE) {
         return planned;
     }
@@ -456,8 +460,9 @@ pub(crate) fn planned_with<C: Clone>(
             unread(&mut planned);
             continue;
         };
+        // (the pages past the most are never scanned: counted with the ones in no copy)
+        planned.uncopied += held.len().saturating_sub(PAGES_MOST) as u64;
         for (n, page) in held.into_iter().enumerate().take(PAGES_MOST) {
-            let Some((copy, at)) = page else { continue };
             let start = page0 + n as u64 * page_bytes;
             // The structure's nodes in this page.
             let from = start.max(work.dest);
@@ -465,6 +470,11 @@ pub(crate) fn planned_with<C: Clone>(
             if to <= from {
                 continue;
             }
+            // A page of the structure in no copy: its nodes are left out, which no other count shows.
+            let Some((copy, at)) = page else {
+                planned.uncopied += 1;
+                continue;
+            };
             let nodes = (to - from) / NODE;
             let (Some(byte), Ok(rel)) = (at.checked_add(from - start).and_then(|b| u32::try_from(b).ok()), u32::try_from(from - work.dest))
             else {
@@ -564,13 +574,16 @@ pub(crate) fn places_reference(structure: &[u8]) -> Vec<u32> {
 /// any-hit code once ([`asks_once`]), and tables of places left unfilled
 /// (a page of the top level in no copy, no room for them, or no room for the
 /// job list).
-static COUNTED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static COUNTED: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 pub(crate) const BUILT: usize = 0;
 pub(crate) const UNREAD: usize = 1;
 pub(crate) const NO_ROOM: usize = 2;
 pub(crate) const NOT_TRIANGLES: usize = 3;
 pub(crate) const ONCE: usize = 4;
 pub(crate) const PLACES_UNREAD: usize = 5;
+/// Pages of a structure after its header's that hold its nodes and were in no
+/// copy at the pass (or past [`PAGES_MOST`]), bottom levels and places alike.
+pub(crate) const PAGES_UNCOPIED: usize = 6;
 
 /// `n` more of count `what`.
 pub(crate) fn count(what: usize, n: u64) {
@@ -585,8 +598,8 @@ pub(crate) fn count(what: usize, n: u64) {
 /// and the counts back to zero.
 pub(crate) fn said(frames: f64) -> String {
     let frames = frames.max(1.0);
-    let [built, unread, room, not, once, places] = std::array::from_fn(|n| COUNTED[n].swap(0, Relaxed) as f64 / frames);
-    format!("leaves a frame: built {built:.1}, unread {unread:.1}, no room {room:.1}, not triangles {not:.1}, any-hit once {once:.1}, places unread {places:.1}")
+    let [built, unread, room, not, once, places, uncopied] = std::array::from_fn(|n| COUNTED[n].swap(0, Relaxed) as f64 / frames);
+    format!("leaves a frame: built {built:.1}, unread {unread:.1}, no room {room:.1}, not triangles {not:.1}, any-hit once {once:.1}, places unread {places:.1}, pages with no copy {uncopied:.1}")
 }
 
 /// The length of the tables' buffer made with `extra` bytes after the
@@ -645,7 +658,7 @@ mod card {
 
     use super::super::card::{committed, job_space, uav_barrier};
     use super::super::{Alloc, Suballocator};
-    use super::{BUILT, FILL_CHUNK, Fill, GEOMETRIES_MOST, ITEM_WORDS, LEAF_TABLE_BYTES, NO_LEAF, NO_ROOM, PAIR, PLACE_CONFLICT, PLACES_UNREAD, Planned, UNREAD, count};
+    use super::{BUILT, FILL_CHUNK, Fill, GEOMETRIES_MOST, ITEM_WORDS, LEAF_TABLE_BYTES, NO_LEAF, NO_ROOM, PAGES_UNCOPIED, PAIR, PLACE_CONFLICT, PLACES_UNREAD, Planned, UNREAD, count};
     use crate::host::HostList;
     use crate::host::call_stamps::{CALL_STAMP_HW_BOTTOM, stamp_done, stamp_here_keyed};
     use crate::shadow::Shadow;
@@ -993,6 +1006,7 @@ void main(uint3 group : SV_GroupID, uint gi : SV_GroupIndex) {
         }
         count(UNREAD, planned.unread);
         count(PLACES_UNREAD, planned.places_unread);
+        count(PAGES_UNCOPIED, planned.uncopied);
         count(BUILT, fills.len() as u64 - planned.unread);
         true
     }
@@ -1539,6 +1553,8 @@ mod tests {
         assert_eq!(got.fills[2], [0x4000, 5003, 1, 34, FILL_CHUNK as u32, 0, 0, 0]);
         assert_eq!(got.prefixes, vec![0, 2, 0, 5000, 0, 2]);
         assert_eq!(got.unread, 1);
+        // (the second page of `big` is in no copy)
+        assert_eq!(got.uncopied, 1);
         // `small` across two pages (its header in copy 7), `big` in its
         // first and third.
         let items: Vec<(u32, u32, [u32; ITEM_WORDS])> = got.scatters.clone();

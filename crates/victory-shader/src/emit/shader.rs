@@ -442,7 +442,10 @@ pub mod rt_count {
     pub const T_MISS: u32 = 64;
     /// Of [`LEAF_TESTED`], those where the title's object-space ray (origin or
     /// direction, any component) is further from the card's
-    /// (`CandidateObjectRayOrigin`, `Direction`) than the walks' slack.
+    /// (`CandidateObjectRayOrigin`, `Direction`) than the walks' slack. Not
+    /// counted where the bottom level is framed (its header's dword 15
+    /// negative): the title's instance encoder folds a frame into the ray there,
+    /// so the two rays differ whatever the walk does.
     pub const RAY_OFF: u32 = 65;
     /// Of [`T_OFF`], those where the rays agree ([`RAY_OFF`] false).
     pub const T_OFF_RAY_SAME: u32 = 66;

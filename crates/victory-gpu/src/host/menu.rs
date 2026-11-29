@@ -330,9 +330,10 @@ const ITEMS: &[Item] = &[
         values: &[("", "OFF"), ("1", "ON"), ("bound", "BOUND ONLY"), ("check", "CHECK (SLOW)"), ("check-guided", "CHECK GUIDED (SLOW)"), ("native", "NATIVE"), ("native-card", "NATIVE (CARD TRIANGLE)"), ("check-native", "CHECK NATIVE (SLOW)")],
         live: false,
     },
-    // The native modes' trace using the walk's own instance mask where one is recognised (`crate::rt`,
-    // VICTORY_RT_HW_MASK). Only read in the native modes; unset, every instance is presented.
-    Item { var: "VICTORY_RT_HW_MASK", label: "RAY TRACING NATIVE: WALK MASK", values: UNSET_ON, live: false },
+    // On unless "0" (`crate::rt`, VICTORY_RT_HW_MASK): the native modes' trace uses the walk's own
+    // instance mask where one is recognised. A file saved by an earlier version holds an empty value
+    // (its OFF) or "1", and both start it on (2026-11-29).
+    Item { var: "VICTORY_RT_HW_MASK", label: "RAY TRACING NATIVE: WALK MASK", values: &[("", "ON"), ("0", "OFF")], live: false },
     // The native modes finding the title's instance node of a candidate by a table of places made on the
     // card (`crate::rt`, VICTORY_RT_HW_PLACES). Only read in the native modes; unset is on in native and check
     // native, off in native card (which commits the card's triangle); "1" turns it on in all three, "0" off, which finds it by the
@@ -638,13 +639,13 @@ fn about_item(var: &str) -> [&'static str; 3] {
         ],
         "VICTORY_RT_HW_PLACES" => [
             "THE NATIVE MODES FIND THE INSTANCE OF A HIT BY A TABLE MADE",
-            "ON THE CARD. ON BY DEFAULT IN NATIVE AND CHECK NATIVE;",
+            "ON THE CARD. ON BY DEFAULT IN NATIVE AND CHECK NATIVE.",
             "NATIVE CARD NEEDS IT SET TO 1. OFF ONLY TO COMPARE.",
         ],
         "VICTORY_RT_HW_MASK" => [
             "THE NATIVE MODES SKIP THE INSTANCES THE WALK ITSELF WOULD",
-            "SKIP BY ITS MASK. NEEDS A NATIVE HARDWARE MODE. IF CHECK",
-            "NATIVE COUNTS A MASK WRONG, LEAVE IT OFF.",
+            "SKIP BY ITS MASK. ON BY DEFAULT IN THE NATIVE MODES. OFF",
+            "ONLY TO COMPARE, OR WHERE CHECK NATIVE COUNTS A MASK WRONG.",
         ],
         "VICTORY_RT_NATIVE" => [
             "RAY TRACING BUILT AND WALKED ON THE CARD AS THE GAME ASKS.",

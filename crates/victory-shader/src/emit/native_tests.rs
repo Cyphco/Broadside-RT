@@ -346,7 +346,7 @@ fn a_recognised_mask_is_the_traces_only_when_asked_for_and_never_in_check_native
 /// literal mask test, and its program is the one it was before `MASK_WRONG`: that count is made
 /// only when the mask is asked for, so plain check-native has no extra wave reduction. The bare
 /// lane walk's program is pinned (length and FNV-1a), as the older modes' are above; check native's was
-/// pinned again when it began to tell the causes of a walk left to the title's own apart, and again when it told apart what an instance node that does not name itself holds, and again when it counted the empty and conflicting places, the later causes and the triangle's disagreements apart, and again when it kept the flags of an offered instance for its counts.
+/// pinned again when it began to tell the causes of a walk left to the title's own apart, and again when it told apart what an instance node that does not name itself holds, and again when it counted the empty and conflicting places, the later causes and the triangle's disagreements apart, and again when it kept the flags of an offered instance for its counts, and again when it counted the ray off apart for a framed bottom level.
 #[test]
 fn plain_check_native_makes_no_mask_count() {
     let literal = masked_lane(&[], &[&and_literal(0x3C00_0000, 13)]);
@@ -355,7 +355,7 @@ fn plain_check_native_makes_no_mask_count() {
     let bare = lowered(&lane_program(LANE), RAY_QUERY_CHECK_NATIVE, false);
     assert_eq!(
         (bare.dxil.len(), fnv(&bare.dxil)),
-        (21576, 0xdd42_a1da_db99_7141)
+        (21668, 0x7cb5_9446_bffc_3cec)
     );
 }
 
@@ -405,6 +405,7 @@ fn a_walk_the_card_cannot_resolve_is_counted_by_its_cause() {
         Fault::Order,
         Fault::HighHalf,
         Fault::Transform,
+        Fault::TransformFramed,
         Fault::Id,
         Fault::Static,
         Fault::StaticNoEntry,
@@ -454,6 +455,9 @@ enum Fault {
     /// node's inverse moved): the title's test finds the triangle a unit further, and the rays
     /// differ.
     Transform,
+    /// `Transform` in a bottom level whose header's dword 15 is negative (the title's instance encoder
+    /// folds a frame into the ray there): the distance is off and the rays are not counted as off.
+    TransformFramed,
     /// The title's instance node holds another id (dword 12) than the card's instance.
     Id,
     /// The bottom level's header carries the rehydrated mark (bit 17 of dword 0).
@@ -556,6 +560,9 @@ fn driven_card_scene(fault: Fault) {
     let static_mark = matches!(fault, Fault::Static | Fault::StaticNoEntry | Fault::StaticShifted);
     if static_mark {
         put(bottom, &[1 << 17]);
+    }
+    if fault == Fault::TransformFramed {
+        put(bottom + 60, &[1 << 31]);
     }
     let scene = [-1.0f32, -1.0, -1.0, 10.0, 6.0, 1.0];
     let root = nodes::box32(
@@ -761,7 +768,7 @@ fn driven_card_scene(fault: Fault) {
             (w[0], w[1]) = (node as u32, (node >> 32) as u32);
             w[2] = f32::to_bits(extent);
             // (`Fault::Transform`: at the leaf's tests the title's ray starts a unit behind)
-            let behind = if fault == Fault::Transform && (r == 2 || r == 3) { 1.0 } else { 0.0 };
+            let behind = if matches!(fault, Fault::Transform | Fault::TransformFramed) && (r == 2 || r == 3) { 1.0 } else { 0.0 };
             for k in 0..3 {
                 w[3 + k] = (ray.origin[k] - if k == 0 { behind } else { 0.0 }).to_bits();
                 w[6 + k] = ray.direction[k].to_bits();
@@ -942,7 +949,7 @@ fn driven_card_scene(fault: Fault) {
         // every round; the shifted square's answers differ by the distance moved: only its
         // counts are read)
         for (t, (ray, lane, half)) in lanes.iter().enumerate() {
-            if matches!(fault, Fault::Shifted | Fault::Transform | Fault::StaticShifted) || declined {
+            if matches!(fault, Fault::Shifted | Fault::Transform | Fault::TransformFramed | Fault::StaticShifted) || declined {
                 break;
             }
             let own_walk = !clean;
@@ -1057,6 +1064,7 @@ fn driven_card_scene(fault: Fault) {
                 Fault::None
                     | Fault::Shifted
                     | Fault::Transform
+                    | Fault::TransformFramed
                     | Fault::Id
                     | Fault::Static
                     | Fault::SecondNoEntry
@@ -1070,7 +1078,7 @@ fn driven_card_scene(fault: Fault) {
                 0
             };
             // (the title's test of the presented triangle is off by distance; the rays alike or not)
-            let t_off = matches!(fault, Fault::Shifted | Fault::Transform | Fault::StaticShifted | Fault::Missed);
+            let t_off = matches!(fault, Fault::Shifted | Fault::Transform | Fault::TransformFramed | Fault::StaticShifted | Fault::Missed);
             // (a second instance that does not resolve, after the first was driven)
             // (only the lanes that decline their hit: a lane that commits shortens the card's ray to
             // the first instance's distance, which culls the one behind it)
@@ -1127,7 +1135,7 @@ fn driven_card_scene(fault: Fault) {
                 // (the title's test of the presented triangle a miss)
                 (rt_count::T_MISS, if fault == Fault::Missed { handed } else { 0 }),
                 (rt_count::RAY_OFF, if fault == Fault::Transform { handed } else { 0 }),
-                (rt_count::T_OFF_RAY_SAME, if matches!(fault, Fault::Shifted | Fault::StaticShifted | Fault::Missed) { handed } else { 0 }),
+                (rt_count::T_OFF_RAY_SAME, if matches!(fault, Fault::Shifted | Fault::TransformFramed | Fault::StaticShifted | Fault::Missed) { handed } else { 0 }),
                 (rt_count::FACING_ONLY, if fault == Fault::Flipped { handed } else { 0 }),
                 // (`Offered`: the second instance's node alone holds another id, and it is offered
                 // where a lane declined its leaf, at the top level's root a round after the step

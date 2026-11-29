@@ -189,6 +189,12 @@ pub(super) struct Resolved {
     /// mark of a rehydrated static (bit 17 of its dword 0; false where the entry
     /// was never read).
     pub(super) rehydrated: Option<V>,
+    /// Where `explain` was asked for: the bottom level's header has the sign
+    /// bit of its dword 15 set, the condition on which the title's instance
+    /// encoder folds a frame (scales, an axis permutation, a centre) into the
+    /// node's inverse, so the title's object-space ray is not the card's
+    /// (false where the entry was never read).
+    pub(super) framed: Option<V>,
 }
 
 impl<'a> Lower<'a> {
@@ -780,6 +786,8 @@ impl<'a> Lower<'a> {
         let first_element = self.bvh_node_words(bottom_header, None, 52, 1)[0];
         // (explain: dword 0, whose bit 17 marks a rehydrated static)
         let header_word = explain.then(|| self.bvh_node_words(bottom_header, None, 0, 1)[0]);
+        // (explain: dword 15, whose sign bit marks a bottom level the instance's frame is folded for)
+        let frame_word = explain.then(|| self.bvh_node_words(bottom_header, None, 60, 1)[0]);
         let r = self.cur;
         let elements = self.s.m.cast(r, Cast::ZExt, first_element, i64t);
         let held = self.s.m.cast(r, Cast::ZExt, held, i64t);
@@ -833,6 +841,11 @@ impl<'a> Lower<'a> {
             let bit = self.s.m.bin(r, Bin::And, bit, one);
             self.s.m.cmp(r, pred::NE, bit, zero)
         });
+        let framed = frame_word.map(|word| {
+            let k31 = self.s.m.i32(31);
+            let bit = self.s.m.bin(r, Bin::LShr, word, k31);
+            self.s.m.cmp(r, pred::NE, bit, zero)
+        });
         // Check guided: the triangle the card hit as the title's walk will
         // name it, the leaf's node and the kind of the half that holds the
         // primitive (a node is on 64 bytes: its low bits are free).
@@ -870,6 +883,12 @@ impl<'a> Lower<'a> {
             self.s.m.set_phi(phi, vec![(never, before_read), (from_r, r)]);
             phi
         });
+        let framed = framed.map(|from_r| {
+            let never = self.s.m.bool(false);
+            let phi = self.s.m.phi(k, self.s.t.i1);
+            self.s.m.set_phi(phi, vec![(never, before_read), (from_r, r)]);
+            phi
+        });
         Resolved {
             checked,
             valid,
@@ -886,6 +905,7 @@ impl<'a> Lower<'a> {
             past: early.as_ref().map(|e| e.1),
             id_off: early.as_ref().map(|e| e.2),
             rehydrated,
+            framed,
         }
     }
 

@@ -822,6 +822,7 @@ impl<'a> Lower<'a> {
             past,
             id_off,
             rehydrated,
+            framed,
             ..
         } = self.hw_resolve(w.kept, q, at, None, HitOf::Candidate, true, w.check.is_some(), places);
         // `check-native` with the mask asked for: whether the recognised mask
@@ -880,6 +881,12 @@ impl<'a> Lower<'a> {
             if let Some(id_off) = id_off {
                 let with = self.s.m.bin(e, Bin::Or, bits, two);
                 bits = self.s.m.select(e, id_off, with, bits);
+            }
+            // (bit 2: the bottom level is framed, so the title's object ray is not the card's)
+            if let Some(framed) = framed {
+                let four = self.s.m.i32(4);
+                let with = self.s.m.bin(e, Bin::Or, bits, four);
+                bits = self.s.m.select(e, framed, with, bits);
             }
             self.s.m.store(e, var, bits);
         }
@@ -1004,6 +1011,15 @@ impl<'a> Lower<'a> {
                 let off = self.s.m.cmp(c, pred::UGT, apart, part);
                 ray_off = self.s.m.bin(c, Bin::Or, ray_off, off);
             }
+        }
+        // (a framed bottom level folds a frame into the title's ray, so the two never compare: not
+        // counted as off there; t is the same under the frame)
+        if let Some(var) = w.n.offer {
+            let (flags, four, zero) = (self.s.m.load(c, var), self.s.m.i32(4), self.s.m.i32(0));
+            let framed = self.s.m.bin(c, Bin::And, flags, four);
+            let framed = self.s.m.cmp(c, pred::NE, framed, zero);
+            let plain = self.nat_not(c, framed);
+            ray_off = self.nat_and(c, ray_off, plain);
         }
         self.s.m.terminate(c, Term::Br(after));
         // The other lanes: none off.

@@ -165,7 +165,7 @@ pub const RAY_QUERY_NATIVE_CARD: u32 = 6;
 pub const RAY_QUERY_CHECK_NATIVE: u32 = 7;
 /// Or'ed into a native mode ([`RAY_QUERY_NATIVE`] to
 /// [`RAY_QUERY_CHECK_NATIVE`]): the trace uses the walk's own instance mask
-/// where one is recognised (`VICTORY_RT_HW_MASK=1`).
+/// where one is recognised (`VICTORY_RT_HW_MASK`, on unless `0`).
 pub const RAY_QUERY_MASKED: u32 = 0x100;
 /// Or'ed into a native mode ([`RAY_QUERY_NATIVE`] to
 /// [`RAY_QUERY_CHECK_NATIVE`]), beside [`RAY_QUERY_MASKED`] or alone: the
@@ -403,7 +403,8 @@ pub(super) struct HardwareNative {
     pub(super) statics: Option<V>,
     /// `check-native`: what the last candidate that resolved says of the instance
     /// it offers (an `i32`, bit 0 the node was found at a place other than the
-    /// candidate's index, bit 1 the node's id is not the candidate's). Kept
+    /// candidate's index, bit 1 the node's id is not the candidate's, bit 2 its bottom level is framed:
+    /// header dword 15 negative). Kept
     /// because the instance is handed either at the step that found it or, when
     /// the title was not at the top root then, at a later one: both count from it.
     pub(super) offer: Option<V>,

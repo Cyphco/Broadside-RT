@@ -1444,7 +1444,18 @@ fn ray_tracing_pairs(read: impl Fn(&str) -> Option<String>) -> Vec<(&'static str
         .into_iter()
         .map(|name| (name, read(name)))
         .collect();
-    if values.iter().any(|(_, value)| value.is_some()) { values } else { Vec::new() }
+    if !values.iter().any(|(_, value)| value.is_some()) {
+        return Vec::new();
+    }
+    // the mask is on unless "0": its pair names what the walks do, so the
+    // default and an explicit "1" make one mark
+    values
+        .into_iter()
+        .map(|(name, value)| match name {
+            "VICTORY_RT_HW_MASK" => (name, Some(if value.as_deref() == Some("0") { "0" } else { "1" }.to_owned())),
+            _ => (name, value),
+        })
+        .collect()
 }
 
 /// [`mark_of`] for this program's translator and the environment as it is
@@ -1699,6 +1710,18 @@ mod tests {
         };
         assert_ne!(places(None), places(Some("0")));
         assert_ne!(places(None), places(Some("1")));
+        // the mask is on unless "0": unset and "1" are one mark, "0" another
+        let mask = |value: Option<&str>| {
+            let mut values = base.to_vec();
+            values.extend(ray_tracing_pairs(|name| match name {
+                "VICTORY_RT_NATIVE" => Some("1".to_owned()),
+                "VICTORY_RT_HW_MASK" => value.map(str::to_owned),
+                _ => None,
+            }));
+            mark_of(b"p", &values)
+        };
+        assert_eq!(mask(None), mask(Some("1")));
+        assert_ne!(mask(None), mask(Some("0")));
     }
 
     /// The line says what is waited for: one, or several, and how long.
