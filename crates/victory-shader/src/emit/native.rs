@@ -36,7 +36,7 @@
 
 use super::guide::{HitOf, Resolved};
 use super::{
-    Bin, HardwareCheck, HardwareGuide, HardwareMade, HardwareNative, Lower, NodeAt, Query,
+    Bin, Floor, HardwareCheck, HardwareGuide, HardwareMade, HardwareNative, Lower, NodeAt, Query,
     QueryVector, Ray, RayDesc, Shape, Term, UNASSISTED, V, flags, pred, rt_count,
 };
 use crate::bvh;
@@ -120,6 +120,9 @@ pub(super) struct Native {
     /// `VICTORY_RT_HW_PLACES`: the resolve finds the title's instance node by
     /// the table of places ([`super::RAY_QUERY_PLACES`]).
     pub(super) places: bool,
+    /// The diagnostic floor the host asked for (`VICTORY_RT_HW_OWN_DONE`,
+    /// `VICTORY_RT_HW_FLOOR_TRACE`, `VICTORY_RT_HW_FLOOR_MISS`): a wrong picture.
+    pub(super) floor: Floor,
 }
 
 /// What [`Lower::nat_advance`] hands back, in the block it ends in.
@@ -158,6 +161,7 @@ impl<'a> Lower<'a> {
             card: hw.card,
             check: made.check,
             places: hw.places,
+            floor: hw.floor,
         })
     }
 
@@ -403,6 +407,9 @@ impl<'a> Lower<'a> {
         let index = self.s.m.bin(trace, Bin::Add, w.made.views, k);
         let structure = self.s.structure_handle(trace, index, true);
         self.cur = trace;
+        // (a floor: no candidate is ever handed to the title, so the walk
+        // ends here and none of the steps below is reached from the trace)
+        let floored = matches!(w.floor, Floor::Trace | Floor::Miss);
         let mask = self.nat_mask(site);
         let (no_flags, at_origin) = (self.s.m.i32(ray_flags::NONE), self.s.m.f32(0));
         let desc = RayDesc {
@@ -411,14 +418,45 @@ impl<'a> Lower<'a> {
             direction: ray.direction,
             t_max: ray.extent,
         };
-        self.s
-            .trace_ray_inline(trace, w.n.query, structure, no_flags, mask, &desc);
+        // Miss: no trace at all. Trace: the opaque query (the host's shared
+        // one, FORCE_OPAQUE) walks to the end and its status is read; a lane
+        // whose status is 3 (none ever is) goes to the title's own test, which
+        // keeps the compiler from dropping a trace whose result is unused.
+        let floor_own = match w.floor {
+            Floor::Trace => {
+                self.s.trace_ray_inline(trace, w.made.query, structure, no_flags, mask, &desc);
+                let (walk, finished) = (self.s.m.new_block(), self.s.m.new_block());
+                self.s.m.terminate(trace, Term::Br(walk));
+                let more = self.s.proceed(walk, w.made.query);
+                self.s.m.terminate(walk, Term::CondBr(more, walk, finished));
+                let status = self.s.query(finished, w.made.query, Query::CommittedStatus);
+                let odd = self.s.m.i32(3);
+                let own_now = self.s.m.cmp(finished, pred::EQ, status, odd);
+                let (own_state, done_state) = (self.s.m.i32(bvh::NAT_OWN), self.s.m.i32(bvh::NAT_DONE));
+                let state_now = self.s.m.select(finished, own_now, own_state, done_state);
+                self.s.m.store(finished, w.n.state, state_now);
+                self.cur = finished;
+                Some(own_now)
+            }
+            Floor::Miss => {
+                let done_state = self.s.m.i32(bvh::NAT_DONE);
+                self.s.m.store(trace, w.n.state, done_state);
+                Some(self.s.m.bool(false))
+            }
+            Floor::None | Floor::OwnDone => {
+                self.s
+                    .trace_ray_inline(trace, w.n.query, structure, no_flags, mask, &desc);
+                None
+            }
+        };
         if let Some(check) = w.check {
             let traced = self.s.m.bool(true);
             self.hw_count(check, &[(rt_count::NATIVE, traced)]);
         }
         let trace_end = self.cur;
-        self.s.m.terminate(trace_end, Term::Br(step));
+        self.s
+            .m
+            .terminate(trace_end, Term::Br(if floored { decided } else { step }));
 
         // The walk is on: where the node is against the roots the lane kept,
         // and which state it is in.
@@ -456,15 +494,22 @@ impl<'a> Lower<'a> {
         let known = self.nat_or(quiet, handing, done);
         let known = self.nat_or(quiet, known, own_walk);
         let strayed = self.nat_not(quiet, known);
-        let q_own = self.nat_or(quiet, own_walk, strayed);
-        let q_own = self.nat_or(quiet, q_own, resume);
+        // (own done: a stray lane is done, not the title's own)
+        let own_done = w.floor == Floor::OwnDone;
+        let q_own = if own_done {
+            own_walk
+        } else {
+            let q_own = self.nat_or(quiet, own_walk, strayed);
+            self.nat_or(quiet, q_own, resume)
+        };
+        let stray_state = if own_done { bvh::NAT_DONE } else { bvh::NAT_OWN };
         // (the next state: later rows win, as `hw_guided_boxes`' loop does)
         let mut next = state;
         for (holds, then) in [
             (give_instance, bvh::NAT_ENTER),
             (give_leaf, bvh::NAT_LEAF),
             (resume, bvh::NAT_AFTER),
-            (strayed, bvh::NAT_OWN),
+            (strayed, stray_state),
         ] {
             let then = self.s.m.i32(then);
             next = self.s.m.select(quiet, holds, then, next);
@@ -565,14 +610,15 @@ impl<'a> Lower<'a> {
         let p_root = self.s.m.phi(step, i1);
         let p_back = self.s.m.phi(step, i1);
         let (yes, no) = (self.s.m.bool(true), self.s.m.bool(false));
-        self.s.m.set_phi(
-            p_root,
-            vec![(yes, trace_end), (at_root, ask_end), (at_root, commit)],
-        );
-        self.s.m.set_phi(
-            p_back,
-            vec![(no, trace_end), (back, ask_end), (back, commit)],
-        );
+        // (a floor's trace ends the walk and does not come here)
+        let mut from_root = vec![(at_root, ask_end), (at_root, commit)];
+        let mut from_back = vec![(back, ask_end), (back, commit)];
+        if !floored {
+            from_root.insert(0, (yes, trace_end));
+            from_back.insert(0, (no, trace_end));
+        }
+        self.s.m.set_phi(p_root, from_root);
+        self.s.m.set_phi(p_back, from_back);
         // (check native: whether this step is the walk's first, after the trace)
         let p_trace = checking.then(|| {
             let phi = self.s.m.phi(step, i1);
@@ -611,7 +657,7 @@ impl<'a> Lower<'a> {
             self.s.m.store(s, had, had_now);
         }
         let stray = self.nat_and(s, anomaly, p_root);
-        let a_own = self.nat_or(s, stray, resume);
+        let a_own = if own_done { resume } else { self.nat_or(s, stray, resume) };
         // (a candidate of another instance met at the bottom level's root
         // leaves the state at TOP: the title goes back to the top level)
         let mut next = self.s.m.i32(bvh::NAT_TOP);
@@ -620,7 +666,7 @@ impl<'a> Lower<'a> {
             (give_leaf, bvh::NAT_LEAF),
             (nothing, bvh::NAT_DONE),
             (resume, bvh::NAT_AFTER),
-            (anomaly, bvh::NAT_OWN),
+            (anomaly, stray_state),
         ] {
             let then = self.s.m.i32(then);
             next = self.s.m.select(s, holds, then, next);
@@ -693,22 +739,23 @@ impl<'a> Lower<'a> {
         // The three ways meet: what the test answers, and whether the title's
         // own box test answers it instead.
         let (i32t, i1t) = (self.s.t.i32, self.s.t.i1);
-        let first = self.s.m.phi(decided, i32t);
-        self.s.m.set_phi(
-            first,
-            vec![(none, lost), (q_first, quiet_end), (a_first, step_end)],
-        );
-        let second = self.s.m.phi(decided, i32t);
-        self.s.m.set_phi(
-            second,
-            vec![(none, lost), (q_second, quiet_end), (a_second, step_end)],
-        );
-        let own = self.s.m.phi(decided, i1t);
+        let mut firsts = vec![(none, lost), (q_first, quiet_end), (a_first, step_end)];
+        let mut seconds = vec![(none, lost), (q_second, quiet_end), (a_second, step_end)];
         let yes = self.s.m.bool(true);
-        self.s.m.set_phi(
-            own,
-            vec![(yes, lost), (q_own, quiet_end), (a_own, step_end)],
-        );
+        let mut owns = vec![(yes, lost), (q_own, quiet_end), (a_own, step_end)];
+        // (a floor's trace answers four NONE itself, and the title's own test
+        // only where its status was the one that never comes)
+        if let Some(floor_own) = floor_own {
+            firsts.push((none, trace_end));
+            seconds.push((none, trace_end));
+            owns.push((floor_own, trace_end));
+        }
+        let first = self.s.m.phi(decided, i32t);
+        self.s.m.set_phi(first, firsts);
+        let second = self.s.m.phi(decided, i32t);
+        self.s.m.set_phi(second, seconds);
+        let own = self.s.m.phi(decided, i1t);
+        self.s.m.set_phi(own, owns);
         self.s.m.terminate(decided, Term::CondBr(own, walked, told));
         self.s.m.terminate(told, Term::Br(join));
         // The title's own box test from the origin, once.

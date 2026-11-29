@@ -1440,10 +1440,18 @@ fn ray_tracing_switches() -> Vec<(&'static str, Option<String>)> {
 /// [`ray_tracing_switches`] with the environment given as `read`.
 #[cfg(windows)]
 fn ray_tracing_pairs(read: impl Fn(&str) -> Option<String>) -> Vec<(&'static str, Option<String>)> {
-    let values: Vec<(&'static str, Option<String>)> = ["VICTORY_RT_HW", "VICTORY_RT_NATIVE", "VICTORY_RT_HW_MASK", "VICTORY_RT_HW_PLACES"]
-        .into_iter()
-        .map(|name| (name, read(name)))
-        .collect();
+    let values: Vec<(&'static str, Option<String>)> = [
+        "VICTORY_RT_HW",
+        "VICTORY_RT_NATIVE",
+        "VICTORY_RT_HW_MASK",
+        "VICTORY_RT_HW_PLACES",
+        "VICTORY_RT_HW_OWN_DONE",
+        "VICTORY_RT_HW_FLOOR_TRACE",
+        "VICTORY_RT_HW_FLOOR_MISS",
+    ]
+    .into_iter()
+    .map(|name| (name, read(name)))
+    .collect();
     if !values.iter().any(|(_, value)| value.is_some()) {
         return Vec::new();
     }
@@ -1697,7 +1705,7 @@ mod tests {
         assert_ne!(check, card);
         // the native switch alone counts too
         let native = ray_tracing_pairs(|name| if name == "VICTORY_RT_NATIVE" { Some("1".to_owned()) } else { None });
-        assert_eq!(native.len(), 4);
+        assert_eq!(native.len(), 7);
         // the places switch changes the host ray-query word, so it is in the mark
         let places = |value: Option<&str>| {
             let mut values = base.to_vec();
@@ -1710,6 +1718,22 @@ mod tests {
         };
         assert_ne!(places(None), places(Some("0")));
         assert_ne!(places(None), places(Some("1")));
+        // each floor switch changes the host ray-query word too, so each is in the mark, apart
+        let floor = |name: &str, value: Option<&str>| {
+            let mut values = base.to_vec();
+            values.extend(ray_tracing_pairs(|n| match n {
+                "VICTORY_RT_NATIVE" => Some("1".to_owned()),
+                n if n == name => value.map(str::to_owned),
+                _ => None,
+            }));
+            mark_of(b"p", &values)
+        };
+        let floors = ["VICTORY_RT_HW_OWN_DONE", "VICTORY_RT_HW_FLOOR_TRACE", "VICTORY_RT_HW_FLOOR_MISS"];
+        for name in floors {
+            assert_ne!(floor(name, None), floor(name, Some("1")), "{name}");
+        }
+        assert_ne!(floor(floors[0], Some("1")), floor(floors[1], Some("1")));
+        assert_ne!(floor(floors[1], Some("1")), floor(floors[2], Some("1")));
         // the mask is on unless "0": unset and "1" are one mark, "0" another
         let mask = |value: Option<&str>| {
             let mut values = base.to_vec();

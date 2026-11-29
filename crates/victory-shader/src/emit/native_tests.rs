@@ -21,7 +21,8 @@ use super::walks_tests::{
 };
 use super::{
     RAY_QUERY_BOUND, RAY_QUERY_CHECK, RAY_QUERY_CHECK_GUIDED, RAY_QUERY_CHECK_NATIVE,
-    RAY_QUERY_MASKED, RAY_QUERY_NATIVE, RAY_QUERY_NATIVE_CARD, RAY_QUERY_ON, RayTracing,
+    RAY_QUERY_FLOOR_MISS, RAY_QUERY_FLOOR_TRACE, RAY_QUERY_MASKED, RAY_QUERY_NATIVE,
+    RAY_QUERY_NATIVE_CARD, RAY_QUERY_ON, RAY_QUERY_OWN_DONE, RayTracing,
 };
 
 /// The names of the driven walk's variables, as the module declares them.
@@ -110,6 +111,51 @@ fn a_lane_walk_in_the_native_modes_is_driven_by_the_candidates() {
     .map(|&m| lowered(&lane, m, false).dxil)
     .collect();
     assert!(bytes[0] != bytes[1] && bytes[0] != bytes[2] && bytes[1] != bytes[2]);
+}
+
+/// The floors (`VICTORY_RT_HW_OWN_DONE`, `_FLOOR_TRACE`, `_FLOOR_MISS`) change the driven lane
+/// walk and nothing else. Miss traces nothing in the lane walk; Trace traces the opaque query where
+/// plain native traces the driven one, and reads the committed status; own done makes the same calls
+/// as plain native; none allocates another ray query. Each validates, with the mask and the places
+/// too, and each is a program of its own.
+#[test]
+fn a_floor_changes_the_driven_lane_walk_and_nothing_else() {
+    use super::RAY_QUERY_PLACES;
+    let lane = lane_program(LANE);
+    let (plain, plain_read) = lowered_reading(&lane, RAY_QUERY_NATIVE);
+    assert!(plain.ray_traces > 0, "plain native traces in its lane walk");
+    assert!(!plain_read.contains(&Query::CommittedStatus), "plain native reads no committed status");
+    let mut seen = vec![plain.dxil.clone()];
+    for (floor, name) in [
+        (RAY_QUERY_OWN_DONE, "own done"),
+        (RAY_QUERY_FLOOR_TRACE, "floor trace"),
+        (RAY_QUERY_FLOOR_MISS, "floor miss"),
+    ] {
+        let (l, read) = lowered_reading(&lane, RAY_QUERY_NATIVE | floor);
+        assert_eq!(l.ray_tracing, RayTracing::Hardware { walks: 1, whole: 1 }, "{name}");
+        asks(&l, name);
+        assert_eq!(l.ray_queries, plain.ray_queries, "{name}: no further ray query");
+        let (traces, status) = match floor {
+            RAY_QUERY_FLOOR_MISS => (0, false),
+            RAY_QUERY_FLOOR_TRACE => (plain.ray_traces, true),
+            _ => (plain.ray_traces, false),
+        };
+        assert_eq!(l.ray_traces, traces, "{name}: the lane walk's traces");
+        assert_eq!(read.contains(&Query::CommittedStatus), status, "{name}: the committed status");
+        assert!(!read.contains(&Query::CommittedRayT), "{name}: no committed hit read");
+        validate(&l.dxil, name);
+        // (each is a program of its own, with the mask and the places too)
+        assert!(!seen.contains(&l.dxil), "{name}: differs from the others");
+        seen.push(l.dxil);
+        let with = lowered(&lane, RAY_QUERY_NATIVE | floor | RAY_QUERY_MASKED | RAY_QUERY_PLACES, false);
+        validate(&with.dxil, name);
+    }
+    // (a floor on any other mode is no floor: the walk is that mode's own)
+    for mode in [RAY_QUERY_NATIVE_CARD, RAY_QUERY_CHECK_NATIVE] {
+        for floor in [RAY_QUERY_OWN_DONE, RAY_QUERY_FLOOR_TRACE, RAY_QUERY_FLOOR_MISS] {
+            assert_eq!(lowered(&lane, mode | floor, false).dxil, lowered(&lane, mode, false).dxil, "mode {mode}, floor {floor:#x}");
+        }
+    }
 }
 
 /// A wave walk in a native mode keeps the miss end and the bound: no driven state, the committed
@@ -815,6 +861,14 @@ fn driven_card_scene(fault: Fault) {
             (RAY_QUERY_CHECK_NATIVE, true, false),
             // (the table of places with every node at its own place: nothing moves)
             (RAY_QUERY_CHECK_NATIVE, true, true),
+            // (own done answers as plain native where every walk resolves; the two floors answer
+            // a miss in every lane)
+            (RAY_QUERY_NATIVE | RAY_QUERY_OWN_DONE, true, false),
+            (RAY_QUERY_NATIVE | RAY_QUERY_FLOOR_TRACE, true, false),
+            (RAY_QUERY_NATIVE | RAY_QUERY_FLOOR_MISS, true, false),
+            // (and where the seal says no, the title's own walk, floor or not)
+            (RAY_QUERY_NATIVE | RAY_QUERY_FLOOR_TRACE, false, false),
+            (RAY_QUERY_NATIVE | RAY_QUERY_FLOOR_MISS, false, false),
         ],
         // (plain native and native-card with the places: the card hands node 1's pointer and
         // answers as the scene without a fault does)
@@ -825,7 +879,14 @@ fn driven_card_scene(fault: Fault) {
             (RAY_QUERY_NATIVE_CARD, true, true),
         ],
         // (the table of places made, and holding nothing useful for the instance)
-        Fault::PlaceEmpty | Fault::PlaceEmptyPast | Fault::PlaceConflict | Fault::Offered => &[(RAY_QUERY_CHECK_NATIVE, true, true)],
+        // (plain native hands the walk to the title's own test where the resolve fails, and own
+        // done ends it)
+        Fault::PlaceEmpty => &[
+            (RAY_QUERY_CHECK_NATIVE, true, true),
+            (RAY_QUERY_NATIVE, true, true),
+            (RAY_QUERY_NATIVE | RAY_QUERY_OWN_DONE, true, true),
+        ],
+        Fault::PlaceEmptyPast | Fault::PlaceConflict | Fault::Offered => &[(RAY_QUERY_CHECK_NATIVE, true, true)],
         _ => &[(RAY_QUERY_CHECK_NATIVE, true, false)],
     };
     for &(mode, whole, places) in modes {
@@ -954,7 +1015,13 @@ fn driven_card_scene(fault: Fault) {
             }
             let own_walk = !clean;
             let own = |kind| bvh::intersect(&pair, kind, ray, true);
-            let want: [[u32; 4]; ROUNDS as usize] = if !whole || own_walk {
+            // (a floor, or own done where the resolve fails, ends the walk of a whole slot: four NONE
+            // at each box test and a miss at each triangle test, as a lane beside the square gets)
+            let floor = mode & (RAY_QUERY_OWN_DONE | RAY_QUERY_FLOOR_TRACE | RAY_QUERY_FLOOR_MISS);
+            let floored = whole && (floor & (RAY_QUERY_FLOOR_TRACE | RAY_QUERY_FLOOR_MISS) != 0 || (floor == RAY_QUERY_OWN_DONE && own_walk));
+            let want: [[u32; 4]; ROUNDS as usize] = if floored {
+                [[NONE; 4], [NONE; 4], miss, miss, [NONE; 4], [NONE; 4]]
+            } else if !whole || (own_walk && (checking || *lane != Lane::Beside)) {
                 // The seal says no, or the card could not resolve the walk: every round is the
                 // title's own box or triangle test.
                 [

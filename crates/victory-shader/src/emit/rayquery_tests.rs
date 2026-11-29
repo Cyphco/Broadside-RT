@@ -424,7 +424,7 @@ fn walks_say_whether_they_run_guided_or_bound() {
 fn the_host_fact_is_one_of_eight_and_keys_the_cache() {
     use super::{
         RAY_QUERY_BOUND, RAY_QUERY_CHECK, RAY_QUERY_CHECK_GUIDED, RAY_QUERY_CHECK_NATIVE, RAY_QUERY_MASKED, RAY_QUERY_NATIVE, RAY_QUERY_NATIVE_CARD, RAY_QUERY_OFF,
-        RAY_QUERY_ON, RAY_QUERY_PLACES,
+        RAY_QUERY_FLOOR_MISS, RAY_QUERY_FLOOR_TRACE, RAY_QUERY_ON, RAY_QUERY_OWN_DONE, RAY_QUERY_PLACES,
     };
     for (asked, kept) in [
         (0, RAY_QUERY_OFF),
@@ -451,6 +451,24 @@ fn the_host_fact_is_one_of_eight_and_keys_the_cache() {
         (0x204, RAY_QUERY_OFF),
         (0x405, RAY_QUERY_OFF),
         (0x108, RAY_QUERY_OFF),
+        // (a floor rides on plain native alone, with the mask and the places or without, one at a time)
+        (0x1005, RAY_QUERY_NATIVE | RAY_QUERY_OWN_DONE),
+        (0x2005, RAY_QUERY_NATIVE | RAY_QUERY_FLOOR_TRACE),
+        (0x4005, RAY_QUERY_NATIVE | RAY_QUERY_FLOOR_MISS),
+        (0x1305, RAY_QUERY_NATIVE | RAY_QUERY_OWN_DONE | RAY_QUERY_MASKED | RAY_QUERY_PLACES),
+        (0x4205, RAY_QUERY_NATIVE | RAY_QUERY_FLOOR_MISS | RAY_QUERY_PLACES),
+        (0x1006, RAY_QUERY_OFF),
+        (0x2007, RAY_QUERY_OFF),
+        (0x4004, RAY_QUERY_OFF),
+        (0x1001, RAY_QUERY_OFF),
+        (0x2002, RAY_QUERY_OFF),
+        (0x4003, RAY_QUERY_OFF),
+        (0x3005, RAY_QUERY_OFF),
+        (0x5005, RAY_QUERY_OFF),
+        (0x7005, RAY_QUERY_OFF),
+        (0x8005, RAY_QUERY_OFF),
+        (0x1405, RAY_QUERY_OFF),
+        (0x1805, RAY_QUERY_OFF),
         (u32::MAX, RAY_QUERY_OFF),
     ] {
         assert_eq!(lower::ray_query_mode(asked), kept, "{asked:#x}");

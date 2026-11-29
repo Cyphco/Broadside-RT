@@ -1276,6 +1276,66 @@ which is the check line's own `(r a walk)`.
 - Candidate order under the capped counter of the visibility-buffer trace.
 - Whether the title's CPU reads anything the trace programs write.
 
+#### Floors (diagnostic)
+
+Three switches, each read once with `asked_for!` (on only with `1`), off by
+default, for `VICTORY_RT_HW=native` alone (not `native-card`, not
+`check-native`, not the guided modes: in every other mode the switch is not
+read and the word is that mode's own). They are in no menu. Each draws a **wrong picture** on purpose: they measure what the
+native walk costs where it is not the title's own walk, and are not modes to
+play. The first one set in this order wins; after the device line, which is
+unchanged, one warn line names it (`host ray tracing: native floor <own done |
+floor trace | floor miss>: wrong picture, ...`):
+
+| Switch | Bit of the host word | What a driven lane walk does |
+|---|---|---|
+| `VICTORY_RT_HW_OWN_DONE=1` | `RAY_QUERY_OWN_DONE` 0x1000 | A lane whose resolve of a candidate fails (a stray lane at a quiet node test, an anomaly at a step) is done: the state is `NAT_DONE` and the test answers four `NONE`, instead of `NAT_OWN` and the title's own box test. |
+| `VICTORY_RT_HW_FLOOR_TRACE=1` | `RAY_QUERY_FLOOR_TRACE` 0x2000 | The first box test traces the walk's ray (same mask, from 0 to the extent) with `FORCE_OPAQUE` on the host's shared query, runs `Proceed` until it is false (as a branch only), reads `CommittedStatus`, and ends the walk as `NAT_DONE`, four `NONE`. A lane whose status is 3 goes to `NAT_OWN`; none ever does, and the read keeps the driver from dropping a trace whose result is unused. |
+| `VICTORY_RT_HW_FLOOR_MISS=1` | `RAY_QUERY_FLOOR_MISS` 0x4000 | The first box test ends the walk as `NAT_DONE`, four `NONE`, with no trace. |
+
+The bits ride in the host word, so `host_settings` (the shader cache key) and
+the precompile's mark (`ray_tracing_pairs` in `apps/victory/src/precompile.rs`)
+follow them. `0x400` and `0x800` stay free. `ray_query_mode` keeps a floor
+bit only on plain `RAY_QUERY_NATIVE` (with the mask and the places or without,
+one floor at a time) and turns any other word with one into off.
+
+The start of a walk that is not traced (no row, the seal not whole, the ray not
+finite) stays the title's own walk under every floor: a lift would keep those
+lanes too. With the seal not whole, a floor changes nothing for that slot.
+
+The log names the floor once, in a warn line of its own after the device line
+(`host ray tracing: tier T, hardware walks B`, unchanged): `host ray tracing:
+native floor <own done | floor trace | floor miss>: wrong picture, a
+measurement and not a mode to play`. With no floor neither that line nor the
+walks differ from before (the byte pins of the other modes are unchanged). Each translation's line still says
+`hardware (native)` for the lane programs.
+
+Four runs at the standing spot, 3 to 5 minutes each, the same save and place,
+with `VICTORY_RT_NATIVE=1`, `VICTORY_RT_HW=native` (the places are on by
+default), `VICTORY_REFLEX_ORIGIN_SLEEP=0`, `VICTORY_IMAGE=1` and
+`VICTORY_BVH_STATS=1`, and one floor switch at most:
+
+| Run | What changes | Stands for |
+|---|---|---|
+| N | no floor switch | now |
+| N-own | `VICTORY_RT_HW_OWN_DONE=1` | native without the per-lane fallback |
+| F1 | `VICTORY_RT_HW_FLOOR_TRACE=1` | the hardware walk of these rays plus everything outside the walks |
+| F0 | `VICTORY_RT_HW_FLOOR_MISS=1` | everything outside the walks |
+
+Read the steady lines only, from the first line whose `statics built` falls
+under 10. Per program: its `trace by program` entry in the `ray tracing
+(VICTORY_RT_HW), per frame` line (`#<digits> <ms> (<reads>) hardware
+(native) [threads]`), and the frame's card-bound ms: the frame-rate line's ms
+minus the idle ms of the line `the card's clock per frame: nothing of ours
+queued X ms (the card about N% busy by this count)` (`card_clock_line` in
+`crates/victory-gpu/src/host.rs`), the same steady lines. The readings are
+medians. N-own, F1 and F0 give misses, and N-own also loses hits; F0 and
+F1 are floors, not predictions (a miss skips the shading of a hit), and F1 is
+optimistic for the any-hit programs, which run no any-hit body. The expected
+order is F0 <= F1 <= N-own <= N within the lines' spread; F1 above N-own says
+the opaque trace costs more than the driven walk. No reading has been made
+yet.
+
 ### The seal (`rt_seal.rs`, the native modes)
 
 In the guided modes the CPU decides which top levels may be traced: a slot's

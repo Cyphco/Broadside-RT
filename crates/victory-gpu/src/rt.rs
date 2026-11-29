@@ -208,8 +208,10 @@ pub(crate) fn mode() -> Mode {
 /// dropped for every other; `places` (on in `native` and `check-native` unless
 /// `VICTORY_RT_HW_PLACES=0`, in `native-card` only with `=1`, [`places_asked`])
 /// or's the places bit in the same way (the resolve finds the title's
-/// instance node by the table of places).
-fn walks_asked(mode: Mode, inline: bool, no_slots: bool, masked: bool, places: bool) -> u32 {
+/// instance node by the table of places). `floor` (one of the three floor
+/// bits, or 0, from [`floor_asked`]) is or'ed in for [`Mode::Native`] alone,
+/// the one mode the translator honours it in.
+fn walks_asked(mode: Mode, inline: bool, no_slots: bool, masked: bool, places: bool, floor: u32) -> u32 {
     use victory_shader::emit::{
         RAY_QUERY_BOUND, RAY_QUERY_CHECK, RAY_QUERY_CHECK_GUIDED, RAY_QUERY_CHECK_NATIVE, RAY_QUERY_MASKED, RAY_QUERY_NATIVE, RAY_QUERY_NATIVE_CARD, RAY_QUERY_OFF,
         RAY_QUERY_ON, RAY_QUERY_PLACES,
@@ -239,7 +241,63 @@ fn walks_asked(mode: Mode, inline: bool, no_slots: bool, masked: bool, places: b
             asked |= RAY_QUERY_PLACES;
         }
     }
+    // (A floor draws a wrong picture, so it rides on plain native alone.)
+    if mode == Mode::Native {
+        asked |= floor;
+    }
     asked
+}
+
+/// The diagnostic floors (`docs/fork-ray-tracing.md`, "Floors (diagnostic)"),
+/// in the order the first set wins: the switch, the translator's bit and the
+/// name the log says.
+const FLOORS: [(&str, u32, &str); 3] = [
+    ("VICTORY_RT_HW_OWN_DONE", victory_shader::emit::RAY_QUERY_OWN_DONE, "own done"),
+    ("VICTORY_RT_HW_FLOOR_TRACE", victory_shader::emit::RAY_QUERY_FLOOR_TRACE, "floor trace"),
+    ("VICTORY_RT_HW_FLOOR_MISS", victory_shader::emit::RAY_QUERY_FLOOR_MISS, "floor miss"),
+];
+
+/// The floor bit [`floor_for`] keeps for `mode`: the first of `asked` (read in
+/// the order of [`FLOORS`], each only when the ones before it are off) that is
+/// on, and 0 for every mode but [`Mode::Native`] (nothing is read then).
+fn floor_for(mode: Mode, mut asked: [&mut dyn FnMut() -> bool; 3]) -> u32 {
+    if mode != Mode::Native {
+        return 0;
+    }
+    for (read, (_, bit, _)) in asked.iter_mut().zip(FLOORS) {
+        if read() {
+            return bit;
+        }
+    }
+    0
+}
+
+/// The name the log says for the floor bit `floor` ([`FLOORS`]), None for 0.
+fn floor_name(floor: u32) -> Option<&'static str> {
+    FLOORS.iter().find(|(_, bit, _)| *bit == floor).map(|(_, _, name)| *name)
+}
+
+/// `VICTORY_RT_HW_OWN_DONE=1`, `VICTORY_RT_HW_FLOOR_TRACE=1` and
+/// `VICTORY_RT_HW_FLOOR_MISS=1` (each read once, off by default, `native`
+/// alone; diagnostics: the picture is wrong, so they are not in the F1 menu):
+/// the translator's bit of the first one set in that order, else 0. See
+/// [`walks_asked`].
+#[cfg(windows)]
+pub(crate) fn floor_asked() -> u32 {
+    floor_for(
+        mode(),
+        [
+            &mut || crate::asked_for!("VICTORY_RT_HW_OWN_DONE"),
+            &mut || crate::asked_for!("VICTORY_RT_HW_FLOOR_TRACE"),
+            &mut || crate::asked_for!("VICTORY_RT_HW_FLOOR_MISS"),
+        ],
+    )
+}
+
+/// Off the card's platform no floor is asked for.
+#[cfg(not(windows))]
+pub(crate) fn floor_asked() -> u32 {
+    0
 }
 
 /// `VICTORY_RT_HW_PLACES` (read once; the native modes alone): the resolve of a candidate finds the title's
@@ -3768,7 +3826,14 @@ mod card {
         // mode's trace uses the instance mask the walk's own code tests, where
         // one is recognised; the other modes ignore it.
         let masked = super::masked_asked();
-        victory_shader::emit::set_host_ray_query(walks_asked(super::mode(), inline, no_slots, masked, super::places_asked()));
+        let floor = super::floor_asked();
+        let word = walks_asked(super::mode(), inline, no_slots, masked, super::places_asked(), floor);
+        // (A floor that is in force says so once, beside the device line: its
+        // picture is wrong on purpose.)
+        if let Some(name) = super::floor_name(floor & word) {
+            tracing::warn!("host ray tracing: native floor {name}: wrong picture, a measurement and not a mode to play");
+        }
+        victory_shader::emit::set_host_ray_query(word);
         if let (true, Some(device5)) = (walks, device5)
             && !NO_MEMORY.load(Relaxed)
         {
@@ -7251,35 +7316,67 @@ mod tests {
             RAY_QUERY_BOUND, RAY_QUERY_CHECK, RAY_QUERY_CHECK_GUIDED, RAY_QUERY_CHECK_NATIVE, RAY_QUERY_MASKED, RAY_QUERY_NATIVE, RAY_QUERY_NATIVE_CARD, RAY_QUERY_OFF,
             RAY_QUERY_ON, RAY_QUERY_PLACES,
         };
-        assert_eq!(walks_asked(Mode::On, true, true, false, false), RAY_QUERY_ON);
-        assert_eq!(walks_asked(Mode::Check, true, true, false, false), RAY_QUERY_CHECK);
-        assert_eq!(walks_asked(Mode::Bound, true, true, false, false), RAY_QUERY_BOUND);
-        assert_eq!(walks_asked(Mode::CheckGuided, true, true, false, false), RAY_QUERY_CHECK_GUIDED);
-        assert_eq!(walks_asked(Mode::Native, true, true, false, false), RAY_QUERY_NATIVE);
-        assert_eq!(walks_asked(Mode::NativeCard, true, true, false, false), RAY_QUERY_NATIVE_CARD);
-        assert_eq!(walks_asked(Mode::CheckNative, true, true, false, false), RAY_QUERY_CHECK_NATIVE);
-        assert_eq!(walks_asked(Mode::Off, true, true, false, false), RAY_QUERY_OFF);
+        assert_eq!(walks_asked(Mode::On, true, true, false, false, 0), RAY_QUERY_ON);
+        assert_eq!(walks_asked(Mode::Check, true, true, false, false, 0), RAY_QUERY_CHECK);
+        assert_eq!(walks_asked(Mode::Bound, true, true, false, false, 0), RAY_QUERY_BOUND);
+        assert_eq!(walks_asked(Mode::CheckGuided, true, true, false, false, 0), RAY_QUERY_CHECK_GUIDED);
+        assert_eq!(walks_asked(Mode::Native, true, true, false, false, 0), RAY_QUERY_NATIVE);
+        assert_eq!(walks_asked(Mode::NativeCard, true, true, false, false, 0), RAY_QUERY_NATIVE_CARD);
+        assert_eq!(walks_asked(Mode::CheckNative, true, true, false, false, 0), RAY_QUERY_CHECK_NATIVE);
+        assert_eq!(walks_asked(Mode::Off, true, true, false, false, 0), RAY_QUERY_OFF);
         assert_eq!((RAY_QUERY_NATIVE, RAY_QUERY_NATIVE_CARD, RAY_QUERY_CHECK_NATIVE), (5, 6, 7));
         // The mask bit rides on a native mode alone.
-        assert_eq!(walks_asked(Mode::Native, true, true, true, false), RAY_QUERY_NATIVE | RAY_QUERY_MASKED);
-        assert_eq!(walks_asked(Mode::NativeCard, true, true, true, false), RAY_QUERY_NATIVE_CARD | RAY_QUERY_MASKED);
-        assert_eq!(walks_asked(Mode::CheckNative, true, true, true, false), RAY_QUERY_CHECK_NATIVE | RAY_QUERY_MASKED);
+        assert_eq!(walks_asked(Mode::Native, true, true, true, false, 0), RAY_QUERY_NATIVE | RAY_QUERY_MASKED);
+        assert_eq!(walks_asked(Mode::NativeCard, true, true, true, false, 0), RAY_QUERY_NATIVE_CARD | RAY_QUERY_MASKED);
+        assert_eq!(walks_asked(Mode::CheckNative, true, true, true, false, 0), RAY_QUERY_CHECK_NATIVE | RAY_QUERY_MASKED);
         // So does the places bit, alone or with the mask's.
-        assert_eq!(walks_asked(Mode::Native, true, true, false, true), RAY_QUERY_NATIVE | RAY_QUERY_PLACES);
-        assert_eq!(walks_asked(Mode::NativeCard, true, true, false, true), RAY_QUERY_NATIVE_CARD | RAY_QUERY_PLACES);
-        assert_eq!(walks_asked(Mode::CheckNative, true, true, true, true), RAY_QUERY_CHECK_NATIVE | RAY_QUERY_MASKED | RAY_QUERY_PLACES);
+        assert_eq!(walks_asked(Mode::Native, true, true, false, true, 0), RAY_QUERY_NATIVE | RAY_QUERY_PLACES);
+        assert_eq!(walks_asked(Mode::NativeCard, true, true, false, true, 0), RAY_QUERY_NATIVE_CARD | RAY_QUERY_PLACES);
+        assert_eq!(walks_asked(Mode::CheckNative, true, true, true, true, 0), RAY_QUERY_CHECK_NATIVE | RAY_QUERY_MASKED | RAY_QUERY_PLACES);
         for mode in [Mode::Off, Mode::On, Mode::Check, Mode::Bound, Mode::CheckGuided] {
-            assert_eq!(walks_asked(mode, true, true, true, true), walks_asked(mode, true, true, false, false), "{mode:?}");
+            assert_eq!(walks_asked(mode, true, true, true, true, 0), walks_asked(mode, true, true, false, false, 0), "{mode:?}");
         }
         for mode in [Mode::Off, Mode::On, Mode::Check, Mode::Bound, Mode::CheckGuided, Mode::Native, Mode::NativeCard, Mode::CheckNative] {
             for masked in [false, true] {
                 for places in [false, true] {
-                    assert_eq!(walks_asked(mode, false, true, masked, places), RAY_QUERY_OFF);
-                    assert_eq!(walks_asked(mode, true, false, masked, places), RAY_QUERY_OFF);
-                    assert_eq!(walks_asked(mode, false, false, masked, places), RAY_QUERY_OFF);
+                    assert_eq!(walks_asked(mode, false, true, masked, places, 0), RAY_QUERY_OFF);
+                    assert_eq!(walks_asked(mode, true, false, masked, places, 0), RAY_QUERY_OFF);
+                    assert_eq!(walks_asked(mode, false, false, masked, places, 0), RAY_QUERY_OFF);
                 }
             }
         }
+    }
+
+    /// The floors ride on plain `native` alone, the first one set in the
+    /// order own done, trace, miss wins, and nothing is read in any other mode.
+    #[test]
+    fn the_floors_are_honoured_only_with_native_and_the_first_set_wins() {
+        use victory_shader::emit::{RAY_QUERY_FLOOR_MISS, RAY_QUERY_FLOOR_TRACE, RAY_QUERY_NATIVE, RAY_QUERY_OWN_DONE, RAY_QUERY_PLACES};
+        assert_eq!((RAY_QUERY_OWN_DONE, RAY_QUERY_FLOOR_TRACE, RAY_QUERY_FLOOR_MISS), (0x1000, 0x2000, 0x4000));
+        let with = |mode: Mode, set: [bool; 3]| {
+            let (mut a, mut b, mut c) = (|| set[0], || set[1], || set[2]);
+            floor_for(mode, [&mut a, &mut b, &mut c])
+        };
+        assert_eq!(with(Mode::Native, [false, false, false]), 0);
+        assert_eq!(with(Mode::Native, [true, false, false]), RAY_QUERY_OWN_DONE);
+        assert_eq!(with(Mode::Native, [false, true, false]), RAY_QUERY_FLOOR_TRACE);
+        assert_eq!(with(Mode::Native, [false, false, true]), RAY_QUERY_FLOOR_MISS);
+        assert_eq!(with(Mode::Native, [true, true, true]), RAY_QUERY_OWN_DONE);
+        assert_eq!(with(Mode::Native, [false, true, true]), RAY_QUERY_FLOOR_TRACE);
+        for mode in [Mode::Off, Mode::On, Mode::Check, Mode::Bound, Mode::CheckGuided, Mode::NativeCard, Mode::CheckNative] {
+            assert_eq!(with(mode, [true, true, true]), 0, "{mode:?}");
+            // (the word is the mode's own whatever floor is passed)
+            assert_eq!(walks_asked(mode, true, true, false, false, RAY_QUERY_FLOOR_MISS), walks_asked(mode, true, true, false, false, 0), "{mode:?}");
+        }
+        assert_eq!(walks_asked(Mode::Native, true, true, false, false, RAY_QUERY_OWN_DONE), RAY_QUERY_NATIVE | RAY_QUERY_OWN_DONE);
+        assert_eq!(walks_asked(Mode::Native, true, true, false, true, RAY_QUERY_FLOOR_TRACE), RAY_QUERY_NATIVE | RAY_QUERY_PLACES | RAY_QUERY_FLOOR_TRACE);
+        // (no tier or no table of no slots: off, floor or not)
+        assert_eq!(walks_asked(Mode::Native, false, true, false, false, RAY_QUERY_FLOOR_MISS), 0);
+        assert_eq!(walks_asked(Mode::Native, true, false, false, false, RAY_QUERY_FLOOR_MISS), 0);
+        assert_eq!(floor_name(RAY_QUERY_OWN_DONE), Some("own done"));
+        assert_eq!(floor_name(RAY_QUERY_FLOOR_TRACE), Some("floor trace"));
+        assert_eq!(floor_name(RAY_QUERY_FLOOR_MISS), Some("floor miss"));
+        assert_eq!(floor_name(0), None);
     }
 
     /// The places are on by default where the title's own test decides
