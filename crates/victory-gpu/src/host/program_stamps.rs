@@ -287,6 +287,9 @@ pub(crate) fn dispatch_end(list: &HostList, stamp: Stamp) {
 pub(crate) struct Run {
     at: usize,
     draws: u64,
+    /// The frame the pair was recorded in: the pair is this run's only while
+    /// its slot still holds that frame (it may have been read and handed on).
+    frame: u64,
 }
 
 /// What one title list has bound as targets, as a run of its draws is keyed
@@ -379,6 +382,10 @@ fn program_name(key: u64) -> String {
 /// open, or opens one keyed by the targets and its programs. On the thread
 /// that records `list`.
 pub(crate) fn draw(list: &HostList, pass: &Pass, p: Option<&crate::pipeline::host::HostPipeline>) {
+    // No ring (no host, or its creation failed): nothing to hash or lock.
+    let Some(ring) = ring() else {
+        return;
+    };
     let mut run = list.program_run.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(open) = run.as_mut() {
         open.draws = open.draws.saturating_add(1);
@@ -397,14 +404,23 @@ pub(crate) fn draw(list: &HostList, pass: &Pass, p: Option<&crate::pipeline::hos
             names.insert(key, pass.text(programs()));
         }
     }
+    // With no pair to be had the run still opens, on a placeholder past the
+    // ring ([`end_run`] lets it go), so the rest of its draws join it and the
+    // pair is asked for, and counted as not taken, once a run.
     let Some(at) = pair_for(RUN, key, 0) else {
-        return;
-    };
-    let Some(ring) = ring() else {
+        *run = Some(Run {
+            at: PAIRS,
+            draws: 1,
+            frame: 0,
+        });
         return;
     };
     ring.begin(list, at);
-    *run = Some(Run { at, draws: 1 });
+    *run = Some(Run {
+        at,
+        draws: 1,
+        frame: FRAME_AT[at].load(Relaxed),
+    });
 }
 
 /// The run of draws `list` has open ends here (the targets change, a
@@ -420,6 +436,13 @@ pub(crate) fn end_run(list: &HostList) {
         return;
     };
     if run.at >= PAIRS {
+        return;
+    }
+    // The slot may have been read and handed to another pair while this
+    // list kept the run open (8 frames or more): then it is not ours to
+    // write, and the run is lost.
+    if KIND_AT[run.at].load(Acquire) != RUN || FRAME_AT[run.at].load(Relaxed) != run.frame {
+        LOST.fetch_add(1, Relaxed);
         return;
     }
     COUNT_AT[run.at].store(run.draws, Relaxed);
@@ -460,7 +483,10 @@ struct Window {
 /// copies between its draws). The share is of the frame's card time by the
 /// card meter (`crate::cardmeter`: the title's lists and our present
 /// copies, read a second after they ran), or, with that meter off, of the
-/// time stamped here; the shares need not add up to 100.
+/// time stamped here; the shares need not add up to 100. An indirect
+/// execution (`ExecuteIndirect`) counts as one dispatch or one draw however
+/// many commands its arguments hold, so "dispatches a frame" and "draws a
+/// frame" count recorded calls, not the card's.
 fn said(sums: HashMap<(u8, u64), Sums>, names: &HashMap<u64, String>, w: &Window) -> Vec<String> {
     let frames = if w.frames > 0.0 { w.frames } else { 1.0 };
     let ticks_per_ms = if w.ticks_per_ms > 0.0 {
@@ -491,7 +517,7 @@ fn said(sums: HashMap<(u8, u64), Sums>, names: &HashMap<u64, String>, w: &Window
         ),
     };
     let mut lines = vec![format!(
-        "card time by program (VICTORY_PROGRAM_STATS), per frame over {:.0}: {stamped:.2} ms stamped, {:.2} in {:.1} compute dispatches \
+        "card time by program (VICTORY_PROGRAM_STATS), per frame over {:.0} frames: {stamped:.2} ms stamped, {:.2} in {:.1} compute dispatches \
          of {} programs and {:.2} in {:.1} runs of {:.1} draws into {} passes; the frame's card time {frame_ms:.2} ms ({source}); \
          {} stamps not read, {} not taken (the ring full); the {} most, each an upper bound (it takes in work queued before it), \
          with its part of the frame's card time:",
@@ -573,7 +599,7 @@ pub(crate) fn line() {
     }
     let now = super::now_ms();
     let frame = crate::frame::current();
-    let since = {
+    let (since, first) = {
         let Ok(mut last) = LAST.try_lock() else {
             return;
         };
@@ -581,11 +607,13 @@ pub(crate) fn line() {
             Some((at, _)) if now < at.saturating_add(EVERY_MS) => return,
             Some((_, then)) => {
                 *last = Some((now, frame));
-                then
+                (then, false)
             }
+            // The first call opens the window: what was gathered before it
+            // (loading) is swept and thrown away below, not said.
             None => {
                 *last = Some((now, frame));
-                return;
+                (frame, true)
             }
         }
     };
@@ -596,6 +624,13 @@ pub(crate) fn line() {
         if KIND_AT[at].load(Acquire) != FREE && old_enough(FRAME_AT[at].load(Relaxed), frame) {
             take(ring, at);
         }
+    }
+    if first {
+        SUMS.lock().unwrap_or_else(|e| e.into_inner()).take();
+        LOST.swap(0, Relaxed);
+        SKIPPED.swap(0, Relaxed);
+        let _ = crate::cardmeter::lists_us_for_programs();
+        return;
     }
     let sums = SUMS
         .lock()
@@ -625,18 +660,28 @@ mod tests {
     use std::collections::HashMap;
 
     use super::{
-        DISPATCH, KEYS_MOST, PAIRS, Pass, RUN, SHOWN, Sums, Window, add, groups_packed,
-        groups_unpacked, on, pair_for, said,
+        DISPATCH, KEYS_MOST, LAST, PAIRS, Pass, RING, RUN, SHOWN, Sums, Window, add, groups_packed,
+        groups_unpacked, line, on, pair_for, said,
     };
 
-    /// Without the switch nothing is stamped (asked before the ring is, so
-    /// no host is needed to say so), and a free pair is never handed out.
+    /// A free pair is never handed out, whatever the switch says.
     #[test]
-    fn nothing_is_stamped_without_the_switch() {
-        // (The test process does not set VICTORY_PROGRAM_STATS.)
-        assert!(!on());
+    fn a_free_kind_is_never_a_pair() {
         assert!(pair_for(0, 5, 0).is_none());
         assert!(PAIRS.is_power_of_two());
+    }
+
+    /// Without the switch the line returns before anything: no window is
+    /// opened, no ring is made, and the card meter's share for it is not
+    /// collected.
+    #[test]
+    fn the_line_is_inert_without_the_switch() {
+        // (The test process does not set VICTORY_PROGRAM_STATS.)
+        assert!(!on());
+        line();
+        assert!(LAST.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+        assert!(RING.get().is_none());
+        assert_eq!(crate::cardmeter::lists_us_for_programs().unwrap_or(0), 0);
     }
 
     /// A direct dispatch's groups survive the pair, an indirect one has
@@ -847,7 +892,7 @@ mod tests {
         assert_eq!(lines.len(), 4);
         assert!(
             lines[0].starts_with(
-                "card time by program (VICTORY_PROGRAM_STATS), per frame over 10: 8.55 ms stamped, 3.55 in 2.1 compute dispatches of 2 programs \
+                "card time by program (VICTORY_PROGRAM_STATS), per frame over 10 frames: 8.55 ms stamped, 3.55 in 2.1 compute dispatches of 2 programs \
                  and 5.00 in 1.0 runs of 830.0 draws into 1 passes; the frame's card time 23.00 ms (by the card meter"
             ),
             "{}",

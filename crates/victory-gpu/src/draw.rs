@@ -2034,6 +2034,8 @@ impl State {
         self.topology = 0;
         self.topology_set = false;
         self.host_targets = None;
+        // A list that draws before its first targets keys as 'no targets', not as the last list's.
+        self.pass.set(std::iter::empty(), None);
         self.target_bounds = None;
         self.viewports.clear();
         self.scissors.clear();
@@ -5138,9 +5140,6 @@ impl State {
         if let Some(stamp) = stamp {
             crate::host::call_stamps::stamp_done(list, stamp);
         }
-        if let Some(program) = program {
-            crate::host::program_stamps::dispatch_end(list, program);
-        }
         if crate::barstat::on() {
             let access = self.barstat_access(p, true);
             self.bar.dispatch(access, false);
@@ -5157,6 +5156,11 @@ impl State {
         {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
+        }
+        // The program's pair closes after our ambient replacement passes, so
+        // they are charged to the title program that triggers them.
+        if let Some(program) = program {
+            crate::host::program_stamps::dispatch_end(list, program);
         }
         self.finish_depth_writes(list);
     }
