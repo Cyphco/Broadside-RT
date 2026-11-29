@@ -130,9 +130,21 @@ fn allocate_between(len: usize, kind: u32, lowest: usize, end: usize) -> Result<
     use windows_sys::Win32::System::Memory::{
         MEM_ADDRESS_REQUIREMENTS, MEM_EXTENDED_PARAMETER, MemExtendedParameterAddressRequirements, PAGE_READWRITE, VirtualAlloc2,
     };
+    // The directory of memory by address (`MEMORY_PAGES`, 64 KiB a page below
+    // 2^37) never fills its last entry: addresses past it read that one, so
+    // it stays empty (`crate::memory`, the shaders' clamp). Memory there is
+    // read as zeros by every shader that reads it by address. The pool is
+    // reserved from the top down (e69e39c), so its first piece ended on that
+    // page, and what the title's lists uploaded there would read as zeros.
+    // Nothing here reaches that page now. (Moving characters' trails of dots
+    // were bisected to e69e39c, 2026-11-28; with the folded wave64
+    // translator they were gone with and without this change, so this is
+    // not shown to be their cause.)
+    const TOP: usize = (1usize << 37) - (64 << 10);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut _,
-        HighestEndingAddress: (end - 1) as *mut _,
+        // (never at or past `TOP`: the directory's last, never-filled page)
+        HighestEndingAddress: (end.min(TOP) - 1) as *mut _,
         Alignment: 0,
     };
     let mut parameter = MEM_EXTENDED_PARAMETER::default();
@@ -199,10 +211,19 @@ fn from_early(len: usize) -> Option<usize> {
     if len != EARLY_PIECE {
         return None;
     }
-    let at = EARLY.lock().unwrap_or_else(|e| e.into_inner()).pop()?;
-    // SAFETY: a reservation of our own, not committed before.
-    let done = unsafe { VirtualAlloc(at as *const _, len, MEM_COMMIT, PAGE_READWRITE) } as usize;
-    (done == at).then_some(at)
+    commit_early_piece(&EARLY, |at| {
+        // SAFETY: a reservation of our own, not committed before.
+        (unsafe { VirtualAlloc(at as *const _, len, MEM_COMMIT, PAGE_READWRITE) } as usize) == at
+    })
+}
+
+fn commit_early_piece(pieces: &Mutex<Vec<usize>>, commit: impl FnOnce(usize) -> bool) -> Option<usize> {
+    let mut pieces = pieces.lock().unwrap_or_else(|e| e.into_inner());
+    let &at = pieces.last()?;
+    if commit(at) {
+        return pieces.pop();
+    }
+    None
 }
 
 /// The address space every run reserves first thing ([`reserve_space`]),
@@ -224,6 +245,11 @@ pub fn reserve_space() {
     use windows_sys::Win32::System::Memory::MEM_RESERVE;
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
+        // `VICTORY_UPLOAD_SPACE=0`: no pool; every arena is a reservation of
+        // its own, as before e69e39c (a test: characters' trails, 2026-11-28).
+        if std::env::var_os("VICTORY_UPLOAD_SPACE").is_some_and(|v| v == "0") {
+            return;
+        }
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
         for _ in 0..POOL_PIECES {
             let Ok(at) = allocate_in_window(EARLY_PIECE, MEM_RESERVE | MEM_WRITE_WATCH | MEM_TOP_DOWN) else {
@@ -238,7 +264,7 @@ pub fn reserve_space() {
 fn from_pool(len: usize) -> Option<usize> {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
     static TOLD: std::sync::Once = std::sync::Once::new();
-    let len = len.div_ceil(BLOCK) * BLOCK;
+    let len = len.div_ceil(BLOCK).checked_mul(BLOCK)?;
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     TOLD.call_once(|| {
         let lowest = pool.iter().map(|p| p.0).min().unwrap_or(0);
@@ -299,9 +325,16 @@ pub(crate) fn reserve(len: usize) -> Option<usize> {
 }
 
 impl Upload {
+    fn from_heap(len: usize) -> Option<Self> {
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(len).ok()?;
+        bytes.resize(len, 0);
+        Some(Upload(Kind::Heap(bytes)))
+    }
+
     pub(crate) fn new(len: usize) -> Option<Upload> {
         if !low() {
-            return Some(Upload(Kind::Heap(vec![0; len])));
+            return Self::from_heap(len);
         }
         let n = len.max(1).div_ceil(BLOCK);
         let mut arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
@@ -310,7 +343,8 @@ impl Upload {
             Some(place) => place,
             None => {
                 let blocks = n.max(ARENA / BLOCK);
-                let Some(at) = reserve(blocks * BLOCK) else {
+                let bytes = blocks.checked_mul(BLOCK)?;
+                let Some(at) = reserve(bytes) else {
                     // Better than null, which the title's structure builder throws on
                     // ("Failed to allocate upload buffer"), ending the game: its shaders
                     // may read zeros from this. What Windows said goes in the log once
@@ -326,10 +360,10 @@ impl Upload {
                             "no memory for lists' uploads where shaders reach it by address (between 4 GiB and 128 GiB): an upload from the process heap instead, ray tracing may miss some of it"
                         )
                     });
-                    return Some(Upload(Kind::Heap(vec![0; len])));
+                    return Self::from_heap(len);
                 };
-                crate::shadow::register(at, at as u64, (blocks * BLOCK) as u64);
-                tracing::info!(at = format_args!("{at:#x}"), bytes = blocks * BLOCK, "memory for lists' uploads, where shaders reach it by address");
+                crate::shadow::register(at, at as u64, bytes as u64);
+                tracing::info!(at = format_args!("{at:#x}"), bytes, "memory for lists' uploads, where shaders reach it by address");
                 arenas.push(Arena { at, taken: vec![false; blocks], sized: vec![0; blocks] });
                 (arenas.len() - 1, 0)
             }
@@ -388,6 +422,40 @@ pub(crate) fn block(address: usize) -> Option<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_commit_can_retry_the_same_reservation() {
+        let pieces = Mutex::new(vec![0x10000, 0x20000]);
+        assert_eq!(
+            commit_early_piece(&pieces, |at| {
+                assert_eq!(at, 0x20000);
+                false
+            }),
+            None,
+        );
+        assert_eq!(commit_early_piece(&pieces, |at| at == 0x20000), Some(0x20000));
+        assert_eq!(commit_early_piece(&pieces, |_| true), Some(0x10000));
+    }
+
+    #[test]
+    fn an_unrepresentable_upload_returns_none() {
+        assert!(Upload::new(usize::MAX).is_none());
+    }
+
+    #[test]
+    fn an_unrepresentable_pool_size_returns_none() {
+        assert!(from_pool(usize::MAX).is_none());
+    }
+
+    #[test]
+    fn the_heap_fallback_allocates_zeroed_bytes_and_rejects_unrepresentable_capacity() {
+        let upload = Upload::from_heap(100).unwrap();
+        let Kind::Heap(bytes) = &upload.0 else {
+            panic!("expected a heap upload");
+        };
+        assert_eq!(bytes.as_slice(), [0; 100]);
+        assert!(Upload::from_heap(usize::MAX).is_none());
+    }
 
     #[test]
     fn blocks_lie_below_40_bits_and_are_used_again_zeroed() {

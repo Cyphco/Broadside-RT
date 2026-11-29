@@ -164,3 +164,23 @@ file. That is a rule, not a preference, and it has no exceptions.
 - Other people have uncommitted work in the tree. Do not revert, stash or
   check out over anything you did not write.
 - Report what failed as plainly as what worked.
+
+## Checks the tree is held to (from upstream's repository notes)
+
+- CI is green when three commands pass: `cargo clippy --workspace
+  --all-targets --locked -- -D warnings`, the same with `--all-features`,
+  and `cargo test --workspace --locked`. The suite needs no game data and
+  no GPU; a test that needs either returns early when it is not there.
+- `cargo test --workspace` never compiles `crates/victory-gpu/tests/replay*.rs`
+  (they need the `diagnostics` feature); run `cargo test -p victory-gpu
+  --features diagnostics` when touching replay.
+- `cargo xtask policy --staged` (the pre-commit hook) refuses a new `.bin`,
+  `.png` or `.log`, any file over the size limit in `xtask/src/policy.rs`
+  (1 MiB), and long hex or base64 runs. A violation that lands needs a
+  history rewrite, not a follow-up commit.
+- There is no `cargo fmt` gate and the tree is not rustfmt-clean: never run
+  `cargo fmt`, and do not reformat lines you did not otherwise change.
+- Switches are read through `toggled!` (on unless exactly `0`) and
+  `asked_for!` (on only with `1`) in `crates/victory-gpu/src/switch.rs`,
+  cached once per run.
+- `*.ps1` and `*.cmd` are CRLF, everything else LF (`.gitattributes`).

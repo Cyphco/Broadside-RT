@@ -321,7 +321,7 @@ pub(crate) fn compute(
     refuse_untranslated(std::iter::once(container.as_slice()))?;
     let shader = shader_of("compute", Cow::Owned(container));
     refuse_failed(std::slice::from_ref(&shader))?;
-    Ok(hand_out(vec![shader], None, iid, out))
+    Ok(hand_out(vec![shader], None, None, iid, out))
 }
 
 /// Refuses a description whose words after the vertex stage are not zero.
@@ -425,7 +425,7 @@ pub(crate) fn graphics(
         .map(|(stage, bytes)| shader_of(stage, Cow::Owned(bytes)))
         .collect();
     refuse_failed(&shaders)?;
-    Ok(hand_out(shaders, Some(Box::new(state)), iid, out))
+    Ok(hand_out(shaders, Some(Box::new(state)), None, iid, out))
 }
 
 /// Says once per reason what the registers of a packet that does not parse

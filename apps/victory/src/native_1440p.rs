@@ -19,11 +19,19 @@ use victory_loader::PreparedImage;
 /// Whether `bytes` are the stock ones whose BLAKE3 hash (hex) is `hash`.
 /// The stock bytes of each place patched are kept as their hash only: no
 /// bytes of the title are in this repository.
-fn same(bytes: &[u8], hash: &str) -> bool {
+pub(super) fn same(bytes: &[u8], hash: &str) -> bool {
     blake3::hash(bytes).to_hex().as_str() == hash
 }
 
 pub(super) const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+/// `VICTORY_ALLOW_MODDED=1`: a copy whose hash is not the retail one is
+/// patched all the same (each field is still checked against its stock
+/// bytes first), for the output and the upscaler path (upstream 6b4387b1).
+const ALLOW_MODDED_ENV: &str = "VICTORY_ALLOW_MODDED";
+
+fn allow_modded() -> bool {
+    std::env::var(ALLOW_MODDED_ENV).as_deref() == Ok("1")
+}
 pub(super) const WIDTH: u32 = 2560;
 pub(super) const HEIGHT: u32 = 1440;
 const SDR_MODE: u32 = 0x0615_c100;
@@ -74,8 +82,8 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(
 /// [`wide_asked`]). The 1080p scene is one of the 16:9 output alone.
 pub(super) fn prepare_sized(image: &mut PreparedImage, output: (u32, u32), render_1080p: bool) -> Result<(u32, u32)> {
     ensure!(
-        image.original_hash.to_hex().as_str() == RETAIL_BUILD,
-        "1440p output is only known for the retail build {RETAIL_BUILD}"
+        allow_modded() || image.original_hash.to_hex().as_str() == RETAIL_BUILD,
+        "1440p output is only known for the retail build {RETAIL_BUILD} (set {ALLOW_MODDED_ENV}=1 to allow a modded copy)"
     );
     let (width, height) = output;
     ensure!(
@@ -145,6 +153,22 @@ const STOCK_SCALED_LOAD: &str = "e218882c95d2e16163a409d55b3451519414eb87c4d6220
 /// The scale the scaled branch loads (shared with other code: not written).
 const UPSCALER_SCALE: u32 = 0x0615_d95c;
 
+/// `VICTORY_RENDERER_TEMPORAL=1`: the title's own temporal pass (renderer 6)
+/// every time, also where it takes its FidelityFX path without DLSS (Series
+/// S): the scene stays at the title's own size (720p for 1080p) and its
+/// temporal pass scales it up, in place of the shipping FSR4 network, which
+/// took about 3.4 ms of an RTX 3060's frame at 720p to 1080p (the title's
+/// temporal resolve, 1.6 ms).
+pub(super) fn prepare_temporal(image: &mut PreparedImage) -> Result<()> {
+    ensure!(
+        image.original_hash.to_hex().as_str() == RETAIL_BUILD,
+        "the renderer selection is only known for the retail build {RETAIL_BUILD}"
+    );
+    ensure!(same(&field::<8>(image, RENDERER_SELECTION)?[..], STOCK_RENDERER_SELECTION), "unexpected renderer selection");
+    *field::<8>(image, RENDERER_SELECTION)? = [0xb8, 6, 0, 0, 0, 0x90, 0x90, 0x90];
+    Ok(())
+}
+
 /// Makes the title render through its FidelityFX upscaler path (renderer 7,
 /// as Series S does) with the scene at `mode`'s scale of the output, so that
 /// DLSS can take its upscale dispatches over (`victory_hle::modules::fidelityfx`).
@@ -160,8 +184,8 @@ const UPSCALER_SCALE: u32 = 0x0615_d95c;
 /// with the 1440p one.
 pub(super) fn prepare_upscaler(image: &mut PreparedImage, mode: Mode) -> Result<()> {
     ensure!(
-        image.original_hash.to_hex().as_str() == RETAIL_BUILD,
-        "the upscaler path is only known for the retail build {RETAIL_BUILD}"
+        allow_modded() || image.original_hash.to_hex().as_str() == RETAIL_BUILD,
+        "the upscaler path is only known for the retail build {RETAIL_BUILD} (set {ALLOW_MODDED_ENV}=1 to allow a modded copy)"
     );
     ensure!(same(&field::<8>(image, RENDERER_SELECTION)?[..], STOCK_RENDERER_SELECTION), "unexpected renderer selection");
     ensure!(same(&field::<14>(image, UPSCALER_SIZING)?[..], STOCK_UPSCALER_SIZING), "unexpected upscaler render size selection");
@@ -186,6 +210,23 @@ pub(super) fn prepare_upscaler(image: &mut PreparedImage, mode: Mode) -> Result<
         *field::<4>(image, SCALED_LOAD + 4)? = displacement.to_le_bytes();
     }
     *field::<4>(image, TEMPORAL_SCALE)? = mode.scale().to_le_bytes();
+    Ok(())
+}
+
+/// The scene at the output's size with no upscaler (`VICTORY_NATIVE_4K=1`
+/// on Series X, DLSS off): the stock path is left as it is, its own
+/// temporal pass still resolves the picture, and only that pass's scene
+/// scale goes from 2/3 (a 2560x1440 scene for the 3840x2160 output) to 1.
+/// A scene of that size needs `heap_budget`'s room. Checked against the
+/// stock value first.
+pub(super) fn prepare_native_scene(image: &mut PreparedImage) -> Result<()> {
+    ensure!(
+        image.original_hash.to_hex().as_str() == RETAIL_BUILD,
+        "the full-size scene is only known for the retail build {RETAIL_BUILD}"
+    );
+    let scale = field::<4>(image, TEMPORAL_SCALE)?;
+    ensure!(*scale == (2.0f32 / 3.0).to_le_bytes(), "unexpected Series X temporal scene scale");
+    *scale = 1.0f32.to_le_bytes();
     Ok(())
 }
 
@@ -296,5 +337,19 @@ mod tests {
                 assert!(prepare_upscaler(&mut image, mode).is_err());
             }
         }
+    }
+
+    /// With the retail executable (as above): renderer 6 every time, and a
+    /// second patch refused (the bytes are no longer the stock ones).
+    #[test]
+    fn patches_the_renderer_to_its_temporal_pass() {
+        let Some(path) = std::env::var_os("VICTORY_DISPLAY_PROFILE_TEST_IMAGE") else {
+            return;
+        };
+        let bytes = std::fs::read(path).unwrap();
+        let mut image = victory_loader::prepare(&bytes).unwrap();
+        prepare_temporal(&mut image).unwrap();
+        assert_eq!(*field::<8>(&mut image, RENDERER_SELECTION).unwrap(), [0xb8, 6, 0, 0, 0, 0x90, 0x90, 0x90]);
+        assert!(prepare_temporal(&mut image).is_err());
     }
 }

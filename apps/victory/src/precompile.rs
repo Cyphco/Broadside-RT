@@ -489,7 +489,9 @@ pub(crate) fn shaders(paths: Vec<PathBuf>, jobs: Option<usize>, deep: bool) -> R
     let mut files: Vec<(PathBuf, u64)> = Vec::new();
     for root in &paths {
         for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
-            if entry.file_type().is_file() {
+            // (texture, movie, sound and metadata packs hold no containers:
+            // not read even by a deep look; upstream 5732b3df)
+            if entry.file_type().is_file() && may_hold_shaders(entry.path()) {
                 files.push((entry.path().to_path_buf(), entry.metadata().map_or(0, |m| m.len())));
             }
         }
@@ -684,7 +686,9 @@ pub(crate) fn shaders(paths: Vec<PathBuf>, jobs: Option<usize>, deep: bool) -> R
                             if stopped() {
                                 break;
                             }
-                            match victory_hle::modules::d3d12x::precompile(&job.bytes) {
+                            // a translation that panics is that shader's failure, not the end
+                            // of every worker (upstream 108a08d1)
+                            match contain_panic(|| victory_hle::modules::d3d12x::precompile(&job.bytes)) {
                                 Ok(false) => {
                                     translated.fetch_add(1, Ordering::Relaxed);
                                 }
@@ -710,6 +714,41 @@ pub(crate) fn shaders(paths: Vec<PathBuf>, jobs: Option<usize>, deep: bool) -> R
     out.stopped = stopped();
     out.seconds = began.elapsed().as_secs_f64();
     Ok(out)
+}
+
+/// Whether a file of this extension may hold shader containers: texture,
+/// movie, sound and metadata packs cannot, and are not read (upstream
+/// 5732b3df, e3da90e5). A file with no extension may. Also the offline
+/// batch's filter (`translate`).
+pub(crate) fn may_hold_shaders(path: &Path) -> bool {
+    match path.extension().and_then(|e| e.to_str()) {
+        None => true,
+        Some(ext) => !matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "ttpf" | "png" | "jpg" | "jpeg" | "dds" | "bik" | "bk2" | "wem" | "bnk" | "xml" | "pri" | "config" | "alignmentchunk"
+        ),
+    }
+}
+
+/// Runs one shader's translation so that a panic is that shader's failure
+/// (named in the summary) instead of escaping a scoped worker and ending the
+/// whole precompile (upstream 108a08d1).
+fn contain_panic<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(result) => result,
+        Err(payload) => Err(format!("translation panicked: {}", panic_text(payload.as_ref()))),
+    }
+}
+
+/// What a caught panic said, for the failure summary.
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        text
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text
+    } else {
+        "non-string panic"
+    }
 }
 
 /// How [`steps`] (and its pipelines phase) came to an end.
@@ -979,6 +1018,29 @@ pub(crate) fn run(o: &play::Precompile, exe: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+
+    /// Packs that cannot hold containers are passed over, whatever the case
+    /// of their extension; unknown and extensionless files are read.
+    #[test]
+    fn only_files_that_may_hold_shaders_are_read() {
+        use std::path::Path;
+        for ext in ["ttpf", "png", "jpg", "jpeg", "dds", "bik", "bk2", "wem", "bnk", "xml", "pri", "config", "alignmentchunk"] {
+            assert!(!super::may_hold_shaders(Path::new(&format!("asset.{ext}"))));
+            assert!(!super::may_hold_shaders(Path::new(&format!("asset.{}", ext.to_ascii_uppercase()))));
+        }
+        for path in ["game.exe", "chunk.bin", "shader.pack", "no-extension"] {
+            assert!(super::may_hold_shaders(Path::new(path)));
+        }
+    }
+
+    /// A panic in one translation is its failure, with what it said.
+    #[test]
+    fn a_panicking_translation_is_a_failure() {
+        let got: Result<bool, String> = super::contain_panic(|| panic!("boom"));
+        assert_eq!(got, Err("translation panicked: boom".to_owned()));
+        assert_eq!(super::contain_panic(|| Ok::<_, String>(true)), Ok(true));
+    }
+
     use super::*;
 
     /// 100 a second for ten seconds, then 10 a second: the ETA is the

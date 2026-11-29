@@ -60,6 +60,11 @@ pub(super) struct Job {
     cuts: Vec<usize>,
     /// The value signalled behind the lists.
     fence: u64,
+    /// Fences the queue waits for before the lists: fills done on threads
+    /// of their own for this submission (late fills on learned pages,
+    /// fills made beside it). Put on the queue here, in send order, so a
+    /// wait never lands ahead of an earlier job's lists that it depends on.
+    waits: Vec<(ID3D12Fence, u64)>,
     /// The card plan's number of the submission, 0 when it has none; only
     /// used to check the order the jobs come in.
     sent_as: u64,
@@ -82,11 +87,18 @@ impl Job {
             lists,
             cuts,
             fence,
+            waits: Vec::new(),
             sent_as,
             signalled: false,
             #[cfg(feature = "diagnostics")]
             timeline: None,
         }
+    }
+
+    /// Adds fences the queue waits for ahead of the lists ([`Job::waits`]).
+    pub(super) fn waiting(mut self, waits: Vec<(ID3D12Fence, u64)>) -> Job {
+        self.waits = waits;
+        self
     }
 
     /// Notes what the timeline records when the lists are sent.
@@ -102,8 +114,19 @@ impl Job {
     pub(super) fn run(&mut self, host: &Host) -> windows::core::Result<()> {
         // SAFETY: closed lists; the fence is ours.
         let signal = unsafe {
+            // The fills this submission's lists stand behind, done on
+            // threads of their own: a failed wait would let the lists read
+            // bytes that are not there yet.
+            for (fence, value) in &self.waits {
+                if let Err(e) = host.queue.Wait(fence, *value) {
+                    fail(format_args!("a submission could not wait for its fills done on another thread ({e})"));
+                }
+            }
             let mut from = 0;
             for to in self.cuts.iter().copied().chain([self.lists.len()]) {
+                // Memory asked to be resident later (`VICTORY_RESIDENT_LATER`)
+                // is waited for on the card before lists that may use it.
+                super::before_send(&host.queue);
                 host.queue.ExecuteCommandLists(&self.lists[from..to]);
                 from = to;
             }

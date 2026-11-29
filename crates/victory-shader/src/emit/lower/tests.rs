@@ -1,14 +1,214 @@
-//! The lowering's own tests, a child module of `lower.rs` (`lower::tests`)
-//! kept in a file of its own so the translator's one file stays under the
-//! repository's size limit.
-
-use super::{Lowered, Numeric, Parts, buffer_format, half_shift, lower};
+use super::{Lowered, Numeric, Parts, buffer_format, code_table_start, half_shift, lower};
+use super::super::bitcode::pred;
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
 };
-use crate::{io, ir, resource, structure};
+use crate::{io, ir, resource, spill, structure};
 
 const S_ENDPGM: u32 = 0xBF81_0000;
+
+thread_local! {
+    pub(super) static INSPECT_OFFSETS: std::cell::Cell<Option<fn(&super::super::bitcode::Module)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+
+/// A program's constant table starts after its instructions, unless a
+/// load at a fixed offset reads below that.
+#[test]
+fn the_code_table_starts_after_the_instructions() {
+    // s_nop 0, s_endpgm, then 1,000 dwords of constants.
+    let mut words = vec![0xBF80_0000, S_ENDPGM];
+    words.extend(0..1000u32);
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let p = ir::build(&code, false, 256).unwrap();
+    let at = |offset: u32, dynamic: bool| resource::Address {
+        param: resource::CODE,
+        offset,
+        dynamic: dynamic.then_some(ir::Value(0)),
+        dynamic2: None,
+    };
+    let (computed, fixed_after, fixed_inside) = (at(0, true), at(12, false), at(4, false));
+    // A load at a computed offset from the code's start: the table is
+    // the constants only, not the whole program.
+    assert_eq!(code_table_start(&p, &[&computed], 0), 8);
+    assert_eq!(code_table_start(&p, &[&computed, &fixed_after], 0), 8);
+    // A load at a fixed offset inside the instructions keeps the start.
+    assert_eq!(code_table_start(&p, &[&computed, &fixed_inside], 0), 0);
+    // Loads past the instructions only: from the lowest of them.
+    assert_eq!(code_table_start(&p, &[&fixed_after], 12), 12);
+}
+
+/// A 128-thread group whose divergent region both reads and writes LDS. With that branch
+/// taken by both halves of a wave, the program lowers to wave 32 and the LDS sites meet
+/// per wave. Without the branch marked, no meet is emitted in the divergent block.
+#[test]
+fn half_meet_orders_a_128_thread_lds_region() {
+    let words = [
+        0x7E02_0281, // v_mov_b32 v1, 1
+        0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0004, // s_cbranch_execz past the LDS pair
+        0x36 << 26 | 0x0D << 18, // ds_write_b32
+        1 << 8 | 1,
+        0x36 << 26 | 0x36 << 18, // ds_read_b32
+        2 << 24 | 1,
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        S_ENDPGM,
+    ];
+    let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 16,
+        layout: vec![RootParam {
+            root: RootType::Constants,
+            table_offset_dwords: 0,
+            sgprs: 2,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 1 << 15 | 2 << 1,
+            threads: [128, 1, 1],
+        }),
+        code,
+    };
+    let p = ir::build(&native.code, true, 16).unwrap();
+    let lds_blocks: Vec<usize> = p
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| {
+            b.insts.iter().any(|i| i.name() == "ds_write_b32" || i.name() == "ds_read_b32")
+        })
+        .map(|(i, _)| i)
+        .collect();
+    assert!(!lds_blocks.is_empty(), "the LDS pair did not decode");
+    let branch = p
+        .blocks
+        .iter()
+        .position(|b| b.insts.iter().any(|i| i.name() == "s_cbranch_execz"))
+        .unwrap();
+    let mut wide = std::collections::HashSet::new();
+    wide.insert(branch);
+    let st = structure::structure_wide(&p, &wide).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let was = super::TEST_HOST_WAVE.replace(Some(32));
+    let lowered = super::with_half_meets(|| {
+        lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        })
+    });
+    super::TEST_HOST_WAVE.set(was);
+    let lowered = lowered.expect("wave 32 with a per-wave meet");
+    assert_eq!(lowered.wave_size, Some(32));
+    assert!(lowered.half_meets >= 1, "the LDS region did not meet per wave");
+    assert!(lowered.group_barriers >= 1, "the entry lost its group barrier");
+    for b in &lds_blocks {
+        assert!(
+            !lowered.group_sync_blocks.contains(b),
+            "a group barrier landed inside the divergent LDS block {b}"
+        );
+    }
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let was = super::TEST_HOST_WAVE.replace(Some(32));
+    let plain = super::with_half_meets(|| {
+        lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        })
+    });
+    super::TEST_HOST_WAVE.set(was);
+    match plain {
+        Ok(l) => assert_eq!(l.half_meets, 0, "a meet was emitted where a half may not arrive"),
+        Err(e) => {
+            let crate::ShaderError::Unsupported { what, .. } = e else {
+                panic!("unexpected {e}");
+            };
+            assert!(
+                what == "a half-meet where not every lane runs"
+                    || what == "no wave32 lowering for this wave64 program"
+                    || what.ends_with("where not every lane runs"),
+                "unexpected refusal: {what}"
+            );
+        }
+    }
+}
+
+#[test]
+fn whole_wave_sections_reject_side_effects() {
+    let save = 0xBE86_3DC1; // s_or_saveexec_b32 s6, -1
+    let restore = 0xBEFE_0306; // s_mov_b32 exec_lo, s6
+    let barrier = [0xBF8A_0000]; // s_barrier
+    let store = [0xE070_0000, 0x8002_0000]; // buffer_store_dword v0, off, s[8:11], 0
+    let mov = 0x7E00_0301; // v_mov_b32 v0, v1
+    let load_lds = [0xE031_0000, 0x8002_0000]; // buffer_load_dword to LDS
+
+    for effect in [barrier.as_slice(), store.as_slice()] {
+        let outside = [&[mov, save, restore], effect].concat();
+        lowers_valu(&outside).unwrap();
+
+        let inside = [&[mov, save], effect, &[restore]].concat();
+        let error = lowers_valu(&inside).expect_err("the translator cannot preserve this effect");
+        assert!(
+            matches!(
+                error,
+                crate::ShaderError::Unsupported {
+                    offset: 36,
+                    what: "a side effect in a whole-wave section",
+                }
+            ),
+            "{error}"
+        );
+    }
+    assert!(matches!(
+        lowers_valu(&[mov, save, load_lds[0], load_lds[1], restore]),
+        Err(crate::ShaderError::Unsupported {
+            offset: 36,
+            what: "a side effect in a whole-wave section",
+        })
+    ));
+}
+
+#[test]
+fn global_loads_into_lds_are_side_effects() {
+    let words: [u32; 8] = [
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0xBE84_0380, // s_mov_b32 s4, 0
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xBE86_3DC1, // s_or_saveexec_b32 s6, -1
+        0xDC30_A400,
+        0x0004_0002, // global_load_dword v2, s[4:5] inst_offset:1024 lds
+        0xBEFE_0306, // s_mov_b32 exec_lo, s6
+        S_ENDPGM,
+    ];
+    let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let program = crate::ir::build(&code, false, 256).unwrap();
+    let load = &program.blocks[0].insts[4];
+    assert!(matches!(load.fields, crate::gfx10::Fields::Flat { lds: true, .. }));
+    assert!(super::whole_wave_side_effect(load));
+}
 
 #[test]
 fn packed_pixel_inputs_find_their_second_row() {
@@ -214,6 +414,97 @@ fn lower_wave(
     })
 }
 
+/// Lowers a compute program that reads a root UAV descriptor from the
+/// spilled user-data table and indexes it with the lane's v0. The
+/// descriptor's dword 2 is `records`, dword 3 is `word3`; `idxen` selects
+/// the index-only form rather than an offset-only one.
+fn lower_spilled_root_buffer(
+    records: u32,
+    word3: u32,
+    idxen: bool,
+) -> Result<Lowered, crate::ShaderError> {
+    let words = vec![
+        0x8703_FF01,
+        0x0000_00FF, // s_and_b32 s3, s1, 0xff
+        0xBE82_0300, // s_mov_b32 s2, s0
+        0xF404_0001,
+        0xFA00_0000, // s_load_dwordx2 s[0:1], s[2:3], 0
+        0xBE80_03FF | 18 << 16,
+        records, // s_mov_b32 s18, records
+        0xBE80_03FF | 19 << 16,
+        word3, // s_mov_b32 s19, word3
+        if idxen { 0xE030_2000 } else { 0xE030_1000 },
+        0x8004_0100, // buffer_load_dword v1, v0, s[16:19], idxen or offen
+        0xD834_0000,
+        0x0000_0100, // ds_write_b32 v0, v1
+        S_ENDPGM,
+    ];
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 256,
+        layout: vec![RootParam {
+            sgprs: 2,
+            ..root(RootType::Descriptor, 16, 0)
+        }],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Descriptor,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 4,
+            dwords: 4,
+            user_data: 16,
+            slot: 0,
+        }],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 1 << 15 | 2 << 1 | 1 << 7,
+            threads: [1, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = spill::build(&native)?;
+    let st = structure::structure(&p)?;
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+    let io = io::raise(&p, &native)?;
+    lower(&Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+    })
+}
+
+fn iult_count(l: &Lowered) -> usize {
+    l.cmp_preds.iter().filter(|&&p| p == pred::IULT).count()
+}
+
+#[test]
+fn oob_select_one_checks_only_indexed_elements_past_num_records() {
+    let oob_select_one = 1 << 28;
+    let checked = lower_spilled_root_buffer(4, oob_select_one, true).unwrap();
+    let other_mode = lower_spilled_root_buffer(4, 0, true).unwrap();
+    let offset_only = lower_spilled_root_buffer(4, oob_select_one, false).unwrap();
+    assert_eq!(
+        iult_count(&checked),
+        iult_count(&other_mode) + 1,
+        "OOB_SELECT 1 idxen adds the element check"
+    );
+    assert_eq!(
+        iult_count(&checked),
+        iult_count(&offset_only) + 1,
+        "an offset-only access has no element to check"
+    );
+    // The out-of-range address and its high half are replaced with zero.
+    assert_eq!(checked.selects, other_mode.selects + 2);
+    assert_eq!(checked.selects, offset_only.selects + 2);
+}
+
 /// Root parameter `slot` in user SGPRs from `user_data` on.
 fn root(root: RootType, user_data: u8, slot: u8) -> RootParam {
     RootParam {
@@ -226,10 +517,96 @@ fn root(root: RootType, user_data: u8, slot: u8) -> RootParam {
     }
 }
 
+#[test]
+fn scalar_table_load_uses_the_base_index_and_computed_soffset() {
+    // User data: table byte base 160, base index 2, soffset index 3.
+    INSPECT_OFFSETS.set(Some(|m| {
+        let slots: Vec<_> = m
+            .call_args("dx.op.createHandleFromHeap")
+            .map(|args| m.address_value(args[1], &[160, 2, 3]))
+            .collect();
+        // The loads' handle, and since #559 the size query's own one at the same index.
+        assert!(!slots.is_empty());
+        assert!(slots.iter().all(|&s| s == Some((160 + (2 << 5) + (3 << 5) + 32) >> 5)), "{slots:?}");
+    }));
+    lower_with(
+        &resource::tests::TWO_TERM_TABLE_LOAD,
+        vec![
+            root(RootType::Table, 0, 0),
+            RootParam {
+                sgprs: 2,
+                ..root(RootType::Constants, 1, 1)
+            },
+        ],
+        vec![UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        }],
+    )
+    .unwrap();
+    assert!(INSPECT_OFFSETS.get().is_none());
+}
+
+#[test]
+fn global_load_adds_the_root_view_index_and_computed_vgpr_offset() {
+    let words = [
+        0x8F06_8202, // s_lshl_b32 s6, s2, 2
+        0x8004_0600, // s_add_u32 s4, s0, s6
+        0x8205_8001, // s_addc_u32 s5, s1, 0
+        0x7E02_0203, // v_mov_b32 v1, s3
+        0x3402_0282, // v_lshlrev_b32 v1, 2, v1
+        0xDC30_800C,
+        0x0204_0001, // global_load_dword v2, v1, s[4:5] offset:12
+        0xD834_0000,
+        0x0000_0200, // ds_write_b32 v0, v2
+        S_ENDPGM,
+    ];
+    INSPECT_OFFSETS.set(Some(|m| {
+        let bytes: Vec<_> = m
+            .call_args("dx.op.rawBufferLoad.f32")
+            .map(|args| m.address_value(args[2], &[0, 0, 7, 11]))
+            .collect();
+        assert_eq!(bytes, [Some((7 << 2) + (11 << 2) + 12)]);
+    }));
+    let lowered = lower_with(
+        &words,
+        vec![
+            root(RootType::Descriptor, 0, 0),
+            RootParam {
+                sgprs: 2,
+                ..root(RootType::Constants, 2, 1)
+            },
+        ],
+        vec![UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Descriptor,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        }],
+    )
+    .unwrap();
+    assert_eq!(lowered.root_srvs, [0]);
+    assert!(INSPECT_OFFSETS.get().is_none());
+}
+
 /// Lowers a one-thread compute program that copies four root constants
 /// (s0..s3) into v1..v4, runs `body`, and stores v0 to a raw buffer from a
 /// descriptor table, so the vector instructions in `body` have an effect.
 fn lowers_valu(body: &[u32]) -> Result<(), crate::ShaderError> {
+    lower_valu(body).map(|_| ())
+}
+
+fn lower_valu(body: &[u32]) -> Result<Lowered, crate::ShaderError> {
     let mut words = vec![
         0xBE85_0380, // s_mov_b32 s5, 0
         0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0
@@ -262,7 +639,18 @@ fn lowers_valu(body: &[u32]) -> Result<(), crate::ShaderError> {
         vec![constants, root(RootType::Table, 4, 1)],
         vec![buffer],
     )
-    .map(|_| ())
+}
+
+#[test]
+fn whole_wave_round_mode_changes_the_later_conversion() {
+    let save = 0xBE86_3DC1;
+    let restore = 0xBEFE_0306;
+    let convert = 0x7E00_1501; // v_cvt_f16_f32 v0, v1
+    let rtz = 0xBFA4_000C;
+    let nearest = 0xBFA4_0000;
+    let toward_zero = lower_valu(&[save, rtz, restore, convert]).unwrap().dxil;
+    let round_to_nearest = lower_valu(&[save, nearest, restore, convert]).unwrap().dxil;
+    assert_ne!(toward_zero, round_to_nearest);
 }
 
 #[test]
@@ -662,6 +1050,96 @@ fn small_floats_widen_as_halves() {
     assert!(f10(0x3FF).is_nan());
     // A 16-bit float is a half already, sign included.
     assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
+}
+
+#[test]
+fn sdwa_16bit_reserved_dst_unused_is_refused() {
+    for dst_sel in [4u32, 5] {
+        // v_cvt_i16_f16_sdwa v1, v0 dst_sel:{WORD_0,WORD_1} dst_unused:3 (reserved);
+        // ds_write_b32 v0, v1 to keep v1 live.
+        let sdwa_ext = (dst_sel << 8) | (3 << 11) | (4 << 16);
+        let words = [
+            0x7E02_A6F9, // v_cvt_i16_f16 v1, sdwa
+            sdwa_ext,
+            0xD834_0000,
+            0x0000_0100, // ds_write_b32 v0, v1
+            S_ENDPGM,
+        ];
+        let err = lowers(&words, 1 << 15).expect_err("reserved dst_unused must fail");
+        assert!(
+            matches!(
+                err,
+                crate::ShaderError::Unsupported {
+                    what: "an SDWA destination of a 16-bit operation",
+                    ..
+                }
+            ),
+            "unexpected error for dst_sel={dst_sel}: {err}"
+        );
+    }
+}
+
+#[test]
+fn divergent_broadcast_quad_read_is_guarded() {
+    use super::Lower;
+
+    let words = [
+        0x7E02_0281, // v_mov_b32 v1, 1
+        0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0001, // s_cbranch_execz the one-word divergent body
+        0x7E04_0282, // v_mov_b32 v2, 1
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        S_ENDPGM,
+    ];
+    let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let native = NativeProgram {
+        stage: HwStage::Ps,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Ps {
+            inputs: vec![],
+            input_addr: 0,
+            db_shader_control: 0,
+            patches: vec![],
+        },
+        code,
+    };
+    let p = ir::build(&native.code, false, 16).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let all = super::all_lane_blocks(&st).expect("a structured program");
+    let divergent = all.iter().position(|&a| !a).expect("a divergent block");
+    let plain = all.iter().position(|&a| a).expect("a full-lane block");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let parts = Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+    };
+    let bad = std::collections::HashMap::new();
+    let mut l = Lower::new(&parts, &bad, None);
+    let ballot = "dx.op.waveActiveBallot";
+
+    // A one-source broadcast in a block not every lane runs takes the guard.
+    l.cur_ir = divergent;
+    let x = l.s.m.i32(7);
+    l.quad_read(x, [1, 1, 1, 1]);
+    assert_eq!(l.s.m.call_args(ballot).count(), 1, "the broadcast skipped the guard");
+
+    // The identity fast path in a block every lane runs stays unguarded.
+    l.cur_ir = plain;
+    let x = l.s.m.i32(7);
+    l.quad_read(x, [0, 1, 2, 3]);
+    assert_eq!(l.s.m.call_args(ballot).count(), 1, "the identity path added a guard");
 }
 
 /// Lowers a pixel program that exports `v0..v3` to render target 0 in

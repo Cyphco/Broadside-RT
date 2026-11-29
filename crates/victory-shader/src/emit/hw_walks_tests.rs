@@ -1117,7 +1117,7 @@ fn check_guided_counts_a_guided_walk_the_titles_on_the_card() {
                 roots: vec![
                     (0, Root::Constants(constants)),
                     (1, Root::View { srv: true, data: table.clone() }),
-                    (2, Root::Uav(super::RT_COUNTS * 2)),
+                    (2, Root::Uav(vec![0; (super::RT_COUNTS * 2) as usize])),
                 ],
                 views: &views,
                 samplers: &[],

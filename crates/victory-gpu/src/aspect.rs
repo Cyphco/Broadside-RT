@@ -2,7 +2,7 @@
 //! copies of them go up.
 //!
 //! The title (Xbox code) writes a fresh view projection into its memory every
-//! frame and the runtime copies it up (`crate::shadow::copy_all`). RAGE bakes
+//! frame and the runtime copies it up (`crate::shadow::tune_aspect`). RAGE bakes
 //! the display aspect into the matrix (`_11` over `_22`), so the honest wide
 //! fix is not stretching pixels: it is rewriting `_11` while the bytes still
 //! lie in title memory. Everything downstream — depth, screen-space work, the

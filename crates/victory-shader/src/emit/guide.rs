@@ -781,7 +781,7 @@ impl<'a> Lower<'a> {
     /// ([`Lower::bvh_memory`]), every lane in the block running. Goes on in
     /// another block.
     fn hw_node(&mut self, low: V, high: V) -> (NodeAt, V) {
-        let (handle, byte, mapped) = self.bvh_memory(low, high, None);
+        let (handle, byte, mapped) = self.bvh_memory(low, high, None, false);
         (NodeAt::Memory { handle, byte, low, high, mapped }, mapped)
     }
 
