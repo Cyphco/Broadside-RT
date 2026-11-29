@@ -180,6 +180,10 @@ The numbers behind each choice are in [docs/findings.md](docs/findings.md). How 
 
 ## Building it
 
+**Which branch:** `main` is the last build that was run in the game and released; build from it if you
+want something that works. `dev` takes every change as it lands and can be broken on any given hour:
+`git checkout dev` only if you want the newest work and will report what breaks.
+
 ```powershell
 git clone https://github.com/Kemerd/Broadside-RT
 cd Broadside-RT
