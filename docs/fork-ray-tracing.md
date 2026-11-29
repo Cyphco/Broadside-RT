@@ -22,6 +22,14 @@ tracing cores"). Built and unit-tested, its pieces run on the card; in the
 game's runs so far every world top level got the veto, so the card's walks
 have not been measured yet. Off by default.
 
+Status, 2026-11-29: **`VICTORY_RT_HW=native`**, `native-card` and
+`check-native` (with `VICTORY_RT_NATIVE=1`) have the card drive each lane
+walk (a trace of every triangle the ray crosses, each handed to the title's
+own loop to decide) and decide on the card, by a seal written in list order,
+which top levels may be traced (below, "The native walk" and "The seal").
+Coded and unit-tested; no run has used them, so nothing about their speed,
+their hit counts or their picture is known. Off by default.
+
 ## What the title does
 
 The title's indirect light (probes, bounce, reflections) and the
@@ -423,7 +431,8 @@ dispatches, faults and what came.
 Read at start: the translator is told at device creation, and its answer
 keys the shader cache. Without `VICTORY_RT_NATIVE` or the tier it says so
 once and the walks stay emulated. Off, nothing is built or bound and every
-program translates byte for byte as before.
+program translates byte for byte as before. `VICTORY_RT_HW_MASK=1` (off,
+native modes only) is the native modes' other switch.
 
 ### The modes
 
@@ -434,13 +443,28 @@ program translates byte for byte as before.
 | BOUND ONLY | `bound` | `RAY_QUERY_BOUND` 3 | the bound alone, exactly as ON first shipped (8c1286e): the baseline ON is measured against |
 | CHECK (SLOW) | `check` | `RAY_QUERY_CHECK` 2 | traces as the bound does, never begins past the origin, counts what the bound and the miss end would change |
 | CHECK GUIDED (SLOW) | `check-guided` | `RAY_QUERY_CHECK_GUIDED` 4 | as ON, but a guided walk that is done goes on as the title's whole walk, and counts where the two part |
+| (no F1 value yet) | `native` | `RAY_QUERY_NATIVE` 5 | each lane walk is driven by the card: one trace with every triangle a candidate, each handed to the title's own loop; the handed leaf gets the title's own triangle test. Wave walks as ON, traced only where the seal says whole |
+| (no F1 value yet) | `native-card` | `RAY_QUERY_NATIVE_CARD` 6 | as `native`, the handed leaf's answer made from the card's distance, barycentrics and face |
+| (no F1 value yet) | `check-native` | `RAY_QUERY_CHECK_NATIVE` 7 | as `native`, then the title's whole walk runs behind the driven one and both are counted. Slow |
+
+`VICTORY_RT_HW_MASK=1` (off, read once with `asked_for!`) or's
+`RAY_QUERY_MASKED` (0x100) into the word of a native mode: the trace is to use
+the walk's own instance mask where one is recognised. The recognition is not
+built yet, so the word changes the shader cache's key and nothing else
+("The native walk", "The mask"). Any other mode drops it. The F1 menu has no
+row for the three native values or the mask: they are set with `-More @{
+VICTORY_RT_NATIVE = '1'; VICTORY_RT_HW = 'native' }` (the launcher clears the shell's `VICTORY_*`).
 
 BOUND and CHECK are pinned byte for byte by the lowering tests
 (`hw_walks_tests.rs`: `bound_alone_is_the_walk_first_shipped_byte_for_byte`,
 and the CHECK pin in the miss end's test), so a change to ON never moves
-the baseline. The host side (`rt.rs`, `parse_mode`) builds and binds the
-same structures in the four modes that are not OFF; only the lowering and
-the counts buffer differ. The shader cache keys on the mode
+the baseline, and every older value of the switch lowers as it did. The host
+side (`rt.rs`, `parse_mode`) builds and binds the same structures in the
+seven modes that are not OFF; the lowering and the counts buffer differ, and
+the native modes add the seal's passes and memory, the lookup table's tag, the
+rows of `TopSlots::table_native` and the other record order of
+`card::record_native` ("The seal"). `parse_mode` ignores case and takes the
+dash as written. The shader cache keys on the mode
 (`host_settings()[4]`) and on the translator's source, so a build with
 changed walks translates every program again on its first run.
 
@@ -890,9 +914,10 @@ next build there, an update included, makes and fills one anew instead of
 keeping memory nobody filled. Written and read as a raw UAV, as the copies
 of title memory are: the one state the buffer is promoted to in a
 submission serves the pass and the walks, and the pass's closing UAV
-barrier orders them. Only ON and CHECK GUIDED make tables and record the
-pass; BOUND ONLY and CHECK build none, so their `hw bottom` time is the
-builds alone.
+barrier orders them. Only ON, CHECK GUIDED and the three native modes make
+tables and record the pass; BOUND ONLY and CHECK build none, so their `hw
+bottom` time is the builds alone. In the native modes the buffer is
+`SEAL_BYTES` longer, after the tables (see "The seal").
 
 A table can be stale (its memory held another table until its pass runs)
 or have entries left at `NO_LEAF` (a page with no copy when the pass ran),
@@ -923,7 +948,8 @@ and `guide.rs` (whose module documentation has the state tables):
   triangle committed as found (FORCE_OPAQUE), no face culled, from 0 to the
   ray's extent; the veto committed at 0. A ray whose origin or direction is
   not finite, whose direction is zero or whose extent is not above 0 is not
-  traced. Outside the check modes the rows are read once a walk, at its
+  traced (the native modes' lane walks trace differently: "The native walk").
+  Outside the check modes the rows are read once a walk, at its
   root; a walk with no row, or whose ray cannot be traced, is marked
   unassisted, and its later node tests, the bottom levels' too, read only
   the lane's slot and start.
@@ -1012,6 +1038,374 @@ and `guide.rs` (whose module documentation has the state tables):
   slots (nothing traces, the walk is as before) while the memory is not
   ready, the structures were turned off or the heap has no run free.
 
+### The native walk (`VICTORY_RT_HW=native`, `native-card`, `check-native`)
+
+`crates/victory-shader/src/emit/native.rs`, with `bvh::native_box` and
+`bvh::native_triangle` as its reference (the tests run both and compare
+them value for value). Everything below is what the code does; nothing in
+it has run in the game yet (see "Not yet measured" at the end of this
+section).
+
+The guided lane walk above asks the card where the nearest hit is. The
+native walk asks it for every triangle the ray crosses, one at a time, and
+lets the title's own loop decide each. The title's lane walk is one loop
+around one node test: a box test answers up to four child pointers, the
+title takes the first, pushes the others, and takes a triangle before a box.
+A pointer of kind 6 (an instance) is answered all ones by the node test and
+the title enters the instance itself (its mask test, its transform, the
+bottom level's root). So the walk is steered by the answers of its box tests
+alone:
+
+1. The first box test of a walk looks the node up in the slot table's rows
+   (as the other walks do), reads the slot's word of the seal ("The seal"
+   below) and, if the row holds the node, the word says whole with the row's
+   start and the ray is finite, traces the top level's structure once with a
+   second ray query made with `FORCE_NON_OPAQUE`: the card commits nothing by
+   itself, every triangle the ray crosses is a candidate at a `Proceed`.
+   Mask 0xFF, no ray flags, from 0 to the extent the title tests boxes to.
+2. Each candidate is resolved against the title's own top level with the
+   loads and checks the guided walk makes for a committed hit
+   (`Lower::hw_resolve`, on the candidate's accessors): the title's instance
+   pointer, the top root's pointer, the bottom root's address and pointer,
+   and the leaf. It is then handed to the title as the answer of its box
+   tests: the instance at the top root, the leaf at the bottom root.
+3. The title's own mask test, transform, culling, opacity rule, candidate
+   block and commit run on what it is handed and decide. No lane of such a
+   walk tests a box of the title's tree.
+4. When the title's extent shortened since the hand-over, at the candidate's
+   end or nearer (`bvh::arrived`), the card is told
+   (`CommitNonOpaqueTriangleHit`) and `Proceed` runs again. A commit that is
+   not passed on only costs rounds; one passed on wrongly would hide nearer
+   triangles.
+5. A walk ends on the card only when `Proceed` returns false. A miss is never
+   inferred from anything else.
+
+A candidate the title declines costs its own rounds, never a walk. A walk the
+card cannot drive (no row, a slot the seal does not call whole, a ray the card
+cannot be given, a procedural candidate, a candidate that does not resolve to
+a leaf of the title's) becomes the title's own walk from the origin, as every
+lane walk is with the switch off.
+
+The wave walks (the shadow traces, the shared visibility buffer, the screen
+probes' binning, the distant shadows) are not driven. They keep what the
+guided modes give them, the miss end and the bound, and are traced only where
+the seal says their slot is whole: a wave walk whose row holds its node and
+whose slot word does not say whole runs as the console's and is counted
+`NOT_WHOLE`, once.
+
+What a lane keeps, per lane, as private globals made in the entry block:
+`walk_nat_state` (below), `walk_nat_cur` (the instance the title is inside),
+`walk_nat_skip` (the instance it declined last: one is remembered, so two
+declined in turn cost the rounds of each), `walk_nat_index` (the waiting
+candidate's instance), `walk_nat_bottom` (the bottom root's pointer as the
+title pushes it), `walk_nat_head_lo/hi` (the top level's header address, the
+row's start) and `walk_nat_tri_lo/hi` (the handed leaf's node, with the half
+or'ed into the low dword). It shares with the guided walk the leaves' view,
+the extent at hand-over, the roots, the instance and the leaf. A new walk's
+reset stores `START` and clears the instance, the declined instance and the
+handed leaf.
+
+#### The lane's states (`bvh::NAT_*`)
+
+| value | name | meaning |
+|---|---|---|
+| 0 | `START` | the walk was reset and has tested no node |
+| 1 | `TOP` | a candidate is waiting; the title is on its way back to the top root |
+| 2 | `ENTER` | the candidate's instance was handed over at the top root |
+| 3 | `LEAF` | the candidate's leaf was handed over at the bottom root |
+| 4 | `DONE` | the card has no more candidates |
+| 5 | `OWN` | the title's own walk, untouched, from the origin |
+| 6 | `AFTER` | `check-native` only: the driven walk is done and the title's own walk runs on to be counted |
+
+#### The box test
+
+"The step" is `Proceed` in a loop: false is no candidate; true and procedural
+is an anomaly; true and the candidate's instance equals the lane's `skip` is
+`Proceed` again; else the candidate is resolved. A node that is both roots
+counts as the top root. Where the tested node is (the top root kept at the
+trace, the bottom root kept at the last resolve, or elsewhere) is worked out
+from the variables as they were on entry.
+
+| state | node | what the card does | answer | next state |
+|---|---|---|---|---|
+| `START` | any | the rows, the seal and the ray as above; trace once; the step | not traced: the title's box test; anomaly: the title's box test; no candidate: four `NONE` (`check-native`: the title's box test); candidate: `[instance, root pointer, NONE, NONE]` | `OWN` / `OWN` / `DONE` (`AFTER`) / `ENTER` |
+| `TOP` | top root | nothing | `[instance, root pointer, NONE, NONE]` | `ENTER` |
+| `ENTER` | bottom root | nothing | `[leaf, bottom pointer, NONE, NONE]`; the lane keeps the candidate's instance as the one it is inside and the ray's extent as the extent at hand-over | `LEAF` |
+| `ENTER` | top root | the title would not enter the instance: `skip` is its index, then the step | as `LEAF` at the top root | |
+| `LEAF` | bottom root | if `bvh::arrived(extent, extent at hand-over, hw_end(candidate t))`: commit; then the step | a candidate of the instance the title is inside: `[leaf, bottom pointer, NONE, NONE]`, extent at hand-over kept again; any other candidate, none, or an anomaly: four `NONE` | `LEAF` / `TOP` / `DONE` / `OWN` |
+| `LEAF` | top root | the same commit test, then the step | candidate: `[instance, root pointer, NONE, NONE]`; none: four `NONE` (`check-native`: the title's box test); anomaly: the title's box test | `ENTER` / `DONE` (`AFTER`) / `OWN` |
+| `DONE` | top root | nothing | four `NONE` (`check-native`: the title's box test) | `DONE` (`AFTER`) |
+| `DONE` | elsewhere | nothing | four `NONE` | `DONE` |
+| `OWN`, `AFTER` | any | nothing | the title's box test from the origin | same |
+| `TOP`, `ENTER`, `LEAF` | a node not in the rows above | nothing | the title's box test (counted `NAT_OWN`) | `OWN` |
+
+#### The triangle test
+
+| state | node | answer |
+|---|---|---|
+| `START`, `OWN`, `AFTER` | any | the title's own test |
+| `LEAF` | the handed leaf's node, the half the card presented | `native`, `check-native`: the title's own test. `native-card`: `(s*t, s, s*u, s*v)` as float bits, with `t` = `CandidateTriangleRayT`, `(u, v)` = `CandidateTriangleBarycentrics`, `s` = +1.0 for `CandidateTriangleFrontFace`, else -1.0 |
+| `TOP`, `ENTER`, `LEAF`, `DONE` | any other | `bvh::MISS` |
+
+Kinds 6 and 7 never reach either table: the node test answers them all ones
+before the branches, as it does in every mode.
+
+The tables hold kind-0 entries and the title tests the second triangle of a
+pair itself after the first, so the half the card did not present is answered
+a miss. If the ray crosses both halves the card presents two candidates and
+each is handed over on its own, so each triangle runs the title's candidate
+block exactly once.
+
+`native-card` is separate because its numbers have not been compared with the
+title's in a run. The title's denominator is positive for what DXR calls front
+facing in an instance without the counter-clockwise flag, and dividing by plus
+or minus 1.0 is exact, so t, I and J would be the card's bits; I and J weigh
+the triangle's second and third vertices as DXR's barycentrics do. Both rest on
+`check-guided`'s `FACING_OFF` and `UV_OFF`, which no run has read. `native`
+hands the title's own test the same leaf and does not depend on them.
+
+A walk the title ends itself (a program that accepts its first hit) just stops
+asking. The query is left as it is; the next walk's reset starts over.
+
+#### The mask, `VICTORY_RT_HW_MASK=1` (off by default, read once with `asked_for!`)
+
+The switch is for the native modes alone: with one of them it or's
+`RAY_QUERY_MASKED` (0x100) into the mode word the translator is told
+(`walks_asked`; the word keys the shader cache), and in every other mode it is
+dropped. **The recognition of the walk's own instance mask is not in the tree
+this was written on.** `Lower::nat_mask` answers 0xFF whatever the word says,
+so with the switch set the trace is the unmasked one and a run differs only in
+its cache key; `MASK_WRONG` is declared and never counted, so it reads 0. When
+the recognition lands, the same switch and count take effect without another
+host change.
+
+#### What a driven walk costs (derived, not measured)
+
+Rounds: an instance run is 3 node tests (the top root, the instance node, the
+closing bottom root), a candidate is 2 (its leaf and the bottom root; 3 when
+it is the second half of a pair), and one closes at the top root: `2c + 3k + 1`
+for c candidates and k instance runs a walk. A miss is 1. The title's own walk
+of the same ray is the emulated R, about 40 to 80 node tests by a guess that
+no log has measured, so a driven walk takes fewer rounds while c stays below
+about 20 to 38, and halves the memory accesses while c stays below about 6 to
+11. c and k are in no log yet; `leaf given` over `native` and `rounds` over
+`native` in a `check-native` run measure them. `ROUNDS` does not hold that
+total: it leaves out the walk's first test (in `START`) and the k instance-node
+tests, so it is about 2c + 2k a traced walk, and 0 for a miss. The formula's
+total is `rounds` over `native` plus `entered` over `native` plus 1.
+
+#### Not yet measured
+
+- Every number above, the card's time, and the picture.
+- That the title, given `[leaf, bottom pointer, NONE, NONE]` at a bottom root,
+  tests the leaf first and comes back to the bottom root with the ray still in
+  the instance's space, in every lane walk. Only `[instance, root pointer]` at
+  the top root and `[leaf]` alone at the bottom root have run in the game (the
+  guided walk). `NAT_OWN` and `NATIVE_LOST` show a walk where it does not hold.
+- That the driver presents every triangle in range of a `FORCE_NON_OPAQUE`
+  query exactly once (the card test checks it on two triangles), and what a
+  `Proceed` costs when every triangle is a candidate.
+- That no instance sets a counter-clockwise front face (`native-card`'s sign).
+- Candidate order under the capped counter of the visibility-buffer trace.
+- Whether the title's CPU reads anything the trace programs write.
+
+### The seal (`rt_seal.rs`, the native modes)
+
+In the guided modes the CPU decides which top levels may be traced: a slot's
+row waits for its trust and its late verdict, `stale` takes it back when a
+bottom level it names is built again, and the verdict of the records pass is
+read back up to `HOLD` frames late. The native modes move that decision to the
+card, in the order the title's lists run. Every bottom level of ours has an id
+and a generation, every build, move, copy and let go of one is an item of a
+small pass recorded at its place in the title's list, and the records pass
+writes a slot's word whole only when each record that can be hit names a bottom
+level sealed with the generation the lookup table's tag carries. The CPU
+writes the rows the walks look a top level up by and never reads the seal.
+
+#### Where the bytes are
+
+On the card, in the leaf tables' buffer, after the tables: the buffer is made
+`SEAL_BYTES` (1 MiB) longer in the native modes (`leaves::make_with`), and the
+seal begins at byte `LEAF_TABLE_BYTES` (64 MiB), which is `RT_SEAL_AT` in the
+translator (a `const` assertion in `rt.rs` holds the two equal, and the slot's
+size). The allocator's pool and every table offset are as they were; the
+walks' one view of that buffer (`RT_LEAF_VIEW`) reaches it. Written by passes,
+read by passes and walks, never by the CPU.
+
+```text
+seal byte 0      slot words, 16 slots x 16 bytes: [whole, start low, start high, frame]
+seal byte 4096   bottom words, 65,536 ids x 8 bytes: [generation, named_by]
+```
+
+- A bottom level of ours has a seal id (1 to 65,535; 0 is none) and a 16-bit
+  generation (never 0). A build that is not an update in place takes the id's
+  next generation; an update in place keeps id and generation.
+  `mirror::made` gives a rebuilt entry the id of the one it replaces (same
+  title start); else a new one. No id left: `seal` stays 0, the bottom level
+  is never sealed and its records read as not ours (counted).
+- `tag = id | generation << 16` rides in word 7 of the lookup table's row
+  (`StructureMap::card_table(frame, true)`; it was 0). In the native modes
+  every row of ours is `OURS` whatever `named_from` says: the seal answers
+  "not yet" on the card, in list order.
+- A bottom word equals a generation only after a pass that ran after that
+  build's decode pass and found its decode cell clean.
+- `named_by` is one bit a slot: the slots whose last records pass named that
+  bottom level.
+- A slot word says whole (1) only between its row item and the first thing
+  that takes it back: a record that can be hit and names nothing sealed, or a
+  bottom item of a bottom level the slot named.
+
+The bottom words rely on the buffer starting as the card gives new memory
+(zeros: Direct3D says so for a committed resource made without the
+not-zeroed flag) until an id's first item. The slot words do not, once a row
+item ran. Not seen on the card in a run.
+
+#### The items and the pass
+
+An item is four dwords in root constants (`Item::words`). The pass is
+`rt_seal.rs`'s `card` module: one dispatch takes up to 13 items (`ITEMS`, 56
+root constants and two root UAVs, 60 of the 64 dwords Direct3D allows), a group
+each, one thread. No memory is taken to record it, so recording cannot fail for
+room, and an item is never lost to a full ring.
+
+| kind | dword 0 | dword 1 | dword 2 | dword 3 |
+|---|---|---|---|---|
+| `Bottom` (1) | 1 | id | generation (0 lets it go) | the decode cell's byte, or `NO_CELL` |
+| `Copy` (2) | 2 | id, source id in the high half | generation, source generation in the high half | 0 |
+| `Row` (3) | 3, slot in bits 8 to 15, whole in bit 16 | start low | start high | frame |
+
+- `Bottom`: the id's word is set to the generation if the decode cell is clean
+  (or there is none), else to 0; every slot in its `named_by` is taken back
+  (word 0 cleared) and the bits cleared, whether or not the generation changed.
+  An id of 0 is ignored.
+- `Copy`: as `Bottom`, sealed with its generation only if the source id's word
+  holds the source generation.
+- `Row`: writes the slot's four words (whole, start, frame). A slot at or past
+  `SLOTS` is ignored.
+
+`seal::card::record` records the bottom and copy items first, in dispatches of
+up to 13 with a UAV barrier after each, then the row items the same way, so a
+row is written after every clear of its call. The groups of a dispatch run in
+no order, so `plan` starts a new dispatch where an item touches a word an
+earlier one of the same dispatch touches; the words come out as if the items
+ran one after the other (`reference`, the tests' model of the pass), and for
+one id given twice in a call the last item wins.
+
+#### The records pass in the native modes
+
+`rt_records.rs` compiles its pass twice from one text: `source(native)` writes
+`#define NATIVE 0` or `1` before the body, and the body holds `#if NATIVE` at
+the places that differ. With 0 every line is what it was. With 1 the root
+signature gains the seal (`UAV(u4)`) and two constants (`slot` and a spare),
+`named()` also reads the row's tag, and the veto's box is compiled out. A
+record that names no bottom level goes over as it is. One that names a row of
+ours whose tag's id and generation the seal holds is written with our address
+and contribution and sets the slot's bit in that bottom level's `named_by`. Any
+other record that names a bottom level (id or generation 0, a generation the
+seal does not hold, a row not ours, an address not in the table) is written as
+never hit, and if it can be hit (its mask byte is not 0) the slot's word is
+cleared and the missing count and its cause are counted. The verdict cell and
+the named bits are written as before: the CPU still reads them, late, for the
+stats line and for which bottom levels are idle, and decides nothing with them
+in the native modes.
+
+#### The host
+
+- **The rows the walks read.** `TopSlots::table_native(frame)`: a row `[start
+  low, start high, len, 1]` for a slot that is `tied`, whose last recorded
+  build was made on the card, whose `trusted_from` is not `UNTRUSTED`, and
+  that was built less than `HOLD - 1` (7) frames ago. Kept: `trusted_from`
+  is lost for a build that was not recorded or a spoiled address, and the seal
+  cannot see a build that never ran; and the age, the one rule left between a
+  slot and a bottom level let go without a seal item (free again `HOLD`
+  frames on). It costs help only for a top level the title has not built for
+  seven frames. Not waited for, against `TopSlots::table`: `trusted_from`
+  (the slot word carries the start the walk compares), `stale` (every bottom
+  item takes the slots that named it back, in list order) and the late verdict.
+  `ROWS_LEFT_OUT` is never set in these modes (`publish` skips it), so the
+  stats line's "row left out" count reads 0. A row only says where a top level
+  may be looked for; the slot's word on the card, compared with the row's
+  start in the walk, says whether it may be traced.
+- **Copies.** A compaction that moved ours under a new title address
+  (`sealed_moved`) records a `Copy` item with the entry's own id and generation
+  as both target and source: the pass seals it only if it is sealed now, so a
+  build whose decode cell said wrong stays unsealed instead of being sealed
+  clean by a move. A clone gets a new id and generation and a `Copy` item
+  naming its source's, recorded after the clone itself. Both go through
+  `card::seal_hw` at that place of the title's list.
+- **Let go.** `mirror::let_go` is where every entry that leaves the map ends.
+  In the native modes it queues a `Bottom` item of generation 0 for the next
+  call's seal pass and gives the id back (free again `HOLD` frames on, as the
+  memory is). Queued items go ahead of the next call's own, so an id given out
+  again is sealed last.
+- **Top levels not built on the card.** A top level built from records in
+  upload memory or cloned from the veto gets a `Row` item with whole false.
+  It is never traced in the native modes, and its walks run as the console's.
+- **The passes' failure.** If the seal's pass, the records pass's native
+  variant or the seal's memory cannot be made, no slot word is ever set, no
+  walk traces and every walk runs as the console's; it is said once and a call
+  is recorded as in the older modes (`native_ready`).
+- `waits_ok` in `structures_built_hw` is false for `native` and `native-card`
+  as for `on`: they do not count a difference either, so a refused build stays
+  refused.
+
+#### The order in one builder call (`card::record_native`)
+
+All in one closure at the call's place in the title's list, so no walk runs
+between its steps:
+
+1. A global UAV barrier, after the title's own writes.
+2. The decode pass of every bottom level that has one; the decode ring to the
+   read state.
+3. The bottom builds. A UAV barrier.
+4. The leaves' pass.
+5. Where the title's records now are, for each card top level. One with no
+   place on the card is the veto's clone, and its row item says not whole.
+6. The seal pass: the bottom items (let go since the last call, then this
+   call's builds and updates), a barrier, the row items, a barrier.
+7. The records pass of each card top level, with the seal bound and its slot;
+   the card ring to the read state.
+8. The top builds (or the veto's clone). A UAV barrier.
+9. The rings back to the common state.
+
+In the older order the records pass runs first (before the decode passes and
+the bottom builds), and the leaves' pass runs last, after the top builds and
+the rings, in `structures_hw`. In the native order the leaves' pass runs at
+step 4, before the seal and the top builds, and the records pass must come
+after the seal pass, which must come after the builds' decode pass. `record`'s three parts (the records pass, the
+decode pass and the builds) are functions called in the old order by `record`
+and in this one by `record_native`. A walk recorded between a refit and the
+next build of the top level that names it finds its slot not whole and runs as
+the console's; today's CPU rule gives the same. The order the title records a
+frame in (refits and builds, then top builds, then the walks) is assumed, not
+seen.
+
+#### Invariants the walks rest on
+
+- No top level build in the native modes names a bottom level whose seal word
+  is not its row's generation.
+- No walk traces a slot whose word is not 1 with the row's start.
+- A slot whose word is 1 holds no veto box.
+- Nothing of ours waits on the title's threads: the seal pass takes no lock the
+  builds do not already take and maps no memory.
+
+#### What the CPU can read back
+
+Nothing changes for the title: a walk stores only into the title's own
+registers, and the seal, the leaf tables and the query are never visible to it.
+Our CPU reads the records pass's verdict cell and the decode cells up to `HOLD`
+frames late, as before; in the native modes they feed the stats line, the idle
+count and `take_decoded`, and decide nothing about what is traced.
+
+#### The seal's line
+
+`victory_gpu::rt_seal_said(frames)` (`seal::said`) prints, a frame, `seal a
+frame: sealed S, refused R, let go L, rows whole W, rows not whole O, ids out
+N` and takes the counts back to zero; it is empty outside the native modes.
+Nothing calls it in the tree this was written on: the builder's stats line
+does not carry it yet (see "The check modes"). `victory_gpu::rt_native()`
+(`native_on`) is likewise exported with no caller.
+
 ### What the log says
 
 Each translation's line says where its walks run (`ray_tracing=` none,
@@ -1036,14 +1430,22 @@ memory held, the leaves; top levels whole or vetoed by reason, the missing
 bottom levels by cause; slots; walk dispatches bound to the slots or to
 none, and how many of them ran with a vetoed slot's row left out.
 
+In the native modes the stage-time line names the mode (`RTX CORES (NATIVE)`,
+`(NATIVE CARD)`, `(CHECK NATIVE)`), and the seal's pass, the records pass's
+native variant and the seal's memory warn once if one could not be made. The
+device line, the translation lines and the stamp text are as they are for the
+other modes. **Not in the tree yet:** the stamp text that says `hardware
+(native)`, the seal's clause on the builder's stats line (`rt_seal_said`
+exists and nothing calls it) and the native check line.
+
 ### The check modes
 
-CHECK and CHECK GUIDED count by program into a buffer of mapped card memory
-held for the run (root UAV u251, 24 counts of 64 bits a program, 192 bytes,
-256 places: 48 KiB; `emit/shader.rs` `rt_count`), added up over the wave
-and added once a wave. They are never zeroed: every ten seconds the CPU
-reads them where they lie and takes away the last read. Neither ON, BOUND
-nor off emits or binds any of it.
+CHECK, CHECK GUIDED and CHECK NATIVE count by program into a buffer of
+mapped card memory held for the run (root UAV u251, 31 counts of 64 bits a
+program, 248 bytes, 256 places: 62 KiB; `emit/shader.rs` `rt_count`), added
+up over the wave and added once a wave. They are never zeroed: every ten
+seconds the CPU reads them where they lie and takes away the last read.
+Neither ON, BOUND, NATIVE, NATIVE CARD nor off emits or binds any of it.
 
 | # | count | what | must be |
 |---|---|---|---|
@@ -1071,6 +1473,13 @@ nor off emits or binds any of it.
 | 21 | `FACING_OFF` | a face the title's winding and the card's disagree on (`bvh::facing_off`) | near 0 |
 | 22 | `VISITS` | node tests of guided walks until done or declined | under 10 a walk |
 | 23 | `LONG` | guided walks past 64 node tests (`bvh::LONG_WALK`): a loop through the root handed back, or the title's restart | 0 |
+| 24 | `NATIVE` | lane walks the card drove: traced with the native query | |
+| 25 | `COMMITS` | commits passed on to the card: the title's extent shortened at a candidate it was handed, at `bvh::arrived` | |
+| 26 | `NAT_OWN` | lanes that left the driven walk after its trace (an anomaly, or a node they were not sent to): the title's own walk ran on from the origin | near 0 |
+| 27 | `MASK_WRONG` | instances the title entered that the recognised mask would have hidden (**never counted until the mask is built**) | 0 |
+| 28 | `ROUNDS` | box and triangle tests of a driven walk in `TOP`, `ENTER`, `LEAF` or `DONE`: the tests past the first; instance nodes not counted | |
+| 29 | `NOT_WHOLE` | walks whose row held the node and whose slot word did not say whole (a wave walk once, at its first world test): they run as the console's | |
+| 30 | `NATIVE_LOST` | in `AFTER`, the title's own hits short of the extent: an upper bound of what the driven walk lost (the title's walk meets again the triangles it was handed) | a small part of `leaf given` |
 
 In CHECK the walks trace as the bound does but never begin past the origin
 and do not end on a miss: counts 0-7. In CHECK GUIDED they are guided as
@@ -1091,6 +1500,31 @@ and 0x09. On the card (the test
 convention, a positive denominator for a clockwise triangle, matched
 `CommittedTriangleFrontFace`, and its I and J matched DXR's barycentrics.
 
+CHECK NATIVE drives the lane walks as NATIVE does and goes on past their
+end: once the card has no more candidates and the title is back at the top
+root, the walk becomes the title's own from the origin (`AFTER`), and what it
+finds short of the extent is `NATIVE_LOST`. Counts 24-30 are its own. Of the
+older counts the driven lane walk writes only `UNASSISTED` (a walk the card
+could not drive, counted once), `ENTERED` (an instance the title entered:
+the first leaf of an instance run handed at the bottom root), `LEAF_GIVEN`
+(every leaf handed, the first of a run included) and `DECLINED_INSTANCE`
+(an instance the title would not enter); it has no guided state, so `GUIDED`,
+`VISITS` and the rest stay 0 for it. The wave walks count as they do in the
+guided modes, with `NOT_WHOLE` added. The same fields are on `RtCheck`
+(`native`, `commits`, `nat_own`, `mask_wrong`, `rounds`, `not_whole`,
+`native_lost`), filled by `RtCheck::of`.
+
+What to read in a check-native run, per program, once one exists:
+`leaf given` over `native` is c and `entered` over `native` is k (the
+candidates and instance runs a walk, which the cost estimate in "The native
+walk" rests on); `rounds` over `native` is what a driven walk pays less its first test and its
+instance-node tests (add `entered` over `native` and 1 for the total); `nat own`
+near 0 says the title's loop did what the walk's steering assumed;
+`native lost` over `leaf given` is what the border rays and the card's
+order lose; `not whole` over `native + unassisted` (the lane walks' first tests; `NOT_WHOLE`
+also holds the wave walks') says how often the seal sent a walk
+to the console's path.
+
 One line a program, every ten seconds:
 
     ray tracing hardware check #key: traced T (missed M, vetoed V), walks with no slot U;
@@ -1103,6 +1537,16 @@ For a program that commits its nearest hit, a guided walk equal to the
 title's whole walk shows as nearer commits and hits after done 0, done
 plus the two declines equal to the walks guided, instance bad 0 and long
 0.
+
+**The native check line is not printed yet.** The tree has the counts
+(`RtCheck`) and the line above prints the older ones; a line for counts 24-30,
+`native_said` after `check_said` in `bvh_builder.rs`, with the stamp text
+`hardware (native)` and the seal's clause, is a separate package that has not
+landed. Its planned shape, for when it does:
+
+    ray tracing native check #key: native N (not whole W, not driven U, which includes W); instances entered E, declined X;
+    leaves handed F (f a walk), commits C; rounds R (r a walk); left to the title's own walk O;
+    lost at most L (l of the handed); mask wrong M
 
 ### Measured (2026-11-28)
 
@@ -1188,6 +1632,15 @@ had an unsized compaction, to see which cause keeps the veto up.
   neither updated nor built over before its hold.
 - A triangle grazing a mesh's border nearer than the card's hit could be
   passed by the bound; CHECK's `before the bound` counts it.
+- The native modes, all of it, in the order of the runs they need
+  (`scripts\play-nvidia.ps1 -More @{ ... }`, still at the calm spot and
+  the heavy spot): first `check-native` with `VICTORY_RT_UNCHANGED_UPDATES=1`
+  as the builds go, to read the counts above (c, k, rounds, `nat own`, `native
+  lost`, `not whole`) against what the cost estimate assumed; then `native`
+  against `on` and `bound` on the same scene for the frame and the trace by
+  program; then `native-card` after `check-guided`'s `facing off` and `uv off`
+  have been read. None of these has been run. The mask's recognition is still
+  to be built, and `mask wrong` with it.
 
 ## Known gaps
 
@@ -1225,6 +1678,35 @@ had an unsized compaction, to see which cause keeps the veto up.
   - The `instances` veto of every world top level in the runs of
     2026-11-28, and the frame time measured with the card's walks running,
     are open ("The card's ray tracing cores", "Open").
+- The native walk (`VICTORY_RT_HW=native`, `native-card`, `check-native`),
+  what it gives up. None of it is measured:
+  - A ray exactly on a mesh's outer border: the console's test counts it, DXR
+    gives the edge to one triangle or none. `ON_MISS` counts them in the old
+    check mode, `NATIVE_LOST` in check native; it must stay a small part of the
+    hits.
+  - Candidate order is the card's, not the title's: equal distances resolve as
+    the card orders them, and the visibility-buffer trace's capped counter may
+    stop on other candidates. Only rays with more candidates than the cap.
+  - A commit within 1.8e-7 of another: the card's t stands for the title's
+    when it is passed on (`bvh::arrived`'s slack is the guided walk's,
+    `HW_START_SLACK` and `HW_START_NEAR`).
+  - After an anomaly the title's own walk tests the triangles it was handed
+    again (`NAT_OWN`, which must be near 0 in a run). A geometry that asks its
+    any-hit code once has no table and is never handed: its candidate is an
+    anomaly and the lane goes to the title's own walk.
+  - `native-card` only: t, I and J to the card's last bit, and the face of an
+    instance that sets counter-clockwise front (`T_OFF`, `UV_OFF`,
+    `FACING_OFF` of check guided).
+  - Not narrowed: the trace is of every instance and every triangle as
+    non-opaque candidates, so each triangle the title's own rules decline
+    costs its rounds. The walk's own instance mask on the trace is switched
+    (`VICTORY_RT_HW_MASK`) and not built; culling and opacity are not on the
+    trace at all.
+  - A top level built from records in upload memory, or cloned from the veto,
+    is never whole in these modes: its walks run as the console's.
+  - A top level the title has not built for seven frames (`HOLD - 1`) loses
+    its row and so its help.
+  - Wave walks are not driven (the guided walk's gap, above).
 - Dynamic structures overlap each other (8 of 65 good in run light-10, 48 of
   275 in light-15). Part of the cause, run light-11's trace (`VICTORY_BVH_TRACE=1`): the title asks for a new
   structure's compacted size, reads it one or two frames later without looking
@@ -1339,7 +1821,8 @@ It is off while the builder runs.
 - `crates/victory-gpu/src/rt.rs`: the hardware's structures, slots, memory
   and check counts (`VICTORY_RT_HW`); `rt_leaves.rs`: the tables of the
   title's leaves and their pass; `rt_records.rs`: the pass over a top
-  level's records on the card, its lookup table and verdicts.
+  level's records on the card, its lookup table and verdicts, and its
+  native variant; `rt_seal.rs`: the seal's ids, items, pass and counts.
 - `crates/victory-hle/src/modules/bvh_builder.rs`: the title's seven
   builder calls, the stats line and the hooks that mirror them.
 - `crates/victory-shader/src/emit/walks.rs`: the walks found;
@@ -1347,3 +1830,5 @@ It is off while the builder runs.
   in the lowered walks; `emit/guide.rs`: the miss end, the guided lane walk
   and check guided; `bvh.rs`: their pure pieces (`guide_box`,
   `guide_counted`, `hw_start`, `hw_end`, `leaf_word`), tested.
+  `emit/native.rs`: the driven lane walk of the native modes, with
+  `bvh.rs`'s `native_box`, `native_triangle` and `arrived` as its reference.
