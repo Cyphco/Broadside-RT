@@ -11929,12 +11929,6 @@ impl std::hash::Hasher for AddressHash {
     }
 }
 
-/// Since the last frame-rate line, of the flushes among the steps with more
-/// than a few refreshes ([`flush_sift`]): nanoseconds sifting out those
-/// known to copy nothing, asking the write watch ahead, and the threads'
-/// copies; and the ranges asked ahead.
-static AMONG: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
-
 /// Since the last frame-rate line, nanoseconds of the submitting thread's
 /// preparing: the write-watch asking for a submission; the title's bytes put
 /// in under flights' writes; the lists' steps, the refreshes among them; the
@@ -11959,12 +11953,6 @@ static SEND_SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atom
 /// Since the last frame-rate line: flushes of refreshes, their refreshes,
 /// those known to copy nothing, and those done on several threads.
 static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
-
-/// Since the last frame-rate line, of the refreshes in front of submissions
-/// ([`refresh_front`]): nanoseconds sifting out those known to copy nothing
-/// (with few, or [`front_sift`]), asking the write watch ahead, and the
-/// threads' copies; and the ranges asked ahead.
-static FRONT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// Since the last frame-rate line, nanoseconds of the submitting thread
 /// around its submissions ([`Host::send_late`]): after one is sent, its
@@ -12174,15 +12162,6 @@ fn split_line(frames: f64) {
             e[1] / 1e3
         );
     }
-    let r: Vec<f64> = FRONT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
-    tracing::info!(
-        "refreshes in front of submissions per frame: {:.2} ms sifting, {:.2} asking the write watch ahead over {:.0} ranges, {:.2}          copying on the threads (VICTORY_FRONT_SIFT is {})",
-        r[0] / 1e6,
-        r[1] / 1e6,
-        r[3],
-        r[2] / 1e6,
-        if front_sift() { "on" } else { "off" },
-    );
     tracing::info!(
         "asking about title memory per frame, all threads: {:.0} kernel askings over {:.0} MB ({:.1} ms, {:.0} pages of 4 KiB found \
          written, {:.0} askings refused); {:.0} questions about holes; view ranges: {:.0} answered by their \
@@ -12214,15 +12193,6 @@ fn split_line(frames: f64) {
         h[1],
         h[2],
         aside::WAITED.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames,
-    );
-    let r: Vec<f64> = AMONG.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
-    tracing::info!(
-        "refreshes among the steps per frame, flushes of many: {:.2} ms sifting, {:.2} asking the write watch ahead over {:.0}          ranges, {:.2} copying on the threads (VICTORY_FLUSH_SIFT is {})",
-        r[0] / 1e6,
-        r[1] / 1e6,
-        r[3],
-        r[2] / 1e6,
-        if flush_sift() { "on" } else { "off" },
     );
 }
 
@@ -12315,8 +12285,6 @@ struct Batch {
     /// Copies (by address) brought up to date ahead of the steps, and the
     /// range (from, to) ([`Batch::refresh_ahead`]).
     ahead: ByCopy<(usize, usize)>,
-    /// Reusable snapshot of `watch`'s `ahead` ranges across flushes (zero alloc).
-    ahead_snap: Vec<(usize, usize)>,
     /// `ahead` holds everything the submission refreshes
     /// ([`Batch::refresh_front`]).
     front: bool,
@@ -12381,65 +12349,6 @@ fn ahead_of_writes() -> bool {
 fn refresh_front() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     ahead_of_writes() && (joins_asked().0 > 1 || *ON.get_or_init(|| crate::switch::on("VICTORY_REFRESH_FRONT")))
-}
-
-/// With very many refreshes in front of a submission, those known to copy
-/// nothing are sifted out on all threads before the write watch is asked
-/// ahead, as they are with few: it is asked for those left only, and the
-/// threads then share what copies. Without it the asking ahead takes all of
-/// them, and each is sifted beside the others' copies.
-fn front_sift() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_FRONT_SIFT"))
-}
-
-/// [`front_sift`]: the spans that may copy something, in their order.
-fn sift_front(spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
-    use std::sync::atomic::AtomicBool;
-    let spans = std::sync::Arc::new(spans);
-    let keep: std::sync::Arc<Vec<AtomicBool>> = std::sync::Arc::new((0..spans.len()).map(|_| AtomicBool::new(false)).collect());
-    let (s, k) = (spans.clone(), keep.clone());
-    crate::shadow::wide_each(spans.len(), move |i| {
-        let (shadow, from, to) = &s[i];
-        if !shadow.nothing_new(*from, *to - *from) {
-            k[i].store(true, Ordering::Relaxed);
-        }
-    });
-    let spans = std::sync::Arc::try_unwrap(spans).unwrap_or_else(|a| (*a).clone());
-    let left: Vec<_> = spans.into_iter().zip(keep.iter()).filter(|(_, k)| k.load(Ordering::Relaxed)).map(|(s, _)| s).collect();
-    FLUSHES[2].fetch_add((keep.len() - left.len()) as u64, Ordering::Relaxed);
-    left
-}
-
-/// Start the largest texture first in this CPU worker batch, leaving every
-/// other job in its original order. The byte count is an estimate: even a
-/// large texture may already be current. No GPU command list is reordered.
-fn largest_first<T>(jobs: &mut [T], bytes: impl Fn(&T) -> usize) {
-    let Some((first, rest)) = jobs.split_first() else { return };
-    let (mut best, mut size) = (0, bytes(first));
-    for (i, job) in rest.iter().enumerate() {
-        let n = bytes(job);
-        if n > size {
-            best = i + 1;
-            size = n;
-        }
-    }
-    jobs[..=best].rotate_right(1);
-}
-
-#[test]
-fn promote_one_refresh_preserves_ties_and_all_other_jobs() {
-    for n in 0..65 {
-        let mut jobs: Vec<_> = (0..n).map(|i| (i, (i * 13) % 7)).collect();
-        let mut expected = jobs.clone();
-        if let Some(max) = expected.iter().map(|x| x.1).max() {
-            let at = expected.iter().position(|x| x.1 == max).unwrap();
-            let first = expected.remove(at);
-            expected.insert(0, first);
-        }
-        largest_first(&mut jobs, |x| x.1);
-        assert_eq!(jobs, expected);
-    }
 }
 
 /// Per copy what is refreshed in front of a submission's steps, as
@@ -13399,34 +13308,6 @@ impl Batch {
             crate::watch::ask_ahead_done();
         }
     }
-}
-
-/// At a flush among the steps with very many refreshes (the heap's buffer
-/// views once a frame), those known to copy nothing are sifted out on all
-/// threads before the write watch is asked ahead, as they are with few: it
-/// is asked for those left only. Without it the asking ahead takes all of
-/// them, and each is sifted beside the others' copies.
-fn flush_sift() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_FLUSH_SIFT"))
-}
-
-/// [`flush_sift`]: the refreshes that may copy something, in their order.
-fn sift_refreshes(refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
-    use std::sync::atomic::AtomicBool;
-    let refreshes = std::sync::Arc::new(refreshes);
-    let keep: std::sync::Arc<Vec<AtomicBool>> = std::sync::Arc::new((0..refreshes.len()).map(|_| AtomicBool::new(false)).collect());
-    let (r, k) = (refreshes.clone(), keep.clone());
-    crate::shadow::wide_each(refreshes.len(), move |i| {
-        let (shadow, from, to) = &r[i];
-        if !shadow.nothing_new(*from, *to - *from) {
-            k[i].store(true, Ordering::Relaxed);
-        }
-    });
-    let refreshes = std::sync::Arc::try_unwrap(refreshes).unwrap_or_else(|a| (*a).clone());
-    let left: Vec<_> = refreshes.into_iter().zip(keep.iter()).filter(|(_, k)| k.load(Ordering::Relaxed)).map(|(r, _)| r).collect();
-    FLUSHES[2].fetch_add((keep.len() - left.len()) as u64, Ordering::Relaxed);
-    left
 }
 
 /// Copies title memory at submission. The ranges were checked against their

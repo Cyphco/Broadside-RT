@@ -71,9 +71,8 @@
 //! shortcut: pages a list does not name are looked at again in turn, over
 //! [`SWEEP`] frames.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use victory_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -2749,6 +2748,12 @@ pub(crate) fn ready(
     #[cfg(not(feature = "diagnostics"))]
     let looked_at = false;
     let mut judged_quiet = false;
+    // The pages a builder's program of a size stores in, for the late size
+    // copy (`VICTORY_BVH_SIZE_COPY=1`, `crate::host::place`): noted whether
+    // or not the call is judged quiet below.
+    if builds && crate::host::place::by_address_sources() && asks_size(written, constants, threads) {
+        size_page(written[0]);
+    }
     if quiet() != Quiet::Off && !looked_at {
         if builds && sizes_wait() && asks_size(written, constants, threads) {
             list.first_use(SIZES);

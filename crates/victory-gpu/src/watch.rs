@@ -117,6 +117,11 @@ static OWNED: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
 /// Whether memory of ours is taken out of the kernel's askings when its
 /// owner tells its writes (`VICTORY_MEMORY_OWNED=0`: asked of the kernel, as
 /// before).
+///
+/// Not called outside the tests yet: our `crate::memory` writes its arenas
+/// on paths (arenas made ahead, landings, sizes) that do not all tell
+/// [`owner_wrote`], and an owned range written untold would never refresh.
+#[cfg(test)]
 fn owned_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_MEMORY_OWNED").is_none_or(|v| v != "0"))
@@ -125,6 +130,7 @@ fn owned_on() -> bool {
 /// `[start, start + len)` (whole pages) is written by its owner alone from
 /// here on, and every write of it is told with [`owner_wrote`], after the
 /// bytes are in. Whether it was taken: if not, the kernel goes on answering.
+#[cfg(test)]
 pub(crate) fn own(start: usize, len: usize) -> bool {
     if !owned_on() || len == 0 || !start.is_multiple_of(PAGE) || !len.is_multiple_of(PAGE) {
         return false;
@@ -135,6 +141,7 @@ pub(crate) fn own(start: usize, len: usize) -> bool {
 }
 
 /// [`own`] undone: the memory is given back.
+#[cfg(test)]
 pub(crate) fn disown(start: usize) {
     let mut owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
     owned.retain(|r| r.0 != start / PAGE);
@@ -224,18 +231,6 @@ struct Journal {
 
 /// Lock-free mirror of [`Journal::kept`] so callers can skip redundant `ask_ahead`/`ask_ahead_done` locks.
 static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Whether the submission's one asking ([`ask_once`]) currently stands.
-pub(crate) fn is_kept() -> bool {
-    KEPT.load(std::sync::atomic::Ordering::Acquire)
-}
-
-/// Snapshot of the current `ahead` page ranges into a reusable buffer so
-/// batched `nothing_new_with` checks avoid locking [`JOURNAL`] or allocating.
-pub(crate) fn ahead_snapshot_into(out: &mut Vec<(usize, usize)>) {
-    out.clear();
-    out.extend_from_slice(&journal().ahead);
-}
 
 /// 3-level lock-free page-write epoch table mirroring [`Journal::written`] for 128 TiB of 64 KiB pages.
 /// Level 0: 32,768 × 4 GiB; Level 1: 64 × 64 MiB; Level 2: 1,024 × 64 KiB.
@@ -1411,36 +1406,6 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     Some(answer)
 }
 
-/// Whether nothing of `[start, end)` was written that a copy with the notes
-/// `copied_at` (the asking after which each page from page `base` on was taken)
-/// and `ranged` (the asking after which a range that holds this one was taken
-/// whole, or 0) does not hold, using a pre-snapshotted `ahead` list and
-/// [`WRITTEN_EPOCHS`]. Acquires zero locks; `false` if something would have to
-/// be asked.
-pub(crate) fn nothing_new_with(
-    ahead: &[(usize, usize)],
-    start: usize,
-    end: usize,
-    base: usize,
-    copied_at: &[std::sync::atomic::AtomicU64],
-    ranged: u64,
-) -> bool {
-    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let known = published(start, end);
-    #[cfg(feature = "diagnostics")]
-    if known {
-        crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
-    }
-    let known = known || owned(first, last);
-    if !known && !ahead_holds(ahead, first, last) {
-        return false;
-    }
-    let Some(taken) = first.checked_sub(base).and_then(|from| copied_at.get(from..last - base)) else {
-        return false;
-    };
-    WRITTEN_EPOCHS.all_within(first, last, taken, ranged)
-}
-
 /// Zero-allocation single-range lock-free [`nothing_new_with`]: skips [`JOURNAL`]
 /// entirely when `published(start, end)` is true, otherwise borrows `j.ahead`
 /// without cloning.
@@ -1465,38 +1430,6 @@ pub(crate) fn nothing_new_single(
         return false;
     };
     WRITTEN_EPOCHS.all_within(first, last, taken, ranged)
-}
-
-/// [`nothing_new_all`]'s test of one range past the bits, `taken` cut to pages `first..last`.
-fn new_in(j: &Journal, known: bool, first: usize, last: usize, taken: &[u64], ranged: u64) -> bool {
-    if !known && !ahead_holds(&j.ahead, first, last) {
-        return false;
-    }
-    (ranged != 0 || taken.iter().all(|&at| at != 0))
-        && j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
-}
-
-/// [`nothing_new`] of many ranges, each `(start, end, taken, ranged)` with
-/// `taken` the asking after which each of its pages was taken: the bits of
-/// all of them first, then the journal read once for all.
-pub(crate) fn nothing_new_all(looks: &[(usize, usize, Vec<u64>, u64)]) -> Vec<bool> {
-    let known: Vec<bool> = looks
-        .iter()
-        .map(|&(start, end, ..)| {
-            let known = published(start, end);
-            #[cfg(feature = "diagnostics")]
-            if known {
-                crate::faultbook::note(crate::faultbook::What::Known, start / PAGE, end.div_ceil(PAGE), 1);
-            }
-            known || owned(start / PAGE, end.div_ceil(PAGE))
-        })
-        .collect();
-    let j = journal();
-    looks
-        .iter()
-        .zip(known)
-        .map(|((start, end, taken, ranged), known)| new_in(&j, known, start / PAGE, end.div_ceil(PAGE), taken, *ranged))
-        .collect()
 }
 
 impl Tracked {
