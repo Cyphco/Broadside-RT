@@ -28,10 +28,11 @@
 #![allow(dead_code)]
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
+use super::send;
 use crate::shadow::Shadow;
 
 pub(in crate::host) mod gate;
@@ -89,8 +90,8 @@ pub(super) mod stat {
     /// Bytes merged by dword, under a declared shader write (submitting
     /// thread, `submit::take`).
     pub const BYTES_WORDS: usize = 4;
-    /// Runs that went by memcpy though they lie beside an opened part
-    /// (submitting thread, `ring::capture`).
+    /// Runs that went by memcpy though they lie beside an opened part, outside
+    /// what was opened of it (submitting thread, `source::of`).
     pub const RUNS_BESIDE_PART: usize = 5;
     /// Apply dispatches recorded, one per stretch (submitting thread,
     /// `submit::record`).
@@ -149,3 +150,114 @@ pub(super) mod stat {
 
 /// The image's counters, indexed by [`stat`].
 pub(super) static STATS: [AtomicU64; stat::COUNT] = [const { AtomicU64::new(0) }; stat::COUNT];
+
+/// Whether the image is on: `VICTORY_IMAGE=1` and the start thread has found
+/// everything it needs ([`start`] set `IMAGE_READY`). Read on every thread
+/// that decides how a copy is made or a submission is sent.
+pub(super) fn on() -> bool {
+    crate::shadow::image_mode() == crate::shadow::ImageMode::On
+        && crate::shadow::IMAGE_READY.load(Ordering::Acquire)
+}
+
+/// Starts the image (frame-build 4.12): called once at the end of
+/// `host::create()`. Returns at once unless `VICTORY_IMAGE=1` or
+/// `VICTORY_IMAGE_PROBE=1`; then it only spawns `victory-image-start`, so the
+/// thread creating the host never waits on the driver.
+///
+/// `VICTORY_IMAGE_PROBE` (`asked_for!`, off by default) runs the probe of
+/// `probe.rs` on the start thread and changes nothing else.
+pub(super) fn start() {
+    let mode = crate::shadow::image_mode();
+    let probe = crate::asked_for!("VICTORY_IMAGE_PROBE");
+    if mode != crate::shadow::ImageMode::On && !probe {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("victory-image-start".into())
+        .spawn(move || started(mode == crate::shadow::ImageMode::On, probe));
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "no thread to start the image: the layer runs as before");
+    }
+}
+
+/// The start thread, which runs once: waits for the host, makes the copy
+/// queue and its two fences, runs the probe if asked and, for
+/// `VICTORY_IMAGE=1`, checks what the image needs, makes the two pipelines
+/// and the capture thread, waits for the apply pass and sets `IMAGE_READY`.
+/// Any step that fails says once what was asked and why the image is off, and
+/// leaves the layer on today's path.
+fn started(on: bool, probe: bool) {
+    // `host()` waits until `create()` has returned: this thread is started
+    // from inside it.
+    let Some(host) = crate::host::host() else {
+        tracing::warn!("the image is off: there is no host device");
+        return;
+    };
+    let Some(copy) = queue::ensure(&host.device) else {
+        tracing::warn!("the image is off: its copy queue could not be made");
+        return;
+    };
+    if probe {
+        probe::run(host, copy);
+    }
+    if !on {
+        return;
+    }
+    // What the image does not work with: it needs the relay's landing (the
+    // pairs are written into title memory on the relay thread), and the
+    // checks that read a copy's CPU side or compare it have no side to read.
+    if !crate::host::late() || !crate::host::relay() {
+        tracing::warn!("the image is off: it needs the relay (VICTORY_LATE_WAIT and VICTORY_RELAY on)");
+        return;
+    }
+    if crate::host::upcheck::on() {
+        tracing::warn!("the image is off: VICTORY_UPCOPY_CHECK=1 reads the CPU side of a copy, which an imaged copy has none of");
+        return;
+    }
+    if crate::picked::on() {
+        tracing::warn!("the image is off: VICTORY_PICKED_WRITES is on and it finds writes by comparing a copy's CPU side");
+        return;
+    }
+    if passes::ensure(&host.device).is_none() {
+        tracing::warn!("the image is off: its merge and gather passes could not be made");
+        return;
+    }
+    if !ring::start(copy) {
+        return;
+    }
+    // The apply pass is the one `send.rs` makes; with
+    // `VICTORY_SEND_PASS_AWAY=1` it is made on another thread and is not
+    // there yet. A minute is far longer than a pipeline takes.
+    let began = std::time::Instant::now();
+    while send::pass(host).is_none() {
+        if began.elapsed() > std::time::Duration::from_secs(60) {
+            tracing::warn!("the image is off: the apply pass was not made within 60 s");
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // Until the submission is wired in (frame-build P8) nothing would use it.
+    if !submit::WIRED {
+        tracing::info!("the image is not wired in this build: the layer runs as before");
+        return;
+    }
+    crate::shadow::IMAGE_READY.store(true, Ordering::Release);
+    tracing::info!(ms = began.elapsed().as_millis() as u64, "the image is ready: copies made from now on are imaged");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// With `VICTORY_IMAGE` unset the image is never on, whatever else holds.
+    #[test]
+    fn the_image_is_off_unless_asked_for() {
+        if crate::shadow::image_mode() == crate::shadow::ImageMode::On {
+            return;
+        }
+        assert!(!on());
+        // `start` returns at once: no thread, no queue.
+        start();
+        assert!(queue::get().is_none() || crate::shadow::image_mode() != crate::shadow::ImageMode::On);
+    }
+}

@@ -1739,6 +1739,8 @@ fn create() -> anyhow::Result<Host> {
         let dsv_start = dsvs.GetCPUDescriptorHandleForHeapStart().ptr;
         tracing::info!("host D3D12 device ready");
         crate::upload::reserve_early();
+        // The image's start thread (off unless VICTORY_IMAGE or VICTORY_IMAGE_PROBE is set).
+        image::start();
         Ok(Host {
             device,
             queue,
