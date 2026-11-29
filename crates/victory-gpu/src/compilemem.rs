@@ -11,7 +11,15 @@
 //! cannot be caught, so it must not *start* unless the memory is there: it
 //! starts only when the commit the PC can still promise, less what the
 //! compiles already running are expected to take, stays above the commit
-//! floor (`crate::memguard`, 4096 MB, the hard limit).
+//! floor (`crate::memguard`, 4096 MB, the hard limit). The commit is counted
+//! with the growth the pagefiles still have, as the pressure switch counts
+//! it. Under that floor compiles go one at a time, and one starts only while
+//! the commit left after it stays over the reserve (1024 MB); under the
+//! reserve it is put off. Where a pipeline no draw asked for (the early
+//! list's, made ahead of use) and one a draw asked for are both waiting for
+//! that one place, the one a draw asked for goes first. Whether a draw asked
+//! is decided per compile by the maker ([`while_unasked`]), not by which
+//! worker thread runs it.
 //!
 //! The expected cost of a compile is learned. Each compile is measured by the
 //! process's private bytes (sampled four times a second while any compile
@@ -20,7 +28,8 @@
 //! overlapped it. Until a few are measured the guess is 1 GB. The floor of
 //! free physical memory (1024 MB) is soft: under it compiles go one at a
 //! time and none is refused for that; at least one always runs, so loading
-//! progresses. The residency state is read the same way at one point: an
+//! progresses (a thread of the early list gives its place to a waiting thread
+//! of any other kind). The residency state is read the same way at one point: an
 //! allocation that just failed with out-of-memory
 //! ([`crate::residency::upload_refused`]) lets no second compile start for
 //! its half second.
@@ -111,7 +120,7 @@ impl Estimator {
 /// the PC itself has room. `just_failed`: an allocation failed a moment ago
 /// (`residency::upload_refused`): while others run, wait.
 pub(crate) fn admit(figures: Option<Figures>, floors: Floors, running: usize, expected: u64, just_failed: bool) -> Verdict {
-    let verdict = crate::memguard::decide((running as u64).saturating_mul(expected), figures, floors);
+    let verdict = crate::memguard::decide((running as u64).saturating_mul(expected), expected, figures, floors);
     if verdict == Verdict::Allow && just_failed && running > 0 { Verdict::Throttle } else { verdict }
 }
 
@@ -141,11 +150,18 @@ struct State {
     /// The biggest compiles measured: (bytes, program name).
     biggest: Vec<(u64, String)>,
     started_since_line: u64,
+    /// The threads now waiting in [`begin`] whose compile does not yield:
+    /// what draws ask for. A compile no draw asked for gives them its place
+    /// when compiles must go one at a time.
+    urgent: usize,
 }
 
 impl State {
     /// Admits a compile if the rule says so; the figures are the system's now.
-    /// Returns the verdict and, if admitted, the compile's id.
+    /// Returns the verdict and, if admitted, the compile's id. `yields`: the
+    /// compile is one no draw asked for, which does not take the one place
+    /// while a compile that does not yield waits for it.
+    #[allow(clippy::too_many_arguments)]
     fn try_start(
         &mut self,
         name: &str,
@@ -154,15 +170,17 @@ impl State {
         private: u64,
         gated: bool,
         just_failed: bool,
+        yields: bool,
     ) -> (Verdict, u64) {
         let mut verdict = if gated {
             admit(figures, floors, self.running.len(), self.estimator.expected(), just_failed)
         } else {
             Verdict::Allow
         };
-        // Short of free physical memory (a soft floor): compiles go one at a
-        // time, never refused for that alone.
-        if verdict == Verdict::Throttle && self.running.is_empty() {
+        // Short of free physical memory (a soft floor) or under the commit
+        // floor with a reserve to spare: compiles go one at a time, never
+        // refused for that alone.
+        if verdict.single() && self.running.is_empty() && !(yields && self.urgent > 0) {
             verdict = Verdict::Allow;
         }
         let id = self.next_id;
@@ -233,6 +251,25 @@ impl Drop for Permit {
     }
 }
 
+thread_local! {
+    /// Set while this thread builds a pipeline no draw asked for.
+    static UNASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `build` with the compiles it starts on this thread marked as asked
+/// for by no draw (`unasked`), or as asked for, and puts the mark back as it
+/// was afterwards, also when `build` panics.
+pub(crate) fn while_unasked<R>(unasked: bool, build: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            UNASKED.with(|u| u.set(self.0));
+        }
+    }
+    let _restore = Restore(UNASKED.with(|u| u.replace(unasked)));
+    build()
+}
+
 /// Asks to start a driver compile of the program `name` (its hash). `None`:
 /// not now, for the PC's memory (the maker is told through `crate::memguard`
 /// and makes the pipeline again later). `Some`: go ahead, and hold the
@@ -241,7 +278,12 @@ pub(crate) fn begin(name: &str) -> Option<Permit> {
     let g = gate();
     let floors = crate::memguard::floors();
     let gated = on();
-    let worker = std::thread::current().name().is_some_and(|n| n.starts_with("victory-pipelines-"));
+    let this_thread = std::thread::current();
+    let worker = this_thread.name().is_some_and(|n| n.starts_with("victory-pipelines-"));
+    // A pipeline worker making a pipeline no draw asked for (the early
+    // list's) gives way to the compiles that draws wait on. Any other
+    // thread, or a compile a draw asked for, does not.
+    let yields = worker && UNASKED.with(|u| u.get());
     let patience = if worker { WAIT_WORKER } else { WAIT_OTHER };
     let began = Instant::now();
     let mut waited = false;
@@ -249,19 +291,23 @@ pub(crate) fn begin(name: &str) -> Option<Permit> {
     loop {
         let figures = crate::memguard::figures_now();
         let private = process_memory().private;
-        let (verdict, id) = state.try_start(name, figures, floors, private, gated, crate::residency::upload_refused());
+        let (verdict, id) = state.try_start(name, figures, floors, private, gated, crate::residency::upload_refused(), yields);
         if verdict == Verdict::Allow {
             if waited {
                 state.waited += 1;
                 state.waited_ms += began.elapsed().as_millis() as u64;
+                if !yields {
+                    state.urgent -= 1;
+                }
             }
             return Some(Permit { id });
         }
-        // Under the soft floor of free physical memory a compile waits for
-        // the ones running (there is one: with none it is let start) and is
-        // not put off, if on a pipeline worker. Over the commit floor, with
-        // none running there is nothing whose end would free memory: the PC
-        // is short of it for other reasons, and the compile is put off.
+        // `OneAtATime` (under the soft floor of free physical memory, or
+        // under the commit floor with the reserve to spare) waits for the
+        // compile running, with none running it starts unless it yields, and
+        // a pipeline worker has no patience limit for it. `Commit` (the
+        // commit left after it would be under the reserve) is put off at
+        // once when none run, and after the thread's patience when some do.
         // A thread other than the pipeline workers (one the title may be
         // waiting on) does not wait past its patience under the soft floor
         // either: its compile is put off and made again later instead of
@@ -271,11 +317,17 @@ pub(crate) fn begin(name: &str) -> Option<Permit> {
             if waited {
                 state.waited += 1;
                 state.waited_ms += began.elapsed().as_millis() as u64;
+                if !yields {
+                    state.urgent -= 1;
+                }
             }
             state.deferred += 1;
             drop(state);
             crate::memguard::refuse_compile(name, verdict, figures);
             return None;
+        }
+        if !waited && !yields {
+            state.urgent += 1;
         }
         waited = true;
         // Woken when a compile ends; looked at again after a short while in
@@ -354,11 +406,12 @@ fn line(g: &Gate) {
     tracing::info!(
         n,
         pressured = crate::residency::pressured(),
-        "compile memory: process {} MB private, {} MB in memory; the PC has {} MB free and {} MB left to commit; buffer mirror span {} MB, texture staging {} MB; compiles: {text}",
+        "compile memory: process {} MB private, {} MB in memory; the PC has {} MB free and {} MB left to commit ({} MB of it pagefile growth); buffer mirror span {} MB, texture staging {} MB; compiles: {text}",
         mb(p.private),
         mb(p.working),
         sys.map_or(0, |f| mb(f.free_physical)),
         sys.map_or(0, |f| mb(f.free_commit)),
+        sys.map_or(0, |f| mb(f.commit_growth)),
         mb(crate::shadow::live_span_bytes()),
         mb(crate::texture::live_staging_bytes()),
     );
@@ -371,15 +424,15 @@ mod tests {
     const GB: u64 = 1 << 30;
 
     fn figures(free_physical: u64, free_commit: u64) -> Option<Figures> {
-        Some(Figures { physical: 31 * GB, free_physical, free_commit })
+        Some(crate::memguard::figures_of(31 * GB, free_physical, free_commit, 0))
     }
 
     fn floors() -> Floors {
-        crate::memguard::floors_of(None, None)
+        crate::memguard::floors_of(None, None, None)
     }
 
     fn start(s: &mut State, name: &str, f: Option<Figures>, private: u64) -> Verdict {
-        s.try_start(name, f, floors(), private, true, false).0
+        s.try_start(name, f, floors(), private, true, false, false).0
     }
 
     #[test]
@@ -419,7 +472,7 @@ mod tests {
         assert_eq!(admit(figures(GB, 40 * GB), floors(), 0, GB, false), Verdict::Allow);
         assert_eq!(admit(figures(GB - 1, 40 * GB), floors(), 0, GB, false), Verdict::Throttle);
         // Commit is the hard limit.
-        assert_eq!(admit(figures(40 * GB, 4 * GB - 1), floors(), 0, GB, false), Verdict::Commit);
+        assert_eq!(admit(figures(40 * GB, 4 * GB - 1), floors(), 0, GB, false), Verdict::OneAtATime);
     }
 
     #[test]
@@ -433,13 +486,13 @@ mod tests {
         // Commit is held to its floor the same way: 7 GB over a 4 GB floor
         // leaves room for three of 1 GB, not four.
         assert_eq!(admit(figures(30 * GB, 7 * GB), floors(), 3, GB, false), Verdict::Allow);
-        assert_eq!(admit(figures(30 * GB, 7 * GB), floors(), 4, GB, false), Verdict::Commit);
+        assert_eq!(admit(figures(30 * GB, 7 * GB), floors(), 4, GB, false), Verdict::OneAtATime);
     }
 
     #[test]
     fn unknown_figures_and_off_floors_admit() {
         assert_eq!(admit(None, floors(), 12, 6 * GB, false), Verdict::Allow);
-        let off = crate::memguard::floors_of(Some("0"), Some("0"));
+        let off = crate::memguard::floors_of(Some("0"), Some("0"), None);
         assert_eq!(admit(figures(0, 0), off, 12, 6 * GB, false), Verdict::Allow);
     }
 
@@ -455,10 +508,10 @@ mod tests {
         assert_eq!(admit(f, floors(), 1, GB, false), Verdict::Allow);
         // The state does the same: the first starts, the second is not let.
         let mut s = State::default();
-        assert_eq!(s.try_start("a", f, floors(), 0, true, true).0, Verdict::Allow);
-        assert_eq!(s.try_start("b", f, floors(), 0, true, true).0, Verdict::Throttle);
+        assert_eq!(s.try_start("a", f, floors(), 0, true, true, false).0, Verdict::Allow);
+        assert_eq!(s.try_start("b", f, floors(), 0, true, true, false).0, Verdict::Throttle);
         // Off: it makes no difference.
-        assert_eq!(s.try_start("c", f, floors(), 0, false, true).0, Verdict::Allow);
+        assert_eq!(s.try_start("c", f, floors(), 0, false, true, false).0, Verdict::Allow);
     }
 
     #[test]
@@ -490,8 +543,60 @@ mod tests {
         // Off: everything goes ahead.
         let mut off = State::default();
         for _ in 0..20 {
-            assert_eq!(off.try_start("p", figures(GB, GB), floors(), 0, false, false).0, Verdict::Allow);
+            assert_eq!(off.try_start("p", figures(GB, GB), floors(), 0, false, false, false).0, Verdict::Allow);
         }
+    }
+
+    /// The start of the reporter's PC: 3.9 GB left under the limit of the
+    /// moment, no growth counted. The first compile starts, the next waits
+    /// for it.
+    #[test]
+    fn under_the_commit_floor_compiles_go_one_at_a_time() {
+        let f = Some(crate::memguard::figures_of(31_621 * MB, 16_168 * MB, 3_882 * MB, 0));
+        let mut s = State::default();
+        assert_eq!(start(&mut s, "a", f, 0), Verdict::Allow, "one always runs");
+        let second = start(&mut s, "b", f, 0);
+        assert_eq!(second, Verdict::OneAtATime);
+        assert!(!second.refuses());
+        assert_eq!(s.running.len(), 1);
+        let id = s.running[0].id;
+        s.finish(id, 0);
+        assert_eq!(start(&mut s, "b", f, 0), Verdict::Allow, "and when it ends, the next");
+    }
+
+    /// An early-list worker gives the one place to a thread draws wait on.
+    #[test]
+    fn an_early_list_worker_yields_the_one_place_to_a_waiting_draw() {
+        let f = Some(crate::memguard::figures_of(31_621 * MB, 16_168 * MB, 3_882 * MB, 0));
+        let mut s = State { urgent: 1, ..State::default() };
+        assert_eq!(s.try_start("a", f, floors(), 0, true, false, true).0, Verdict::OneAtATime);
+        assert!(s.running.is_empty(), "nothing started");
+        assert_eq!(s.try_start("a", f, floors(), 0, true, false, false).0, Verdict::Allow, "the draw's own compile goes");
+        // With the growth counted there is no limit to share: nobody yields.
+        let roomy = Some(crate::memguard::figures_of(31_621 * MB, 16_168 * MB, 3_882 * MB, 20_480 * MB));
+        let mut s = State { urgent: 1, ..State::default() };
+        assert_eq!(s.try_start("a", roomy, floors(), 0, true, false, true).0, Verdict::Allow);
+    }
+
+    /// An ordinary worker's compile no draw asked for yields to a waiting
+    /// asked one, and the mark is put back after the build.
+    #[test]
+    fn an_unasked_compile_on_an_ordinary_worker_yields_to_an_asked_one() {
+        assert!(!UNASKED.with(|u| u.get()));
+        while_unasked(true, || assert!(UNASKED.with(|u| u.get())));
+        assert!(!UNASKED.with(|u| u.get()), "put back");
+        let f = Some(crate::memguard::figures_of(31_621 * MB, 16_168 * MB, 3_882 * MB, 0));
+        let mut s = State { urgent: 1, ..State::default() };
+        let yields = std::thread::Builder::new()
+            .name("victory-pipelines-0".into())
+            .spawn(|| while_unasked(true, || UNASKED.with(|u| u.get())))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(yields);
+        assert_eq!(s.try_start("a", f, floors(), 0, true, false, yields).0, Verdict::OneAtATime);
+        assert!(s.running.is_empty());
+        assert_eq!(s.try_start("b", f, floors(), 0, true, false, false).0, Verdict::Allow);
     }
 
     #[test]

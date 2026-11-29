@@ -45,7 +45,8 @@ set "C_FPS=1000"
 set "C_FAST=1"
 set "C_RT=0"
 rem the RTX cores in front of the title's walks (VICTORY_RT_HW), passed only with C_RT=1:
-rem empty emulated (the default, F1's OFF), 1 guided walks, bound the bound alone;
+rem empty emulated (the default, F1's OFF), 1 guided walks, bound the bound alone,
+rem native, native-card and check-native the card-driven walks;
 rem check and check-guided come from F1. The RTX modes are opt-in: guided is still
 rem slower than the emulated walks in the world
 set "C_RTHW="
@@ -235,6 +236,9 @@ echo   2. Plain: only the sampler tables, none of the fast switches
 echo   3. Fast + the game's own ray tracing, emulated   (EXPERIMENTAL)
 echo   4. Fast + ray tracing on the RTX cores, guided   (EXPERIMENTAL, slower than 3 for now)
 echo   5. Fast + ray tracing on the RTX cores, bound only   (EXPERIMENTAL, the older RTX mode, to compare with 4)
+echo   6. Fast + ray tracing on the RTX cores, native   (EXPERIMENTAL, new: the card walks, the game decides each triangle)
+echo   7. Fast + ray tracing on the RTX cores, native with the card's triangle   (EXPERIMENTAL, new: only after a check run agreed)
+echo   8. Fast + ray tracing on the RTX cores, check native   (measuring only: slow, counts into the log)
 set "A="
 set /p A=Choice [1]:
 set "C_FAST=1" & set "C_RT=0" & set "C_RTHW="
@@ -242,6 +246,9 @@ if "%A%"=="2" set "C_FAST=0"
 if "%A%"=="3" set "C_RT=1"
 if "%A%"=="4" (set "C_RT=1" & set "C_RTHW=1")
 if "%A%"=="5" (set "C_RT=1" & set "C_RTHW=bound")
+if "%A%"=="6" (set "C_RT=1" & set "C_RTHW=native")
+if "%A%"=="7" (set "C_RT=1" & set "C_RTHW=native-card")
+if "%A%"=="8" (set "C_RT=1" & set "C_RTHW=check-native")
 
 rem a typed width or cap is checked before it is saved or started
 call :valid
@@ -409,6 +416,9 @@ if "%C_RT%"=="1" if "!C_RTHW!"=="1" set "S_SPEED=!S_SPEED:emulated=on the RTX co
 if "%C_RT%"=="1" if /i "!C_RTHW!"=="bound" set "S_SPEED=!S_SPEED:emulated=on the RTX cores, bound only!"
 if "%C_RT%"=="1" if /i "!C_RTHW!"=="check" set "S_SPEED=!S_SPEED:emulated=on the RTX cores, check (slow)!"
 if "%C_RT%"=="1" if /i "!C_RTHW!"=="check-guided" set "S_SPEED=!S_SPEED:emulated=on the RTX cores, check guided (slow)!"
+if "%C_RT%"=="1" if /i "!C_RTHW!"=="native" set "S_SPEED=!S_SPEED:emulated=on the RTX cores, native!"
+if "%C_RT%"=="1" if /i "!C_RTHW!"=="native-card" set "S_SPEED=!S_SPEED:emulated=on the RTX cores, native with the card's triangle!"
+if "%C_RT%"=="1" if /i "!C_RTHW!"=="check-native" set "S_SPEED=!S_SPEED:emulated=on the RTX cores, check native (slow)!"
 set "S_WIN=fullscreen, no border"
 if "%C_WIN%"=="window" set "S_WIN=in a window"
 set "S_UI=16:9 in the middle"
@@ -554,7 +564,7 @@ if /i "!F_K!"=="VICTORY_RT_NATIVE" (
 )
 rem the RTX cores' row: its own values, empty OFF; on is the same as 1
 if /i "!F_K!"=="VICTORY_RT_HW" (
-  for %%H in (1 bound check check-guided) do if /i "!F_V!"=="%%H" set "C_RTHW=%%H"
+  for %%H in (1 bound check check-guided native native-card check-native) do if /i "!F_V!"=="%%H" set "C_RTHW=%%H"
   if /i "!F_V!"=="on" set "C_RTHW=1"
   if "!F_V!"=="" set "C_RTHW="
 )
@@ -580,7 +590,7 @@ rem the RTX cores' mode is passed only with the title's ray tracing on (C_RT=1)
 rem and kept while it is off; a value no build takes is the default, emulated
 if defined C_RTHW (
   set "V_HW="
-  for %%H in (1 bound check check-guided) do if /i "!C_RTHW!"=="%%H" set "V_HW=%%H"
+  for %%H in (1 bound check check-guided native native-card check-native) do if /i "!C_RTHW!"=="%%H" set "V_HW=%%H"
   set "C_RTHW=!V_HW!"
   set "V_HW="
 )

@@ -499,7 +499,13 @@ impl Pending {
                 crate::memguard::take_deferred();
                 // A failed translation must complete this queue entry and wake its waiters:
                 // a panic left `made` empty for ever and the worker thread gone with it.
-                let (built, deferred) = match catch_unwind(AssertUnwindSafe(build)) {
+                // A compile no draw asked for (not asked, nobody waiting on it,
+                // not on the screen list) gives the one compile place to one
+                // a draw asked for (`compilemem::begin`).
+                let unasked = self.asked_ms.load(Ordering::Relaxed) == 0
+                    && self.waiters.load(Ordering::SeqCst) == 0
+                    && !self.waits_as_screen();
+                let (built, deferred) = match catch_unwind(AssertUnwindSafe(|| crate::compilemem::while_unasked(unasked, build))) {
                     Ok(pipeline) => (pipeline, crate::memguard::take_deferred()),
                     Err(_) => {
                         tracing::warn!(shaders = ?self.shaders, "host pipeline build panicked");
@@ -571,6 +577,7 @@ impl Pending {
                 "host pipeline not made: the PC is short of memory (memory guard); it is tried again {RETRY_AFTER_MS} ms later, its draws are dropped until then"
             );
         }
+        PUT_OFF.fetch_add(1, Ordering::Relaxed);
         self.retry_at.store(crate::host::now_ms() + RETRY_AFTER_MS, Ordering::Relaxed);
         self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
     }
@@ -1337,7 +1344,11 @@ fn wait(p: &Pending, frame: u64, first: bool) {
     }
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
+    // A pipeline whose compile was put off for memory is not waited for: it
+    // is paused for a second ([`Pending::defer`] stores the pause before it
+    // takes `DONE` to wake us, and this is checked under `DONE`, so no wake
+    // is lost), and the wait would only spend the budget on it.
+    while p.made.get().is_none() && !p.retry_waits() {
         let rest = left.saturating_sub(started.elapsed());
         if rest.is_zero() {
             break;
@@ -2240,18 +2251,35 @@ fn save_timer_from(v: Option<&str>) -> Option<Duration> {
 /// The most pipelines waiting at once since the workers last ran out.
 static PEAK: AtomicU64 = AtomicU64::new(0);
 
+/// Compiles the memory guard put off since the workers last ran out
+/// ([`Pending::defer`]); they are tried again later, so "all made" is not
+/// true while there are some.
+static PUT_OFF: AtomicU64 = AtomicU64::new(0);
+
 /// The workers ran out of work: logged after a batch of 10 or more, and
 /// the cache saved (at most every 20 s).
 fn drained() {
     use super::library::{EARLY, LOADED, MADE};
+    let put_off = PUT_OFF.swap(0, Ordering::Relaxed);
     if PEAK.swap(0, Ordering::Relaxed) >= 10 {
-        tracing::info!(
-            made = MADE.load(Ordering::Relaxed),
-            loaded = LOADED.load(Ordering::Relaxed),
-            started_early = EARLY.load(Ordering::Relaxed),
-            boosted = BOOSTED.load(Ordering::Relaxed),
-            "host pipelines all made"
-        );
+        if put_off == 0 {
+            tracing::info!(
+                made = MADE.load(Ordering::Relaxed),
+                loaded = LOADED.load(Ordering::Relaxed),
+                started_early = EARLY.load(Ordering::Relaxed),
+                boosted = BOOSTED.load(Ordering::Relaxed),
+                "host pipelines all made"
+            );
+        } else {
+            tracing::info!(
+                made = MADE.load(Ordering::Relaxed),
+                loaded = LOADED.load(Ordering::Relaxed),
+                started_early = EARLY.load(Ordering::Relaxed),
+                boosted = BOOSTED.load(Ordering::Relaxed),
+                put_off,
+                "host pipelines: the line is empty, compiles put off for memory are tried again"
+            );
+        }
     }
     super::refused::summary(false);
     super::library::save(false);
@@ -2322,13 +2350,44 @@ mod tests {
     /// gets the same pending pipeline; one not on the list gets its own.
     #[test]
     fn a_pipeline_made_ready_is_the_one_the_title_gets() {
+        // A shader of its own (a hash no other test uses), so the programs
+        // other tests note as used cannot put this key on the early list
+        // before the test does.
         let graphics = || None;
-        let first = adopt(Pending::new(Vec::new(), graphics()));
-        let again = adopt(Pending::new(Vec::new(), graphics()));
+        let shaders = || {
+            vec![Arc::new(Shader {
+                stage: "compute",
+                hash: "made-ready-test-only".to_owned(),
+                #[cfg(windows)]
+                key: 1,
+                #[cfg(windows)]
+                program: None,
+                #[cfg(windows)]
+                stock: OnceLock::new(),
+                container: Vec::new(),
+                #[cfg(windows)]
+                ambient: None,
+                #[cfg(windows)]
+                mirror: None,
+                #[cfg(windows)]
+                ours: None,
+                #[cfg(windows)]
+                ours_pieces: OnceLock::new(),
+                ours_slots: OnceLock::new(),
+                #[cfg(windows)]
+                translated: OnceLock::new(),
+                #[cfg(windows)]
+                masked: false,
+                #[cfg(windows)]
+                masked_twin: OnceLock::new(),
+            })]
+        };
+        let first = adopt(Pending::new(shaders(), graphics()));
+        let again = adopt(Pending::new(shaders(), graphics()));
         assert!(!Arc::ptr_eq(&first, &again), "not on the early list: each its own");
         super::super::library::note_used(&first.key);
-        let ready = adopt(Pending::new(Vec::new(), graphics()));
-        let title = adopt(Pending::new(Vec::new(), graphics()));
+        let ready = adopt(Pending::new(shaders(), graphics()));
+        let title = adopt(Pending::new(shaders(), graphics()));
         assert!(Arc::ptr_eq(&ready, &title), "on the early list: one for its key");
     }
 
@@ -2396,7 +2455,7 @@ mod tests {
         p.queue_state.store(MAKING, Ordering::Relaxed);
         p.make_with(|| {
             // What the gate does on this thread when it will not start a compile.
-            let low = Some(crate::memguard::Figures { physical: 1 << 35, free_physical: 1 << 36, free_commit: 1 << 30 });
+            let low = Some(crate::memguard::figures_of(1 << 35, 1 << 36, 1 << 30, 0));
             crate::memguard::refuse_compile("a test", crate::memguard::Verdict::Commit, low);
             None
         });
@@ -2420,6 +2479,33 @@ mod tests {
         });
         assert!(ran);
         assert!(matches!(p.made.get(), Some(None)), "now recorded (here: the host had no pipeline for no shaders)");
+    }
+
+    /// A wait for a pipeline whose compile is put off for memory ends at the
+    /// put-off and spends no budget on the pause (the wait budget is 500 ms).
+    #[test]
+    fn a_wait_ends_when_its_compile_is_put_off() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        let maker = {
+            let p = Arc::clone(&p);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                p.make_with(|| {
+                    crate::memguard::refuse_compile("a test", crate::memguard::Verdict::Commit, None);
+                    None
+                });
+            })
+        };
+        let began = Instant::now();
+        // A frame number no other test uses, so the budget is this wait's own.
+        wait(&p, 0x7e57_0b0b, true);
+        let took = began.elapsed();
+        maker.join().unwrap();
+        assert!(took >= Duration::from_millis(40), "it waited for the put-off: {took:?}");
+        assert!(took < Duration::from_millis(400), "and not for the budget: {took:?}");
+        assert!(p.made.get().is_none(), "a put-off pipeline is not recorded");
+        assert!(p.retry_waits());
     }
 
     /// A panic after a compile was put off on the thread is a failure of its

@@ -649,7 +649,9 @@ pub fn library_counts() -> (u64, u64) {
 }
 
 /// The commit the PC can still promise, in bytes (`None` when Windows does not
-/// say): what `victory warm` sizes its processes by.
+/// say): what `victory warm` sizes its processes by. Counted as the memory
+/// guard counts it, with the growth the pagefiles still have
+/// (`VICTORY_COMMIT_GROWTH=0`: the limit of the moment alone).
 pub fn free_commit() -> Option<u64> {
     crate::memguard::figures_now().map(|f| f.free_commit)
 }

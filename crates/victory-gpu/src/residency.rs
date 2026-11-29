@@ -41,7 +41,7 @@ fn available_commit(status: &MEMORYSTATUSEX) -> u64 {
 /// CurrentControlSet\Control\Session Manager\Memory Management\PagingFiles`;
 /// the free space is looked at again every 5 s.
 /// `VICTORY_COMMIT_GROWTH=0`: the limit of the moment alone, as before.
-fn commit_growth(status: &MEMORYSTATUSEX) -> u64 {
+pub(crate) fn commit_growth(status: &MEMORYSTATUSEX) -> u64 {
     static OFF: OnceLock<bool> = OnceLock::new();
     if *OFF.get_or_init(|| std::env::var_os("VICTORY_COMMIT_GROWTH").is_some_and(|v| v == "0")) {
         return 0;
@@ -67,12 +67,14 @@ fn commit_growth(status: &MEMORYSTATUSEX) -> u64 {
         return 0;
     }
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    static GROWTH: AtomicU64 = AtomicU64::new(0);
+    // The ceilings are what the 5 s look caches; the growth is worked out
+    // from the status of each call, so a pagefile Windows grew in between is
+    // not counted twice (in the limit and in a stored difference).
+    static MOST: AtomicU64 = AtomicU64::new(0);
+    static ROOM: AtomicU64 = AtomicU64::new(0);
     let now = crate::host::coarse_ms();
     let next = NEXT.load(Ordering::Relaxed);
     if now >= next && NEXT.compare_exchange(next, now.saturating_add(5000), Ordering::Relaxed, Ordering::Relaxed).is_ok() {
-        // The pagefiles' size now: the commit limit less the RAM (near enough).
-        let size_now = status.ullTotalPageFile.saturating_sub(status.ullTotalPhys);
         let mut most = 0u64;
         let mut room = 0u64;
         let mut roots: Vec<&str> = Vec::new();
@@ -87,9 +89,17 @@ fn commit_growth(status: &MEMORYSTATUSEX) -> u64 {
                 room += free.saturating_sub(8 * GIB);
             }
         }
-        GROWTH.store(most.saturating_sub(size_now).min(room), Ordering::Relaxed);
+        MOST.store(most, Ordering::Relaxed);
+        ROOM.store(room, Ordering::Relaxed);
     }
-    GROWTH.load(Ordering::Relaxed)
+    growth_within(MOST.load(Ordering::Relaxed), ROOM.load(Ordering::Relaxed), status.ullTotalPageFile, status.ullTotalPhys)
+}
+
+/// What the pagefiles can still grow by: their largest sizes together
+/// (`most`) less their size now (the commit limit less the RAM, near
+/// enough), and no more than the free space of their volumes (`room`).
+fn growth_within(most: u64, room: u64, total_page_file: u64, total_phys: u64) -> u64 {
+    most.saturating_sub(total_page_file.saturating_sub(total_phys)).min(room)
 }
 
 /// A pagefile of the system's: its volume (`C:\`) and its largest size in MB
@@ -448,6 +458,18 @@ mod tests {
         assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
     }
 
+    /// The memory guard and the pressure switch count commit alike: where
+    /// the switch enters pressure on it, the guard is under its floor too.
+    #[test]
+    fn the_guard_is_under_its_floor_where_the_pressure_switch_enters() {
+        for commit in [0, GIB, 4 * GIB - 1] {
+            let f = crate::memguard::figures_of(64 * GIB, 64 * GIB, commit, 0);
+            let floors = crate::memguard::floors_of(None, None, None);
+            assert_ne!(crate::memguard::decide(0, 0, Some(f), floors), crate::memguard::Verdict::Allow);
+            assert!(next_pressure(false, 64 * GIB, commit));
+        }
+    }
+
     #[test]
     fn prefetch_respects_existing_budgets_and_resumes_after_recovery() {
         assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB), 64 << 20);
@@ -481,5 +503,24 @@ mod tests {
         // bigger machines.
         assert_eq!(scaled_default_with(true, None, 128, 1024), 128);
         assert_eq!(scaled_default_with(false, None, 128, 1024), 1024);
+    }
+}
+
+#[cfg(test)]
+mod growth_tests {
+    use super::*;
+
+    #[test]
+    fn growth_follows_the_commit_limit_of_each_call() {
+        let (most, room) = (40 * GIB, 30 * GIB);
+        // A pagefile of 8 GB under 16 GB of RAM: 32 GB to its largest size, held to the 30 GB of room.
+        assert_eq!(growth_within(most, room, 24 * GIB, 16 * GIB), 30 * GIB);
+        // Windows grew it by 4 GB: the growth left falls by as much, so the
+        // limit and the growth never count that 4 GB twice.
+        assert_eq!(growth_within(most, room, 28 * GIB, 16 * GIB), 28 * GIB);
+        // The free space of the volumes caps it.
+        assert_eq!(growth_within(most, 10 * GIB, 24 * GIB, 16 * GIB), 10 * GIB);
+        // Past its largest size, nothing left.
+        assert_eq!(growth_within(most, room, 60 * GIB, 16 * GIB), 0);
     }
 }

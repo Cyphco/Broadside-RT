@@ -247,6 +247,15 @@ fn key(shaders: &[std::sync::Arc<Shader>]) -> String {
     shaders.iter().map(|s| s.hash.as_str()).collect::<Vec<_>>().join("+")
 }
 
+/// Whether `error` is the memory guard's own refusal (`memguard::refusal`)
+/// and not the driver's answer: `deferred` is the thread's flag that the
+/// guard put a compile off. The guard hands the pipeline's maker the error
+/// the driver gives when it finds no memory, so the code alone cannot tell
+/// them apart.
+fn put_off(error: &windows::core::Error, deferred: bool) -> bool {
+    deferred && error.code() == windows::Win32::Foundation::E_OUTOFMEMORY
+}
+
 /// Logs a pipeline the host refused, once per key, and counts it by reason.
 /// `stage` is the part that refused it (compute, graphics, mesh, stream,
 /// root signature).
@@ -256,6 +265,12 @@ pub(crate) fn failed(
     error: &windows::core::Error,
     code: &[&[u8]],
 ) {
+    // A compile the memory guard put off is not a failure: the pipeline is
+    // made again later, and the log and the exit summary count only what the
+    // driver answered.
+    if put_off(error, crate::memguard::deferred()) {
+        return;
+    }
     let key = key(shaders);
     let hr = error.code().0 as u32;
     let host = crate::host::host();
@@ -315,7 +330,9 @@ pub(crate) fn retry(
     code: &[&[u8]],
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> Option<ID3D12PipelineState> {
-    if !retry_on() || !lacks(code).is_empty() {
+    // Under the guard's put-off this would start, past the gate, the very
+    // compile the gate did not let start.
+    if !retry_on() || crate::memguard::deferred() || !lacks(code).is_empty() {
         return None;
     }
     let made = create();
@@ -353,5 +370,18 @@ pub(crate) fn summary(always: bool) {
             "pipeline failures: {failed} host pipelines failed ({}), {untranslated} shaders do not translate",
             if reasons.is_empty() { "none" } else { &reasons }
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::put_off;
+
+    #[test]
+    fn only_the_guards_own_refusal_is_a_put_off() {
+        assert!(put_off(&crate::memguard::refusal(), true));
+        assert!(!put_off(&crate::memguard::refusal(), false), "the driver's own answer is a failure");
+        let other = windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG);
+        assert!(!put_off(&other, true));
     }
 }
