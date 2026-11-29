@@ -731,7 +731,11 @@ pub fn run(
     show(&exe_name, image.bind_imports(&interposed, policy)?);
     // (With that switch: one line that says whether all seven were there to bind.)
     victory_hle::modules::bvh_builder::bound();
-    if execute && std::env::var_os("VICTORY_PROMPTS").is_none_or(|mode| mode == "keys") {
+    // The title's own gamepad pictures unless key caps are asked for
+    // (`VICTORY_PROMPTS=keys`). Upstream drew key caps by default, so a
+    // player on a pad saw keyboard keys in every prompt; before the
+    // upstream merge the prompts were the title's own.
+    if execute && key_prompts_asked(std::env::var_os("VICTORY_PROMPTS").as_deref()) {
         show_keys_in_prompts(&image, build);
     }
     if execute {
@@ -866,6 +870,15 @@ pub fn run(
     #[cfg(windows)]
     victory_hle::heap_hooks::write_trace();
     Ok(())
+}
+
+/// Whether key caps replace the title's gamepad pictures in its prompts:
+/// only with `VICTORY_PROMPTS=keys` (off when unset, as before the
+/// upstream merge). `show_keys_in_prompts` still leaves them out with the
+/// mouse and keyboard profile (`VICTORY_MNK_BINDINGS`).
+#[cfg(any(windows, test))]
+fn key_prompts_asked(mode: Option<&std::ffi::OsStr>) -> bool {
+    mode.is_some_and(|mode| mode == "keys")
 }
 
 #[cfg(windows)]
@@ -1574,4 +1587,18 @@ fn from_hex(s: &str) -> Result<Vec<u8>> {
         .step_by(2)
         .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(anyhow::Error::from))
         .collect()
+}
+
+#[cfg(test)]
+mod prompt_tests {
+    use super::key_prompts_asked;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn key_caps_only_when_asked_for() {
+        assert!(!key_prompts_asked(None), "unset: the title's own pictures");
+        assert!(key_prompts_asked(Some(OsStr::new("keys"))));
+        assert!(!key_prompts_asked(Some(OsStr::new("gamepad"))));
+        assert!(!key_prompts_asked(Some(OsStr::new(""))));
+    }
 }
