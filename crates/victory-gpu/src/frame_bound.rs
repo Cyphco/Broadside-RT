@@ -35,7 +35,8 @@ pub(crate) fn on() -> bool {
     // Read once, here: the switch of the whole meter (measurement only; off, every mark is this load and a
     // branch). Asked for, not on by default: the first runs with it put its own cost at 3.5 to 5.7 ms a
     // frame, and the frame grew by about 1.6 ms against the build before it.
-    crate::asked_for!("VICTORY_FRAME_BOUND")
+    // (The unit tests drive the marks themselves, so under test it is on, as it was while on by default.)
+    cfg!(test) || crate::asked_for!("VICTORY_FRAME_BOUND")
 }
 
 /// What a call of ours on a title thread is.
