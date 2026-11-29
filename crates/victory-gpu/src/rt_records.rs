@@ -30,6 +30,24 @@ use super::{InstanceRecord, Missing, leaves};
 
 /// Records a group of the pass takes: one a thread.
 pub(crate) const GROUP: u32 = 64;
+
+// The seal the native variant of the pass reads and writes (`rt_seal.rs`
+// defines it, this file only names the bytes the shader addresses): in the
+// card's buffer after the leaf tables, slot words of 16 bytes from byte 0
+// (word 0 of a slot is 1 while the slot is whole), then, from byte 4096, a
+// bottom level an id of 8 bytes: its generation, then the bit a slot of the
+// slots whose last records pass named it. Same values as that file's
+// `SLOTS`, `SLOT_BYTES`, `BOTTOMS_AT` and `BOTTOM_BYTES`.
+pub(crate) const SEAL_SLOTS: u32 = 16;
+pub(crate) const SEAL_SLOT_BYTES: u32 = 16;
+pub(crate) const SEAL_BOTTOMS_AT: u32 = 4096;
+pub(crate) const SEAL_BOTTOM_BYTES: u32 = 8;
+// What the shader leans on: a slot is a bit of the 32-bit `named_by` word, the
+// slot words end before the bottom words, and an id of 16 bits always lands
+// inside the seal's 1 MiB.
+const _: () = assert!(SEAL_SLOTS <= 32);
+const _: () = assert!(SEAL_SLOTS * SEAL_SLOT_BYTES <= SEAL_BOTTOMS_AT);
+const _: () = assert!(SEAL_BOTTOMS_AT as u64 + 65_536 * SEAL_BOTTOM_BYTES as u64 <= 1 << 20);
 /// A row of the lookup table whose structure is ours (the table's
 /// status word); any other status is [`Missing::index`].
 pub(crate) const OURS: u32 = u32::MAX;
@@ -325,6 +343,62 @@ pub(crate) fn named_reference(src: &[InstanceRecord], table: &LookupTable) -> Ve
     bits
 }
 
+/// What the native variant of the pass does to one record, as the shader
+/// does it (the reference it is checked against): `record`'s sixteen words
+/// are the title's record, `seal` the seal's words (byte 0 is word 0) and
+/// `slot` the slot of the top level the record is for.
+///
+/// A record that names no bottom level goes over as it is. One that names a
+/// row of ours whose tag (id and generation, word 7) the seal holds as the
+/// bottom level's generation is written with our address and contribution
+/// and sets the slot's bit in that bottom level's `named_by` word. Any other
+/// record that names a bottom level (an id of 0 or a generation of 0, a
+/// generation the seal does not hold, a row not ours, an address not in the
+/// table) is written as never hit, its structure 0 and the rest as it was:
+/// no veto box. If it can be hit (its mask is not 0), the slot's word is
+/// cleared. Returns [`OURS`] when the record is as the title wrote it or
+/// names ours sealed, else the cause, [`Missing::index`] (a row of ours the
+/// seal does not hold is not yet). The caller counts as the shader does:
+/// missing is a cause returned for a record that can be hit.
+#[cfg(test)]
+pub(crate) fn patched_native_reference(record: &mut [u32; 16], table: &LookupTable, seal: &mut [u32], slot: u32) -> u32 {
+    assert!(slot < SEAL_SLOTS, "slot {slot}");
+    let active = record[12] >> 24 != 0;
+    let addr = u64::from(record[14]) | u64::from(record[15]) << 32;
+    if addr == 0 {
+        return OURS;
+    }
+    let mut got = OURS;
+    match looked_up(table, addr) {
+        Ok((va, contribution)) => {
+            // (An exact row, which looked_up found: its tag is word 7.)
+            let tag = table.rows.iter().find(|row| u64::from(row[0]) | u64::from(row[1]) << 32 == addr).map_or(0, |row| row[7]);
+            let (id, generation) = (tag & 0xffff, tag >> 16);
+            let at = ((SEAL_BOTTOMS_AT + id * SEAL_BOTTOM_BYTES) / 4) as usize;
+            if id != 0 && generation != 0 && seal.get(at) == Some(&generation) {
+                if let Some(named_by) = seal.get_mut(at + 1) {
+                    *named_by |= 1 << slot;
+                }
+                record[14] = va as u32;
+                record[15] = (va >> 32) as u32;
+                record[13] = (record[13] & !leaves::NO_LEAVES) | (contribution & leaves::NO_LEAVES);
+            } else {
+                got = Missing::NotYet { retried: false }.index() as u32;
+            }
+        }
+        Err(why) => got = why.index() as u32,
+    }
+    if got != OURS {
+        if active && let Some(word) = seal.get_mut((slot * SEAL_SLOT_BYTES / 4) as usize) {
+            *word = 0;
+        }
+        // Never hit: no bottom level, and nothing else of the record changes.
+        record[14] = 0;
+        record[15] = 0;
+    }
+    got
+}
+
 // ---------------------------------------------------------------------------
 // What a top level built on the card was
 // ---------------------------------------------------------------------------
@@ -386,7 +460,10 @@ pub(crate) mod card {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::core::s;
 
-    use super::{BY, GROUP, INACTIVE, MISSING, NAMED_AT, NAMED_ROWS, NAMED_WORDS, OURS, Run, VERDICT_WORDS, WRITTEN};
+    use super::{
+        BY, GROUP, INACTIVE, MISSING, NAMED_AT, NAMED_ROWS, NAMED_WORDS, OURS, Run, SEAL_BOTTOM_BYTES, SEAL_BOTTOMS_AT, SEAL_SLOT_BYTES, SEAL_SLOTS,
+        VERDICT_WORDS, WRITTEN,
+    };
     use super::super::{MISSING_CAUSES, Missing, leaves};
 
     /// What a dispatch of the pass is bound to besides the copies.
@@ -408,18 +485,42 @@ pub(crate) mod card {
         pub veto_bottom: u64,
     }
 
+    /// What the native variant of the pass is bound to besides [`Binds`]:
+    /// the seal's card address (its byte 0) and the slot of the top level
+    /// the records are for.
+    #[derive(Clone, Copy, Debug)]
+    #[allow(dead_code)] // (called from rt.rs once the native modes are mapped)
+    pub(crate) struct NativeBinds {
+        pub seals: u64,
+        pub slot: u32,
+    }
+
     /// The pass's source: [`BODY`] after the constants it shares with the
-    /// CPU's reference.
-    pub(crate) fn source() -> String {
+    /// CPU's reference. `native` writes `#define NATIVE 1` before the body
+    /// (the seal checked per record, a record that is not ours never hit in
+    /// place of a veto box) and `0` otherwise: with 0 every line the
+    /// compiler sees past that define is the pass of the veto.
+    pub(crate) fn source(native: bool) -> String {
+        // (Only the native text names the seal's bytes.)
+        let sealed = if native {
+            format!(
+                "static const uint BOTTOMS_AT = {SEAL_BOTTOMS_AT}u;\nstatic const uint BOTTOM_BYTES = {SEAL_BOTTOM_BYTES}u;\nstatic const uint SLOT_BYTES = {SEAL_SLOT_BYTES}u;\n\
+                 static const uint NOT_YET = {}u;\n",
+                Missing::NotYet { retried: false }.index(),
+            )
+        } else {
+            String::new()
+        };
         format!(
             "static const uint GROUP = {GROUP}u;\nstatic const uint OURS = {OURS:#x}u;\nstatic const uint VERDICT_WORDS = {VERDICT_WORDS}u;\n\
              static const uint WRITTEN = {WRITTEN}u;\nstatic const uint INACTIVE = {INACTIVE}u;\nstatic const uint MISSING = {MISSING}u;\n\
              static const uint BY = {BY}u;\nstatic const uint MISSING_CAUSES = {MISSING_CAUSES}u;\n\
              static const uint NAMED_AT = {NAMED_AT}u;\nstatic const uint NAMED_ROWS = {NAMED_ROWS}u;\nstatic const uint NAMED_WORDS = {NAMED_WORDS}u;\n\
-             static const uint INSIDE = {}u;\nstatic const uint NEVER = {}u;\nstatic const uint NO_LEAVES = {:#x}u;\n{BODY}",
+             static const uint INSIDE = {}u;\nstatic const uint NEVER = {}u;\nstatic const uint NO_LEAVES = {:#x}u;\n{sealed}#define NATIVE {}\n{BODY}",
             Missing::Inside.index(),
             Missing::Never.index(),
             leaves::NO_LEAVES,
+            u32::from(native),
         )
     }
 
@@ -429,7 +530,11 @@ pub(crate) mod card {
     /// writes the record patched, and counts what it found into the group's
     /// words, added to the cell once a group.
     const BODY: &str = r#"
+#if NATIVE
+#define RS "RootConstants(num32BitConstants=10, b0), SRV(t0), UAV(u0), UAV(u1), UAV(u2), UAV(u3), UAV(u4)"
+#else
 #define RS "RootConstants(num32BitConstants=8, b0), SRV(t0), UAV(u0), UAV(u1), UAV(u2), UAV(u3)"
+#endif
 cbuffer Step : register(b0) {
     // The records this dispatch patches: first up to end.
     uint first;
@@ -444,6 +549,11 @@ cbuffer Step : register(b0) {
     // The veto's bottom level.
     uint veto_lo;
     uint veto_hi;
+#if NATIVE
+    // The slot of the top level these records are for, and padding.
+    uint slot;
+    uint spare;
+#endif
 };
 // The lookup table.
 ByteAddressBuffer lookup : register(t0);
@@ -454,6 +564,12 @@ RWByteAddressBuffer records : register(u0);
 RWByteAddressBuffer run_a : register(u1);
 RWByteAddressBuffer run_b : register(u2);
 RWByteAddressBuffer verdict : register(u3);
+#if NATIVE
+// The seal: slot words from byte 0, the bottom levels' words from BOTTOMS_AT.
+RWByteAddressBuffer seals : register(u4);
+// The tag (id, generation) of the row named() found, 0 for none.
+static uint tag;
+#endif
 groupshared uint counted[VERDICT_WORDS];
 // The rows of the table the group's records named, a bit a row.
 groupshared uint seen[NAMED_WORDS];
@@ -477,6 +593,9 @@ uint named(uint2 addr, out uint2 va, out uint contribution, out uint row) {
     va = uint2(0, 0);
     contribution = 0;
     row = NAMED_ROWS;
+#if NATIVE
+    tag = 0;
+#endif
     // The rows at or below addr: bisect for the first that is above it.
     uint lo = 0;
     uint hi = rows;
@@ -500,6 +619,9 @@ uint named(uint2 addr, out uint2 va, out uint contribution, out uint row) {
             if (status == OURS) {
                 va = lookup.Load2(at + 16);
                 contribution = lookup.Load(at + 24);
+#if NATIVE
+                tag = lookup.Load(at + 28);
+#endif
             }
             return status;
         }
@@ -558,6 +680,46 @@ void main(uint3 group : SV_GroupID, uint gi : SV_GroupIndex) {
             if (row < NAMED_ROWS) {
                 InterlockedOr(seen[row >> 5], 1u << (row & 31));
             }
+#if NATIVE
+            bool ours = got == OURS;
+            if (ours) {
+                uint id = tag & 0xffff;
+                uint generation = tag >> 16;
+                // (always in range: an id is 16 bits)
+                uint held = seals.Load(BOTTOMS_AT + id * BOTTOM_BYTES);
+                ours = id != 0 && generation != 0 && held == generation;
+                if (ours) {
+                    // The slot names it: a build over it takes the slot back.
+                    uint was;
+                    seals.InterlockedOr(BOTTOMS_AT + id * BOTTOM_BYTES + 4, 1u << slot, was);
+                } else {
+                    // Ours, not sealed as the row says: not yet.
+                    got = NOT_YET;
+                }
+            }
+            if (ours) {
+                w[14] = va.x;
+                w[15] = va.y;
+                w[13] = (w[13] & ~NO_LEAVES) | (contribution & NO_LEAVES);
+                if (!active) {
+                    InterlockedAdd(counted[INACTIVE], 1);
+                }
+            } else {
+                if (active) {
+                    // One that can be hit and is not ours: the slot is not
+                    // whole, and nothing is traced in it.
+                    seals.Store(slot * SLOT_BYTES, 0);
+                    InterlockedAdd(counted[MISSING], 1);
+                    InterlockedAdd(counted[BY + min(got, MISSING_CAUSES - 1)], 1);
+                } else {
+                    InterlockedAdd(counted[INACTIVE], 1);
+                }
+                // Never hit: no veto box in a build of this mode.
+                w[14] = 0;
+                w[15] = 0;
+            }
+        }
+#else
             if (got == OURS) {
                 w[14] = va.x;
                 w[15] = va.y;
@@ -586,6 +748,7 @@ void main(uint3 group : SV_GroupID, uint gi : SV_GroupIndex) {
             w[14] = veto_lo;
             w[15] = veto_hi;
         }
+#endif
         records.Store4(r * 64, uint4(w[0], w[1], w[2], w[3]));
         records.Store4(r * 64 + 16, uint4(w[4], w[5], w[6], w[7]));
         records.Store4(r * 64 + 32, uint4(w[8], w[9], w[10], w[11]));
@@ -612,7 +775,21 @@ void main(uint3 group : SV_GroupID, uint gi : SV_GroupIndex) {
     /// The pass compiled from [`source`] (its root signature inside it):
     /// the root signature and the pipeline.
     pub(crate) fn compiled(device: &ID3D12Device) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
-        let source = source();
+        compile(device, false)
+    }
+
+    /// The native variant of the pass, [`source`]`(true)`, compiled the
+    /// same way: its root signature has the seal's view (`u4`) and two more
+    /// constants than the veto's.
+    #[allow(dead_code)] // (called from rt.rs once the native modes are mapped)
+    pub(crate) fn compiled_native(device: &ID3D12Device) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
+        compile(device, true)
+    }
+
+    /// Both variants' compile: the root signature and the pipeline of
+    /// `source(native)`.
+    fn compile(device: &ID3D12Device, native: bool) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
+        let source = source(native);
         let mut code: Option<ID3DBlob> = None;
         let mut errors: Option<ID3DBlob> = None;
         // SAFETY: the source and names live through the call; out pointers ours.
@@ -660,8 +837,63 @@ void main(uint3 group : SV_GroupID, uint gi : SV_GroupIndex) {
     /// start).
     pub(crate) unsafe fn dispatched<C>(
         list: &ID3D12GraphicsCommandList,
+        pass: (&ID3D12RootSignature, &ID3D12PipelineState),
+        binds: &Binds,
+        runs: &[Run<C>],
+        va: impl Fn(&C) -> u64,
+    ) {
+        // SAFETY: as the caller says.
+        unsafe { dispatched_with(list, pass, binds, None, runs, va) }
+    }
+
+    /// [`dispatched`] for the pass of [`compiled_native`]: the same
+    /// recording, the seal bound to `u4` and the slot said in constants 8
+    /// and 9. A slot past the seal's words, or a seal address that is 0 or
+    /// not on a dword, records nothing and says so once (a slot past the
+    /// words would store outside the slot words and set a `named_by` bit no
+    /// seal item clears, and at 256 or more over the bottom levels' words).
+    ///
+    /// Returns true when the pass was recorded, false when refused. A caller
+    /// that gets false must treat it as it treats `UNREAD_NO_COPY`: the top
+    /// level is not built from the ring (it holds nothing of this frame) and
+    /// the veto's clone stands, the row item not whole.
+    ///
+    /// # Safety
+    ///
+    /// As [`dispatched`], and `native.seals` names the seal's memory, able
+    /// to take unordered access, alive until the list has run.
+    #[allow(dead_code)] // (called from rt.rs once the native modes are mapped)
+    pub(crate) unsafe fn dispatched_native<C>(
+        list: &ID3D12GraphicsCommandList,
+        pass: (&ID3D12RootSignature, &ID3D12PipelineState),
+        binds: &Binds,
+        native: &NativeBinds,
+        runs: &[Run<C>],
+        va: impl Fn(&C) -> u64,
+    ) -> bool {
+        if native.slot >= SEAL_SLOTS || native.seals == 0 || native.seals % 4 != 0 {
+            // (Once: the caller records every frame.)
+            static REFUSED: std::sync::Once = std::sync::Once::new();
+            REFUSED.call_once(|| {
+                tracing::error!("host ray tracing: the native records pass is not recorded: slot {} of {SEAL_SLOTS}, seal at {:#x}", native.slot, native.seals)
+            });
+            return false;
+        }
+        // SAFETY: as the caller says.
+        unsafe { dispatched_with(list, pass, binds, Some(native), runs, va) };
+        true
+    }
+
+    /// The recording of both: `native` is None for the veto's pass.
+    ///
+    /// # Safety
+    ///
+    /// As [`dispatched`] (and [`dispatched_native`] for Some).
+    unsafe fn dispatched_with<C>(
+        list: &ID3D12GraphicsCommandList,
         (root, pso): (&ID3D12RootSignature, &ID3D12PipelineState),
         binds: &Binds,
+        native: Option<&NativeBinds>,
         runs: &[Run<C>],
         va: impl Fn(&C) -> u64,
     ) {
@@ -683,6 +915,10 @@ void main(uint3 group : SV_GroupID, uint gi : SV_GroupIndex) {
             list.SetComputeRootShaderResourceView(1, binds.table);
             list.SetComputeRootUnorderedAccessView(2, binds.instances);
             list.SetComputeRootUnorderedAccessView(5, binds.verdict);
+            // (Root parameter 6 is the seal, only in the native signature.)
+            if let Some(native) = native {
+                list.SetComputeRootUnorderedAccessView(6, native.seals);
+            }
             for (n, run) in runs.iter().enumerate().filter(|(_, run)| run.first < run.end) {
                 // The run's own bytes, and the next run's (the last run's
                 // own again: it reads nothing past its end).
@@ -690,7 +926,7 @@ void main(uint3 group : SV_GroupID, uint gi : SV_GroupIndex) {
                 let next = runs.get(n + 1).map_or(here, |next| va(&next.copy) + next.at);
                 list.SetComputeRootUnorderedAccessView(3, here);
                 list.SetComputeRootUnorderedAccessView(4, next);
-                let step = [
+                let mut step = [
                     run.first,
                     run.end,
                     run.from as u32,
@@ -699,8 +935,19 @@ void main(uint3 group : SV_GroupID, uint gi : SV_GroupIndex) {
                     binds.refused,
                     binds.veto_bottom as u32,
                     (binds.veto_bottom >> 32) as u32,
+                    0,
+                    0,
                 ];
-                list.SetComputeRoot32BitConstants(0, step.len() as u32, step.as_ptr().cast(), 0);
+                // The veto's signature has 8 constants, the native one 10
+                // (the slot, then padding).
+                let words = match native {
+                    Some(native) => {
+                        step[8] = native.slot;
+                        step.len()
+                    }
+                    None => 8,
+                };
+                list.SetComputeRoot32BitConstants(0, words as u32, step.as_ptr().cast(), 0);
                 list.Dispatch((run.end - run.first).div_ceil(GROUP), 1, 1);
             }
         }
@@ -985,7 +1232,7 @@ mod tests {
         use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
         use windows::Win32::Graphics::Direct3D::ID3DBlob;
         use windows::core::s;
-        let source = card::source();
+        let source = card::source(false);
         let mut code: Option<ID3DBlob> = None;
         let mut errors: Option<ID3DBlob> = None;
         // SAFETY: the source and names live through the call; out pointers ours.
@@ -1159,6 +1406,329 @@ mod tests {
             assert!(cell_words[VERDICT_WORDS..NAMED_AT].iter().all(|&w| w == 0), "past the counts");
             // The rows the records named, as the reference says.
             assert_eq!(&cell_words[NAMED_AT..], &named_bits[..], "the rows named");
+        }
+    }
+
+    /// The tag a native table's row carries: id, then generation.
+    fn tag(id: u32, generation: u32) -> u32 {
+        id | generation << 16
+    }
+
+    /// A table for the native pass: a row of ours sealed as (id 7, generation
+    /// 3), one whose generation the seal does not hold (id 8, generation 2),
+    /// one of id 0, one of generation 0, one not yet to be named.
+    fn native_table() -> LookupTable {
+        let row = |start: u64, status: u32, va: u64, contribution: u32, tag: u32| {
+            [start as u32, (start >> 32) as u32, 0x40, status, va as u32, (va >> 32) as u32, contribution, tag]
+        };
+        let not_yet = Missing::NotYet { retried: false }.index() as u32;
+        LookupTable {
+            rows: vec![
+                row(0x100, OURS, 0x7_0000_1000, 5, tag(7, 3)),
+                row(0x200, OURS, 0x7_0000_2000, 6, tag(8, 2)),
+                row(0x300, OURS, 0x7_0000_3000, 7, tag(0, 3)),
+                row(0x400, OURS, 0x7_0000_4000, 8, tag(9, 0)),
+                row(0x500, not_yet, 0, 0, 0),
+            ],
+            refused: Vec::new(),
+        }
+    }
+
+    /// A seal of 16 slots (the slot's word whole) and the bottom levels' words:
+    /// id 7 sealed at generation 3, id 8 at generation 1 (the table says 2),
+    /// id 9 at 0 (a let-go bottom level: its row's generation 0 equals it, so
+    /// only `generation != 0` refuses the row), and id 0's word at 3 (the row
+    /// of tag (0, 3) equals it, so only `id != 0` refuses it).
+    fn native_seal(slot: u32) -> Vec<u32> {
+        let mut seal = vec![0u32; ((SEAL_BOTTOMS_AT + 16 * SEAL_BOTTOM_BYTES) / 4) as usize];
+        seal[(slot * SEAL_SLOT_BYTES / 4) as usize] = 1;
+        let word = |id: u32| ((SEAL_BOTTOMS_AT + id * SEAL_BOTTOM_BYTES) / 4) as usize;
+        seal[word(7)] = 3;
+        seal[word(8)] = 1;
+        seal[word(0)] = 3;
+        seal[word(9)] = 0;
+        seal
+    }
+
+    /// A record's sixteen words, for the reference.
+    fn words_of(r: &InstanceRecord) -> [u32; 16] {
+        // SAFETY: a plain record's 64 bytes.
+        let bytes = unsafe { std::slice::from_raw_parts((r as *const InstanceRecord).cast::<u8>(), INSTANCE_BYTES) };
+        std::array::from_fn(|i| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()))
+    }
+
+    /// The source says which variant it is, and both compile (the native
+    /// one with the seal bound).
+    #[cfg(windows)]
+    #[test]
+    fn both_variants_say_so_and_compile() {
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        use windows::core::s;
+        let veto = card::source(false);
+        let native = card::source(true);
+        assert!(veto.contains("#define NATIVE 0\n") && !veto.contains("#define NATIVE 1"));
+        assert!(native.contains("#define NATIVE 1\n") && !native.contains("#define NATIVE 0"));
+        // (The veto's text names nothing of the seal's bytes.)
+        assert!(!veto.contains("static const uint BOTTOMS_AT") && native.contains("static const uint BOTTOMS_AT = 4096u;"));
+        for source in [veto, native] {
+            let mut code: Option<ID3DBlob> = None;
+            let mut errors: Option<ID3DBlob> = None;
+            // SAFETY: the source and names live through the call; out pointers ours.
+            let made = unsafe {
+                D3DCompile(source.as_ptr().cast(), source.len(), s!("records"), None, None, s!("main"), s!("cs_5_1"), 0, 0, &mut code, Some(&mut errors))
+            };
+            let said = errors.map_or_else(String::new, |e| {
+                // SAFETY: the blob's own bytes.
+                String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize()) }).into_owned()
+            });
+            assert!(made.is_ok(), "{said}");
+            // SAFETY: a blob the compiler gave.
+            assert!(code.is_some_and(|c| unsafe { c.GetBufferSize() } > 0));
+        }
+    }
+
+    /// A record naming a sealed bottom level is written with ours and sets
+    /// the slot's bit; a wrong generation, an id of 0, a generation of 0, an
+    /// address not in the table and a row not ours each write it as never
+    /// hit, and clear the slot's word only when it can be hit. No branch
+    /// writes a veto box.
+    #[test]
+    fn the_native_reference_seals_names_or_never_hits() {
+        let t = native_table();
+        let slot = 3;
+        let not_yet = Missing::NotYet { retried: false }.index() as u32;
+        let named = |mask: u32, structure: u64| words_of(&record(mask, 0x0900_0003, structure));
+        let bit = 1u32 << slot;
+        let named_by = |seal: &[u32], id: u32| seal[((SEAL_BOTTOMS_AT + id * SEAL_BOTTOM_BYTES) / 4 + 1) as usize];
+        let whole = |seal: &[u32]| seal[(slot * SEAL_SLOT_BYTES / 4) as usize];
+
+        // A sealed one: our address, our contribution, the title's flags, the
+        // slot named, the slot whole. A record that cannot be hit is named too.
+        for mask in [0x0800_0000u32, 0x0000_0001] {
+            let mut seal = native_seal(slot);
+            let mut r = named(mask, 0x100);
+            assert_eq!(patched_native_reference(&mut r, &t, &mut seal, slot), OURS);
+            assert_eq!((r[14], r[15], r[13]), (0x0000_1000, 0x7, 0x0900_0005), "mask {mask:#x}");
+            assert_eq!((named_by(&seal, 7), whole(&seal)), (bit, 1), "mask {mask:#x}");
+        }
+
+        // Not sealed as the row says, that can be hit: never hit, the slot
+        // not whole, nothing named, the cause is not yet.
+        let wrong = [(0x200u64, not_yet), (0x300, not_yet), (0x400, not_yet), (0x500, not_yet)];
+        for (structure, cause) in wrong {
+            let mut seal = native_seal(slot);
+            let before = named(0x0800_0000, structure);
+            let mut r = before;
+            assert_eq!(patched_native_reference(&mut r, &t, &mut seal, slot), cause, "{structure:#x}");
+            assert_eq!((r[14], r[15]), (0, 0), "{structure:#x}");
+            assert_eq!(whole(&seal), 0, "{structure:#x}");
+            assert_eq!([named_by(&seal, 0), named_by(&seal, 7), named_by(&seal, 8), named_by(&seal, 9)], [0; 4], "{structure:#x}");
+            // No veto box: the title's words, past the structure, are as written.
+            assert_eq!(r[..14], before[..14], "{structure:#x}");
+            assert_ne!(r[12], 0xff00_0000);
+            // The same one that cannot be hit leaves the slot whole.
+            let mut seal = native_seal(slot);
+            let mut r = named(0x0000_0001, structure);
+            assert_eq!(patched_native_reference(&mut r, &t, &mut seal, slot), cause, "{structure:#x}");
+            assert_eq!((r[14], r[15], whole(&seal)), (0, 0, 1), "{structure:#x}");
+        }
+
+        // An address not in the table, and one inside a row: never, inside.
+        for (structure, cause) in [(0x9999u64, Missing::Never), (0x13f, Missing::Inside)] {
+            let mut seal = native_seal(slot);
+            let mut r = named(0x0800_0000, structure);
+            assert_eq!(patched_native_reference(&mut r, &t, &mut seal, slot), cause.index() as u32);
+            assert_eq!((r[14], r[15], whole(&seal)), (0, 0, 0));
+        }
+
+        // No bottom level named: as it is, the seal untouched.
+        let mut seal = native_seal(slot);
+        let mut r = named(0x0800_0000, 0);
+        let before = r;
+        assert_eq!(patched_native_reference(&mut r, &t, &mut seal, slot), OURS);
+        assert_eq!((r, seal), (before, native_seal(slot)));
+
+        // A seal too short to hold the id's word seals nothing.
+        let mut short = vec![1u32; 4];
+        let mut r = named(0x0800_0000, 0x100);
+        assert_eq!(patched_native_reference(&mut r, &t, &mut short, slot), not_yet);
+        assert_eq!((r[14], r[15]), (0, 0));
+    }
+
+    /// The pass of the native variant, on the card, writes what its
+    /// reference does: the records, the verdict's counts and the seal's words
+    /// (the slot's word and the bits of `named_by`). Passes over a PC without
+    /// a Direct3D 12 card.
+    #[cfg(windows)]
+    #[test]
+    fn the_native_patch_on_the_card_writes_what_its_reference_does() {
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        use windows::core::Interface;
+
+        // 12 records on one page, naming every case, active and not.
+        let at = 5 * P;
+        let count = 12u32;
+        let named = [0u64, 0x100, 0x100, 0x200, 0x300, 0x400, 0x500, 0x9999, 0x13f, 0x100, 0x200, 0];
+        let src: Vec<InstanceRecord> = (0..count as usize)
+            .map(|n| {
+                let mask = if n % 3 == 2 { 0x0000_0001 } else { 0x0800_0000 | n as u32 };
+                record(mask, 0x0900_0000 | n as u32, named[n % named.len()])
+            })
+            .collect();
+        let t = native_table();
+        let slot = 5u32;
+        // The reference: every record, the seal as it ends, the counts.
+        let mut seal_words = native_seal(slot);
+        let mut expected: Vec<[u32; 16]> = Vec::new();
+        let mut counts = [0u32; VERDICT_WORDS];
+        for r in &src {
+            let mut w = words_of(r);
+            let active = w[12] >> 24 != 0;
+            let had = w[14] != 0 || w[15] != 0;
+            let got = patched_native_reference(&mut w, &t, &mut seal_words, slot);
+            counts[WRITTEN] += 1;
+            if got != OURS && active && had {
+                counts[MISSING] += 1;
+                counts[BY + (got as usize).min(MISSING_CAUSES - 1)] += 1;
+            } else if !active || !had {
+                counts[INACTIVE] += 1;
+            }
+            expected.push(w);
+        }
+        let initial_seal = native_seal(slot);
+        let pages = vec![page(1, 0)];
+        let runs = runs(at, count, P, pages, |&c| u64::from(c)).unwrap();
+        assert_eq!(runs.len(), 1);
+        let mut copy = vec![0xABu8; P as usize];
+        for (n, r) in src.iter().enumerate() {
+            // SAFETY: a plain record's 64 bytes.
+            let bytes = unsafe { std::slice::from_raw_parts((r as *const InstanceRecord).cast::<u8>(), INSTANCE_BYTES) };
+            copy[n * INSTANCE_BYTES..(n + 1) * INSTANCE_BYTES].copy_from_slice(bytes);
+        }
+
+        // Byte offsets in the one upload buffer, and what the card holds.
+        const OUT: usize = 4096;
+        const CELL: usize = CELL_WORDS * 4;
+        const SEAL: usize = 8192;
+        let seal_at = P as usize;
+        let table_at = seal_at + SEAL;
+        let table_bytes = t.bytes() as usize;
+        let upload_bytes = table_at + table_bytes.next_multiple_of(256);
+
+        // SAFETY: a device, buffers, one list recorded, run and waited for,
+        // all of our own; mapped bytes written and read within their sizes.
+        unsafe {
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
+                return;
+            }
+            let device = device.unwrap();
+            let (root, pso) = card::compiled_native(&device).unwrap();
+            let buffer = |kind: D3D12_HEAP_TYPE, bytes: usize, state: D3D12_RESOURCE_STATES, uav: bool| -> ID3D12Resource {
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: bytes as u64,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: if uav { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE },
+                    ..Default::default()
+                };
+                let mut made: Option<ID3D12Resource> = None;
+                device
+                    .CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made)
+                    .unwrap();
+                made.unwrap()
+            };
+            let mapped = |b: &ID3D12Resource| {
+                let mut data = std::ptr::null_mut();
+                b.Map(0, None, Some(&mut data)).unwrap();
+                data.cast::<u8>()
+            };
+            // The upload: the copy of the records, the seal, then the table.
+            let upload = buffer(D3D12_HEAP_TYPE_UPLOAD, upload_bytes, D3D12_RESOURCE_STATE_GENERIC_READ, false);
+            let up = mapped(&upload);
+            std::ptr::copy_nonoverlapping(copy.as_ptr(), up, copy.len());
+            let seal_bytes: Vec<u8> = initial_seal.iter().flat_map(|w| w.to_le_bytes()).collect();
+            std::ptr::write_bytes(up.add(seal_at), 0, SEAL);
+            std::ptr::copy_nonoverlapping(seal_bytes.as_ptr(), up.add(seal_at), seal_bytes.len());
+            t.written(up.add(table_at).cast::<u32>());
+            let cards = [P as usize, OUT, CELL, SEAL].map(|bytes| buffer(D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_STATE_COPY_DEST, true));
+            // The records' room starts as garbage, the cell as zeros.
+            let garbage = buffer(D3D12_HEAP_TYPE_UPLOAD, OUT + CELL, D3D12_RESOURCE_STATE_GENERIC_READ, false);
+            let g = mapped(&garbage);
+            std::ptr::write_bytes(g, 0x5A, OUT);
+            std::ptr::write_bytes(g.add(OUT), 0, CELL);
+            let back = buffer(D3D12_HEAP_TYPE_READBACK, OUT + CELL + SEAL, D3D12_RESOURCE_STATE_COPY_DEST, false);
+            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            let state = |b: &ID3D12Resource, from: D3D12_RESOURCE_STATES, to: D3D12_RESOURCE_STATES| D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::transmute_copy(b),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: from,
+                        StateAfter: to,
+                    }),
+                },
+                ..Default::default()
+            };
+            list.CopyBufferRegion(&cards[0], 0, &upload, 0, P);
+            list.CopyBufferRegion(&cards[1], 0, &garbage, 0, OUT as u64);
+            list.CopyBufferRegion(&cards[2], 0, &garbage, OUT as u64, CELL as u64);
+            list.CopyBufferRegion(&cards[3], 0, &upload, seal_at as u64, SEAL as u64);
+            for card in &cards {
+                list.ResourceBarrier(&[state(card, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            }
+            let [a, out, cell, seals] = cards.each_ref().map(|c| c.GetGPUVirtualAddress());
+            let binds = card::Binds {
+                at,
+                count,
+                instances: out,
+                table: upload.GetGPUVirtualAddress() + table_at as u64,
+                rows: t.rows.len() as u32,
+                refused: t.refused.len() as u32,
+                verdict: cell,
+                veto_bottom: 0x9_0000_0000,
+            };
+            // A slot the seal has no word for records nothing.
+            assert!(!card::dispatched_native(&list, (&root, &pso), &binds, &card::NativeBinds { seals, slot: SEAL_SLOTS }, &runs, |_: &u32| a));
+            // A seal off a dword records nothing either.
+            assert!(!card::dispatched_native(&list, (&root, &pso), &binds, &card::NativeBinds { seals: seals + 2, slot }, &runs, |_: &u32| a));
+            assert!(card::dispatched_native(&list, (&root, &pso), &binds, &card::NativeBinds { seals, slot }, &runs, |_: &u32| a));
+            for card in &cards[1..] {
+                list.ResourceBarrier(&[state(card, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            }
+            list.CopyBufferRegion(&back, 0, &cards[1], 0, OUT as u64);
+            list.CopyBufferRegion(&back, OUT as u64, &cards[2], 0, CELL as u64);
+            list.CopyBufferRegion(&back, (OUT + CELL) as u64, &cards[3], 0, SEAL as u64);
+            list.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            // (No event: returns once the card has done it.)
+            fence.SetEventOnCompletion(1, HANDLE::default()).unwrap();
+            let read = mapped(&back);
+            let out_bytes = std::slice::from_raw_parts(read, OUT);
+            let cell_words = std::slice::from_raw_parts(read.add(OUT).cast::<u32>(), CELL / 4);
+            let seal_back = std::slice::from_raw_parts(read.add(OUT + CELL).cast::<u32>(), SEAL / 4);
+            for (n, want) in expected.iter().enumerate() {
+                let got: [u32; 16] = std::array::from_fn(|i| out_bytes.as_ptr().add(n * INSTANCE_BYTES + i * 4).cast::<u32>().read_unaligned());
+                assert_eq!(&got, want, "record {n}");
+            }
+            assert!(out_bytes[expected.len() * INSTANCE_BYTES..].iter().all(|&b| b == 0x5A), "past the records");
+            assert_eq!(&cell_words[..VERDICT_WORDS], &counts[..]);
+            // The seal: the slot's word and the bits, as the reference leaves them.
+            assert_eq!(&seal_back[..seal_words.len()], &seal_words[..]);
+            assert!(seal_back[seal_words.len()..].iter().all(|&w| w == 0), "past the seal's words");
         }
     }
 }
