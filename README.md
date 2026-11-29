@@ -18,6 +18,24 @@ Based on VIctory-NVIDIA (https://github.com/trustno1-coder/VIctory-NVIDIA), GPL-
 **Download:** [latest test build](https://github.com/Kemerd/Broadside-RT/releases) (`victory.exe`, `victory-win10.exe`, `PLAY.cmd`, `LaunchAMD.bat` and `PRECOMPILE.cmd`).
 Put them next to your own `random_xbox_game.exe` and double-click `PLAY.cmd`, or `LaunchAMD.bat` on an AMD or Intel card.
 
+## Precompile: every shader in about half a minute
+
+`PRECOMPILE.cmd` translates every shader of the game and builds its pipelines before you play. One run of the current
+build, measured, start to finish in **1 minute 13 seconds**:
+
+| `PRECOMPILE.cmd` choice 1 on an i9-14900K and an RTX 5090 | how many | time | a second | a minute |
+|---|---|---|---|---|
+| shaders translated, every one from scratch | **28,121** | **34 s** | about 817 | about **49,000** |
+| pipelines made | **9,384** | **25 s** | about 375 | about **22,500** |
+| pipelines stored in the library | 8,636 | 13 s | about 664 | about 39,900 |
+
+- The shader time runs from the first translation written to the cache to the last (890 MB of them).
+- The pipelines are the ones earlier runs drew with. How fast they go depends on what your graphics driver has already
+  compiled: the first time a driver meets these shaders it takes longer.
+- Why it is quick: every core translates from one shared list, and translations are cached by the translator's own
+  source, not by `victory.exe`. A new build that leaves the translator alone keeps every translation and asks for no
+  precompile at all.
+
 | RTX 5090, 2560x1440, DLSS Quality, open world, no frame generation | official settings | this fork (fast) |
 |---|---|---|
 | median | 11.8 fps | **21.9 fps** |
