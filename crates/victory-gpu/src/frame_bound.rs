@@ -1,4 +1,4 @@
-//! What bounds the title's frame: the title's threads, split by what they do (`VICTORY_FRAME_BOUND`, on unless `0`).
+//! What bounds the title's frame: the title's threads, split by what they do (`VICTORY_FRAME_BOUND=1`; off unless asked for: by its own count it costs 3 to 6 ms a frame).
 //!
 //! Two autopilot runs at one spot (image recording off and on) moved the submitting thread's work by 6 ms a frame and
 //! the frame not at all, with no thread of ours and not the card filling it. The Reflex sleep on the title's presenting
@@ -32,8 +32,10 @@ use std::time::Instant;
 /// Whether the meter is on.
 #[inline]
 pub(crate) fn on() -> bool {
-    // Read once, here: the switch of the whole meter (measurement only; off, every mark is this load and a branch).
-    crate::toggled!("VICTORY_FRAME_BOUND")
+    // Read once, here: the switch of the whole meter (measurement only; off, every mark is this load and a
+    // branch). Asked for, not on by default: the first runs with it put its own cost at 3.5 to 5.7 ms a
+    // frame, and the frame grew by about 1.6 ms against the build before it.
+    crate::asked_for!("VICTORY_FRAME_BOUND")
 }
 
 /// What a call of ours on a title thread is.
@@ -779,7 +781,7 @@ fn thread_text(role: &str, s: &Snap, per: f64, wall_us: f64, running_us: Option<
         format!("of {seen} title threads seen, ")
     };
     format!(
-        "the title's frame by its threads, per frame (VICTORY_FRAME_BOUND=0: not measured): {role} (thread {}, {} presents): \
+        "the title's frame by its threads, per frame (VICTORY_FRAME_BOUND=1): {role} (thread {}, {} presents): \
          {head}its own code {} + our calls {:.1} ms (list calls {:.1} ms in {:.0}, sampled; submissions {:.2} ms in {:.1}; the \
          present {:.2} ms; descriptor writes {:.1} ms in {:.0}, sampled; fences {:.2} ms, {:.1} polls; the frame clock {:.2} ms; \
          objects and memory made {:.2} ms in {:.2}; guard faults {:.2} ms in {:.2}) + waits {:.1} ms (Reflex's sleep {:.1}, the \
@@ -828,7 +830,7 @@ fn thread_text(role: &str, s: &Snap, per: f64, wall_us: f64, running_us: Option<
 fn path_text(g_us: f64, g_n: u64, h_us: f64, h_n: u64, cost_ms: f64, tsc: bool, dropped: u64) -> String {
     let mean = |us: f64, n: u64| if n == 0 { "not seen".to_string() } else { format!("{:.1} ms", us / 1e3 / n as f64) };
     format!(
-        "the frame through our threads (VICTORY_FRAME_BOUND=0: not measured): the title's first submission -> our present of it \
+        "the frame through our threads (VICTORY_FRAME_BOUND=1): the title's first submission -> our present of it \
          began {} ({g_n} presents), -> the send thread idle {} ({h_n} presents); the meter's own cost about {cost_ms:.3} ms a \
          frame (clock: {}); fence events dropped for a full table {dropped}",
         mean(g_us, g_n),
