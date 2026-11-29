@@ -59,7 +59,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use super::{Alloc, Entry, GeometryDesc, STRUCTURE_ALIGN, Signature, TOP_SLOTS, index_bytes, index_format};
+use super::{Alloc, Entry, GeometryDesc, STRUCTURE_ALIGN, Signature, Suballocator, TOP_SLOTS, index_bytes, index_format};
 
 /// Bytes of the one buffer every table lies in: 16 Mi entries, the most one
 /// table may hold ([`ENTRIES_MOST`]), and room for some 300 bottom levels of
@@ -454,6 +454,36 @@ pub(crate) fn said(frames: f64) -> String {
     format!("leaves a frame: built {built:.1}, unread {unread:.1}, no room {room:.1}, not triangles {not:.1}, any-hit once {once:.1}")
 }
 
+/// The length of the tables' buffer made with `extra` bytes after the
+/// tables: [`LEAF_TABLE_BYTES`] and `extra`. The allocator's pool stays the
+/// first [`LEAF_TABLE_BYTES`] alone, so every table's offset, and the
+/// 256-byte step an instance's contribution names it by, are as they were
+/// with no extra. None when the sum does not fit 64 bits.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn buffer_bytes(extra: u64) -> Option<u64> {
+    LEAF_TABLE_BYTES.checked_add(extra)
+}
+
+/// The card address of the first byte after the tables, in a buffer at
+/// `va` made with `extra` bytes after them; None when there are none, or
+/// when the address does not fit 64 bits.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn extra_at(va: u64, extra: u64) -> Option<u64> {
+    if extra == 0 { None } else { va.checked_add(LEAF_TABLE_BYTES) }
+}
+
+/// The tables' allocator for a buffer at card address `va`: one pool of
+/// [`LEAF_TABLE_BYTES`] and no more, whatever the buffer's length, so no
+/// table is ever handed out at or past the seal. The one place the pool is
+/// made: the device side and the tests both take it from here. None when
+/// the allocator refuses the pool.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn pool(va: u64) -> Option<Suballocator> {
+    let mut alloc = Suballocator::default();
+    alloc.add_pool(va, LEAF_TABLE_BYTES)?;
+    Some(alloc)
+}
+
 // ---------------------------------------------------------------------------
 // The device side
 // ---------------------------------------------------------------------------
@@ -592,6 +622,10 @@ void main(uint3 group : SV_GroupID, uint gi : SV_GroupIndex) {
     struct Tables {
         buffer: ID3D12Resource,
         va: u64,
+        /// The buffer's length: [`LEAF_TABLE_BYTES`] and what was asked for
+        /// after the tables. Only the first [`LEAF_TABLE_BYTES`] are the
+        /// allocator's; the walks' view covers all of it.
+        bytes: u64,
         alloc: Mutex<Suballocator>,
         root: ID3D12RootSignature,
         pso: ID3D12PipelineState,
@@ -634,26 +668,50 @@ void main(uint3 group : SV_GroupID, uint gi : SV_GroupIndex) {
         }
     }
 
-    /// The tables' buffer ([`LEAF_TABLE_BYTES`] on the card, in the common
+    /// The tables' buffer ([`LEAF_TABLE_BYTES`] and `extra` on the card, in the common
     /// state, written by the pass as unordered access and read by the walks
     /// through a raw unordered access view, as the copies of title memory
     /// are: the one state the buffer is promoted to in a submission serves
     /// both, and the pass's closing barrier orders the reads) and the pass,
     /// made once on the structures' worker. Without them no bottom level has
     /// a table, and every instance carries [`super::NO_LEAVES`].
-    pub(crate) fn make(device: &ID3D12Device) -> Result<(), String> {
+    ///
+    /// The `extra` bytes lie after the tables, in the same buffer, so the
+    /// walks' one view reaches them (the ray-tracing seal lives there, see
+    /// [`seal_memory`]). They are not the allocator's: the pool stays
+    /// [`LEAF_TABLE_BYTES`] and no table is ever handed out at or past it.
+    /// The bytes start as the card gives new memory; whoever uses them
+    /// writes them before reading.
+    pub(crate) fn make_with(device: &ID3D12Device, extra: u64) -> Result<(), String> {
+        let bytes = super::buffer_bytes(extra).ok_or("the tables of leaves' extra memory is too long")?;
         let (root, pso) = compiled(device)?;
-        let buffer = committed(device, D3D12_HEAP_TYPE_DEFAULT, LEAF_TABLE_BYTES, D3D12_RESOURCE_STATE_COMMON, true)
+        let buffer = committed(device, D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_STATE_COMMON, true)
             .and_then(|b| crate::host::mapped(device).map(|()| b))
             .map_err(|e| format!("no memory for the tables of leaves ({e})"))?;
         crate::host::name(&buffer, || "ray tracing tables of leaves".into());
         // SAFETY: a live buffer.
         let va = unsafe { buffer.GetGPUVirtualAddress() };
-        let mut alloc = Suballocator::default();
-        alloc.add_pool(va, LEAF_TABLE_BYTES).ok_or("the tables of leaves' memory does not read")?;
+        let alloc = super::pool(va).ok_or("the tables of leaves' memory does not read")?;
         TABLES
-            .set(Tables { buffer, va, alloc: Mutex::new(alloc), root, pso })
+            .set(Tables { buffer, va, bytes, alloc: Mutex::new(alloc), root, pso })
             .map_err(|_| "the tables of leaves are made twice".to_string())
+    }
+
+    /// The tables' buffer with nothing after the tables: `make_with(device, 0)`.
+    pub(crate) fn make(device: &ID3D12Device) -> Result<(), String> {
+        make_with(device, 0)
+    }
+
+    /// The tables' buffer and the card address of its first byte after the
+    /// tables, where the seal lives; None without the buffer or when it was
+    /// made with no extra. The buffer is the one the walks' view covers, so
+    /// the passes that write the seal bind it as they bind the tables.
+    // (called from rt.rs once the native modes are mapped)
+    #[allow(dead_code)]
+    pub(crate) fn seal_memory() -> Option<(ID3D12Resource, u64)> {
+        let t = TABLES.get()?;
+        let at = super::extra_at(t.va, t.bytes.checked_sub(LEAF_TABLE_BYTES)?)?;
+        Some((t.buffer.clone(), at))
     }
 
     /// A table of `bytes` taken in this frame; None without the buffer, or
@@ -682,7 +740,7 @@ void main(uint3 group : SV_GroupID, uint gi : SV_GroupIndex) {
     /// them.
     pub(crate) fn view(heap: &crate::descriptor::host::HostHeap, index: u32) {
         match TABLES.get() {
-            Some(t) => heap.raw_uav_at(index, &t.buffer, 0, LEAF_TABLE_BYTES),
+            Some(t) => heap.raw_uav_at(index, &t.buffer, 0, t.bytes),
             None => heap.null_raw_uav_at(index),
         }
     }
@@ -974,6 +1032,78 @@ mod tests {
         assert_eq!(with_contribution(0xFFFF_FFFF, 0), 0xFF00_0000);
         // Every table's step fits.
         assert!(LEAF_TABLE_BYTES / STRUCTURE_ALIGN < u64::from(NO_LEAVES));
+    }
+
+    /// With no extra the buffer is the tables alone, as before; with extra it
+    /// is longer by exactly that, and a sum that overflows has no buffer.
+    #[test]
+    fn the_buffer_is_the_tables_and_the_extra() {
+        assert_eq!(buffer_bytes(0), Some(LEAF_TABLE_BYTES));
+        assert_eq!(buffer_bytes(1 << 20), Some(LEAF_TABLE_BYTES + (1 << 20)));
+        assert_eq!(buffer_bytes(u64::MAX), None);
+        assert_eq!(buffer_bytes(u64::MAX - LEAF_TABLE_BYTES), Some(u64::MAX));
+    }
+
+    /// The seal starts at the buffer's address plus [`LEAF_TABLE_BYTES`], and
+    /// there is none when the buffer was made with no extra.
+    #[test]
+    fn the_seal_starts_after_the_tables() {
+        assert_eq!(extra_at(0x9_0000_0000, 1 << 20), Some(0x9_0000_0000 + LEAF_TABLE_BYTES));
+        assert_eq!(extra_at(0x9_0000_0000, 0), None);
+        assert_eq!(extra_at(u64::MAX, 1), None);
+        // Whole steps of the walks' address unit, so the seal's address is as aligned as the tables'.
+        assert_eq!(LEAF_TABLE_BYTES % STRUCTURE_ALIGN, 0);
+    }
+
+    /// The allocator's pool is the tables' length however long the buffer
+    /// is: filled, the next table has no room, and no table lies at or past
+    /// [`LEAF_TABLE_BYTES`].
+    #[test]
+    fn the_pool_is_the_tables_alone() {
+        let va = 0x9_0000_0000u64;
+        // (the pool `make_with` gives the allocator, whatever `extra` is)
+        let mut tables = pool(va).unwrap();
+        let chunk = 1u64 << 20;
+        let mut taken = 0;
+        while let Ok(table) = tables.alloc(chunk, 10) {
+            assert!(table.offset + table.size <= LEAF_TABLE_BYTES);
+            assert!(table.va + table.size <= va + LEAF_TABLE_BYTES);
+            taken += table.size;
+        }
+        assert_eq!(taken, LEAF_TABLE_BYTES);
+        assert!(tables.alloc(STRUCTURE_ALIGN, 10).is_err());
+    }
+
+    /// On the software adapter: the buffer made with extra is that much
+    /// longer than the tables, `seal_memory` names its address after them,
+    /// and the real pool, filled, hands out tables only inside the tables
+    /// and then none. Returns early only without the software adapter or
+    /// the host's mapping on it; a failure to make the buffer fails the
+    /// test. (The buffer is one static of the process, so this is the one
+    /// test that makes it.)
+    #[cfg(windows)]
+    #[test]
+    fn the_made_buffer_holds_the_seal_after_the_tables() {
+        // Holds the adapter's turn for the whole test: the pass compiles.
+        let Some(gpu) = crate::indirect::tests::WarpHarness::new() else { return };
+        let extra = 1u64 << 20;
+        make_with(&gpu.device, extra).expect("the tables' buffer on the software adapter");
+        let (buffer, at) = seal_memory().expect("made with extra");
+        // SAFETY: a live buffer.
+        let (va, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
+        assert_eq!(width, LEAF_TABLE_BYTES + extra);
+        assert_eq!(at, va + LEAF_TABLE_BYTES);
+        // Fill the made pool: every table lies before the seal, and then there is no room.
+        let chunk = 1u64 << 20;
+        let mut tables = Vec::new();
+        while let Some(table) = table_memory(chunk) {
+            assert!(table.va >= va && table.va + table.size <= at);
+            tables.push(table);
+        }
+        assert_eq!(tables.len() as u64, LEAF_TABLE_BYTES / chunk);
+        for table in tables {
+            table_free(table);
+        }
     }
 
     /// A table moves with ours when its memory is reused: kept as it is by
