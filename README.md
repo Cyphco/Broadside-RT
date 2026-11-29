@@ -29,7 +29,8 @@ build, measured, start to finish in **1 minute 13 seconds**:
 | pipelines made | **9,384** | **25 s** | about 375 | about **22,500** |
 | pipelines stored in the library | 8,636 | 13 s | about 664 | about 39,900 |
 
-- The shader time runs from the first translation written to the cache to the last (890 MB of them).
+- The shader time runs from the first translation written to the cache to the last (890 MB of them); finding the
+  shaders in the game's files and the start come on top, and are inside the 1 minute 13 seconds.
 - The pipelines are the ones earlier runs drew with. How fast they go depends on what your graphics driver has already
   compiled: the first time a driver meets these shaders it takes longer.
 - Why it is quick: every core translates from one shared list, and translations are cached by the translator's own
@@ -114,8 +115,8 @@ ends with what it translated, what was already cached, what could not be transla
 makes the pipelines your earlier runs drew with; choice 2 (or `PRECOMPILE.cmd all`) makes every pipeline the game
 ever created on this PC, which takes much longer.
 
-- `PLAY.cmd` offers it once for each new version of `victory.exe` (and after a change to the shader settings), and
-  **P** on its first screen runs it right before the start.
+- `PLAY.cmd` offers it once when the shader translator or one of its settings changes (a new `victory.exe` that
+  leaves the translator alone asks for nothing), and **P** on its first screen runs it right before the start.
 - Before the game has run once on this PC it knows the shaders in the game's files and the compute pipelines they
   make. The shaders this layer builds from pieces and the graphics pipelines are only known once the game has run:
   play once, then run `PRECOMPILE.cmd` again and those are covered too.
