@@ -3615,9 +3615,24 @@ mod card {
         // one is recognised; the other modes ignore it.
         let masked = super::native(super::mode()) && crate::asked_for!("VICTORY_RT_HW_MASK");
         victory_shader::emit::set_host_ray_query(walks_asked(super::mode(), inline, no_slots, masked));
-        if let (true, Some(device5)) = (walks, device5) {
+        if let (true, Some(device5)) = (walks, device5)
+            && !NO_MEMORY.load(Relaxed)
+        {
             start(device5);
         }
+    }
+
+    /// Set by a process that only makes pipelines ([`without_memory`]).
+    static NO_MEMORY: AtomicBool = AtomicBool::new(false);
+
+    /// For `victory warm`'s processes (`VICTORY_WARM_NO_RT_MEMORY=1`): [`note_device`] does not
+    /// start the worker that makes the structures' memory. A process that makes pipelines builds
+    /// no structure, and the memory is about 1.6 GB of commit a process. Everything else
+    /// `note_device` notes (the tier, the table of no slots, the translator's ray tracing facts,
+    /// which the shader cache keys on) is noted as ever, so the pipelines made are the same. Called
+    /// before the host's device is made.
+    pub(crate) fn without_memory() {
+        NO_MEMORY.store(true, Relaxed);
     }
 
     /// Makes [`NO_SLOTS`]: zeros written once through a mapping let go at

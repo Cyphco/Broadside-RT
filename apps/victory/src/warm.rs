@@ -1,7 +1,7 @@
 //! `victory warm`: host pipelines made ahead of a run (`known_pipelines`), in
 //! processes of their own: a compiler that crashes or hangs costs one pipeline.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -49,12 +49,22 @@ fn commit_cap_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WARM_COMMIT_CAP").is_some_and(|v| v == "1"))
 }
 
-/// `jobs` processes, but no more than `free` bytes of commit hold at
-/// [`COMMIT_PER_CHILD`] each (at least one: the warm must go on). `free` is
-/// `None` when Windows did not say: `jobs` as asked.
-fn commit_cap(jobs: usize, free: Option<u64>) -> usize {
+/// What one process may hold at most, in bytes: [`COMMIT_PER_CHILD`] for a chunk's process (40
+/// pipelines), and with lanes ([`lanes_on`]) that much plus [`child_bound`], as a fed process ends
+/// only once its memory has grown by the bound past what it held after its first list.
+fn commit_per_child() -> u64 {
+    if lanes_on() {
+        COMMIT_PER_CHILD.saturating_add(child_bound())
+    } else {
+        COMMIT_PER_CHILD
+    }
+}
+
+/// `jobs` processes, but no more than `free` bytes of commit hold at `per_child` each (at least
+/// one: the warm must go on). `free` is `None` when Windows did not say: `jobs` as asked.
+fn commit_cap(jobs: usize, free: Option<u64>, per_child: u64) -> usize {
     let Some(free) = free else { return jobs.max(1) };
-    let room = usize::try_from(free / COMMIT_PER_CHILD).unwrap_or(usize::MAX);
+    let room = usize::try_from(free / per_child.max(1)).unwrap_or(usize::MAX);
     jobs.min(room).max(1)
 }
 
@@ -200,11 +210,71 @@ pub(crate) fn drawn_with(dir: &Path) -> HashSet<String> {
     early.chain(slow).map(str::to_owned).collect()
 }
 
-/// The keys of the pipelines that took a second or more when a run made them
-/// (`slow-pipelines.txt`, as `drawn_with` reads it).
-fn slow_keys(dir: &Path) -> HashSet<String> {
-    let slow = std::fs::read_to_string(dir.join("slow-pipelines.txt")).unwrap_or_default();
-    slow.lines().filter_map(|l| l.split(' ').next()).filter(|k| !k.is_empty()).map(str::to_owned).collect()
+/// What a [`run`] notes of the pipelines it found slow to make: the same lines as the slow list
+/// (`slow-pipelines.txt`), in a file of its own. The slow list means "a run drew with it and it
+/// took long" ([`drawn_with`] makes the default set from it); a warm makes pipelines no run has
+/// asked for, and its notes in that list made them "drawn" for every later warm.
+const WARM_TIMES: &str = "warm-times.txt";
+
+/// Opens the file a [`run`] notes its slow pipelines in, to append to.
+fn times_out(dir: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(WARM_TIMES))
+}
+
+/// The longest time, in ms, each key took when a run or a warm made it: the slow list and a warm's
+/// own notes ([`WARM_TIMES`]) together. Lines are `<key> <ms>` with empty lines between; a line
+/// without a time, or with an empty key, is passed over.
+fn slow_times(dir: &Path) -> HashMap<String, u64> {
+    let mut times = HashMap::new();
+    for file in ["slow-pipelines.txt", WARM_TIMES] {
+        read_times(&dir.join(file), &mut times);
+    }
+    times
+}
+
+/// Takes the `<key> <ms>` lines of one file into `times`, keeping the longest time of each key.
+fn read_times(file: &Path, times: &mut HashMap<String, u64>) {
+    let text = std::fs::read_to_string(file).unwrap_or_default();
+    for line in text.lines() {
+        let mut words = line.split(' ');
+        let (Some(key), Some(ms)) = (
+            words.next(),
+            words.next().and_then(|ms| ms.parse::<f64>().ok()),
+        ) else {
+            continue;
+        };
+        if key.is_empty() {
+            continue;
+        }
+        let known: &mut u64 = times.entry(key.to_owned()).or_insert(0);
+        *known = (*known).max(ms as u64);
+    }
+}
+
+/// Writes the warm's notes ([`WARM_TIMES`]) back with one line for each key, its longest time, so
+/// that the file does not grow with every warm. Written to a temporary file and renamed over, so a
+/// stop in the middle leaves the old notes. Only the parent writes the file, and only once the
+/// workers are gone (their writer closed).
+fn compact_times(dir: &Path) -> std::io::Result<()> {
+    let mut times = HashMap::new();
+    read_times(&dir.join(WARM_TIMES), &mut times);
+    if times.is_empty() {
+        return Ok(());
+    }
+    let mut lines: Vec<(&String, &u64)> = times.iter().collect();
+    lines.sort();
+    let mut text = String::new();
+    for (key, ms) in lines {
+        text.push_str(&format!("
+{key} {ms}
+"));
+    }
+    let temporary = dir.join(format!("{WARM_TIMES}.tmp"));
+    std::fs::write(&temporary, text)?;
+    std::fs::rename(&temporary, dir.join(WARM_TIMES))
 }
 
 /// What the pipelines made here are made for (`known::fingerprint`'s translator
@@ -342,9 +412,10 @@ pub(crate) fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, which:
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
     // `VICTORY_WARM_COMMIT_CAP=1`: no more processes than the free commit holds
     let jobs = if commit_cap_on() {
-        let capped = commit_cap(jobs, known::free_commit());
+        let per_child = commit_per_child();
+        let capped = commit_cap(jobs, known::free_commit(), per_child);
         if capped < jobs {
-            println!("VICTORY_WARM_COMMIT_CAP: {capped} processes, not {jobs}: the free commit holds {capped} at {} MB each", COMMIT_PER_CHILD >> 20);
+            println!("VICTORY_WARM_COMMIT_CAP: {capped} processes, not {jobs}: the free commit holds {capped} at {} MB each", per_child >> 20);
         }
         capped
     } else {
@@ -359,15 +430,23 @@ pub(crate) fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, which:
     );
     // Chunks that shrink towards the end, the slow pipelines of each tier spread over
     // them (`chunk_sizes`, `deal`): the processes end together.
-    let slow = slow_keys(&dir);
+    let slow_ms = slow_times(&dir);
     let tiers: Vec<(Vec<usize>, Vec<usize>)> = [true, false]
         .iter()
         .map(|&early_tier| {
             let tier = all.iter().copied().filter(|&n| early.contains(keys[n].as_str()) == early_tier);
-            tier.partition(|&n| slow.contains(keys[n].as_str()))
+            tier.partition(|&n| slow_ms.contains_key(keys[n].as_str()))
         })
         .collect();
-    let chunks = deal(&chunk_sizes(all.len(), jobs), &tiers);
+    // `VICTORY_WARM_LANES=1`: no chunks; the processes live through the lists of `plan` instead
+    // (the chunk workers below are started for none, the lane workers for each process).
+    let lanes = lanes_on();
+    let chunks = if lanes {
+        Vec::new()
+    } else {
+        deal(&chunk_sizes(all.len(), jobs), &tiers)
+    };
+    // (the next chunk, or with lanes the next list)
     let next = AtomicUsize::new(0);
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
     // Pipelines a child only loaded from the library.
@@ -375,12 +454,89 @@ pub(crate) fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, which:
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
     let made = Mutex::new(Vec::<usize>::new());
-    let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("slow-pipelines.txt"))?);
+    let slow_out = Mutex::new(times_out(&dir)?);
     let bad_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&bad_file)?);
     // Set when a process was ended by a stop: no more are started.
     let halted = AtomicBool::new(false);
+    // The lists of `VICTORY_WARM_LANES=1`, and what each pipeline adds to the line when it is made
+    // (one, or its share of its list's cost: the line follows the work, not the count).
+    let weighed = if lanes {
+        known::weighed(&dir)
+    } else {
+        Vec::new()
+    };
+    let batches = if lanes {
+        plan(
+            &all,
+            |n| early.contains(keys[n].as_str()),
+            |n| weighed.get(n).copied().unwrap_or_default(),
+            |n| slow_ms.get(keys[n].as_str()).copied().unwrap_or(0),
+            jobs,
+        )
+    } else {
+        Vec::new()
+    };
+    let weights: HashMap<usize, u64> = batches
+        .iter()
+        .flat_map(|b| b.pipelines.iter().copied().zip(b.costs.iter().copied()))
+        .collect();
+    let weight_of = |n: usize| weights.get(&n).copied().unwrap_or(1);
     // One a pipeline, made or ending its process: the line reaches the total.
-    let progress = precompile::Progress::new("Pipelines", all.len(), all.len() as u64, PIPELINE_WINDOW);
+    let progress = if lanes {
+        let total = batches.iter().flat_map(|b| b.costs.iter()).sum();
+        precompile::Progress::new("Pipelines", all.len(), total, PIPELINE_WINDOW).by_weight()
+    } else {
+        precompile::Progress::new("Pipelines", all.len(), all.len() as u64, PIPELINE_WINDOW)
+    };
+    // What a process says of a pipeline it made, for the chunks' and the lanes' alike.
+    let note = |n: usize, ms: f64, why: Option<String>, loaded: bool| {
+        // Loaded from the library, nothing compiled: it is not
+        // marked (a mark says the driver's cache or the library
+        // holds it, which a compaction can undo; the next warm loads
+        // it again in milliseconds), is no slow pipeline, and is
+        // left out of the times.
+        if loaded {
+            loaded_count.fetch_add(1, Ordering::Relaxed);
+            progress.add(weight_of(n));
+            return;
+        }
+        if ms >= SLOW_MS {
+            let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
+        }
+        let mut state = lock(&state);
+        state.0.push(ms);
+        state.1 += usize::from(why.is_some());
+        drop(state);
+        // One with no host pipeline was left out (a
+        // pipeline the run's switches leave out, such as
+        // the ray-tracing resolve without the structure
+        // builder) or refused: not done, so that a warm
+        // with other switches still makes it (upstream
+        // 5ed66db7). Shared: marked once the library has
+        // it (`fill_library`). Which has none and why is
+        // told here, the count at the end.
+        match &why {
+            None if shared => lock(&made).push(n),
+            None => {
+                let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
+            }
+            Some(why) => {
+                precompile::between(&format!(
+                    "pipeline {n} {}: no host pipeline: {why}",
+                    keys[n]
+                ));
+            }
+        }
+        progress.add(weight_of(n));
+    };
+    if lanes {
+        println!(
+            "VICTORY_WARM_LANES: {} lists for {jobs} processes that live through them",
+            batches.len()
+        );
+    }
+    // The biggest memory a process of the lanes told of (MB), for the line at the end.
+    let peak_mb = AtomicU64::new(0);
     progress.watch(|| {
         std::thread::scope(|s| {
             for _ in 0..jobs.min(chunks.len()) {
@@ -394,43 +550,7 @@ pub(crate) fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, which:
                         let mut rest = chunk.as_slice();
                         let mut failed_starts = 0;
                         while !rest.is_empty() {
-                            let (made, ended, at) = child(rest, |n, ms, why, loaded| {
-                                // Loaded from the library, nothing compiled: it is not
-                                // marked (a mark says the driver's cache or the library
-                                // holds it, which a compaction can undo; the next warm loads
-                                // it again in milliseconds), is no slow pipeline, and is
-                                // left out of the times.
-                                if loaded {
-                                    loaded_count.fetch_add(1, Ordering::Relaxed);
-                                    progress.add(1);
-                                    return;
-                                }
-                                if ms >= SLOW_MS {
-                                    let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
-                                }
-                                let mut state = lock(&state);
-                                state.0.push(ms);
-                                state.1 += usize::from(why.is_some());
-                                drop(state);
-                                // One with no host pipeline was left out (a
-                                // pipeline the run's switches leave out, such as
-                                // the ray-tracing resolve without the structure
-                                // builder) or refused: not done, so that a warm
-                                // with other switches still makes it (upstream
-                                // 5ed66db7). Shared: marked once the library has
-                                // it (`fill_library`). Which has none and why is
-                                // told here, the count at the end.
-                                match &why {
-                                    None if shared => lock(&made).push(n),
-                                    None => {
-                                        let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
-                                    }
-                                    Some(why) => {
-                                        precompile::between(&format!("pipeline {n} {}: no host pipeline: {why}", keys[n]));
-                                    }
-                                }
-                                progress.add(1);
-                            });
+                            let (made, ended, at) = child(rest, &note);
                             rest = &rest[made.min(rest.len())..];
                             // Ended by a stop: the pipeline it was at is not to
                             // blame and is not named; the rest wait for the next run.
@@ -493,8 +613,89 @@ pub(crate) fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, which:
                     }
                 });
             }
+            // `VICTORY_WARM_LANES=1`: each process lives through many lists (`feed`), each worker
+            // taking the next list when its process has made one; no chunks then, no lists without it
+            for _ in 0..jobs.min(batches.len()) {
+                s.spawn(|| {
+                    // what is left of a list whose process ended in it
+                    let mut pending: Vec<usize> = Vec::new();
+                    let mut failed_starts = 0;
+                    let take = || {
+                        if precompile::stopped() || halted.load(Ordering::Relaxed) {
+                            return None;
+                        }
+                        batches.get(next.fetch_add(1, Ordering::Relaxed)).map(|b| b.pipelines.clone())
+                    };
+                    loop {
+                        // a stop takes no new list; what is made is in the done list
+                        if precompile::stopped() || halted.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if pending.is_empty() {
+                            match take() {
+                                Some(list) => pending = list,
+                                None => break,
+                            }
+                        }
+                        let fed = feed(std::mem::take(&mut pending), take, &note);
+                        peak_mb.fetch_max(fed.peak_mb, Ordering::Relaxed);
+                        pending = fed.rest;
+                        // Ended by a stop: the pipeline it was at is not to blame.
+                        if matches!(fed.ended, Some(Ended::Stopped)) {
+                            halted.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        let why = match &fed.ended {
+                            Some(Ended::Bad(why)) => why.as_str(),
+                            _ => "",
+                        };
+                        match after(&pending, fed.ended.is_some(), fed.at) {
+                            // it ended well (its input closed, or it said `full`), or nothing is left
+                            After::Done => failed_starts = 0,
+                            After::Blame(i) => {
+                                // The one it was at: the rest of the list goes to a new process.
+                                let n = pending[i];
+                                precompile::between(&format!("pipeline {n} {}: {why}", keys[n]));
+                                let _ = writeln!(lock(&bad_out), "{} fp={fingerprint} {why}", keys[n]);
+                                lock(&state).2 += 1;
+                                progress.add(weight_of(n));
+                                pending.drain(..=i);
+                                failed_starts = 0;
+                            }
+                            After::Again => {
+                                // It ended before it began a pipeline: no pipeline is to blame
+                                // (as with the chunks' processes above).
+                                failed_starts = failed_in_a_row(failed_starts, fed.made);
+                                if failed_starts == 0 {
+                                    continue;
+                                }
+                                if failed_starts >= STARTS {
+                                    precompile::between(&format!(
+                                        "a process to make pipelines ended {STARTS} times before it began one ({why}): this worker stops; the next preload goes on with what is left"
+                                    ));
+                                    break;
+                                }
+                                precompile::between(&format!(
+                                    "a process to make pipelines ended before it began one ({why}); again in {} s",
+                                    pause(failed_starts).as_secs()
+                                ));
+                                sleep_unless_stopped(pause(failed_starts));
+                                if precompile::stopped() {
+                                    halted.store(true, Ordering::Relaxed);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
         });
     });
+    // The workers are gone: the notes of this warm are all in, and this process is their one writer.
+    drop(slow_out);
+    if let Err(e) = compact_times(&dir) {
+        println!("{WARM_TIMES} not compacted: {e}");
+    }
     let (mut times, refused, crashed) = state.into_inner().unwrap_or_else(|e| e.into_inner());
     times.sort_by(f64::total_cmp);
     let at = |q: f64| times.get((times.len() as f64 * q) as usize).copied().unwrap_or(0.0);
@@ -511,6 +712,12 @@ pub(crate) fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, which:
     let loaded = loaded_count.load(Ordering::Relaxed);
     if loaded > 0 {
         println!("{loaded} loaded from the pipeline library (not made, not marked)");
+    }
+    if lanes {
+        println!(
+            "VICTORY_WARM_LANES: the processes held at most {} MB of their own after a list",
+            peak_mb.load(Ordering::Relaxed)
+        );
     }
     // Only after the workers are gone: this process is the library's one writer.
     if shared {
@@ -967,9 +1174,497 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, Option<String>, bool)
     }
 }
 
-/// What such a process does.
+/// `VICTORY_WARM_LANES=1` (default: off): a warm's processes are not started a chunk at a time. Each
+/// of the `jobs` processes lives through many lists, handed to it over its input as it comes free
+/// ([`feed`]), and ends when the lists are out or its own memory has grown past [`child_bound`]; a
+/// process that crashes or hangs still costs the one pipeline it was at. The lists are whole
+/// shader groups, the costliest first ([`plan`]). A process starts in 1.2 to 2.2 s (its device,
+/// the index of the book) and a default warm began 378 of them: with the driver's cache warm the
+/// starts were the whole run (4,000 pipelines at 21 processes: 22 s in chunks of 40, 5 s in lanes).
+/// With a cold cache the PC is saturated by the compiles either way and the gain is a few percent.
+/// Read once.
+fn lanes_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WARM_LANES").is_some_and(|v| v == "1"))
+}
+
+/// What a millisecond of the driver's compiler is taken to be worth in bytes of containers, where a
+/// run noted the time of a slow pipeline (measured on samples of the title's book, cold: the
+/// compiler took 17 to 20 ms a KB of the code handed to it, about three times the containers' bytes).
+const BYTES_A_MS: u64 = 17;
+/// What one pipeline costs beside its shaders' compile, in the same bytes: a pipeline whose code the
+/// driver has takes about a millisecond.
+const PIPELINE_COST: u64 = 17;
+/// A list holds no more pipelines than this once it holds more than one shader group.
+const FED_AT_ONCE: usize = 256;
+
+/// A list of pipelines a fed process is handed at once, and what each is taken to cost (the
+/// shaders' compile is on the first of each shader group).
+#[derive(Debug, PartialEq)]
+struct Batch {
+    pipelines: Vec<usize>,
+    costs: Vec<u64>,
+}
+
+/// The pipelines that differ in their graphics state alone, or a pipeline of which the book does
+/// not say what it is made of (it is its own group: none is taken to share code it may not share).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum Group {
+    Shaders(u64),
+    Alone(usize),
+}
+
+/// The lists `all` is handed out in, in the order they are taken. `early` says whether a pipeline is
+/// one a run loads with, `weighed` gives its shaders and their bytes, `noted_ms` the longest time a
+/// run noted for it (0: none). Pure.
+///
+/// - Every number of `all` is in exactly one list, once.
+/// - Every list of the early ones comes before any list of the others.
+/// - The pipelines of one tier with the same shaders are in one list, next to each other: the driver
+///   compiles their code once in that process and makes the others from it (measured: 0.9 ms for
+///   another state of a code the process has, against 129 ms for the first).
+/// - Inside a tier the shader groups come by falling cost (the containers' bytes, or the time a run
+///   noted when that is the larger), so that the long compiles are begun first and the last lists
+///   are the cheap ones.
+/// - A list is closed when it holds a `1 / (8 * jobs)` share of its tier's cost or [`FED_AT_ONCE`]
+///   pipelines; a shader group is never cut.
+fn plan(
+    all: &[usize],
+    early: impl Fn(usize) -> bool,
+    weighed: impl Fn(usize) -> known::Weighed,
+    noted_ms: impl Fn(usize) -> u64,
+    jobs: usize,
+) -> Vec<Batch> {
+    let group_of = |n: usize| {
+        let weighed = weighed(n);
+        if weighed == known::Weighed::default() {
+            Group::Alone(n)
+        } else {
+            Group::Shaders(weighed.shaders)
+        }
+    };
+    let mut batches = Vec::new();
+    // the shader groups whose code an earlier tier compiles
+    let mut compiled: HashSet<Group> = HashSet::new();
+    for tier in [true, false] {
+        // the groups of the tier, in the order their first pipeline comes in `all`
+        let mut order: Vec<Group> = Vec::new();
+        let mut groups: HashMap<Group, Vec<usize>> = HashMap::new();
+        for &n in all.iter().filter(|&&n| early(n) == tier) {
+            let group = groups.entry(group_of(n)).or_default();
+            if group.is_empty() {
+                order.push(group_of(n));
+            }
+            group.push(n);
+        }
+        // (group, the cost of its code, its pipelines)
+        let mut costed: Vec<(Group, u64, Vec<usize>)> = order
+            .into_iter()
+            .map(|group| {
+                let pipelines = groups.remove(&group).unwrap_or_default();
+                let noted = pipelines.iter().map(|&n| noted_ms(n)).max().unwrap_or(0);
+                let bytes = pipelines.first().map_or(0, |&n| weighed(n).bytes);
+                let code = if compiled.contains(&group) {
+                    0
+                } else {
+                    bytes.max(noted * BYTES_A_MS)
+                };
+                (group, code, pipelines)
+            })
+            .collect();
+        let cost = |g: &(Group, u64, Vec<usize>)| g.1 + PIPELINE_COST * g.2.len() as u64;
+        // (ties by the group, so that the plan is the same every time)
+        costed.sort_by_key(|g| (std::cmp::Reverse(cost(g)), g.0));
+        let total: u64 = costed.iter().map(cost).sum();
+        let share = (total / (8 * jobs.max(1) as u64)).max(1);
+        let mut open = Batch {
+            pipelines: Vec::new(),
+            costs: Vec::new(),
+        };
+        let mut held = 0;
+        for group in costed {
+            if !open.pipelines.is_empty()
+                && (held >= share || open.pipelines.len() + group.2.len() > FED_AT_ONCE)
+            {
+                batches.push(std::mem::replace(
+                    &mut open,
+                    Batch {
+                        pipelines: Vec::new(),
+                        costs: Vec::new(),
+                    },
+                ));
+                held = 0;
+            }
+            held += cost(&group);
+            compiled.insert(group.0);
+            for (i, &n) in group.2.iter().enumerate() {
+                open.pipelines.push(n);
+                open.costs
+                    .push(PIPELINE_COST + if i == 0 { group.1 } else { 0 });
+            }
+        }
+        if !open.pipelines.is_empty() {
+            batches.push(open);
+        }
+    }
+    batches
+}
+
+/// What one line of a fed process says.
+#[derive(Debug, PartialEq)]
+enum Said {
+    /// `at <n>`: it has begun a pipeline.
+    At(usize),
+    /// `made` or `loaded`: the number, the milliseconds, why there is no host pipeline, whether it
+    /// was loaded ([`parse_line`]).
+    Made(usize, f64, Option<String>, bool),
+    /// `done <MB>` or `done <MB> full`: the list is made; the process's private memory in MB (when it
+    /// said it) and whether it has grown past its bound and takes no more.
+    Done { mb: Option<u64>, full: bool },
+    /// Anything else.
+    Other,
+}
+
+/// How a line of a fed process is read.
+fn parse_said(line: &str) -> Said {
+    if let Some(n) = parse_at(line) {
+        return Said::At(n);
+    }
+    if let Some((n, ms, why, loaded)) = parse_line(line) {
+        return Said::Made(n, ms, why, loaded);
+    }
+    let mut words = line.split(' ');
+    if words.next() == Some("done") {
+        let mb = words.next().and_then(|mb| mb.parse().ok());
+        return Said::Done {
+            mb,
+            full: words.next() == Some("full"),
+        };
+    }
+    Said::Other
+}
+
+/// The list a fed process is handed after one it made: none when it said `full` (it ends after
+/// that list, and `next` is not asked: a list taken for it would be lost), else the next one.
+fn next_list(full: bool, next: impl FnOnce() -> Option<Vec<usize>>) -> Option<Vec<usize>> {
+    if full { None } else { next() }
+}
+
+/// How a fed process ended, from its exit status, the watchdog, a stop and what of its lists is
+/// left (`rest`). One that exited well (code 0) with part of a list unmade did not take the list
+/// (its input did not reach it): that is bad, or the worker would start the same list again as if
+/// all were well.
+fn fed_end(code: Option<i32>, hung: bool, stopped: bool, rest: &[usize]) -> Option<Ended> {
+    let ended = ended(code, hung, stopped);
+    if ended.is_none() && !rest.is_empty() {
+        return Some(Ended::Bad("ended before its list was made".to_owned()));
+    }
+    ended
+}
+
+/// What the parent knows of the list a fed process is at, from the lines it has said: which of the
+/// list it made, where it is, and so what is left if it ends in it.
+struct Listening {
+    list: Vec<usize>,
+    /// The numbers of `list` a line said made (counted by number: one the book does not hold gets
+    /// no line, and is neither made nor left).
+    seen: HashSet<usize>,
+    /// The pipeline begun and not made.
+    at: Option<usize>,
+    /// How many pipelines it made in all.
+    made: usize,
+}
+
+impl Listening {
+    fn new(list: Vec<usize>) -> Self {
+        Self {
+            list,
+            seen: HashSet::new(),
+            at: None,
+            made: 0,
+        }
+    }
+
+    /// Takes what a line says. A `done` ends the list: nothing of it is left.
+    fn hear(&mut self, said: &Said) {
+        match said {
+            Said::At(n) => self.at = Some(*n),
+            Said::Made(n, ..) => {
+                self.made += 1;
+                self.seen.insert(*n);
+                self.at = None;
+            }
+            Said::Done { .. } => {
+                self.list.clear();
+                self.seen.clear();
+                self.at = None;
+            }
+            Said::Other => {}
+        }
+    }
+
+    /// The next list the process was handed.
+    fn give(&mut self, list: Vec<usize>) {
+        self.list = list;
+        self.seen.clear();
+    }
+
+    /// What of the list was not made, in its order.
+    fn rest(&self) -> Vec<usize> {
+        self.list
+            .iter()
+            .copied()
+            .filter(|n| !self.seen.contains(n))
+            .collect()
+    }
+}
+
+/// What a fed process came to.
+struct Fed {
+    /// What it had not made of the list it ended in (empty: it ended between lists).
+    rest: Vec<usize>,
+    /// How it ended, if not well.
+    ended: Option<Ended>,
+    /// The pipeline it had begun and not made.
+    at: Option<usize>,
+    /// How many pipelines it made in all.
+    made: usize,
+    /// The most private memory it told of after a list, in MB.
+    peak_mb: u64,
+}
+
+/// Starts a process that makes `list`, then every list `next` gives while it lives (`None`: no more;
+/// its input is closed and it ends), and tells `each` as [`child`] does. The process says `done`
+/// after each list (`done <MB> full` when its memory has grown past its bound: it is handed no more
+/// and ends), which is when the next list is taken: lists are pulled by whichever process comes
+/// free. Ended with part of a list unmade (a crash, a hang, a stop) it leaves that part in
+/// [`Fed::rest`] and the pipeline it was at in [`Fed::at`], for the worker to blame and go on.
+fn feed(
+    list: Vec<usize>,
+    mut next: impl FnMut() -> Option<Vec<usize>>,
+    mut each: impl FnMut(usize, f64, Option<String>, bool),
+) -> Fed {
+    let spawned = std::env::current_exe().and_then(|exe| {
+        use std::os::windows::process::CommandExt;
+        const IDLE_PRIORITY_CLASS: u32 = 0x40;
+        Command::new(exe)
+            .args(["warm", "--these", "-"])
+            // (as `child` has it: the parent prunes the shader cache, once)
+            .env_remove("VICTORY_SHADER_CACHE_DAYS")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(IDLE_PRIORITY_CLASS)
+            .spawn()
+    });
+    let failed = |rest: Vec<usize>, ended: Ended| Fed {
+        rest,
+        ended: Some(ended),
+        at: None,
+        made: 0,
+        peak_mb: 0,
+    };
+    let mut process = match spawned {
+        Ok(process) => process,
+        Err(_) if precompile::stopped() => return failed(list, Ended::Stopped),
+        Err(e) => return failed(list, Ended::Bad(format!("not started: {e}"))),
+    };
+    let (Some(out), Some(input)) = (process.stdout.take(), process.stdin.take()) else {
+        let _ = process.kill();
+        let _ = process.wait();
+        return failed(list, Ended::Bad("no output from the process".to_owned()));
+    };
+    let mut input = Some(input);
+    // Hands the process a list as one line of numbers.
+    let send = |input: &mut Option<std::process::ChildStdin>, list: &[usize]| {
+        let Some(to) = input.as_mut() else { return };
+        let line: Vec<String> = list.iter().map(usize::to_string).collect();
+        // (a process that no longer takes one ended: its output ends and says how)
+        let _ = writeln!(to, "{}", line.join(",")).and_then(|()| to.flush());
+    };
+    let process = Mutex::new(process);
+    let heard = Mutex::new(Instant::now());
+    let hung = AtomicBool::new(false);
+    let mut peak_mb = 0;
+    let mut turn = Listening::new(list);
+    // The watchdog waits on this channel, as `child`'s does: the end of the output wakes it at once.
+    let (over, done) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|s| {
+        let (hung, heard, process) = (&hung, &heard, &process);
+        let watcher = s.spawn(move || {
+            let watched = watch(
+                &done,
+                WATCH_TICK,
+                heard,
+                LONGEST,
+                precompile::stopped,
+                || {
+                    let _ = lock(process).kill();
+                },
+            );
+            hung.store(watched == Watched::Hung, Ordering::Relaxed);
+        });
+        send(&mut input, &turn.list);
+        for line in BufReader::new(out).lines().map_while(Result::ok) {
+            *lock(heard) = Instant::now();
+            let said = parse_said(&line);
+            turn.hear(&said);
+            match said {
+                Said::Made(n, ms, why, loaded) => each(n, ms, why, loaded),
+                Said::Done { mb, full } => {
+                    peak_mb = peak_mb.max(mb.unwrap_or(0));
+                    // `full`: no more lists, it ends after this one
+                    match next_list(full, &mut next) {
+                        Some(more) => {
+                            send(&mut input, &more);
+                            turn.give(more);
+                        }
+                        // its input closed: it ends
+                        None => input = None,
+                    }
+                }
+                Said::At(_) | Said::Other => {}
+            }
+        }
+        // (the sender goes: the watchdog is woken and ends)
+        drop(over);
+        let _ = watcher.join();
+    });
+    drop(input);
+    let status = lock(&process).wait();
+    let code = status.ok().and_then(|s| s.code());
+    let rest = turn.rest();
+    let ended = fed_end(code, hung.load(Ordering::Relaxed), precompile::stopped(), &rest);
+    Fed {
+        rest,
+        ended,
+        at: turn.at,
+        made: turn.made,
+        peak_mb,
+    }
+}
+
+/// How far a fed process's own memory may grow past what it held after its first list before it is
+/// handed no more and ends (the compiler's and the translations' memory goes with it), in bytes:
+/// `VICTORY_WARM_CHILD_MB`, 3,072 MB unless it says otherwise. Measured only up to about 215
+/// pipelines a process (2.65 GB at the peak, against 2.28 GB for one of 40, 1.6 GB of both being the
+/// ray tracing structures' memory): the `done <MB>` lines are the figures to watch on a long run.
+fn child_bound() -> u64 {
+    std::env::var("VICTORY_WARM_CHILD_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(3072)
+        << 20
+}
+
+/// What a fed process does ([`feed`]): the lists of its input, one a line, each made and answered
+/// with `done <MB>` (`done <MB> full` when its memory has grown past [`child_bound`] since its
+/// first list: it ends then). Ends with its input.
+fn make_lists(dir: &Path, library: bool) -> ! {
+    let bound = child_bound();
+    let mut handed = 0usize;
+    // what it held after the first list: the device and what the host began with it
+    let mut base = None;
+    let mut out = std::io::stdout();
+    let mut before = known::library_counts();
+    known::make_fed(
+        dir,
+        || {
+            if handed > 0 {
+                let private = known::private_commit();
+                let full = private.saturating_sub(*base.get_or_insert(private)) > bound;
+                let told = if full {
+                    writeln!(std::io::stdout(), "done {} full", private >> 20)
+                } else {
+                    writeln!(std::io::stdout(), "done {}", private >> 20)
+                };
+                if told.and_then(|()| std::io::stdout().flush()).is_err() {
+                    // Whoever asked is gone.
+                    std::process::exit(1);
+                }
+                if full {
+                    return None;
+                }
+            }
+            let mut line = String::new();
+            match std::io::stdin().read_line(&mut line) {
+                Ok(0) | Err(_) => None,
+                Ok(_) => {
+                    handed += 1;
+                    Some(
+                        line.trim()
+                            .split(',')
+                            .filter_map(|n| n.parse().ok())
+                            .collect(),
+                    )
+                }
+            }
+        },
+        |n, came| {
+            if tell(&mut out, n, came, library, &mut before).is_err() {
+                // Whoever asked is gone.
+                std::process::exit(1);
+            }
+            true
+        },
+    );
+    let _ = out.flush();
+    std::process::exit(0)
+}
+
+/// Says to `out` what a process tells of a pipeline: `at <n>` before it (`came` is `None`; the
+/// library's counts are taken then, into `before`), and after it `made` or, with the library open
+/// (`library`) and the pipeline loaded from it with nothing compiled, `loaded` ([`parse_line`]).
+fn tell(
+    out: &mut impl Write,
+    n: usize,
+    came: Option<(f64, Option<String>)>,
+    library: bool,
+    before: &mut (u64, u64),
+) -> std::io::Result<()> {
+    let told = match came {
+        None => {
+            *before = known::library_counts();
+            writeln!(out, "at {n}")
+        }
+        Some((ms, why)) => {
+            let after = known::library_counts();
+            // loaded from the library and nothing compiled for it
+            if library && why.is_none() && after.0 > before.0 && after.1 == before.1 {
+                writeln!(out, "loaded {n} {ms:.2}")
+            } else {
+                match why {
+                    None => writeln!(out, "made {n} {ms:.2} 1"),
+                    // (one line: the parent reads the reason to its end)
+                    Some(why) => {
+                        writeln!(out, "made {n} {ms:.2} 0 {}", why.replace(['\r', '\n'], " "))
+                    }
+                }
+            }
+        }
+    };
+    told.and_then(|()| out.flush())
+}
+
+/// What such a process does. `these` is a list of numbers, or `-` for a process that is fed lists
+/// over its input ([`feed`], `VICTORY_WARM_LANES=1`).
 fn make(dir: &Path, these: &str) -> Result<()> {
-    let these: Vec<usize> = these.split(',').map(|n| n.parse().context("--these")).collect::<Result<_>>()?;
+    // `-`: the lists come over the input, one a line
+    let fed = these == "-";
+    let these: Vec<usize> = if fed {
+        Vec::new()
+    } else {
+        these
+            .split(',')
+            .map(|n| n.parse().context("--these"))
+            .collect::<Result<_>>()?
+    };
+    // `VICTORY_WARM_NO_RT_MEMORY=1` (default: off): this process makes no ray tracing structures'
+    // memory with its device (about 1.6 GB of commit a process, which it never uses: it builds no
+    // structure). Set before the device exists; what the translator notes of the card is as ever.
+    if std::env::var_os("VICTORY_WARM_NO_RT_MEMORY").is_some_and(|v| v == "1") {
+        known::without_rt_memory();
+    }
     let cfg = victory_core::Config::load()?;
     // `VICTORY_WARM_LIBRARY=1`: the library is opened to load from, and a pipeline
     // it had is told as `loaded` (the parent counts it done and no compile ran)
@@ -979,29 +1674,13 @@ fn make(dir: &Path, these: &str) -> Result<()> {
     } else {
         victory_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
     }
+    if fed {
+        make_lists(dir, library);
+    }
     let mut out = std::io::stdout();
     let mut before = known::library_counts();
     known::make(dir, &these, |n, came| {
-        let told = match came {
-            None => {
-                before = known::library_counts();
-                writeln!(out, "at {n}")
-            }
-            Some((ms, why)) => {
-                let after = known::library_counts();
-                // loaded from the library and nothing compiled for it
-                if library && why.is_none() && after.0 > before.0 && after.1 == before.1 {
-                    writeln!(out, "loaded {n} {ms:.2}")
-                } else {
-                    match why {
-                        None => writeln!(out, "made {n} {ms:.2} 1"),
-                        // (one line: the parent reads the reason to its end)
-                        Some(why) => writeln!(out, "made {n} {ms:.2} 0 {}", why.replace(['\r', '\n'], " ")),
-                    }
-                }
-            }
-        };
-        if told.and_then(|()| out.flush()).is_err() {
+        if tell(&mut out, n, came, library, &mut before).is_err() {
             // Whoever asked is gone.
             std::process::exit(1);
         }
@@ -1303,25 +1982,446 @@ mod tests {
     /// never fewer than one, and the asked number when Windows does not say.
     #[test]
     fn the_commit_cap_is_a_pure_count() {
-        assert_eq!(commit_cap(21, None), 21);
-        assert_eq!(commit_cap(0, None), 1);
-        assert_eq!(commit_cap(21, Some(0)), 1);
-        assert_eq!(commit_cap(21, Some(COMMIT_PER_CHILD - 1)), 1);
-        assert_eq!(commit_cap(21, Some(COMMIT_PER_CHILD * 8 + 5)), 8);
-        assert_eq!(commit_cap(4, Some(COMMIT_PER_CHILD * 100)), 4);
-        assert_eq!(commit_cap(21, Some(u64::MAX)), 21);
+        assert_eq!(commit_cap(21, None, COMMIT_PER_CHILD), 21);
+        assert_eq!(commit_cap(0, None, COMMIT_PER_CHILD), 1);
+        assert_eq!(commit_cap(21, Some(0), COMMIT_PER_CHILD), 1);
+        assert_eq!(commit_cap(21, Some(COMMIT_PER_CHILD - 1), COMMIT_PER_CHILD), 1);
+        assert_eq!(commit_cap(21, Some(COMMIT_PER_CHILD * 8 + 5), COMMIT_PER_CHILD), 8);
+        assert_eq!(commit_cap(4, Some(COMMIT_PER_CHILD * 100), COMMIT_PER_CHILD), 4);
+        assert_eq!(commit_cap(21, Some(u64::MAX), COMMIT_PER_CHILD), 21);
+        // a bigger figure per process (lanes) leaves room for fewer
+        assert_eq!(commit_cap(21, Some(COMMIT_PER_CHILD * 8), COMMIT_PER_CHILD * 2), 4);
+        // (a figure of 0 does not divide by 0)
+        assert_eq!(commit_cap(3, Some(10), 0), 3);
     }
 
-    /// The slow list: key first, anything after it, empty lines between.
+    /// The times of the slow list and of a warm's own notes: the longest of a key over both files,
+    /// key first, anything after it, lines without a time and empty lines passed over.
     #[test]
-    fn the_slow_list_names_keys() {
-        let dir = std::env::temp_dir().join(format!("victory-slow-keys-{}", std::process::id()));
+    fn the_slow_times_are_the_longest_of_each_key_in_both_files() {
+        let dir = std::env::temp_dir().join(format!("victory-slow-times-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("a folder");
-        std::fs::write(dir.join("slow-pipelines.txt"), "\naa 1200\n\nbb 3000\n").expect("the slow list");
-        let mut keys: Vec<String> = slow_keys(&dir).into_iter().collect();
-        keys.sort_unstable();
-        assert_eq!(keys, ["aa", "bb"]);
+        std::fs::write(
+            dir.join("slow-pipelines.txt"),
+            "\naa 1200\n\nbb 3000\naa 4100.5\ncc\n x\n",
+        )
+        .expect("the slow list");
+        std::fs::write(dir.join(WARM_TIMES), "\nbb 9000\n\ndd 1000\ncc 1500\n")
+            .expect("the warm's notes");
+        let times = slow_times(&dir);
+        assert_eq!(times.len(), 4);
+        assert_eq!(times["aa"], 4100);
+        // the warm's note is the longer
+        assert_eq!(times["bb"], 9000);
+        // only in the warm's notes, and "cc" without a time in the other
+        assert_eq!(times["dd"], 1000);
+        assert_eq!(times["cc"], 1500);
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(slow_keys(&dir).is_empty());
+        assert!(slow_times(&dir).is_empty());
+    }
+
+    /// What a warm notes as slow is not what a run drew with: a key only in the warm's notes is not
+    /// in the default set, one the slow list has still is, and the warm's writer opens its own file
+    /// and appends, never touching the slow list.
+    #[test]
+    fn a_warms_slow_notes_do_not_make_a_pipeline_drawn() {
+        let dir = std::env::temp_dir().join(format!("victory-warm-times-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a folder");
+        std::fs::write(dir.join("early-pipelines.txt"), "aa\n").expect("the early list");
+        let slow = "\ncc 1200\n";
+        std::fs::write(dir.join("slow-pipelines.txt"), slow).expect("the slow list");
+        // what `run` does with a slow pipeline: one line to its writer
+        let out = Mutex::new(times_out(&dir).expect("the warm's file"));
+        writeln!(lock(&out), "\nee 5000").expect("a line");
+        writeln!(lock(&out), "\ncc 7000").expect("a line");
+        drop(out);
+        let drawn = drawn_with(&dir);
+        let mut keys: Vec<&str> = drawn.iter().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["aa", "cc"]);
+        // the slow list is as it was; the warm's lines are in its own file
+        assert_eq!(
+            std::fs::read_to_string(dir.join("slow-pipelines.txt")).unwrap(),
+            slow
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join(WARM_TIMES)).unwrap(),
+            "\nee 5000\n\ncc 7000\n"
+        );
+        // and the dealing still hears of them (`slow_times` takes both)
+        assert_eq!(slow_times(&dir)["ee"], 5000);
+        assert_eq!(slow_times(&dir)["cc"], 7000);
+        // opened again it appends
+        writeln!(times_out(&dir).expect("the warm's file"), "\nff 1000").expect("a line");
+        assert!(
+            std::fs::read_to_string(dir.join(WARM_TIMES))
+                .unwrap()
+                .ends_with("\nff 1000\n")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The warm's notes are written back with one line for each key, its longest time; a file with
+    /// nothing in it is left alone, and the slow list is never read into it.
+    #[test]
+    fn the_warms_notes_are_compacted_to_the_longest_time_of_each_key() {
+        let dir = std::env::temp_dir().join(format!("victory-warm-compact-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a folder");
+        compact_times(&dir).expect("no file is no error");
+        assert!(!dir.join(WARM_TIMES).exists());
+        std::fs::write(dir.join("slow-pipelines.txt"), "
+zz 9000
+").expect("the slow list");
+        std::fs::write(dir.join(WARM_TIMES), "
+bb 1000
+
+aa 3000
+
+bb 2500
+
+aa 1200
+")
+            .expect("the notes");
+        compact_times(&dir).expect("compacted");
+        assert_eq!(
+            std::fs::read_to_string(dir.join(WARM_TIMES)).unwrap(),
+            "
+aa 3000
+
+bb 2500
+"
+        );
+        assert!(!dir.join(format!("{WARM_TIMES}.tmp")).exists());
+        // the dealing still hears the slow list as well
+        assert_eq!(slow_times(&dir)["zz"], 9000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A constructed book for [`plan`]: pipeline `n` has shaders `n / 3` (three states of each), whose
+    /// containers hold `100 * (n / 3 + 1)` bytes; every fifth pipeline is an early one.
+    fn planned(
+        count: usize,
+        jobs: usize,
+        noted: impl Fn(usize) -> u64,
+    ) -> (Vec<usize>, Vec<Batch>) {
+        // (not in order: the plan must not lean on the order it is given)
+        let all: Vec<usize> = (0..count).map(|i| (i * 7) % count).collect();
+        let batches = plan(
+            &all,
+            |n| n % 5 == 0,
+            |n| known::Weighed {
+                shaders: (n / 3) as u64 + 1,
+                bytes: 100 * (n as u64 / 3 + 1),
+            },
+            noted,
+            jobs,
+        );
+        (all, batches)
+    }
+
+    /// Every pipeline is in exactly one list, the early ones' lists come first, and the pipelines of a
+    /// tier with the same shaders lie next to each other in one list.
+    #[test]
+    fn the_plan_hands_out_every_pipeline_once_with_its_shader_group_whole() {
+        for (count, jobs) in [(0, 4), (1, 4), (7, 1), (300, 4), (1000, 21), (1001, 0)] {
+            let (all, batches) = planned(count, jobs, |_| 0);
+            let mut seen: Vec<usize> = batches
+                .iter()
+                .flat_map(|b| b.pipelines.iter().copied())
+                .collect();
+            let flat = seen.clone();
+            seen.sort_unstable();
+            let mut want = all.clone();
+            want.sort_unstable();
+            assert_eq!(seen, want, "{count} on {jobs}");
+            for batch in &batches {
+                assert!(!batch.pipelines.is_empty());
+                assert_eq!(batch.pipelines.len(), batch.costs.len());
+                // one tier a list
+                assert!(
+                    batch
+                        .pipelines
+                        .iter()
+                        .all(|n| (n % 5 == 0) == (batch.pipelines[0] % 5 == 0))
+                );
+            }
+            // no early pipeline after one that is not
+            let first_late = flat.iter().position(|n| n % 5 != 0).unwrap_or(flat.len());
+            assert!(
+                flat[first_late..].iter().all(|n| n % 5 != 0),
+                "an early pipeline after a late one"
+            );
+            // a shader group of a tier: one run of neighbours in one list
+            for batch in &batches {
+                let groups: Vec<usize> = batch.pipelines.iter().map(|n| n / 3).collect();
+                let mut runs = groups.clone();
+                runs.dedup();
+                let mut distinct = runs.clone();
+                distinct.sort_unstable();
+                distinct.dedup();
+                assert_eq!(
+                    runs.len(),
+                    distinct.len(),
+                    "a shader group is cut inside a list: {groups:?}"
+                );
+            }
+            let mut homes = HashMap::new();
+            for (at, batch) in batches.iter().enumerate() {
+                for &n in &batch.pipelines {
+                    let home = homes.entry((n % 5 == 0, n / 3)).or_insert(at);
+                    assert_eq!(*home, at, "the shader group of {n} is in two lists");
+                }
+            }
+        }
+    }
+
+    /// Inside a tier the costliest shader groups come first, a time a run noted counts for more than
+    /// the bytes when it is the larger, and shaders an early list compiles cost nothing again later.
+    #[test]
+    fn the_plan_begins_the_long_compiles_first() {
+        let (_, batches) = planned(600, 4, |_| 0);
+        // the cost of each list's first pipeline (its group's code) never rises inside a tier
+        for tier in [true, false] {
+            let firsts: Vec<u64> = batches
+                .iter()
+                .filter(|b| (b.pipelines[0] % 5 == 0) == tier)
+                .flat_map(|b| b.costs.iter().copied().filter(|&c| c > PIPELINE_COST))
+                .collect();
+            assert!(firsts.windows(2).all(|w| w[0] >= w[1]), "{firsts:?}");
+        }
+        // the largest containers (the group of 597..600) lead the late tier
+        let late = batches
+            .iter()
+            .find(|b| b.pipelines[0] % 5 != 0)
+            .expect("a late list");
+        assert_eq!(late.pipelines[0] / 3, 199);
+        // a noted time moves a small group to the front: group 2 (pipelines 6, 7, 8, none of them early) took a minute
+        let (_, batches) = planned(600, 4, |n| if n == 7 { 60_000 } else { 0 });
+        let late = batches
+            .iter()
+            .find(|b| b.pipelines[0] % 5 != 0)
+            .expect("a late list");
+        assert_eq!(late.pipelines[0] / 3, 2);
+        assert_eq!(late.costs[0], PIPELINE_COST + 60_000 * BYTES_A_MS);
+        // the early tier compiled group 0 (pipeline 0 is early): its late pipelines (1, 2) cost a pipeline each
+        let (_, batches) = planned(600, 4, |_| 0);
+        for batch in batches.iter().filter(|b| b.pipelines[0] % 5 != 0) {
+            for (&n, &cost) in batch.pipelines.iter().zip(&batch.costs) {
+                if n / 3 == 0 {
+                    assert_eq!(cost, PIPELINE_COST);
+                }
+            }
+        }
+    }
+
+    /// A list closes at its share of the tier's cost or at `FED_AT_ONCE` pipelines, and a shader
+    /// group larger than that is still one list.
+    #[test]
+    fn a_list_is_closed_by_cost_or_by_count_and_never_cuts_a_group() {
+        // one group of 1,000 states, then 2,000 groups of one
+        let all: Vec<usize> = (0..3000).collect();
+        let batches = plan(
+            &all,
+            |_| false,
+            |n| known::Weighed {
+                shaders: if n < 1000 { 1 } else { n as u64 + 1 },
+                bytes: 1000,
+            },
+            |_| 0,
+            4,
+        );
+        let big = batches
+            .iter()
+            .find(|b| b.pipelines.contains(&0))
+            .expect("the big group's list");
+        assert_eq!(big.pipelines.len(), 1000);
+        for batch in batches.iter().filter(|b| !b.pipelines.contains(&0)) {
+            assert!(batch.pipelines.len() <= FED_AT_ONCE);
+        }
+        // the cost of every list but a tier's last reaches the share, or the next group would pass the count
+        let total: u64 = batches.iter().map(|b| b.costs.iter().sum::<u64>()).sum();
+        let share = total / 32;
+        for batch in &batches[..batches.len() - 1] {
+            let cost: u64 = batch.costs.iter().sum();
+            assert!(
+                cost >= share || batch.pipelines.len() + 1 > FED_AT_ONCE,
+                "{cost} of {share}"
+            );
+        }
+    }
+
+    /// A pipeline the book does not weigh (an entry cut short: no shaders, no bytes) shares its code
+    /// with none: each is a group of its own and none is lost, whatever else is unweighed.
+    #[test]
+    fn pipelines_the_book_cannot_weigh_are_not_one_group() {
+        let all: Vec<usize> = (0..10).collect();
+        let batches = plan(
+            &all,
+            |_| false,
+            |n| {
+                if n < 6 {
+                    known::Weighed::default()
+                } else {
+                    known::Weighed {
+                        shaders: 9,
+                        bytes: 50,
+                    }
+                }
+            },
+            |_| 0,
+            2,
+        );
+        let mut seen: Vec<usize> = batches
+            .iter()
+            .flat_map(|b| b.pipelines.iter().copied())
+            .collect();
+        seen.sort_unstable();
+        assert_eq!(seen, all);
+        // the four that share shaders are one run of neighbours; the six unweighed ones each cost a pipeline
+        for batch in &batches {
+            let firsts = batch.costs.iter().filter(|&&c| c > PIPELINE_COST).count();
+            assert!(firsts <= batch.pipelines.len());
+        }
+        let unweighed: u64 = batches
+            .iter()
+            .flat_map(|b| b.pipelines.iter().zip(&b.costs))
+            .filter(|(n, _)| **n < 6)
+            .map(|(_, c)| *c)
+            .sum();
+        assert_eq!(unweighed, 6 * PIPELINE_COST);
+        // weighed alone for lack of the book: no list holds more than the count allows
+        let none = plan(&all, |_| false, |_| known::Weighed::default(), |_| 0, 2);
+        assert_eq!(none.iter().map(|b| b.pipelines.len()).sum::<usize>(), 10);
+    }
+
+    /// The lines of a fed process are read as `child`'s are, and `done` with its memory and `full`.
+    #[test]
+    fn the_lines_of_a_fed_process_are_read() {
+        assert_eq!(parse_said("at 12"), Said::At(12));
+        assert_eq!(
+            parse_said("made 12 3.50 1"),
+            Said::Made(12, 3.5, None, false)
+        );
+        assert_eq!(parse_said("loaded 7 0.84"), Said::Made(7, 0.84, None, true));
+        assert_eq!(
+            parse_said("done 2650"),
+            Said::Done {
+                mb: Some(2650),
+                full: false
+            }
+        );
+        assert_eq!(
+            parse_said("done 5800 full"),
+            Said::Done {
+                mb: Some(5800),
+                full: true
+            }
+        );
+        assert_eq!(
+            parse_said("done"),
+            Said::Done {
+                mb: None,
+                full: false
+            }
+        );
+        for other in ["", "donut 3", "doing 3", "full", "at x", "made 1"] {
+            assert_eq!(parse_said(other), Said::Other, "{other:?}");
+        }
+    }
+
+    /// The lines a fed process said, in order, as `feed` hears them.
+    fn heard(list: &[usize], lines: &[&str]) -> Listening {
+        let mut turn = Listening::new(list.to_vec());
+        for line in lines {
+            turn.hear(&parse_said(line));
+        }
+        turn
+    }
+
+    /// A process that ends inside a list leaves what it did not make, counted by number: a number
+    /// the book does not hold got no line and is not taken for one made, and the pipeline it was at
+    /// is where the worker blames.
+    #[test]
+    fn what_a_process_leaves_of_its_list_is_counted_by_number() {
+        let list = [4, 9, 2, 7, 5];
+        // 9 is not in the book (no line at all), 4 and 2 were made, it ended at 7
+        let turn = heard(
+            &list,
+            &["at 4", "made 4 1.00 1", "at 2", "made 2 1.00 1", "at 7"],
+        );
+        assert_eq!(turn.rest(), [9, 7, 5]);
+        assert_eq!(turn.at, Some(7));
+        assert_eq!(turn.made, 2);
+        assert_eq!(after(&turn.rest(), true, turn.at), After::Blame(1));
+        // a line for a number out of the list (or twice) does not take another number off it
+        let turn = heard(&list, &["made 3 1.00 1", "made 4 1.00 1", "made 4 1.00 1"]);
+        assert_eq!(turn.rest(), [9, 2, 7, 5]);
+        // the same lines for a list that says `done`: nothing is left, the next list starts clean
+        let mut turn = heard(&list, &["made 4 1.00 1", "done 2000"]);
+        assert!(turn.rest().is_empty());
+        turn.give(vec![1, 2]);
+        assert_eq!(turn.rest(), [1, 2]);
+        // loaded ones count as made
+        let turn = heard(&[1, 2], &["at 1", "loaded 1 0.50"]);
+        assert_eq!(turn.rest(), [2]);
+    }
+
+    /// `done <MB> full` ends a process's feeding with nothing left and no pipeline to blame: the
+    /// worker takes it as a process that ended well and starts the next one.
+    #[test]
+    fn a_full_process_is_ended_without_blame() {
+        let turn = heard(
+            &[3, 4],
+            &[
+                "at 3",
+                "made 3 1.00 1",
+                "at 4",
+                "made 4 1.00 1",
+                "done 5800 full",
+            ],
+        );
+        assert!(matches!(
+            parse_said("done 5800 full"),
+            Said::Done { full: true, .. }
+        ));
+        assert!(turn.rest().is_empty());
+        assert_eq!(turn.at, None);
+        // it exits with 0: well
+        assert_eq!(ended(Some(0), false, false), None);
+        assert_eq!(after(&turn.rest(), false, turn.at), After::Done);
+        // even a full process that had begun nothing of a next list is no failed start
+        assert_eq!(failed_in_a_row(3, turn.made), 0);
+    }
+
+    /// A full process is handed no list (and none is taken for it), one that is not is handed the
+    /// next.
+    #[test]
+    fn a_full_process_is_asked_for_no_further_list() {
+        let mut asked = 0;
+        let mut next = || {
+            asked += 1;
+            Some(vec![9])
+        };
+        assert_eq!(next_list(true, &mut next), None);
+        assert_eq!(next_list(false, &mut next), Some(vec![9]));
+        assert_eq!(asked, 1);
+        assert_eq!(next_list(false, || None), None);
+    }
+
+    /// A process that exits well with part of its lists unmade did not take them: bad, and tried
+    /// again (no pipeline to blame); with nothing left it ended well; a stop or a crash is as
+    /// [`ended`] says.
+    #[test]
+    fn an_early_clean_exit_is_bad_and_not_a_finished_list() {
+        let rest = [4, 5];
+        let early = fed_end(Some(0), false, false, &rest);
+        assert!(matches!(early, Some(Ended::Bad(_))));
+        assert_eq!(after(&rest, early.is_some(), None), After::Again);
+        assert_eq!(fed_end(Some(0), false, false, &[]), None);
+        assert_eq!(fed_end(Some(0), false, true, &rest), early);
+        assert_eq!(fed_end(Some(1), false, true, &rest), Some(Ended::Stopped));
+        assert!(matches!(fed_end(Some(1), false, false, &rest), Some(Ended::Bad(_))));
     }
 }

@@ -678,6 +678,7 @@ pub fn make(dir: &Path, which: &[usize], each: impl FnMut(usize, Option<(f64, Op
             n
         },
         each,
+        left_out_decider(),
     );
 }
 
@@ -691,16 +692,51 @@ pub fn make_pulled(
     next: &std::sync::atomic::AtomicUsize,
     each: impl FnMut(usize, Option<(f64, Option<String>)>) -> bool,
 ) {
-    make_from(dir, which, || which.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).copied(), each);
+    make_from(
+        dir,
+        which,
+        || {
+            which
+                .get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                .copied()
+        },
+        each,
+        left_out_decider(),
+    );
+}
+
+/// `VICTORY_WARM_LEFT_OUT=1` (default: off, read once): a warm tells a pipeline a run would leave
+/// out on purpose (`Pending::left_out`, the one function a run asks) as not made, without a call to
+/// the driver ([`make_one`]). In a configuration that leaves some out (no ray tracing switches:
+/// about a thousand compute pipelines, about 3,000 s of driver time on the RTX 5090 of the study)
+/// a warm makes none of them; a pipeline a run would make is never skipped.
+fn left_out_asked() -> bool {
+    crate::asked_for!("VICTORY_WARM_LEFT_OUT")
+}
+
+/// What decides that a pipeline is left out on purpose: its shaders and its state in, the reason
+/// out. A warm asks the one function a run asks ([`as_a_run`]); a test gives its own, so that it
+/// does not depend on the ray tracing switches of the shell it runs in.
+type LeftOutBy = fn(&[Arc<Shader>], &Option<Box<GraphicsState>>) -> Option<&'static str>;
+
+/// The decider a warm uses: `Pending::left_out`, as a run asks it.
+fn as_a_run(shaders: &[Arc<Shader>], graphics: &Option<Box<GraphicsState>>) -> Option<&'static str> {
+    super::make::Pending::new(shaders.to_vec(), graphics.clone()).left_out()
+}
+
+/// The decider for this process: [`as_a_run`] when [`left_out_asked`], else none.
+fn left_out_decider() -> Option<LeftOutBy> {
+    left_out_asked().then_some(as_a_run as LeftOutBy)
 }
 
 /// The work of [`make`]: `pull` gives the next number of `which` to make, or
-/// `None` at the end.
+/// `None` at the end. `left_out`: see [`left_out_decider`].
 fn make_from(
     dir: &Path,
     which: &[usize],
     mut pull: impl FnMut() -> Option<usize>,
     mut each: impl FnMut(usize, Option<(f64, Option<String>)>) -> bool,
+    left_out: Option<LeftOutBy>,
 ) {
     let mut places = HashMap::new();
     walk_shaders(dir, |stage, hash, at, len| {
@@ -723,24 +759,186 @@ fn make_from(
     };
     while let Some(n) = pull() {
         let Some(entry) = entries.get(&n) else { continue };
-        // a stop is taken between pipelines, never inside the compiler
-        if !each(n, None) {
+        if !make_one(n, entry, &mut read, &mut each, left_out) {
             return;
         }
-        let began = std::time::Instant::now();
-        let parsed = parse(entry, &mut read);
-        let made = parsed
+    }
+}
+
+/// Makes the pipeline `n` from its `entry` and lets it go again; `read` gives a container by its
+/// hash. `each` is told as [`make`] says. False when `each` asked for a stop before the pipeline.
+/// `decide_left_out`: a pipeline it names is told as not made, with no driver call
+/// ([`left_out_decider`]).
+fn make_one(
+    n: usize,
+    entry: &[u8],
+    read: &mut impl FnMut(&[u8; 32]) -> Option<Vec<u8>>,
+    each: &mut impl FnMut(usize, Option<(f64, Option<String>)>) -> bool,
+    decide_left_out: Option<LeftOutBy>,
+) -> bool {
+    // a stop is taken between pipelines, never inside the compiler
+    if !each(n, None) {
+        return false;
+    }
+    let began = std::time::Instant::now();
+    let parsed = parse(entry, read);
+    // (the function a run asks, so that the two cannot disagree)
+    let left_out = match (&parsed, decide_left_out) {
+        (Some((shaders, g)), Some(decide)) => decide(shaders, g),
+        _ => None,
+    };
+    let made = left_out.is_none()
+        && parsed
             .as_ref()
             .and_then(|(shaders, g)| HostPipeline::new(shaders, g.as_deref()))
             .is_some();
-        let ms = began.elapsed().as_secs_f64() * 1e3;
-        let why = (!made).then(|| match &parsed {
-            Some((shaders, _)) => why_none(shaders),
-            None => "its entry or one of its shaders could not be read".to_owned(),
-        });
-        // (what it says here is not asked: the pipeline is made)
-        let _ = each(n, Some((ms, why)));
+    let ms = began.elapsed().as_secs_f64() * 1e3;
+    let why = (!made).then(|| match (left_out, &parsed) {
+        (Some(reason), _) => format!("left out: {reason}"),
+        (None, Some((shaders, _))) => why_none(shaders),
+        (None, None) => "its entry or one of its shaders could not be read".to_owned(),
+    });
+    // (what it says here is not asked: the pipeline is made)
+    let _ = each(n, Some((ms, why)));
+    true
+}
+
+/// As [`make`], for a process that lives through many lists (`victory warm`'s fed processes,
+/// `VICTORY_WARM_LANES=1`): `lists` gives the next list of numbers to make (`None`: no more),
+/// asked for when the list before it is made. The two files are indexed once for the process, not
+/// once a list: where each container and each pipeline's entry lies. An entry and its containers
+/// are read from the files when their pipeline's turn comes, so a process holds the index and one
+/// pipeline, not every entry it will be asked for. A number the file does not hold is passed over
+/// without a line, as [`make`] does.
+pub fn make_fed(
+    dir: &Path,
+    lists: impl FnMut() -> Option<Vec<usize>>,
+    each: impl FnMut(usize, Option<(f64, Option<String>)>) -> bool,
+) {
+    make_fed_with(dir, lists, each, left_out_decider());
+}
+
+/// [`make_fed`] with `left_out` ([`left_out_decider`]) given.
+fn make_fed_with(
+    dir: &Path,
+    mut lists: impl FnMut() -> Option<Vec<usize>>,
+    mut each: impl FnMut(usize, Option<(f64, Option<String>)>) -> bool,
+    left_out: Option<LeftOutBy>,
+) {
+    use std::os::windows::fs::FileExt;
+    /// `len` bytes of `file` at `at`; `None` when the file gives fewer.
+    fn whole(file: &std::fs::File, at: u64, len: u32) -> Option<Vec<u8>> {
+        let mut bytes = vec![0; len as usize];
+        let mut got = 0;
+        // (`seek_read` does not move a shared position, and a short read is read on)
+        while got < bytes.len() {
+            match file.seek_read(&mut bytes[got..], at + got as u64) {
+                Ok(0) | Err(_) => return None,
+                Ok(n) => got += n,
+            }
+        }
+        Some(bytes)
     }
+    let mut places = HashMap::new();
+    walk_shaders(dir, |stage, hash, at, len| {
+        places.insert(hash, (stage, at, len));
+    });
+    let Ok(shaders) = std::fs::File::open(dir.join(SHADERS)) else {
+        return;
+    };
+    // where each pipeline's entry lies: the records follow each other, four bytes of length
+    // before each (as `scan_records` walks them)
+    let mut entries: Vec<(u64, u32)> = Vec::new();
+    let mut at = 0u64;
+    let walked = walk_pipelines(dir, |_, bytes| {
+        entries.push((at + 4, bytes.len() as u32));
+        at += 4 + bytes.len() as u64;
+    });
+    if walked.is_err() {
+        return;
+    }
+    let Ok(pipelines) = std::fs::File::open(dir.join(PIPELINES)) else {
+        return;
+    };
+    let mut read = |hash: &[u8; 32]| {
+        let &(_, at, len) = places.get(hash)?;
+        whole(&shaders, at, len)
+    };
+    while let Some(list) = lists() {
+        for n in list {
+            let Some(entry) = entries
+                .get(n)
+                .and_then(|&(at, len)| whole(&pipelines, at, len))
+            else {
+                continue;
+            };
+            if !make_one(n, &entry, &mut read, &mut each, left_out) {
+                return;
+            }
+        }
+    }
+}
+
+/// What a tool knows of a pipeline of the book without reading a container: its shaders as one
+/// number (pipelines made of the same containers in the same stages have the same one: they
+/// differ in their graphics state alone), and the bytes of those containers together (a container
+/// the book does not hold counts for 0).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Weighed {
+    pub shaders: u64,
+    pub bytes: u64,
+}
+
+/// [`Weighed`] of each pipeline known in `dir`, by its number in the file. Only the heads of the
+/// containers' records are read.
+pub fn weighed(dir: &Path) -> Vec<Weighed> {
+    let mut sizes = HashMap::new();
+    walk_shaders(dir, |_, hash, _, len| {
+        sizes.insert(hash, u64::from(len));
+    });
+    let mut all = Vec::new();
+    if walk_pipelines(dir, |_, entry| all.push(weigh(entry, &sizes))).is_err() {
+        all.clear();
+    }
+    all
+}
+
+/// [`Weighed`] of one entry of the pipelines file (`Book::note`'s layout: the key, the count of
+/// containers, then each container's stage and hash), with the containers' lengths in `sizes`.
+fn weigh(entry: &[u8], sizes: &HashMap<[u8; 32], u64>) -> Weighed {
+    let Some((&count, rest)) = entry.get(16..).and_then(<[u8]>::split_first) else {
+        return Weighed::default();
+    };
+    let Some(records) = rest.get(..usize::from(count) * 33) else {
+        return Weighed::default();
+    };
+    let mut first = [0u8; 8];
+    first.copy_from_slice(&blake3::hash(records).as_bytes()[..8]);
+    let bytes = records
+        .chunks_exact(33)
+        .map(|record| {
+            let mut hash = [0u8; 32];
+            hash.copy_from_slice(&record[1..]);
+            sizes.get(&hash).copied().unwrap_or(0)
+        })
+        .sum();
+    Weighed {
+        shaders: u64::from_le_bytes(first),
+        bytes,
+    }
+}
+
+/// The memory this process has committed for itself, in bytes: what a fed process of
+/// `victory warm` ends by.
+pub fn private_commit() -> u64 {
+    crate::compilemem::process_memory().private
+}
+
+/// For a process of `victory warm` (`VICTORY_WARM_NO_RT_MEMORY=1`): the ray tracing structures'
+/// memory (about 1.6 GB of commit) is not made when its device is. Called before the device
+/// exists; the translator's ray tracing facts are noted as ever, so what is made is the same.
+pub fn without_rt_memory() {
+    crate::rt::without_memory();
 }
 
 /// Why `shaders` got no host pipeline, in short: each of them that does not
@@ -957,6 +1155,7 @@ impl GraphicsState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
 
     #[test]
     fn a_state_comes_back_as_it_was() {
@@ -1284,6 +1483,205 @@ mod tests {
         assert!(compute_keys(&dir.join("nothing")).is_empty());
         assert!(!is_compute(&[]));
         assert!(!is_compute(&[1; 50]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What a tool knows of the book's pipelines without a container: pipelines of the same containers in
+    /// the same stages weigh the same and have one number, another stage or another container gives another,
+    /// and a container the book does not hold counts for nothing.
+    #[test]
+    fn pipelines_are_weighed_by_their_containers() {
+        let dir = scratch("weighed");
+        let mut book = Book::new(dir.clone());
+        book.read(HashSet::new(), HashSet::new());
+        let vertex = super::super::shader("vertex", b"known test weighed vertex");
+        let pixel = super::super::shader("pixel", b"known test weighed pixel, longer");
+        let other = super::super::shader("pixel", b"known test weighed other");
+        book.note([1; 16], &[vertex.clone(), pixel.clone()], Some(&[1, 2, 3]));
+        book.note([2; 16], &[vertex.clone(), pixel.clone()], Some(&[9]));
+        book.note([3; 16], &[vertex.clone(), other.clone()], Some(&[1, 2, 3]));
+        book.note([4; 16], std::slice::from_ref(&vertex), Some(&[1, 2, 3]));
+        flush(&Mutex::new(book));
+        let all = weighed(&dir);
+        assert_eq!(all.len(), 4);
+        // two states of one pair of containers
+        assert_eq!(all[0], all[1]);
+        assert_eq!(
+            all[0].bytes,
+            (vertex.container.len() + pixel.container.len()) as u64
+        );
+        assert_ne!(all[0].shaders, all[2].shaders);
+        assert_ne!(all[0].shaders, all[3].shaders);
+        assert_eq!(all[3].bytes, vertex.container.len() as u64);
+        // an entry cut short, and a container the book does not hold
+        assert_eq!(weigh(&[0; 10], &HashMap::new()), Weighed::default());
+        let mut entry = vec![7u8; 16];
+        entry.push(1);
+        entry.push(1);
+        entry.extend([5u8; 32]);
+        entry.push(0);
+        let lone = weigh(&entry, &HashMap::new());
+        assert_eq!(lone.bytes, 0);
+        assert_ne!(lone.shaders, all[0].shaders);
+        assert!(weighed(&dir.join("nothing")).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A book of constructed pipelines: `count` of them, each of a vertex and a pixel container
+    /// that are the same for runs of three (states of one pair), and compute ones among them.
+    fn constructed(name: &str, count: u8) -> PathBuf {
+        let dir = scratch(name);
+        let mut book = Book::new(dir.clone());
+        book.read(HashSet::new(), HashSet::new());
+        for n in 0..count {
+            let group = n / 3;
+            if n % 4 == 3 {
+                let compute = super::super::shader(
+                    "compute",
+                    format!("known test fed compute {n}").as_bytes(),
+                );
+                book.note([n + 1; 16], std::slice::from_ref(&compute), None);
+            } else {
+                let vertex = super::super::shader(
+                    "vertex",
+                    format!("known test fed vertex {group}").as_bytes(),
+                );
+                let pixel = super::super::shader(
+                    "pixel",
+                    format!("known test fed pixel {group}").as_bytes(),
+                );
+                book.note([n + 1; 16], &[vertex, pixel], Some(&[n, 2, 3]));
+            }
+        }
+        flush(&Mutex::new(book));
+        dir
+    }
+
+    /// The numbers of `list`, one a call, then `None`.
+    fn pulled(list: Vec<usize>) -> impl FnMut() -> Option<usize> {
+        let mut at = 0;
+        move || {
+            at += 1;
+            list.get(at - 1).copied()
+        }
+    }
+
+    /// The `lists`, one a call, then `None`; `asked` counts the calls.
+    fn listed<'a>(
+        lists: &'a [Vec<usize>],
+        asked: &'a Cell<usize>,
+    ) -> impl FnMut() -> Option<Vec<usize>> + 'a {
+        move || {
+            asked.set(asked.get() + 1);
+            lists.get(asked.get() - 1).cloned()
+        }
+    }
+
+    /// What `each` is told of every pipeline, as text without the time: the number before it, and
+    /// what came of it (made, or why not).
+    fn told(
+        events: &mut Vec<String>,
+    ) -> impl FnMut(usize, Option<(f64, Option<String>)>) -> bool + '_ {
+        |n, came| {
+            events.push(match came {
+                None => format!("at {n}"),
+                Some((_, None)) => format!("made {n}"),
+                Some((_, Some(why))) => format!("none {n} {why}"),
+            });
+            true
+        }
+    }
+
+    /// A process fed two lists makes what `make` makes for their union, in the same order and with
+    /// the same account of each, from a book of constructed pipelines; a number the book does not
+    /// hold is passed over in both; the lists are asked for one after the other, the second when
+    /// the first is made, and a stop from `each` ends it before the next pipeline.
+    #[test]
+    fn a_fed_process_makes_what_make_makes_for_the_union_of_its_lists() {
+        let dir = constructed("fed", 12);
+        let (first, second) = (vec![5, 0, 99, 3], vec![11, 1, 7]);
+        let union: Vec<usize> = first.iter().chain(&second).copied().collect();
+        let mut by_make = Vec::new();
+        make_from(
+            &dir,
+            &union,
+            pulled(union.clone()),
+            told(&mut by_make),
+            None,
+        );
+        let mut by_fed = Vec::new();
+        let lists = [first.clone(), second.clone()];
+        let asked = Cell::new(0);
+        make_fed_with(&dir, listed(&lists, &asked), told(&mut by_fed), None);
+        assert_eq!(asked.get(), 3, "a list each, and the ask that ended it");
+        // (at least the ten that exist; 99 is no pipeline of the book)
+        assert_eq!(by_fed.iter().filter(|e| e.starts_with("at ")).count(), 6);
+        assert_eq!(by_fed, by_make);
+        assert!(!by_fed.iter().any(|e| e.contains(" 99")));
+        // a stop before a pipeline ends the process there, with the second list not asked for
+        let mut seen = 0;
+        let asked = Cell::new(0);
+        make_fed_with(
+            &dir,
+            listed(&lists, &asked),
+            |_, came| {
+                seen += usize::from(came.is_none());
+                seen < 2
+            },
+            None,
+        );
+        assert_eq!((seen, asked.get()), (2, 1));
+        // no book, nothing to make, and no list asked for
+        let asked = Cell::new(0);
+        make_fed_with(
+            &dir.join("nothing"),
+            listed(&lists, &asked),
+            |_, _| true,
+            None,
+        );
+        assert_eq!(asked.get(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With the switch, a pipeline a run leaves out is told as not made with the reason and no
+    /// driver call; one it makes is told as it always was; without the switch the pipeline goes to
+    /// the maker as before. The reason is the one the decider gives; the production decider
+    /// ([`as_a_run`]) is `Pending::left_out`.
+    #[test]
+    fn a_pipeline_a_run_leaves_out_is_not_made() {
+        let dir = scratch("left-out");
+        let mut book = Book::new(dir.clone());
+        book.read(HashSet::new(), HashSet::new());
+        let named = super::super::shader("compute", b"CS_RaytracingResolve known test");
+        let plain = super::super::shader("compute", b"known test compute with no name of note");
+        book.note([1; 16], std::slice::from_ref(&named), None);
+        book.note([2; 16], std::slice::from_ref(&plain), None);
+        flush(&Mutex::new(book));
+        // (a decider of the test's own: what a run leaves out depends on the shell's switches)
+        let reason = "test decider, left out";
+        let decide: LeftOutBy = |shaders, _| {
+            shaders
+                .iter()
+                .any(|s| s.has_name(b"CS_RaytracingResolve"))
+                .then_some("test decider, left out")
+        };
+        assert_eq!(decide(std::slice::from_ref(&named), &None), Some(reason));
+        assert_eq!(decide(&[plain], &None), None);
+        let mut on = Vec::new();
+        make_from(&dir, &[0, 1], pulled(vec![0, 1]), told(&mut on), Some(decide));
+        assert_eq!(on[0], "at 0");
+        assert_eq!(on[1], format!("none 0 left out: {reason}"));
+        assert_eq!(on[2], "at 1");
+        assert!(!on[3].contains("left out"), "{on:?}");
+        // off: the one a run leaves out goes to the maker, which has no device or no program here
+        let mut off = Vec::new();
+        make_from(&dir, &[0], pulled(vec![0]), told(&mut off), None);
+        assert!(!off[1].contains("left out"), "{off:?}");
+        // the same through a fed process
+        let mut fed = Vec::new();
+        let asked = Cell::new(0);
+        make_fed_with(&dir, listed(&[vec![0, 1]], &asked), told(&mut fed), Some(decide));
+        assert_eq!(fed, on);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

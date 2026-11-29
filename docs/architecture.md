@@ -146,6 +146,32 @@ total at once:
    while loading or found it slow: the library is written out whole at
    every save, and one that no run draws with would only make it bigger.
 
+   `victory warm` notes the pipelines it found slow (a second or more) in
+   `warm-times.txt` of the `pipelines` folder, not in `slow-pipelines.txt`:
+   that list means "a run drew with it and it took long", which is what
+   the default set is made from, and a warm's own notes made every
+   pipeline a warm had once found slow part of every later default warm
+   (the set grew from about 4,500 to 9,477). The warm reads both when it
+   deals the slow ones out over its processes.
+
+   `VICTORY_WARM_LANES=1` (off by default) starts the warm's processes
+   once and feeds each lists over its input (`warm::feed`), where the
+   default starts one for every chunk of up to 40 pipelines; a process
+   takes 1.2 to 2.2 s to start, so with the driver's cache warm the
+   starts were the whole run. The lists (`warm::plan`) keep every shader
+   group, the pipelines that differ only in graphics state, whole and
+   next to each other, begin with the costliest and close at an eighth
+   of a process's share of the work, and the progress line's percentage
+   follows that cost. A process ends when its own memory has grown by
+   `VICTORY_WARM_CHILD_MB` (3,072) past its first list, and a crash or a
+   hang still costs the one pipeline it was at. What is made, its names
+   in the library and its marks are the same as without the switch.
+   `VICTORY_WARM_LEFT_OUT=1` tells a pipeline a run would leave out on
+   purpose (`make::Pending::left_out`) as not made instead of compiling
+   it, and `VICTORY_WARM_NO_RT_MEMORY=1` keeps a warm's processes from
+   making the ray tracing structures' memory (about 1.6 GB of commit
+   each) that they never use.
+
 Offline and run time share the code that decides what is stored: a
 translation goes through `shader_cache::looked_up`, the function behind
 `host_shader` (the run) and `precompile` (the tool), and a pipeline

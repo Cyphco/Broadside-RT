@@ -232,11 +232,18 @@ fn eta(samples: &[(f64, u64)], total: u64) -> Option<f64> {
 
 /// One progress line, ASCII and at most `WIDTH` columns:
 /// `Shaders     9,120 / 14,044   64.9%   310/s   elapsed 0:29   ETA 0:16`.
-fn line(what: &str, done: usize, total: usize, rate: Option<f64>, elapsed: f64, eta: Option<f64>) -> String {
+///
+/// `share` is the percentage to show when it is not the share of the pieces done: work whose
+/// pieces differ by a thousand times in cost (a pipeline the driver has, against one it compiles)
+/// shows the share of its cost done, or the line stands near 6% at half the time.
+fn line(what: &str, done: usize, total: usize, share: Option<f64>, rate: Option<f64>, elapsed: f64, eta: Option<f64>) -> String {
     let total_text = grouped(total as u64);
     // the count is as wide as the total, so the line does not move while it grows
     let done_text = grouped(done as u64);
-    let percent = if total == 0 { 100.0 } else { done as f64 * 100.0 / total as f64 };
+    let percent = share.filter(|p| p.is_finite()).map_or_else(
+        || if total == 0 { 100.0 } else { done as f64 * 100.0 / total as f64 },
+        |p| p.clamp(0.0, 100.0),
+    );
     let rate = rate.filter(|r| r.is_finite() && *r >= 0.0).map_or_else(|| "--".to_owned(), |r| grouped(r.round() as u64));
     let eta = eta.filter(|e| e.is_finite()).map_or_else(|| "--:--".to_owned(), clock);
     let mut out = format!(
@@ -311,6 +318,8 @@ pub(crate) struct Progress {
     began: Instant,
     /// Seconds the rate is measured over.
     window: f64,
+    /// The percentage is the share of the weight done, not of the pieces ([`Progress::by_weight`]).
+    by_weight: bool,
 }
 
 impl Progress {
@@ -325,7 +334,15 @@ impl Progress {
             weight_done: AtomicU64::new(0),
             began: Instant::now(),
             window: if window.is_finite() && window > SETTLED { window } else { SETTLED },
+            by_weight: false,
         }
+    }
+
+    /// The percentage shown is the weight done of the total weight (the count beside it stays a
+    /// count of pieces). For pieces whose weights are costs, so that the line follows the work.
+    pub(crate) fn by_weight(mut self) -> Self {
+        self.by_weight = true;
+        self
     }
 
     /// One more piece done, of `weight`.
@@ -354,7 +371,10 @@ impl Progress {
                 let rate = (span > 0.0).then(|| last.1.saturating_sub(first.1) as f64 / span);
                 let weights: Vec<(f64, u64)> = samples.iter().map(|&(t, _, w)| (t, w)).collect();
                 let left = eta(&weights, self.total_weight);
-                line(self.what, done.min(self.total), self.total, rate, now, left)
+                let share = self.by_weight.then(|| {
+                    if self.total_weight == 0 { 100.0 } else { weight as f64 * 100.0 / self.total_weight as f64 }
+                });
+                line(self.what, done.min(self.total), self.total, share, rate, now, left)
             },
             work,
         )
@@ -1504,20 +1524,34 @@ mod tests {
         assert!(eta(&[(0.0, 0), (2.0, 4)], 10).is_some());
     }
 
+    /// A weighted line shows the share of the weight done beside the count of pieces, and a
+    /// percentage that is no number or is out of range is held to 0 to 100.
+    #[test]
+    fn a_weighted_line_shows_the_share_of_the_cost() {
+        // half the pieces are done, a tenth of the cost
+        let shown = line("Pipelines", 50, 100, Some(10.0), Some(5.0), 30.0, Some(270.0));
+        assert!(shown.contains(" 50 / 100   10.0%"), "{shown}");
+        // (no number: the pieces' share)
+        assert!(line("Pipelines", 1, 2, Some(f64::NAN), None, 1.0, None).contains(" 50.0%"));
+        assert!(line("Pipelines", 1, 2, Some(250.0), None, 1.0, None).contains("100.0%"));
+        assert!(line("Pipelines", 1, 2, Some(-3.0), None, 1.0, None).contains("  0.0%"));
+        assert!(line("Pipelines", 1, 2, None, None, 1.0, None).contains(" 50.0%"));
+    }
+
     #[test]
     fn the_line_fits_a_console() {
-        let ordinary = line("Shaders", 9120, 14044, Some(310.4), 29.0, Some(16.0));
+        let ordinary = line("Shaders", 9120, 14044, None, Some(310.4), 29.0, Some(16.0));
         assert_eq!(ordinary, "Shaders    9,120 / 14,044   64.9%    310/s  elapsed 0:29  ETA 0:16");
-        let unsettled = line("Shaders", 0, 14044, None, 0.5, None);
+        let unsettled = line("Shaders", 0, 14044, None, None, 0.5, None);
         assert!(unsettled.ends_with("ETA --:--"), "{unsettled}");
         // large numbers, long hours: still one line of plain characters
         for l in [
-            line("Pipelines", 987_654, 1_234_567, Some(12_345.6), 35_999.0, Some(35_999.0)),
-            line("Shaders", 99_999_999, 99_999_999, Some(f64::MAX), 1e12, Some(f64::INFINITY)),
+            line("Pipelines", 987_654, 1_234_567, None, Some(12_345.6), 35_999.0, Some(35_999.0)),
+            line("Shaders", 99_999_999, 99_999_999, None, Some(f64::MAX), 1e12, Some(f64::INFINITY)),
         ] {
             assert!(l.len() <= WIDTH && l.is_ascii(), "{l}");
         }
-        let long = line("Pipelines", 987_654, 1_234_567, Some(12_345.6), 35_999.0, Some(35_999.0));
+        let long = line("Pipelines", 987_654, 1_234_567, None, Some(12_345.6), 35_999.0, Some(35_999.0));
         assert!(long.ends_with("ETA 9:59:59"), "{long}");
         assert_eq!(grouped(0), "0");
         assert_eq!(grouped(1_234_567), "1,234,567");
