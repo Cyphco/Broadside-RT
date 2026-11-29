@@ -10,7 +10,7 @@
 //! - urgent: the slot shows nothing of its texture yet (the neutral texture, a null view, or
 //!   another record), so a shader that picks it by a computed index draws the neutral one until
 //!   the pass serves it;
-//! - ahead: the slot already shows this very texture (`HostHeap::texture_slot_made_from`), and
+//! - ahead: the slot already shows this very texture (`HostHeap::texture_slot_shows`), and
 //!   what is due is an update of it: bytes that arrived since, more levels, or a look again.
 //!   Showing the older bytes for some frames longer costs nothing a draw of this frame needs.
 //!
@@ -25,7 +25,7 @@
 //! its span for them, until none is left ([`lifted`]).
 //!
 //! Copies: no byte moves in this module. The split reads 12 bytes of a title descriptor slot and
-//! one atomic per due slot (`texture_slot_made_from`); the pass's own work is as before.
+//! two atomics per due slot (`texture_slot_shows`); the pass's own work is as before.
 //!
 //! Threads: [`present`] runs on the thread that presents, once a frame ([`crate::host`]'s
 //! `Meter::frame`). The pass runs on whichever thread records a frame (several with
@@ -83,10 +83,11 @@ static LAST_US: AtomicU64 = AtomicU64::new(0);
 static ARRIVED: AtomicU64 = AtomicU64::new(0);
 /// `DSTORAGE_DONE[1]` at the last present.
 static DONE_BYTES: AtomicU64 = AtomicU64::new(0);
-/// The frame from which ahead slots have been left waiting without a break, or `u64::MAX`.
-static STREAK: AtomicU64 = AtomicU64::new(u64::MAX);
-/// Ahead slots the last pass left waiting ([`left_waiting`]).
-static LEFT_NOW: AtomicU64 = AtomicU64::new(0);
+/// The share the frame just presented ran with: what [`SHARE`] held before [`present`] stored the
+/// one for the coming frame. The long-frame line prints this one.
+static FRAME_SHARE: AtomicU64 = AtomicU64::new(8);
+/// How long ahead slots had waited, in frames, when the last pass ended; 0 when it left none.
+static AGE: AtomicU64 = AtomicU64::new(0);
 /// The longest wait, in frames, seen since the one-second line last said it.
 static WAITED: AtomicU64 = AtomicU64::new(0);
 /// [`PACE`] at the last present (the long-frame line's reading) and the last one-second line.
@@ -165,18 +166,34 @@ pub(crate) fn share() -> u64 {
     SHARE.load(Relaxed)
 }
 
-/// The frame from which ahead slots have been left waiting, `u64::MAX` for none.
-pub(crate) fn streak_from() -> u64 {
-    STREAK.load(Relaxed)
+/// The ahead slots one queue (a host heap's) has left waiting. The queue is the heap's, so the
+/// streak and the count are kept per heap: with two view heaps due in a frame, one heap's pass
+/// that leaves nothing must not end the other's streak or size its snapshot.
+pub(crate) struct Backlog {
+    /// The frame from which ahead slots have been left waiting without a break, or `u64::MAX`.
+    streak: AtomicU64,
+    /// Ahead slots the last pass over this queue left waiting.
+    left: AtomicU64,
 }
 
-/// How many more slots a pass's snapshot holds so that the ahead slots left waiting do not take
-/// the places of others in it: those the last pass left, when `paced`, else 0.
-pub(crate) fn left_waiting(paced: bool) -> usize {
-    if !paced {
-        return 0;
+impl Backlog {
+    pub(crate) const fn new() -> Self {
+        Backlog { streak: AtomicU64::new(u64::MAX), left: AtomicU64::new(0) }
     }
-    LEFT_NOW.load(Relaxed).min(LEFT_MOST) as usize
+
+    /// The frame from which ahead slots have been left waiting, `u64::MAX` for none.
+    pub(crate) fn streak_from(&self) -> u64 {
+        self.streak.load(Relaxed)
+    }
+
+    /// How many more slots a pass's snapshot holds so that the ahead slots left waiting do not
+    /// take the places of others in it: those the last pass left, when `paced`, else 0.
+    pub(crate) fn left_waiting(&self, paced: bool) -> usize {
+        if !paced {
+            return 0;
+        }
+        self.left.load(Relaxed).min(LEFT_MOST) as usize
+    }
 }
 
 /// What a pass over the slots did, told to [`pass_done`].
@@ -197,9 +214,9 @@ pub(crate) struct Ended {
     pub(crate) lifted: bool,
 }
 
-/// A pass over the slots has ended. When it left no ahead slot a streak ends; else one begins at
-/// its frame if none is on.
-pub(crate) fn pass_done(e: Ended) {
+/// A pass over the slots of `queue` has ended. When it left no ahead slot the queue's streak ends;
+/// else one begins at its frame if none is on.
+pub(crate) fn pass_done(queue: &Backlog, e: Ended) {
     PACE[URGENT].fetch_add(e.urgent, Relaxed);
     PACE[AHEAD].fetch_add(e.ahead, Relaxed);
     PACE[LEFT].fetch_add(e.left, Relaxed);
@@ -208,17 +225,21 @@ pub(crate) fn pass_done(e: Ended) {
     PACE[URGENT_NS].fetch_add(e.urgent_ns, Relaxed);
     PACE[AHEAD_NS].fetch_add(e.ahead_ns, Relaxed);
     PACE[SORTING_NS].fetch_add(e.sorting_ns, Relaxed);
-    LEFT_NOW.store(e.left, Relaxed);
+    queue.left.store(e.left, Relaxed);
     if e.left == 0 {
-        STREAK.store(u64::MAX, Relaxed);
+        queue.streak.store(u64::MAX, Relaxed);
+        AGE.store(0, Relaxed);
         return;
     }
     // a plain store: two runs at once may both begin it, and the lift then moves by a frame
-    let from = STREAK.load(Relaxed);
+    let from = queue.streak.load(Relaxed);
     if from == u64::MAX {
-        STREAK.store(e.frame, Relaxed);
+        queue.streak.store(e.frame, Relaxed);
+        AGE.store(0, Relaxed);
     } else {
-        WAITED.fetch_max(e.frame.saturating_sub(from), Relaxed);
+        let age = e.frame.saturating_sub(from);
+        WAITED.fetch_max(age, Relaxed);
+        AGE.store(age, Relaxed);
     }
 }
 
@@ -236,7 +257,8 @@ pub(crate) fn present(ms: f64) {
     let arrived = done.saturating_sub(DONE_BYTES.swap(done, Relaxed));
     ARRIVED.store(arrived, Relaxed);
     LAST_US.store(frame_us, Relaxed);
-    SHARE.store(share_eighths(frame_us, usual, arrived), Relaxed);
+    // the share the frame that just ended ran with is kept for its long-frame line
+    FRAME_SHARE.store(SHARE.swap(share_eighths(frame_us, usual, arrived), Relaxed), Relaxed);
     USUAL_US.store(usual_next(usual, frame_us), Relaxed);
     // what the passes did since the last present, for the long-frame line
     for ((total, seen), kept) in PACE.iter().zip(&AT_PRESENT).zip(&FRAME) {
@@ -246,7 +268,8 @@ pub(crate) fn present(ms: f64) {
 }
 
 /// The paced part of a long-frame line: what the passes did in the frame, appended to `text`.
-/// Nothing when the pacing is off. On the thread that presents, after [`present`].
+/// Nothing when the pacing is off. On the thread that presents, after [`present`]; the share it
+/// names is the one the frame's own passes ran with.
 pub(crate) fn describe_frame(text: &mut String) {
     if !on() {
         return;
@@ -260,17 +283,9 @@ pub(crate) fn describe_frame(text: &mut String) {
         f(AHEAD),
         f(AHEAD_NS) as f64 / 1e6,
         f(LEFT),
-        share(),
-        streak_age(),
+        FRAME_SHARE.load(Relaxed),
+        AGE.load(Relaxed),
     );
-}
-
-/// How many frames ahead slots have been left waiting now, 0 for none.
-fn streak_age() -> u64 {
-    match STREAK.load(Relaxed) {
-        u64::MAX => 0,
-        from => crate::frame::current().saturating_sub(from),
-    }
 }
 
 /// The one-second line, written only when the pacing is on and the passes did something since
@@ -397,17 +412,22 @@ mod tests {
             stopped: false,
             lifted,
         };
-        pass_done(ended(100, 5, false));
-        assert_eq!(streak_from(), 100);
-        assert_eq!(left_waiting(true), 5);
-        assert_eq!(left_waiting(false), 0);
-        pass_done(ended(104, 3, false));
-        assert_eq!(streak_from(), 100);
-        assert_eq!(left_waiting(true), 3);
+        let (a, b) = (Backlog::new(), Backlog::new());
+        pass_done(&a, ended(100, 5, false));
+        assert_eq!(a.streak_from(), 100);
+        assert_eq!(a.left_waiting(true), 5);
+        assert_eq!(a.left_waiting(false), 0);
+        pass_done(&a, ended(104, 3, false));
+        assert_eq!(a.streak_from(), 100);
+        assert_eq!(a.left_waiting(true), 3);
         assert!(PACE[URGENT].load(Relaxed) >= 2);
-        pass_done(ended(105, 0, true));
-        assert_eq!(streak_from(), u64::MAX);
-        assert_eq!(left_waiting(true), 0);
+        // another queue's pass that leaves nothing does not end this one's streak
+        pass_done(&b, ended(105, 0, false));
+        assert_eq!((a.streak_from(), a.left_waiting(true)), (100, 3));
+        assert_eq!((b.streak_from(), b.left_waiting(true)), (u64::MAX, 0));
+        pass_done(&a, ended(105, 0, true));
+        assert_eq!(a.streak_from(), u64::MAX);
+        assert_eq!(a.left_waiting(true), 0);
     }
 
     #[test]

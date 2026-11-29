@@ -4421,10 +4421,31 @@ impl State {
             before(2, || {
                 // (Ahead slots the last pass left waiting are still in the queue: more are
                 // taken, so that they do not push out the slots behind them.)
-                host.texture_slots_due_known(frame, if baking { 1 << 16 } else { 4096 + crate::stream_pace::left_waiting(paced) })
+                host.texture_slots_due_known(frame, if baking { 1 << 16 } else { 4096 + host.pace.left_waiting(paced) })
             });
-        // (Those that are due later after all that are due.)
-        let on_time = due.len();
+        // Urgent and ahead, when paced. A slot that shows nothing of its texture yet is urgent: a
+        // draw that picks it by index shows the neutral texture until it is served. One that
+        // already shows this very texture (`texture_slot_shows`, the test for "late" below
+        // without its locks) only has an update due, and is ahead. Urgent slots go first in the
+        // order they had, and the loop gives the ahead ones a share of the span. Copies: none;
+        // the split reads 12 bytes of the title's descriptor slot and two atomics per due slot,
+        // and it is timed apart and before `began`, so that the urgent slots keep the whole of
+        // the span (its time is added to the pass's own for the frame's ceiling below). It runs
+        // before the catch-up test so that slots held back on purpose do not switch catch-up on.
+        let mut first_ahead = usize::MAX;
+        let mut sorting = std::time::Duration::ZERO;
+        if paced {
+            let sorted = std::time::Instant::now();
+            let pairs: Vec<_> = std::mem::take(&mut due).into_iter().zip(std::mem::take(&mut known)).collect();
+            let (pairs, at) = crate::stream_pace::split(pairs, |&((index, _), _)| {
+                heap.handle(index).is_some_and(|handle| host.texture_slot_shows(index, handle))
+            });
+            (due, known) = pairs.into_iter().unzip();
+            first_ahead = at;
+            sorting = sorted.elapsed();
+        }
+        // (Those that are due later after all that are due; when paced, the urgent ones.)
+        let on_time = if paced { first_ahead } else { due.len() };
         if baking {
             before(2, || {
                 let taken: std::collections::HashSet<u32> = due.iter().map(|&(index, _)| index).collect();
@@ -4517,28 +4538,9 @@ impl State {
             }
             _ => span,
         };
-        // Urgent and ahead, when paced. A slot that shows nothing of its texture yet is urgent: a
-        // draw that picks it by index shows the neutral texture until it is served. One that
-        // already shows this very texture (`texture_slot_made_from`: the test for "late" below)
-        // only has an update due, and is ahead. Urgent slots go first in the order they had, and
-        // the loop gives the ahead ones a share of the span. Copies: none; the split reads 12
-        // bytes of the title's descriptor slot and one atomic per due slot, and it is timed apart
-        // and before `began`, so that the urgent slots keep the whole of the span.
-        let mut first_ahead = usize::MAX;
-        let mut sorting = std::time::Duration::ZERO;
-        if paced {
-            let sorted = std::time::Instant::now();
-            let pairs: Vec<_> = std::mem::take(&mut due).into_iter().zip(std::mem::take(&mut known)).collect();
-            let (pairs, at) = crate::stream_pace::split(pairs, |&((index, _), _)| {
-                heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle))
-            });
-            (due, known) = pairs.into_iter().unzip();
-            first_ahead = at;
-            sorting = sorted.elapsed();
-        }
         let ahead_total = if paced { due.len() - first_ahead } else { 0 };
         let ahead_span = if paced { crate::stream_pace::ahead_span(span, crate::stream_pace::share()) } else { span };
-        let lifted = paced && crate::stream_pace::lifted(frame, crate::stream_pace::streak_from());
+        let lifted = paced && crate::stream_pace::lifted(frame, host.pace.streak_from());
         let began = std::time::Instant::now();
         HEAP_TEXTURE_REST[7].fetch_add(began.duration_since(entered).as_nanos() as u64, Ordering::Relaxed);
         // The frame's pass, the early one, or the one before a bake.
@@ -4560,6 +4562,9 @@ impl State {
         let mut ahead_began: Option<std::time::Instant> = None;
         let mut urgent_took = std::time::Duration::ZERO;
         let mut at_share = false;
+        // A lifted pass past its time leaves the urgent slots it did not reach untouched, as a
+        // break would, and goes on to the first ahead slot.
+        let mut skipping = false;
         for (position, ((index, write), knew)) in due.into_iter().zip(known).enumerate() {
             let is_ahead = position >= first_ahead;
             if position == first_ahead {
@@ -4573,8 +4578,24 @@ impl State {
             } else {
                 began.elapsed() > span
             };
-            if at_time || SPENT.load(Ordering::Relaxed) >= bytes_at_most {
-                HEAP_TEXTURE_PASSES[if at_time { 6 } else { 7 }].fetch_add(1, Ordering::Relaxed);
+            let at_bytes = SPENT.load(Ordering::Relaxed) >= bytes_at_most;
+            // Urgent slots are never served after an ahead one, and a lifted pass must reach an
+            // ahead slot: urgent work past the span (a backlog of first uploads, or a pass whose
+            // frame ceiling is spent) is skipped, not the end of the pass. The bytes limit still
+            // ends it, as the spec accepts.
+            let skip_urgent = lifted && ahead_total > 0 && !is_ahead && at_time && !at_bytes;
+            if skip_urgent {
+                if !skipping {
+                    HEAP_TEXTURE_PASSES[6].fetch_add(1, Ordering::Relaxed);
+                    served = false;
+                    skipping = true;
+                }
+                continue;
+            }
+            if at_time || at_bytes {
+                if !(skipping && at_time) {
+                    HEAP_TEXTURE_PASSES[if at_time { 6 } else { 7 }].fetch_add(1, Ordering::Relaxed);
+                }
                 served = false;
                 break;
             }
@@ -5128,7 +5149,7 @@ impl State {
         // Told before anything after the loop looks at the queue.
         tells.flush();
         if paced {
-            crate::stream_pace::pass_done(crate::stream_pace::Ended {
+            crate::stream_pace::pass_done(&host.pace, crate::stream_pace::Ended {
                 frame,
                 urgent: urgent_taken,
                 ahead: ahead_taken,
@@ -5147,7 +5168,8 @@ impl State {
         HEAP_TEXTURE_NANOS[4].fetch_add(took, Ordering::Relaxed);
         HEAP_TEXTURE_PASSES[3 + kind].fetch_add(took, Ordering::Relaxed);
         if frame_pass && texspk_pass_ms().is_some() {
-            PASS_FRAME_NANOS.fetch_add(took, Ordering::Relaxed);
+            // (the time telling urgent from ahead slots is the frame's too)
+            PASS_FRAME_NANOS.fetch_add(took.saturating_add(sorting.as_nanos() as u64), Ordering::Relaxed);
         }
         served
     }

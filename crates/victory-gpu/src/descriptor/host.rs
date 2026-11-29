@@ -164,6 +164,9 @@ pub(crate) struct HostHeap {
     id: u64,
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
+    /// What the paced texture pass left waiting on this heap's queue ([`crate::stream_pace`]):
+    /// the queue is the heap's, so its streak and its leftovers are too.
+    pub(crate) pace: crate::stream_pace::Backlog,
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
     gpu: u64,
@@ -3312,6 +3315,7 @@ impl HostHeap {
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
+            pace: crate::stream_pace::Backlog::new(),
             heap,
             cpu,
             gpu,
@@ -3964,6 +3968,31 @@ impl HostHeap {
         }
         let _made = self.made.lock(index);
         self.made.get(index) == Some(key) && self.kept_in(index).is_some()
+    }
+
+    /// [`Self::texture_slot_made_from`] for ordering only: the same test without the slot's
+    /// `made` lock and without cloning what it keeps, so the paced pass can ask it of every slot
+    /// of a snapshot at no cost to the threads that make descriptors. It can answer yes for a
+    /// slot another thread is making just now; the pass's own `late` test still decides what is
+    /// drawn, and this only decides the order slots are served in.
+    pub(crate) fn texture_slot_shows(&self, index: u32, handle: u64) -> bool {
+        if index >= self.count {
+            return false;
+        }
+        // SAFETY: the handle is a descriptor slot in title memory.
+        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        let key = u64::from(generation) << 32 | u64::from(i);
+        if tag != VIEW_TAG || key == 0 || self.made.get(index) != Some(key) {
+            return false;
+        }
+        // A slot noted as made from a view the host could not make keeps nothing and shows
+        // nothing: a lock held by another thread is not waited for and counts as keeping.
+        match self.kept.get(index as usize).map(|kept| kept.try_lock()) {
+            Some(Ok(kept)) => kept.is_some(),
+            Some(Err(std::sync::TryLockError::Poisoned(e))) => e.into_inner().is_some(),
+            Some(Err(std::sync::TryLockError::WouldBlock)) => true,
+            None => false,
+        }
     }
 
     /// Levels on demand (`crate::tiles`): makes again the host slots of the
