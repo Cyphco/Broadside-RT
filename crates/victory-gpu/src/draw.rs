@@ -2076,6 +2076,11 @@ impl State {
         self.blend = None;
         self.stencil = None;
         self.depth_bounds = None;
+        // A list's Reset returns the quad sample mask to all samples, as it does
+        // the other output-merger state: kept, the first draws of the list's next
+        // recording were made under the last mask of the one before and lost
+        // pixels of every quad until the title set a mask again.
+        self.sample_mask = None;
         self.window = None;
         self.batch = None;
         #[cfg(feature = "diagnostics")]
@@ -9646,8 +9651,19 @@ mod scissor_clamp_tests {
         assert_eq!(state.host_scissors, vec![sc_960]);
         list2.close();
 
-        // Command-list reuse via `State::reset` must clear `target_bounds` and `host_scissors`.
+        // Command-list reuse via `State::reset` must clear `target_bounds` and `host_scissors`,
+        // and the quad sample mask: a mask that leaves pixels out, set before the reset, must
+        // not reach the next recording's draws.
+        assert_eq!(state.pixel_mask(), None);
+        state.set_sample_mask(0xffff_ffff_ffff_0000);
+        assert_eq!(state.pixel_mask(), Some(0b1110));
+        state.set_sample_mask(0xffff_ffff_0000_ffff);
+        assert_eq!(state.pixel_mask(), Some(0b1101));
+        state.set_sample_mask(u64::MAX);
+        assert_eq!(state.pixel_mask(), None, "a mask of all samples is no mask");
+        state.set_sample_mask(0x0000_0000_0000_ffff);
         state.reset(std::ptr::null());
+        assert_eq!(state.pixel_mask(), None, "a list's Reset returns the sample mask to all samples");
         assert_eq!(state.target_bounds, None);
         assert!(state.host_scissors.is_empty());
         let list3 = host.new_list().expect("third host list");
