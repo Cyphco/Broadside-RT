@@ -252,7 +252,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join(",");
         let script = format!(
-            "$ErrorActionPreference='Stop'; foreach ($f in @({list})) {{              $t=$null; $e=$null;              [void][System.Management.Automation.Language.Parser]::ParseFile(             (Join-Path (Get-Location) $f),[ref]$t,[ref]$e);              foreach ($x in $e) {{ \"$($f):$($x.Extent.StartLineNumber): $($x.Message)\" }} }}"
+            "$ErrorActionPreference='Stop'; foreach ($f in @({list})) {{              $t=$null; $e=$null;              [void][System.Management.Automation.Language.Parser]::ParseFile(             (Join-Path (Get-Location) $f),[ref]$t,[ref]$e);              foreach ($x in $e) {{ \"$($f):$($x.Extent.StartLineNumber): $($x.ErrorId): $($x.Message)\" }} }}"
         );
         let out = Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
@@ -311,7 +311,7 @@ mod tests {
             return;
         };
         assert!(
-            errors.iter().any(|e| e.starts_with("t.ps1:1:") && e.contains("Duplicate keys")),
+            errors.iter().any(|e| e.starts_with("t.ps1:1:") && e.contains("DuplicateKeyInHashLiteral")),
             "{errors:?}"
         );
     }
