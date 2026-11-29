@@ -157,6 +157,8 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
+// The container hash D3D12 checks, over a container's bytes from offset 20 (what follows the hash field): for code of ours that a compiler left unsigned (`victory-gpu`, `ours/code.rs`).
+pub use container::hash as container_hash;
 pub use sampler::StaticSampler;
 pub use lower::{
     RAY_QUERY_BOUND, RAY_QUERY_CHECK, RAY_QUERY_CHECK_GUIDED, RAY_QUERY_OFF, RAY_QUERY_ON, host_settings, lds_clamped, lds_clamped_mesh,

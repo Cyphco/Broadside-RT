@@ -34,6 +34,13 @@ pub fn use_shader_cache(dir: PathBuf) {
     }
 }
 
+/// The cache folder's store, when one is open: the same content-addressed
+/// store holds the DXIL of our own programs (`ours/code.rs`) under a converter
+/// id of its own, so no key meets a translation's.
+pub(crate) fn store() -> Option<&'static Cache> {
+    CACHE.get()
+}
+
 /// Shaders found in the cache and translated since the start.
 pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))

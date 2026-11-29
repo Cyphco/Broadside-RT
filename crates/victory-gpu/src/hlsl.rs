@@ -249,18 +249,22 @@ pub(crate) fn dxc_compile(name: &str, source: &str) -> windows::core::Result<Vec
 
 /// [`dxc_compile`] of function `entry` for `target` (a 6.x target).
 pub(crate) fn dxc_compile_for(name: &str, source: &str, entry: &str, target: &str) -> windows::core::Result<Vec<u8>> {
-    use windows::Win32::Graphics::Direct3D::Dxc::{
-        CLSID_DxcCompiler, DXC_CP_UTF8, DxcBuffer, IDxcCompiler3, IDxcResult,
-    };
+    dxc_compile_with(name, source, entry, target, "-O3", &[])
+}
+
+/// The compiler `dxc_library` found, made once for a call: `DxcCreateInstance`
+/// of the library, the way every DXC call here starts.
+fn dxc_instance() -> windows::core::Result<(windows::Win32::Foundation::HMODULE, windows::Win32::Graphics::Direct3D::Dxc::IDxcCompiler3)> {
+    use windows::Win32::Graphics::Direct3D::Dxc::{CLSID_DxcCompiler, IDxcCompiler3};
     use windows::Win32::System::LibraryLoader::GetProcAddress;
-    use windows::core::{Interface, PCWSTR, w};
+    use windows::core::Interface;
     type Create = unsafe extern "system" fn(
         *const windows::core::GUID,
         *const windows::core::GUID,
         *mut *mut std::ffi::c_void,
     ) -> windows::core::HRESULT;
     // SAFETY: loading the compiler and calling its documented entry point with
-    // out pointers of ours; the buffer and arguments outlive the calls.
+    // out pointers of ours.
     unsafe {
         let library = dxc_library()?;
         let create: Create = std::mem::transmute(
@@ -269,14 +273,75 @@ pub(crate) fn dxc_compile_for(name: &str, source: &str, entry: &str, target: &st
         );
         let mut raw = std::ptr::null_mut();
         create(&CLSID_DxcCompiler, &IDxcCompiler3::IID, &mut raw).ok()?;
-        let compiler = IDxcCompiler3::from_raw(raw);
+        if raw.is_null() {
+            return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_POINTER));
+        }
+        Ok((library, IDxcCompiler3::from_raw(raw)))
+    }
+}
+
+/// Which compiler [`dxc_library`] found, for the log and for the cache key of
+/// code compiled with it (`ours/code.rs`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DxcInfo {
+    /// The DLL's path as Windows loaded it.
+    pub(crate) path: String,
+    /// Its version as `major.minor, blake3 <hex of the DLL's bytes>`: what tells
+    /// one build of the compiler from another (`GetVersion` gives the same two
+    /// numbers for every 1.8 build).
+    pub(crate) version: String,
+}
+
+/// Loads the compiler as [`dxc_compile_for`] does and says which one it is.
+/// Loads a DLL and makes an object: a worker's call, never a recording
+/// thread's.
+pub(crate) fn dxc_info() -> windows::core::Result<DxcInfo> {
+    use windows::Win32::Graphics::Direct3D::Dxc::IDxcVersionInfo;
+    use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
+    use windows::core::Interface;
+    let (library, compiler) = dxc_instance()?;
+    let mut path = vec![0u16; 1024];
+    // SAFETY: the module is loaded (held by `library`); the buffer is ours and
+    // its length is passed.
+    let len = unsafe { GetModuleFileNameW(Some(library), &mut path) } as usize;
+    let path = String::from_utf16_lossy(path.get(..len.min(path.len())).unwrap_or(&[]));
+    let (mut major, mut minor) = (0u32, 0u32);
+    // SAFETY: out pointers of ours; the interface is queried from the
+    // compiler we hold.
+    unsafe {
+        compiler.cast::<IDxcVersionInfo>()?.GetVersion(&mut major, &mut minor)?;
+    }
+    // `GetVersion` gives two numbers and builds of one release share them, so a hash
+    // of the DLL's bytes identifies the build exactly (about 10 ms, once per run). A
+    // DLL that cannot be read back is an error: a key that could not tell builds
+    // apart is worse than no compile.
+    let bytes = std::fs::read(&path).map_err(|e| {
+        tracing::warn!(%path, %e, "DXC: the compiler's DLL cannot be read to identify it");
+        windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL)
+    })?;
+    let version = format!("{major}.{minor}, blake3 {}", blake3::hash(&bytes).to_hex());
+    Ok(DxcInfo { path, version })
+}
+
+/// [`dxc_compile_for`] at the optimisation level `optimisation` (`-O3`) with
+/// `extra` arguments after `-T`, `-E` and that level
+/// (`-HV 2021`, `-enable-16bit-types`, `-D NAME=VALUE`, one word each). Any
+/// thread, but it loads the DLL on the first call and compiles for
+/// milliseconds: not a recording thread.
+pub(crate) fn dxc_compile_with(name: &str, source: &str, entry: &str, target: &str, optimisation: &str, extra: &[&str]) -> windows::core::Result<Vec<u8>> {
+    use windows::Win32::Graphics::Direct3D::Dxc::{DXC_CP_UTF8, DxcBuffer, IDxcResult};
+    use windows::core::{HSTRING, PCWSTR};
+    // SAFETY: the compiler's documented calls with out pointers of ours; the
+    // buffer and arguments outlive them.
+    unsafe {
+        let (_library, compiler) = dxc_instance()?;
         let buffer = DxcBuffer {
             Ptr: source.as_ptr().cast(),
             Size: source.len(),
             Encoding: DXC_CP_UTF8.0,
         };
-        let (target, entry) = (windows::core::HSTRING::from(target), windows::core::HSTRING::from(entry));
-        let arguments = [w!("-T"), PCWSTR(target.as_ptr()), w!("-E"), PCWSTR(entry.as_ptr()), w!("-O3")];
+        let words: Vec<HSTRING> = ["-T", target, "-E", entry, optimisation].into_iter().chain(extra.iter().copied()).map(HSTRING::from).collect();
+        let arguments: Vec<PCWSTR> = words.iter().map(|w| PCWSTR(w.as_ptr())).collect();
         let result: IDxcResult = compiler.Compile(&buffer, Some(&arguments), None)?;
         if let Err(e) = result.GetStatus()?.ok() {
             if let Ok(errors) = result.GetErrorBuffer() {

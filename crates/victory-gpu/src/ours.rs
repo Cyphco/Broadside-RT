@@ -20,6 +20,7 @@
 // until the first real entry and the dispatch seam exist, the variants, `pick` and `Pick` are used only by the tests
 #![cfg_attr(not(test), allow(dead_code))]
 
+mod code;
 pub(crate) mod places;
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
