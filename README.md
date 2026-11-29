@@ -289,6 +289,9 @@ optional custom mouse-and-keyboard profile continues to use gamepad prompts.
 - **If it crashes,** it leaves `crash-<time>.log` (the run's log, ending with
   the crash report) and `crash-<time>.dmp` (a small minidump) next to
   `PLAY.cmd`, and the launcher names them. Send both.
+  Only the 5 newest crashes are kept there, and the title's own dumps are
+  kept to the 2 newest (a line `VICTORY_CRASH_FILES_KEEP=0` or
+  `VICTORY_TITLE_DUMPS_KEEP=0` in `%LOCALAPPDATA%ictoryictory-settings.txt` keeps all), so old ones do not fill the drive.
 - Settings, saves, caches, logs and NVIDIA's and AMD's files are kept under
   `%LOCALAPPDATA%\victory`. The one exception is on Windows 10. Its own Direct3D 12
   stops at shader model 6.5, and the game's translated shaders need 6.6. Without

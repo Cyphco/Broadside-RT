@@ -816,6 +816,7 @@ pub fn run(
     }
     victory_loader::report_crashes();
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    prune_crash_files(&temp);
     victory_hle::runtime::use_console_timers();
     // SAFETY: the title image is mapped and bound, and no title thread runs yet.
     unsafe { victory_hle::mousehook::install(image.base()) };
@@ -1600,5 +1601,56 @@ mod prompt_tests {
         assert!(key_prompts_asked(Some(OsStr::new("keys"))));
         assert!(!key_prompts_asked(Some(OsStr::new("gamepad"))));
         assert!(!key_prompts_asked(Some(OsStr::new(""))));
+    }
+}
+
+#[cfg(windows)]
+/// Reads a keep-count switch: a whole number of runs or files to keep, 0
+/// keeping all of them. Unset is `default`; an unreadable value gets one
+/// line and is the default too.
+fn keep_switch(name: &str, default: usize) -> usize {
+    match std::env::var(name) {
+        Ok(v) => v.trim().parse().unwrap_or_else(|_| {
+            eprintln!("VIctory: {name}={v:?} is not a whole number, using {default}");
+            default
+        }),
+        Err(_) => default,
+    }
+}
+
+#[cfg(windows)]
+/// Bounds what crashes leave on the player's drive, before the title runs.
+/// Every crash adds a copy of the run's log and a dump to the game's folder
+/// and the title's own handler adds a dump of tens of megabytes to its `T:`
+/// folder (`temp`), and nothing removed them. Keeps the newest
+/// `VICTORY_CRASH_FILES_KEEP` runs (default 5, 0 keeps all) next to the exe
+/// and the newest `VICTORY_TITLE_DUMPS_KEEP` title dumps (default 2, 0 keeps
+/// all) in `temp`; the title's `*.crash.log` files stay, as they are what a
+/// bug report asks for. A folder that cannot be read or a file that cannot
+/// be removed is skipped with one warning; this never fails the start.
+fn prune_crash_files(temp: &Path) {
+    // The same folder `log_crashes_to` leaves its crash files in.
+    let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
+    let keep_runs = keep_switch("VICTORY_CRASH_FILES_KEEP", 5);
+    match exe_dir {
+        Some(dir) => {
+            let (files, bytes) = victory_loader::keep_newest_crash_files(&dir, keep_runs);
+            if files > 0 {
+                println!(
+                    "crash files: kept the {keep_runs} newest runs in {}, removed {files} files ({} MB) (VICTORY_CRASH_FILES_KEEP)",
+                    dir.display(),
+                    bytes >> 20
+                );
+            }
+        }
+        None => eprintln!("VIctory: crash files: the exe's folder is unknown, nothing pruned"),
+    }
+    let keep_dumps = keep_switch("VICTORY_TITLE_DUMPS_KEEP", 2);
+    let (files, bytes) = victory_loader::keep_newest_dumps(temp, keep_dumps);
+    if files > 0 {
+        println!(
+            "the title's own crash dumps: kept the {keep_dumps} newest, removed {files} ({} MB) (VICTORY_TITLE_DUMPS_KEEP)",
+            bytes >> 20
+        );
     }
 }

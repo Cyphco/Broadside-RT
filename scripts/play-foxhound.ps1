@@ -436,6 +436,9 @@ foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 
 $logs = Join-Path $homeDir 'logs'; New-Item -ItemType Directory -Force $logs | Out-Null
 $log = Join-Path $logs ('victory-nvidia-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))
+# Bound the folder: every start adds one log, so keep this one and the 29 newest before it.
+Get-ChildItem $logs -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^victory-nvidia-\d{8}-\d{6}\.log$' } |
+    Sort-Object LastWriteTime -Descending | Select-Object -Skip 29 | Remove-Item -Force -ErrorAction SilentlyContinue
 $writer = [IO.StreamWriter]::new($log, $false, [Text.UTF8Encoding]::new($false)); $writer.AutoFlush = $true
 $writer.WriteLine("# console=$console build=$Build preload=$preload warm-used=$WarmUsed switches: " + (($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '))
 Write-Host "Log: $log"

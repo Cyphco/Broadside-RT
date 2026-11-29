@@ -1140,12 +1140,177 @@ fn memory_at(address: usize) -> String {
     }
 }
 
+/// Modified time of a directory entry, the epoch when the platform cannot say
+/// (such a file sorts as the oldest, so it is the first to go).
+fn mtime(meta: &std::fs::Metadata) -> std::time::SystemTime {
+    meta.modified().unwrap_or(std::time::UNIX_EPOCH)
+}
+
+/// Removes `file`, adding its size to the totals; a file that cannot be
+/// removed gets one warning and is skipped.
+fn remove_counted(file: &std::path::Path, size: u64, removed: &mut (usize, u64)) {
+    match std::fs::remove_file(file) {
+        Ok(()) => {
+            removed.0 += 1;
+            removed.1 += size;
+        }
+        Err(e) => tracing::warn!("could not remove {}: {e}", file.display()),
+    }
+}
+
+/// Lists the regular files of `dir`. A folder that does not exist is a
+/// normal first run and gives nothing; one that cannot be read gets one
+/// warning.
+fn regular_files(dir: &std::path::Path) -> Vec<(std::path::PathBuf, std::fs::Metadata)> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) => {
+            tracing::warn!("could not read {}: {e}", dir.display());
+            return Vec::new();
+        }
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let meta = entry.metadata().ok()?;
+            meta.is_file().then(|| (entry.path(), meta))
+        })
+        .collect()
+}
+
+/// Keeps the files of the `keep` newest crashes in `dir` and removes the
+/// rest. A crash is the stem shared by `crash-<stem>.log` and
+/// `crash-<stem>.dmp`; stems are ordered by their newest file's modified
+/// time, and every file of a stem past the first `keep` goes. Nothing else
+/// is touched (`crashes.log`, other dumps, other files), and `keep` of 0
+/// keeps everything. Returns the files and bytes removed.
+pub fn keep_newest_crash_files(dir: &std::path::Path, keep: usize) -> (usize, u64) {
+    let mut removed = (0usize, 0u64);
+    if keep == 0 {
+        return removed;
+    }
+    // Stem -> (newest modified time, its files with their sizes).
+    let mut runs: std::collections::HashMap<
+        String,
+        (std::time::SystemTime, Vec<(std::path::PathBuf, u64)>),
+    > = std::collections::HashMap::new();
+    for (path, meta) in regular_files(dir) {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+        let stem = name.as_deref().and_then(|n| {
+            let n = n.strip_prefix("crash-")?;
+            n.strip_suffix(".log").or_else(|| n.strip_suffix(".dmp")).filter(|s| !s.is_empty())
+        });
+        let Some(stem) = stem else { continue };
+        let entry = runs.entry(stem.to_owned()).or_insert((std::time::UNIX_EPOCH, Vec::new()));
+        entry.0 = entry.0.max(mtime(&meta));
+        entry.1.push((path, meta.len()));
+    }
+    // Newest first; the stem breaks a tie so the choice is stable.
+    let mut order: Vec<_> = runs.into_iter().collect();
+    order.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| b.0.cmp(&a.0)));
+    for (_, (_, files)) in order.into_iter().skip(keep) {
+        for (path, size) in files {
+            remove_counted(&path, size, &mut removed);
+        }
+    }
+    removed
+}
+
+/// Keeps the `keep` newest `*.dmp` files at the top level of `dir` and
+/// removes the rest (the title's own crash handler leaves one of tens of
+/// megabytes per crash). Other files, such as its `*.crash.log`, stay, and
+/// `keep` of 0 keeps everything. Returns the files and bytes removed.
+pub fn keep_newest_dumps(dir: &std::path::Path, keep: usize) -> (usize, u64) {
+    let mut removed = (0usize, 0u64);
+    if keep == 0 {
+        return removed;
+    }
+    let mut dumps: Vec<_> = regular_files(dir)
+        .into_iter()
+        .filter(|(path, _)| path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dmp")))
+        .collect();
+    dumps.sort_by(|a, b| mtime(&b.1).cmp(&mtime(&a.1)).then_with(|| b.0.cmp(&a.0)));
+    for (path, meta) in dumps.into_iter().skip(keep) {
+        remove_counted(&path, meta.len(), &mut removed);
+    }
+    removed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use windows_sys::Win32::System::Diagnostics::Debug::{
         EXCEPTION_RECORD, RtlCaptureContext, RtlCaptureStackBackTrace,
     };
+
+    /// Writes `len` bytes at `path` with the modified time `age` seconds ago.
+    fn aged(path: &std::path::Path, len: usize, age: u64) {
+        std::fs::write(path, vec![0u8; len]).unwrap();
+        let t = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(t).unwrap();
+    }
+
+    #[test]
+    fn crash_files_keep_the_newest_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        // Stem n is n * 1000 seconds old: 0 is the newest.
+        for n in 0..8u64 {
+            aged(&dir.path().join(format!("crash-{n}.log")), 10, n * 1000 + 5);
+            aged(&dir.path().join(format!("crash-{n}.dmp")), 20, n * 1000);
+        }
+        aged(&dir.path().join("crash-4242.log"), 7, 9_000_000);
+        aged(&dir.path().join("crashes.log"), 3, 9_000_000);
+        aged(&dir.path().join("other.dmp"), 3, 9_000_000);
+        let (files, bytes) = keep_newest_crash_files(dir.path(), 5);
+        // Stems 5, 6, 7 (2 files each) and the lone one: 7 files, 3 * 30 + 7 bytes.
+        assert_eq!((files, bytes), (7, 97));
+        for n in 0..5 {
+            assert!(dir.path().join(format!("crash-{n}.log")).exists());
+            assert!(dir.path().join(format!("crash-{n}.dmp")).exists());
+        }
+        for n in 5..8 {
+            assert!(!dir.path().join(format!("crash-{n}.log")).exists());
+            assert!(!dir.path().join(format!("crash-{n}.dmp")).exists());
+        }
+        assert!(!dir.path().join("crash-4242.log").exists());
+        assert!(dir.path().join("crashes.log").exists());
+        assert!(dir.path().join("other.dmp").exists());
+    }
+
+    #[test]
+    fn crash_file_pruning_keep_zero_and_missing_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in 0..3u64 {
+            aged(&dir.path().join(format!("crash-{n}.log")), 4, n * 100);
+        }
+        assert_eq!(keep_newest_crash_files(dir.path(), 0), (0, 0));
+        assert_eq!(keep_newest_dumps(dir.path(), 0), (0, 0));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+        let gone = dir.path().join("missing");
+        assert_eq!(keep_newest_crash_files(&gone, 5), (0, 0));
+        assert_eq!(keep_newest_dumps(&gone, 2), (0, 0));
+    }
+
+    #[test]
+    fn title_dumps_keep_the_newest_and_every_crash_log() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in 0..4u64 {
+            aged(&dir.path().join(format!("{n:08x}-aaaa-bbbb.dmp")), 100, n * 1000);
+            aged(&dir.path().join(format!("{n:08x}-aaaa-bbbb.crash.log")), 5, n * 1000);
+        }
+        let (files, bytes) = keep_newest_dumps(dir.path(), 2);
+        assert_eq!((files, bytes), (2, 200));
+        for n in 0..2u64 {
+            assert!(dir.path().join(format!("{n:08x}-aaaa-bbbb.dmp")).exists());
+        }
+        for n in 2..4u64 {
+            assert!(!dir.path().join(format!("{n:08x}-aaaa-bbbb.dmp")).exists());
+        }
+        for n in 0..4u64 {
+            assert!(dir.path().join(format!("{n:08x}-aaaa-bbbb.crash.log")).exists());
+        }
+    }
 
     #[test]
     fn concurrent_crash_records_stay_together() {
