@@ -99,7 +99,8 @@ pub(super) mod stat {
     /// Pairs applied to SEEN (submitting thread, `submit::record`).
     pub const PAIRS_APPLIED: usize = 7;
     /// Gather dispatches recorded (submitting thread,
-    /// `landing::record_gather`).
+    /// `landing::record_gather`; relay thread, `landing::land`'s second
+    /// gathers).
     pub const GATHERS: usize = 8;
     /// Pairs the gathers gave back, read at the landing (relay thread,
     /// `landing::land`).
@@ -128,7 +129,8 @@ pub(super) mod stat {
     pub const US_GATE: usize = 17;
     /// Microseconds of the landing's writes into title memory (relay thread).
     pub const US_LAND: usize = 18;
-    /// Microseconds of the landing's fetch of the pairs (relay thread).
+    /// Microseconds of the landing's fetch of the pairs, the copy list and
+    /// its wait; the second gathers' waits are not in it (relay thread).
     pub const US_FETCH: usize = 19;
     /// Copies refused twins because the budget was reached (submitting
     /// thread, `submit::take`).
@@ -140,7 +142,8 @@ pub(super) mod stat {
     /// Parts the opener refused (opener thread, `source`).
     pub const PARTS_REFUSED: usize = 23;
     /// Bytes of stream buffers made (submitting thread,
-    /// `landing::plan_gather`).
+    /// `landing::plan_gather`; relay thread, `landing::land`'s second
+    /// gathers).
     pub const STREAM_BYTES: usize = 24;
     /// Microseconds spent making twins (submitting thread, `submit::take`).
     pub const TWINS_US: usize = 25;
