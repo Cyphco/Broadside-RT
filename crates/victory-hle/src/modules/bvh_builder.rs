@@ -1004,16 +1004,20 @@ fn check_said(c: &victory_gpu::RtCheck) -> String {
     )
 }
 
-/// The native modes' line of one program, after [`check_said`]'s (printed when
-/// the program's walks were driven): the walks the card drove, of those the
-/// ones whose seal said not whole and the ones that found no slot; the
-/// instances entered and declined; the leaves handed, a walk, with the
-/// commits; the rounds (box and triangle tests past a driven walk's first), a
-/// walk; the lanes left to the title's own walk; the title's hits short of
-/// the driven walk's extent, as most lost, with its part of the leaves
-/// handed; and the instances a recognised mask would have hidden (must be 0
-/// for the mask to be asked for). The parts a walk are over the walks driven
-/// (1 for none), the lost part over the leaves handed (1 for none).
+/// The native modes' line of one program, after [`check_said`]'s (printed in
+/// `check-native` only, the one mode whose walks are counted): the walks the
+/// card drove; beside them, not part of that count, the walks not driven
+/// (`no slot`: no row held the node, the seal said not whole, or the ray was
+/// not finite), of which those whose seal said not whole; the instances
+/// entered and declined; the leaves handed, a walk, with the commits; the
+/// rounds, a walk (every node test of a driven walk: its first, the ones
+/// counted in the round, enter, leaf and done steps, and one instance node
+/// for each instance entered or declined); the lanes left to the title's own
+/// walk; the title's hits short of the driven walk's extent, as most lost,
+/// with its part of the leaves handed; and the instances a recognised mask
+/// would have hidden (must be 0 for the mask to be asked for). The parts a
+/// walk are over the walks driven (1 for none), the lost part over the leaves
+/// handed (1 for none).
 /// Totals since the last line.
 fn native_said(c: &victory_gpu::RtCheck) -> String {
     let walks = c.native.max(1) as f64;
