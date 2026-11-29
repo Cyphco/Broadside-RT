@@ -376,6 +376,274 @@ struct Job {
     bytes: Vec<u8>,
     /// An earlier run used it (it is in the book).
     in_book: bool,
+    /// Where its translation is kept, made once when it was found (the
+    /// finding workers hold the container then, so no one hashes it again).
+    key: victory_hle::modules::d3d12x::ShaderKey,
+    /// What the translator reads of it as one key (`victory_shader::canon`):
+    /// containers with the same one translate to the same bytes. `None`: not
+    /// asked for (`VICTORY_PRECOMPILE_DEDUP` unset), or it has none.
+    canon: Option<[u8; 32]>,
+}
+
+/// What `VICTORY_PRECOMPILE_DEDUP` asks of the shader pass, read once.
+///
+/// Containers the translator reads alike (`victory_shader::canon`: the same
+/// native programs and signatures, whatever else they hold) give the same
+/// translation, and are translated once. Off unless set, because it serves a
+/// twin the bytes of another container: until the check below has been run on
+/// a title's whole set, nothing says the key leaves nothing out.
+///
+/// - unset or `0`: off, every container is translated as before;
+/// - `1`: one translation per group, its bytes kept under every key of it;
+/// - `count`: translates every container, and says how many have a key and
+///   how many different ones, so a grouping is seen before it is used;
+/// - `check`: groups, but translates every container too and compares its
+///   bytes with the group's, saying how many differ.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Dedup {
+    Off,
+    On,
+    Count,
+    Check,
+}
+
+impl Dedup {
+    /// The mode a value of the variable asks for. An unknown value is off:
+    /// a typo must not group.
+    fn parse(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some("1") => Self::On,
+            Some("count") => Self::Count,
+            Some("check") => Self::Check,
+            _ => Self::Off,
+        }
+    }
+
+    /// The mode of this run.
+    fn current() -> Self {
+        static MODE: OnceLock<Dedup> = OnceLock::new();
+        *MODE.get_or_init(|| Self::parse(std::env::var("VICTORY_PRECOMPILE_DEDUP").ok().as_deref()))
+    }
+
+    /// Whether containers are given keys at all.
+    fn keys(self) -> bool {
+        self != Self::Off
+    }
+
+    /// Whether containers with one key are one translation.
+    fn groups(self) -> bool {
+        matches!(self, Self::On | Self::Check)
+    }
+}
+
+/// What the finding pass makes of one container it has not seen before.
+enum Inspected {
+    /// Its entry is in the cache.
+    Cached,
+    /// The translator refused it in an earlier run, and that was kept
+    /// (`VICTORY_SHADER_FAILS=1`): the reason then.
+    Refused(String),
+    /// To translate, under this key.
+    Todo(victory_hle::modules::d3d12x::ShaderKey, Option<[u8; 32]>),
+}
+
+/// Looks at one container on a finding worker: the key of its entry (hashing
+/// it once), whether the entry is there, whether it was refused before, and
+/// its canonical key when that is asked for. Takes no lock.
+fn inspect(bytes: &[u8], mode: Dedup) -> Inspected {
+    use victory_hle::modules::d3d12x;
+    let key = d3d12x::shader_key(bytes);
+    if d3d12x::key_cached(&key) {
+        return Inspected::Cached;
+    }
+    if let Some(why) = d3d12x::known_failure(bytes, &key) {
+        return Inspected::Refused(why);
+    }
+    let canon = if mode.keys() { victory_shader::canon::key(bytes) } else { None };
+    Inspected::Todo(key, canon)
+}
+
+/// One translation that serves several containers: `lead` and the `twins`
+/// that share its canonical key (indexes into the list of jobs). A job with
+/// no twin is a task of its own.
+struct Task {
+    lead: usize,
+    twins: Vec<usize>,
+}
+
+/// The tasks for jobs with these canonical keys, in their order (a group is
+/// where its first member is). With grouping off every job is a task. Pure.
+fn plan(canons: &[Option<[u8; 32]>], mode: Dedup) -> Vec<Task> {
+    let mut tasks: Vec<Task> = Vec::with_capacity(canons.len());
+    // canonical key to the task that holds it: built by one thread, after
+    // the workers that made the keys are done
+    let mut by_key: std::collections::HashMap<[u8; 32], usize> = std::collections::HashMap::new();
+    for (n, canon) in canons.iter().enumerate() {
+        if mode.groups()
+            && let Some(canon) = *canon
+        {
+            match by_key.entry(canon) {
+                std::collections::hash_map::Entry::Occupied(at) => {
+                    tasks[*at.get()].twins.push(n);
+                    continue;
+                }
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(tasks.len());
+                }
+            }
+        }
+        tasks.push(Task { lead: n, twins: Vec::new() });
+    }
+    tasks
+}
+
+/// How many of these jobs have a canonical key, and how many different ones.
+fn canon_counts(canons: &[Option<[u8; 32]>]) -> (usize, usize) {
+    let keys: HashSet<[u8; 32]> = canons.iter().flatten().copied().collect();
+    (canons.iter().flatten().count(), keys.len())
+}
+
+/// What one translating worker came to. A worker owns its tally and hands it
+/// back when it is done: nothing is shared for a count, so no lock is taken
+/// per shader.
+#[derive(Default)]
+struct Tally {
+    translated: usize,
+    cached: usize,
+    /// Of `translated`, made from a twin's bytes instead of a translation.
+    shared: usize,
+    /// Twins translated to be compared with their group, and those that differed.
+    checked: usize,
+    different: usize,
+    failed: BTreeMap<String, (usize, String)>,
+}
+
+impl Tally {
+    /// One more container that did not translate, for `why`; the first of
+    /// each reason names it in the summary.
+    fn fail(&mut self, why: String, job: &Job) {
+        self.failed.entry(why).or_insert_with(|| (0, short(&job.hash))).0 += 1;
+    }
+
+    /// One container's answer from translation:
+    /// translated now, found cached, or the reason it did not translate.
+    fn count(&mut self, done: Result<bool, String>, job: &Job) {
+        match done {
+            Ok(false) => self.translated += 1,
+            // another process (a game, a second precompile) got there first
+            Ok(true) => self.cached += 1,
+            Err(why) => self.fail(why, job),
+        }
+    }
+
+    /// The counts of `other` added to these.
+    fn merge(&mut self, other: Tally) {
+        self.translated += other.translated;
+        self.cached += other.cached;
+        self.shared += other.shared;
+        self.checked += other.checked;
+        self.different += other.different;
+        merge_failed(&mut self.failed, other.failed);
+    }
+}
+
+/// `from` added to `into`: counts summed, the first example kept.
+fn merge_failed(into: &mut BTreeMap<String, (usize, String)>, from: BTreeMap<String, (usize, String)>) {
+    for (why, (n, example)) in from {
+        into.entry(why).or_insert_with(|| (0, example)).0 += n;
+    }
+}
+
+/// Translates one container by itself, counting it in `tally`. A panic is
+/// that container's failure (upstream 108a08d1).
+fn translate_alone(job: &Job, tally: &mut Tally) {
+    use victory_hle::modules::d3d12x;
+    let done = contain_panic(|| d3d12x::precompile_keyed(&job.bytes, &job.key, &job.hash, &[], false).outcome);
+    tally.count(done, job);
+}
+
+/// Runs one task on a worker: the lead translated once and its bytes kept
+/// under the twins' keys too, or (checking) every twin translated and
+/// compared. Each container of it is added to `progress` when it is done.
+/// A twin that was not made from the lead's bytes is translated alone.
+fn translate_task(todo: &[Job], task: &Task, mode: Dedup, tally: &mut Tally, progress: &Progress) {
+    use victory_hle::modules::d3d12x::{self, Twin};
+    let lead = &todo[task.lead];
+    if task.twins.is_empty() {
+        translate_alone(lead, tally);
+        progress.add(lead.bytes.len() as u64);
+        return;
+    }
+    let twins: Vec<Twin<'_>> = task
+        .twins
+        .iter()
+        .map(|&n| Twin { container: &todo[n].bytes, key: &todo[n].key })
+        .collect();
+    let verify = mode == Dedup::Check;
+    let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        d3d12x::precompile_keyed(&lead.bytes, &lead.key, &lead.hash, &twins, verify)
+    }));
+    progress.add(lead.bytes.len() as u64);
+    let made = match done {
+        Ok(made) => made,
+        // a panic says nothing of the twins: each is translated alone
+        Err(payload) => {
+            tally.fail(format!("translation panicked: {}", panic_text(payload.as_ref())), lead);
+            for &n in &task.twins {
+                translate_alone(&todo[n], tally);
+                progress.add(todo[n].bytes.len() as u64);
+            }
+            return;
+        }
+    };
+    tally.different += made.different;
+    match made.outcome {
+        // checking: each twin was translated by itself, and says for itself
+        Err(why) if verify => {
+            tally.fail(why, lead);
+            for (at, &n) in task.twins.iter().enumerate() {
+                tally.checked += 1;
+                match made.refused.get(at).cloned().flatten() {
+                    Some(own) => tally.fail(own, &todo[n]),
+                    None => tally.translated += 1,
+                }
+                progress.add(todo[n].bytes.len() as u64);
+            }
+        }
+        // the lead failed, and so does every twin, under the same reason
+        Err(why) => {
+            tally.fail(why.clone(), lead);
+            for &n in &task.twins {
+                tally.fail(why.clone(), &todo[n]);
+                progress.add(todo[n].bytes.len() as u64);
+            }
+        }
+        Ok(was_there) => {
+            if was_there {
+                tally.cached += 1;
+            } else {
+                tally.translated += 1;
+            }
+            for (at, (&n, &copied)) in task.twins.iter().zip(&made.copied).enumerate() {
+                if copied {
+                    if verify {
+                        tally.checked += 1;
+                        // a twin's own refusal is its failure, not a translation
+                        match made.refused.get(at).cloned().flatten() {
+                            Some(own) => tally.fail(own, &todo[n]),
+                            None => tally.translated += 1,
+                        }
+                    } else {
+                        tally.translated += 1;
+                        tally.shared += 1;
+                    }
+                } else {
+                    translate_alone(&todo[n], tally);
+                }
+                progress.add(todo[n].bytes.len() as u64);
+            }
+        }
+    }
 }
 
 /// The 16 hex digits a run's log names a shader by.
@@ -394,6 +662,19 @@ pub(crate) struct Shaders {
     cached: usize,
     /// Why some could not be translated: how many, and one of them.
     failed: BTreeMap<String, (usize, String)>,
+    /// Of those, the ones an earlier run's refusal was kept for
+    /// (`VICTORY_SHADER_FAILS=1`): not translated again.
+    remembered: usize,
+    /// Of those translated, the ones made from the bytes of a container the
+    /// translator reads alike (`VICTORY_PRECOMPILE_DEDUP=1`).
+    shared: usize,
+    /// With `VICTORY_PRECOMPILE_DEDUP=check`: containers translated by
+    /// themselves and compared with their group's bytes, and the ones that differed.
+    checked: usize,
+    different: usize,
+    /// With `VICTORY_PRECOMPILE_DEDUP=count`: of the containers to translate,
+    /// how many have a canonical key, and how many different keys there are.
+    canon_counts: Option<(usize, usize)>,
     /// Found only in the book of earlier runs (made from pieces).
     only_in_book: usize,
     /// Files read for shaders.
@@ -431,6 +712,26 @@ impl Shaders {
         reasons.sort_by_key(|(_, (n, _))| std::cmp::Reverse(*n));
         for (why, (n, hash)) in reasons {
             println!("  {n:>5}  {why}  (e.g. {hash})");
+        }
+        if self.remembered > 0 {
+            println!("  {} of them kept from an earlier run (VICTORY_SHADER_FAILS=1): not translated again.", grouped(self.remembered as u64));
+        }
+        if self.shared > 0 {
+            println!("  {} of those translated were made from the bytes of a container read alike (VICTORY_PRECOMPILE_DEDUP=1).", grouped(self.shared as u64));
+        }
+        if self.checked > 0 || self.different > 0 {
+            println!(
+                "  Twin check: {} translated by themselves and compared, {} not equal to their group's.",
+                grouped(self.checked as u64),
+                grouped(self.different as u64)
+            );
+        }
+        if let Some((keyed, distinct)) = self.canon_counts {
+            println!(
+                "  Twin count: {} of the shaders to translate have a canonical key, {} different keys among them.",
+                grouped(keyed as u64),
+                grouped(distinct as u64)
+            );
         }
         println!(
             "  {} different shaders in {} files{}.",
@@ -508,6 +809,9 @@ pub(crate) fn shaders_with(
 ) -> Result<Shaders> {
     let began = Instant::now();
     let book_dir = open_with(recorder.is_none_or(|r| r.keeps()))?;
+    // The entries' 256 folders, made once: the thousands of publishes below
+    // then do not each look for their own.
+    victory_hle::modules::d3d12x::prepare_cache_folders();
     // The benchmark times what runs use: the host's facts are part of every
     // key, so without a device (or, when entries are kept, a cache folder)
     // it would measure a configuration no run has. `steps` refuses likewise.
@@ -537,6 +841,11 @@ pub(crate) fn shaders_with(
     }
     let seen: Mutex<HashSet<[u8; 32]>> = Mutex::new(HashSet::new());
     let found: Mutex<Vec<Job>> = Mutex::new(Vec::new());
+    // Containers an earlier run's refusal was kept for (`VICTORY_SHADER_FAILS=1`),
+    // by reason: counted as failed without being translated again.
+    let refused: Mutex<BTreeMap<String, (usize, String)>> = Mutex::new(BTreeMap::new());
+    // Whether twins are looked for (`VICTORY_PRECOMPILE_DEDUP`, read once).
+    let dedup = Dedup::current();
     // The compute pipelines the files hold, by key (see `Shaders::computes`).
     let computes: Mutex<HashSet<String>> = Mutex::new(HashSet::new());
     let finding = Finding::default();
@@ -549,7 +858,9 @@ pub(crate) fn shaders_with(
         std::thread::scope(|s| {
             for _ in 0..threads.min(containers.len()) {
                 s.spawn(|| {
+                    // this worker's own jobs and refusals: handed over once, at its end
                     let mut mine = Vec::new();
+                    let mut mine_refused = BTreeMap::new();
                     while let Some(c) = containers.get(next.fetch_add(1, Ordering::Relaxed)) {
                         if stopped() {
                             break;
@@ -568,15 +879,24 @@ pub(crate) fn shaders_with(
                         if let Some(key) = victory_hle::known_pipelines::note_compute(&bytes) {
                             lock(&computes).insert(key);
                         }
-                        if victory_hle::modules::d3d12x::cached_already(&bytes) {
-                            finding.cached.fetch_add(1, Ordering::Relaxed);
-                            continue;
+                        // (the entry's name, a refusal kept and the canonical key
+                        // are all asked here, outside every lock)
+                        match inspect(&bytes, dedup) {
+                            Inspected::Cached => {
+                                finding.cached.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Inspected::Refused(why) => {
+                                mine_refused.entry(why).or_insert_with(|| (0, short(&hash))).0 += 1;
+                            }
+                            // (the inflated record is the only copy: kept as it is;
+                            // only misses are kept, so a second run holds nothing)
+                            Inspected::Todo(key, canon) => {
+                                mine.push(Job { hash, bytes: bytes.into_owned(), in_book: false, key, canon });
+                            }
                         }
-                        // (the inflated record is the only copy: kept as it is;
-                        // only misses are kept, so a second run holds nothing)
-                        mine.push(Job { hash, bytes: bytes.into_owned(), in_book: false });
                     }
                     lock(&found).extend(mine);
+                    merge_failed(&mut lock(&refused), mine_refused);
                 });
             }
         });
@@ -663,6 +983,7 @@ pub(crate) fn shaders_with(
                     for _ in 0..threads.min(unseen.len()) {
                         s.spawn(|| {
                             let mut mine = Vec::new();
+                            let mut mine_refused = BTreeMap::new();
                             while let Some(&n) = unseen.get(next.fetch_add(1, Ordering::Relaxed)) {
                                 if stopped() {
                                     break;
@@ -675,13 +996,20 @@ pub(crate) fn shaders_with(
                                 }
                                 finding.found.fetch_add(1, Ordering::Relaxed);
                                 from_book.fetch_add(1, Ordering::Relaxed);
-                                if victory_hle::modules::d3d12x::cached_already(&bytes) {
-                                    finding.cached.fetch_add(1, Ordering::Relaxed);
-                                    continue;
+                                match inspect(&bytes, dedup) {
+                                    Inspected::Cached => {
+                                        finding.cached.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    Inspected::Refused(why) => {
+                                        mine_refused.entry(why).or_insert_with(|| (0, short(&hash))).0 += 1;
+                                    }
+                                    Inspected::Todo(key, canon) => {
+                                        mine.push(Job { hash, bytes, in_book: true, key, canon });
+                                    }
                                 }
-                                mine.push(Job { hash, bytes, in_book: true });
                             }
                             lock(&found).extend(mine);
+                            merge_failed(&mut lock(&refused), mine_refused);
                         });
                     }
                 });
@@ -709,60 +1037,82 @@ pub(crate) fn shaders_with(
     // mixes heavy and light programs so the rate settles at once.
     todo.sort_unstable_by(|a, b| (!a.in_book, a.hash).cmp(&(!b.in_book, b.hash)));
 
+    // What earlier runs' refusals were kept for is failed already, as a
+    // translation that fails now is.
+    out.remembered = lock(&refused).values().map(|r| r.0).sum();
+    out.failed = refused.into_inner().unwrap_or_else(|e| e.into_inner());
+
     // Translate: one list for every thread, the total known before the
-    // first one starts.
+    // first one starts. A task is one translation: a container, or a group
+    // of containers the translator reads alike (`VICTORY_PRECOMPILE_DEDUP`).
     if !todo.is_empty() && !stopped() {
         let translating = Instant::now();
+        // (the canonical keys alone: grouping reads nothing else of a job)
+        let canons: Vec<Option<[u8; 32]>> = todo.iter().map(|j| j.canon).collect();
+        if dedup == Dedup::Count {
+            out.canon_counts = Some(canon_counts(&canons));
+        }
+        // The benchmark records every container's own translation, so with a
+        // recorder no container is grouped with another.
+        let tasks = plan(&canons, if recorder.is_some() { Dedup::Off } else { dedup });
         let weight: u64 = todo.iter().map(|j| j.bytes.len() as u64).sum();
         let progress = Progress::new("Shaders", todo.len(), weight, SHADER_WINDOW);
         let next = AtomicUsize::new(0);
-        let (translated, cached) = (AtomicUsize::new(0), AtomicUsize::new(0));
-        let failed = Mutex::new(BTreeMap::<String, (usize, String)>::new());
-        progress.watch(|| {
+        let tallies = progress.watch(|| {
             std::thread::scope(|s| {
-                for _ in 0..threads.min(todo.len()) {
-                    s.spawn(|| {
-                        // this worker's records, handed over once at its end
-                        let mut records = Vec::new();
-                        loop {
-                            let at = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(job) = todo.get(at) else { break };
-                            if stopped() {
-                                break;
-                            }
-                            // a translation that panics is that shader's failure, not the end
-                            // of every worker (upstream 108a08d1)
-                            let translate = || contain_panic(|| victory_hle::modules::d3d12x::precompile(&job.bytes));
-                            let done = match recorder {
-                                Some(recorder) => {
-                                    let (done, record) = recorder.measure(at, &job.hash, &job.bytes, translate);
-                                    records.push(record);
-                                    done
+                let workers: Vec<_> = (0..threads.min(tasks.len()))
+                    .map(|_| {
+                        s.spawn(|| {
+                            // this worker's own counts and records, handed back when it is done
+                            let mut tally = Tally::default();
+                            let mut records = Vec::new();
+                            while let Some(task) = tasks.get(next.fetch_add(1, Ordering::Relaxed)) {
+                                if stopped() {
+                                    break;
                                 }
-                                None => translate(),
-                            };
-                            match done {
-                                Ok(false) => {
-                                    translated.fetch_add(1, Ordering::Relaxed);
-                                }
-                                // another process (a game, a second precompile) got there first
-                                Ok(true) => {
-                                    cached.fetch_add(1, Ordering::Relaxed);
-                                }
-                                Err(why) => {
-                                    let mut failed = lock(&failed);
-                                    failed.entry(why).or_insert_with(|| (0, short(&job.hash))).0 += 1;
+                                match recorder {
+                                    Some(recorder) => {
+                                        // one container, measured on this thread
+                                        let job = &todo[task.lead];
+                                        let (done, record) = recorder.measure(task.lead, &job.hash, &job.bytes, || {
+                                            contain_panic(|| {
+                                                victory_hle::modules::d3d12x::precompile_keyed(
+                                                    &job.bytes, &job.key, &job.hash, &[], false,
+                                                )
+                                                .outcome
+                                            })
+                                        });
+                                        records.push(record);
+                                        tally.count(done, job);
+                                        progress.add(job.bytes.len() as u64);
+                                    }
+                                    None => translate_task(&todo, task, dedup, &mut tally, &progress),
                                 }
                             }
-                            progress.add(job.bytes.len() as u64);
-                        }
-                        if let Some(recorder) = recorder {
-                            recorder.merge(records);
-                        }
-                    });
-                }
-            });
+                            if let Some(recorder) = recorder {
+                                recorder.merge(records);
+                            }
+                            tally
+                        })
+                    })
+                    .collect();
+                // (a panic outside a translation, which is contained, is not hidden)
+                workers
+                    .into_iter()
+                    .map(|w| w.join().unwrap_or_else(|payload| std::panic::resume_unwind(payload)))
+                    .collect::<Vec<_>>()
+            })
         });
+        let mut total = Tally::default();
+        for tally in tallies {
+            total.merge(tally);
+        }
+        out.translated = total.translated;
+        out.cached += total.cached;
+        out.shared = total.shared;
+        out.checked = total.checked;
+        out.different = total.different;
+        merge_failed(&mut out.failed, total.failed);
         out.translate_seconds = translating.elapsed().as_secs_f64();
         // CPU is read here, before the read-back's file opens and hashing.
         if recorder.is_some() {
@@ -774,9 +1124,6 @@ pub(crate) fn shaders_with(
             let views: Vec<&[u8]> = todo.iter().map(|j| &j.bytes[..]).collect();
             recorder.read_back(&views, threads, &victory_hle::modules::d3d12x::entry_path);
         }
-        out.translated = translated.into_inner();
-        out.cached += cached.into_inner();
-        out.failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
     }
     out.stopped = stopped();
     out.seconds = began.elapsed().as_secs_f64();
@@ -1222,5 +1569,76 @@ mod tests {
         assert_eq!(taken(Path::new(r"C:\g\pack.bin"), &shader_file), (false, true));
         assert_eq!(taken(Path::new(r"C:\g\movie.bk2"), b"BIKi"), (false, false));
         assert_eq!(taken(Path::new(r"C:\g\exe"), &[]), (false, false));
+    }
+
+    /// The switch asks for grouping only by its four words; anything else,
+    /// a typo included, is off.
+    #[test]
+    fn the_dedup_switch_reads_its_four_words() {
+        use super::Dedup;
+        assert_eq!(Dedup::parse(None), Dedup::Off);
+        assert_eq!(Dedup::parse(Some("0")), Dedup::Off);
+        assert_eq!(Dedup::parse(Some("")), Dedup::Off);
+        assert_eq!(Dedup::parse(Some("yes")), Dedup::Off);
+        assert_eq!(Dedup::parse(Some("1")), Dedup::On);
+        assert_eq!(Dedup::parse(Some(" count ")), Dedup::Count);
+        assert_eq!(Dedup::parse(Some("check")), Dedup::Check);
+        assert!(!Dedup::Off.keys() && Dedup::Count.keys() && Dedup::On.keys() && Dedup::Check.keys());
+        assert!(!Dedup::Off.groups() && !Dedup::Count.groups() && Dedup::On.groups() && Dedup::Check.groups());
+    }
+
+    /// Jobs with one canonical key are one task, led by the first of them;
+    /// a job without a key, or with a key of its own, is a task alone; and
+    /// every job is in exactly one task, in the order given.
+    #[test]
+    fn jobs_with_one_canonical_key_are_one_task() {
+        use super::{Dedup, plan};
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        let canons = [Some(a), None, Some(b), Some(a), None, Some(a), Some(b)];
+        let tasks = plan(&canons, Dedup::On);
+        let shape: Vec<(usize, Vec<usize>)> = tasks.iter().map(|t| (t.lead, t.twins.clone())).collect();
+        assert_eq!(shape, [(0, vec![3, 5]), (1, vec![]), (2, vec![6]), (4, vec![])]);
+        let mut seen: Vec<usize> = tasks.iter().flat_map(|t| std::iter::once(t.lead).chain(t.twins.iter().copied())).collect();
+        seen.sort_unstable();
+        assert_eq!(seen, (0..canons.len()).collect::<Vec<_>>());
+        // checking groups the same way (and translates the twins itself)
+        assert_eq!(plan(&canons, Dedup::Check).len(), 4);
+        // off and counting translate every job on its own
+        for mode in [Dedup::Off, Dedup::Count] {
+            let tasks = plan(&canons, mode);
+            assert_eq!(tasks.len(), canons.len());
+            assert!(tasks.iter().all(|t| t.twins.is_empty()));
+            assert!(tasks.iter().enumerate().all(|(n, t)| t.lead == n));
+        }
+        assert!(plan(&[], Dedup::On).is_empty());
+    }
+
+    #[test]
+    fn the_count_says_keys_and_distinct_keys() {
+        use super::canon_counts;
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        assert_eq!(canon_counts(&[Some(a), None, Some(b), Some(a)]), (3, 2));
+        assert_eq!(canon_counts(&[None, None]), (0, 0));
+        assert_eq!(canon_counts(&[]), (0, 0));
+    }
+
+    /// Workers hand back their own counts: merged, the counts add up and
+    /// each reason keeps the first example.
+    #[test]
+    fn tallies_of_workers_add_up() {
+        use super::{Tally, merge_failed};
+        use std::collections::BTreeMap;
+        let mut first = Tally { translated: 3, cached: 1, shared: 2, checked: 1, different: 0, ..Tally::default() };
+        first.failed.insert("no".to_owned(), (2, "aaaa".to_owned()));
+        let mut second = Tally { translated: 4, cached: 0, shared: 1, checked: 2, different: 1, ..Tally::default() };
+        second.failed.insert("no".to_owned(), (1, "bbbb".to_owned()));
+        second.failed.insert("why".to_owned(), (5, "cccc".to_owned()));
+        first.merge(second);
+        assert_eq!((first.translated, first.cached, first.shared, first.checked, first.different), (7, 1, 3, 3, 1));
+        assert_eq!(first.failed["no"], (3, "aaaa".to_owned()));
+        assert_eq!(first.failed["why"], (5, "cccc".to_owned()));
+        let mut into = BTreeMap::new();
+        merge_failed(&mut into, BTreeMap::new());
+        assert!(into.is_empty());
     }
 }

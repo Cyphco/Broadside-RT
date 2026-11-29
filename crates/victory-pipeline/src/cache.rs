@@ -23,6 +23,22 @@ impl CacheKey {
         CacheKey(h.finalize())
     }
 
+    /// The key `new` gives for the input `parts` make together, without
+    /// putting them together: a hasher fed the pieces in order sees the same
+    /// bytes as one fed their concatenation, so a caller whose input is a
+    /// prefix and a large body (a build identity and a container) does not
+    /// copy the body to key it.
+    pub fn from_parts(converter: &dyn Converter, parts: &[&[u8]]) -> Self {
+        let mut h = blake3::Hasher::new();
+        h.update(converter.id().as_bytes());
+        h.update(&[0]);
+        h.update(&converter.version().to_le_bytes());
+        for part in parts {
+            h.update(part);
+        }
+        CacheKey(h.finalize())
+    }
+
     pub fn to_hex(&self) -> String {
         self.0.to_hex().to_string()
     }
@@ -121,25 +137,66 @@ impl Cache {
         Self::publish(&self.path_for(key), converter, input)
     }
 
+    /// Atomically publishes `bytes` as the entry of `key`, as a conversion
+    /// that gave them would (a second key whose conversion is known to give
+    /// the same bytes as one made already).
+    pub fn store(&self, key: &CacheKey, bytes: &[u8]) -> Result<()> {
+        Ok(write_atomic(&self.path_for(key), bytes)?)
+    }
+
+    /// Atomically writes `bytes` to a file beside the entry of `key`, named
+    /// like it with `suffix` after (`.fail`): a note about the entry that is
+    /// never at its path, where readers of entries would take it for one.
+    pub fn store_beside(&self, key: &CacheKey, suffix: &str, bytes: &[u8]) -> Result<()> {
+        Ok(write_atomic(&self.path_beside(key, suffix), bytes)?)
+    }
+
+    /// The path [`Cache::store_beside`] writes.
+    pub fn path_beside(&self, key: &CacheKey, suffix: &str) -> PathBuf {
+        let mut name = self.path_for(key).into_os_string();
+        name.push(suffix);
+        PathBuf::from(name)
+    }
+
+    /// Makes the 256 folders entries go into, once, so that a publish does
+    /// not have to look for its own. A folder that fails is left: the publish
+    /// that needs it makes it.
+    pub fn prepare_folders(&self) {
+        for n in 0..=255u8 {
+            let _ = std::fs::create_dir_all(self.root.join(format!("{n:02x}")));
+        }
+    }
+
     fn publish(path: &Path, converter: &dyn Converter, input: &[u8]) -> Result<()> {
         let output = converter
             .convert(input)
             .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
-        let dir = path.parent().expect("hashed path has a parent");
-        std::fs::create_dir_all(dir)?;
-        // Write-then-rename so readers never see partial output.
-        let (tmp, mut file) = tempfile_in(dir)?;
-        let written = file.write_all(&output);
-        drop(file);
-        if let Err(error) = written {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(error.into());
-        }
-        publish_staging(&tmp, path, |staging, destination| {
-            std::fs::rename(staging, destination)
-        })?;
+        write_atomic(path, &output)?;
         Ok(())
     }
+}
+
+/// Writes `bytes` to `path` through a staging file in its folder, renamed
+/// into place, so readers never see partial output. The folder is made only
+/// when the staging file finds it missing: in a cache whose folders exist
+/// that is two calls less on every publish than making it each time.
+fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let dir = path.parent().expect("hashed path has a parent");
+    let (tmp, mut file) = match tempfile_in(dir) {
+        Ok(made) => made,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(dir)?;
+            tempfile_in(dir)?
+        }
+        Err(e) => return Err(e),
+    };
+    let written = file.write_all(bytes);
+    drop(file);
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
+    }
+    publish_staging(&tmp, path, |staging, destination| std::fs::rename(staging, destination))
 }
 
 fn publish_staging(
@@ -503,5 +560,81 @@ mod tests {
     fn refuses_cache_inside_repo() {
         let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("cache");
         assert!(Cache::open(inside).is_err());
+    }
+
+    #[test]
+    fn a_key_from_parts_is_the_key_of_the_whole_input() {
+        let conv = Upper { version: 3, runs: AtomicUsize::new(0) };
+        let whole = b"prefix and then a long body".as_slice();
+        for cut in 0..=whole.len() {
+            let (a, b) = whole.split_at(cut);
+            assert_eq!(CacheKey::from_parts(&conv, &[a, b]), CacheKey::new(&conv, whole), "cut at {cut}");
+        }
+        assert_eq!(CacheKey::from_parts(&conv, &[]), CacheKey::new(&conv, b""));
+        assert_ne!(CacheKey::from_parts(&conv, &[b"a", b"b"]), CacheKey::from_parts(&conv, &[b"a", b"c"]));
+    }
+
+    #[test]
+    fn stored_bytes_are_the_entry_and_a_note_lies_beside_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path().join("cache")).unwrap();
+        let conv = Upper { version: 1, runs: AtomicUsize::new(0) };
+        let key = CacheKey::new(&conv, b"abc");
+        cache.store(&key, b"ABC").unwrap();
+        assert_eq!(std::fs::read(cache.path_for(&key)).unwrap(), b"ABC");
+        // read as the entry of its key, without a conversion
+        let found = cache.get_or_convert(&conv, b"abc").unwrap();
+        assert_eq!(found, cache.path_for(&key));
+        assert_eq!(conv.runs.load(Ordering::Relaxed), 0);
+        // a second store of the same key replaces it
+        cache.store(&key, b"XYZ").unwrap();
+        assert_eq!(std::fs::read(cache.path_for(&key)).unwrap(), b"XYZ");
+
+        // the note has its own path, in the entry's folder, and is no entry
+        let note = cache.path_beside(&key, ".fail");
+        assert_ne!(note, cache.path_for(&key));
+        assert_eq!(note.parent(), cache.path_for(&key).parent());
+        assert!(note.to_string_lossy().ends_with(".fail"));
+        cache.store_beside(&key, ".fail", b"why").unwrap();
+        assert_eq!(std::fs::read(&note).unwrap(), b"why");
+        assert_eq!(std::fs::read(cache.path_for(&key)).unwrap(), b"XYZ");
+        // no staging file is left behind
+        assert_eq!(std::fs::read_dir(note.parent().unwrap()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn folders_made_ahead_are_all_there_and_publishing_needs_no_more() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path().join("cache")).unwrap();
+        cache.prepare_folders();
+        let folders: Vec<_> = std::fs::read_dir(tmp.path().join("cache")).unwrap().flatten().collect();
+        assert_eq!(folders.len(), 256);
+        assert!(folders.iter().all(|f| f.path().is_dir()));
+        // made again over the ones there: nothing changes
+        cache.prepare_folders();
+        assert_eq!(std::fs::read_dir(tmp.path().join("cache")).unwrap().count(), 256);
+        // every key finds its folder
+        let conv = Upper { version: 1, runs: AtomicUsize::new(0) };
+        for n in 0..64u8 {
+            let key = CacheKey::new(&conv, &[n]);
+            cache.store(&key, &[n]).unwrap();
+            assert!(cache.path_for(&key).is_file());
+        }
+    }
+
+    #[test]
+    fn a_publish_into_a_missing_folder_makes_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path().join("cache")).unwrap();
+        let conv = Upper { version: 1, runs: AtomicUsize::new(0) };
+        let key = CacheKey::new(&conv, b"fresh");
+        assert!(!cache.path_for(&key).parent().unwrap().exists());
+        cache.store(&key, b"x").unwrap();
+        assert!(cache.path_for(&key).is_file());
+        // and a folder that cannot be made (a file is there) is an error, with no entry
+        let other = CacheKey::new(&conv, b"blocked");
+        std::fs::write(cache.path_for(&other).parent().unwrap(), b"in the way").unwrap();
+        assert!(cache.store(&other, b"x").is_err());
+        assert!(!cache.path_for(&other).exists());
     }
 }

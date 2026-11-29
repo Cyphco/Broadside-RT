@@ -173,6 +173,104 @@ pub fn cached_already(container: &[u8]) -> bool {
     }
 }
 
+#[cfg(windows)]
+pub use victory_gpu::shader_cache::{Precompiled, ShaderKey, Twin};
+
+/// Stand-ins where there is no host to translate on: the same shapes as
+/// the ones in `victory_gpu::shader_cache`, so a tool builds everywhere.
+#[cfg(not(windows))]
+mod no_host {
+    /// Where a container's translation would be kept (nothing is, here).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ShaderKey;
+
+    /// A container that translates the same as another, and its key.
+    pub struct Twin<'a> {
+        pub container: &'a [u8],
+        pub key: &'a ShaderKey,
+    }
+
+    /// What `precompile_keyed` came to.
+    pub struct Precompiled {
+        pub outcome: Result<bool, String>,
+        pub copied: Vec<bool>,
+        pub different: usize,
+        pub refused: Vec<Option<String>>,
+    }
+}
+#[cfg(not(windows))]
+pub use no_host::{Precompiled, ShaderKey, Twin};
+
+/// Where `container`'s translation is kept under the settings of this run,
+/// worked out once for every question a tool asks about the container
+/// ([`key_cached`], [`known_failure`], [`precompile_keyed`]).
+pub fn shader_key(container: &[u8]) -> ShaderKey {
+    #[cfg(windows)]
+    {
+        victory_gpu::shader_cache::shader_key(container)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = container;
+        ShaderKey
+    }
+}
+
+/// [`cached_already`] for a key made by [`shader_key`].
+pub fn key_cached(key: &ShaderKey) -> bool {
+    #[cfg(windows)]
+    {
+        victory_gpu::shader_cache::key_cached(key)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = key;
+        false
+    }
+}
+
+/// Why `container` did not translate in an earlier run, when that was kept
+/// and is read (`VICTORY_SHADER_FAILS=1`).
+pub fn known_failure(container: &[u8], key: &ShaderKey) -> Option<String> {
+    #[cfg(windows)]
+    {
+        victory_gpu::shader_cache::known_failure(container, key)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (container, key);
+        None
+    }
+}
+
+/// Makes the cache's folders ahead of the many entries a precompile writes.
+pub fn prepare_cache_folders() {
+    #[cfg(windows)]
+    victory_gpu::shader_cache::prepare_cache_folders();
+}
+
+/// [`precompile`] for a container whose key and hash are known, with the
+/// containers known to translate to the same bytes (`twins`): translated
+/// once, kept under every key. With `verify` each twin is translated too and
+/// compared.
+pub fn precompile_keyed(
+    container: &[u8],
+    key: &ShaderKey,
+    hash: &[u8; 32],
+    twins: &[Twin<'_>],
+    verify: bool,
+) -> Precompiled {
+    #[cfg(windows)]
+    {
+        victory_gpu::shader_cache::precompile_keyed(container, key, hash, twins, verify)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (container, key, hash, verify);
+        Precompiled { outcome: Err("no host".into()), copied: vec![false; twins.len()], different: 0, refused: Vec::new() }
+    }
+}
+
 /// The cache file `container`'s translation is kept in (`victory bench`):
 /// `None` when no cache folder is open.
 pub fn entry_path(container: &[u8]) -> Option<std::path::PathBuf> {

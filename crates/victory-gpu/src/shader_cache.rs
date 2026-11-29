@@ -247,6 +247,262 @@ pub fn cached_already(container: &[u8]) -> bool {
         .is_some_and(|cache| entry(cache, &build(), container).is_file())
 }
 
+/// Where a container's translation is kept under the settings of this run,
+/// worked out once. A tool that asks about a container more than once
+/// (is it there, did it fail before, translate it) takes this and asks with
+/// it, instead of hashing the container again for each question.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShaderKey(CacheKey);
+
+/// The key of `container`'s translation: the same one [`precompile`] and a
+/// run look it up by. The host is opened first, as [`cached_already`] does.
+/// Hashes the container once, in place (no copy of it is made).
+pub fn shader_key(container: &[u8]) -> ShaderKey {
+    let _ = crate::host::host();
+    ShaderKey(key_of(&build(), container))
+}
+
+/// [`cached_already`] for a key made by [`shader_key`]: only the entry's
+/// name is looked at.
+pub fn key_cached(key: &ShaderKey) -> bool {
+    CACHE.get().is_some_and(|cache| cache.path_for(&key.0).is_file())
+}
+
+/// Why `container` did not translate in an earlier run, when that was kept
+/// (`VICTORY_SHADER_FAILS=1`, see [`failures_remembered`]) and no entry has
+/// been made since: the reason as that run gave it. A container from pieces
+/// goes into the list a run refuses from, as [`precompile`] does for one
+/// that fails now.
+pub fn known_failure(container: &[u8], key: &ShaderKey) -> Option<String> {
+    if !failures_remembered() {
+        return None;
+    }
+    let reason = read_failure(CACHE.get()?, &key.0)?;
+    crate::pipeline::pieces::note_untranslated(container);
+    Some(reason)
+}
+
+/// Makes the cache's 256 folders now, so that no entry written after this
+/// has to look for its own (`victory precompile` writes thousands).
+pub fn prepare_cache_folders() {
+    if let Some(cache) = CACHE.get() {
+        cache.prepare_folders();
+    }
+}
+
+/// A container that gives the same translation as another already named
+/// `key` (see `victory_shader::canon`): its key, and its bytes for the
+/// names a failure goes into the list of pieces by.
+pub struct Twin<'a> {
+    pub container: &'a [u8],
+    pub key: &'a ShaderKey,
+}
+
+/// What [`precompile_keyed`] came to.
+pub struct Precompiled {
+    /// The lead container's answer, as [`precompile`] gives it.
+    pub outcome: Result<bool, String>,
+    /// For each twin given, whether its entry is there now: made from the
+    /// lead's bytes, or (when checking) by its own translation. A twin left
+    /// `false` was not made, and is the caller's to translate.
+    pub copied: Vec<bool>,
+    /// Twins whose own translation, made to check, did not give the lead's
+    /// bytes or did not translate at all.
+    pub different: usize,
+    /// When checking: for each twin, why its own translation was refused
+    /// (`None` where it translated). Empty when not checking.
+    pub refused: Vec<Option<String>>,
+}
+
+/// [`precompile`] for a container whose key and hash the caller has already
+/// (`key` is [`shader_key`]`(container)`, `hash` its BLAKE3), with `twins`:
+/// containers known to translate to the same bytes. The lead is translated
+/// once and its encoded bytes are published under every twin's key as well;
+/// a lead that does not translate fails every twin the same way, under the
+/// same keys. With `verify` every twin is translated by itself instead and
+/// compared with the lead's bytes (`different` counts those that were not
+/// equal), which is how a grouping is checked before it is trusted.
+///
+/// Runs on a precompile worker: the translations and the files written are
+/// outside every lock.
+pub fn precompile_keyed(
+    container: &[u8],
+    key: &ShaderKey,
+    hash: &[u8; 32],
+    twins: &[Twin<'_>],
+    verify: bool,
+) -> Precompiled {
+    let _ = crate::host::host();
+    // (the lead's bytes are kept only when a twin is to be made from them)
+    let lead = variant_with(container, None, false, Some((key, hash)), !twins.is_empty());
+    // A container from pieces that does not translate goes into the list a
+    // run refuses from, as in [`precompile`].
+    if lead.is_err() {
+        crate::pipeline::pieces::note_untranslated(container);
+    }
+    // A twin translated for the check is kept apart from the lead's.
+    finish_group(CACHE.get(), lead, twins, verify, |twin| {
+        let own_hash = *blake3::hash(twin.container).as_bytes();
+        variant_with(twin.container, None, false, Some((twin.key, &own_hash)), true)
+    })
+}
+
+/// What [`precompile_keyed`] does with the lead's answer: the twins' share
+/// of it. `own` translates a twin by itself (for the check).
+fn finish_group(
+    cache: Option<&Cache>,
+    lead: Result<Made, String>,
+    twins: &[Twin<'_>],
+    verify: bool,
+    own: impl Fn(&Twin<'_>) -> Result<Made, String>,
+) -> Precompiled {
+    let mut result = Precompiled {
+        outcome: Ok(false),
+        copied: vec![false; twins.len()],
+        different: 0,
+        refused: Vec::new(),
+    };
+    // Checking: every twin is translated by itself whatever the lead came
+    // to, so that a key that leaves out something a translation depends on
+    // shows (a twin that fails where the lead gave bytes, or the reverse).
+    // Each twin's own translation writes its own entry or note, and none is
+    // left to the caller afterwards.
+    if verify {
+        // The lead's bytes, when it made some of its own to compare with.
+        let lead_bytes = match &lead {
+            Ok(made) => {
+                result.outcome = Ok(made.there);
+                made.encoded.as_deref()
+            }
+            Err(why) => {
+                result.outcome = Err(why.clone());
+                None
+            }
+        };
+        for (n, twin) in twins.iter().enumerate() {
+            let theirs = own(twin);
+            result.copied[n] = true;
+            result.refused.push(theirs.as_ref().err().cloned());
+            let same = match (&lead, &theirs) {
+                // Neither translates: the same answer.
+                (Err(_), Err(_)) => true,
+                (Err(_), Ok(_)) | (Ok(_), Err(_)) => false,
+                // Bytes can be compared only when both were made here (the
+                // other may have been found there already).
+                (Ok(_), Ok(made)) => match (lead_bytes, made.encoded.as_deref()) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => true,
+                },
+            };
+            if theirs.is_err() {
+                crate::pipeline::pieces::note_untranslated(twin.container);
+            }
+            if !same {
+                result.different += 1;
+            }
+        }
+        return result;
+    }
+    let lead = match lead {
+        Ok(lead) => lead,
+        Err(why) => {
+            // The lead and each twin go into the list as `precompile` puts a
+            // failing container there (the lead's own entry was done where it
+            // failed), and the failure is kept under each twin's key too.
+            for twin in twins {
+                crate::pipeline::pieces::note_untranslated(twin.container);
+                if let Some(cache) = cache {
+                    remember_failure(cache, &twin.key.0, &why);
+                }
+            }
+            result.outcome = Err(why);
+            return result;
+        }
+    };
+    result.outcome = Ok(lead.there);
+    // Found there by the time this translation looked (another process made
+    // it): no bytes of ours, and the twins are the caller's to make.
+    let Some(bytes) = lead.encoded.as_deref() else { return result };
+    for (n, twin) in twins.iter().enumerate() {
+        if let Some(cache) = cache {
+            match cache.store(&twin.key.0, bytes) {
+                Ok(()) => result.copied[n] = true,
+                Err(error) => tracing::debug!(%error, "twin shader translation not cached"),
+            }
+        }
+    }
+    result
+}
+
+/// Whether a container that did not translate is remembered between runs
+/// (`VICTORY_SHADER_FAILS=1`, off unless it is `1`, read once): a note
+/// beside where its entry would be, written when the translator itself
+/// refuses it. With the switch on, a run and a precompile that meet the note
+/// do not translate the container again; the notes are written either way, so
+/// that turning it on finds them. Not a translation, so not in the key: it
+/// changes only whether a refusal is looked up or made again.
+fn failures_remembered() -> bool {
+    #[cfg(windows)]
+    {
+        crate::asked_for!("VICTORY_SHADER_FAILS")
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// The note's name after the entry's.
+const FAIL_SUFFIX: &str = ".fail";
+/// The note's magic.
+const FAIL_MAGIC: &[u8; 4] = b"VSF1";
+/// A reason longer than this is not kept (and a note claiming one is not read).
+const FAIL_MAX: usize = 1 << 20;
+
+/// The note's bytes: magic, the reason's length (little-endian u32), the reason.
+fn encode_failure(reason: &str) -> Option<Vec<u8>> {
+    let len = u32::try_from(reason.len()).ok().filter(|&n| n as usize <= FAIL_MAX)?;
+    let mut out = Vec::with_capacity(8 + reason.len());
+    out.extend_from_slice(FAIL_MAGIC);
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(reason.as_bytes());
+    Some(out)
+}
+
+/// The reason in a note, when the note is whole: the magic, a length that
+/// is the rest of the file exactly, valid text. A note cut short by a crash
+/// or damaged is no note (it is written whole and renamed into place, so
+/// only another program could have made one).
+fn decode_failure(bytes: &[u8]) -> Option<String> {
+    let rest = bytes.strip_prefix(FAIL_MAGIC.as_slice())?;
+    let (len, reason) = rest.split_first_chunk::<4>()?;
+    let len = u32::from_le_bytes(*len) as usize;
+    if len > FAIL_MAX || reason.len() != len {
+        return None;
+    }
+    std::str::from_utf8(reason).ok().map(str::to_owned)
+}
+
+/// The reason kept for `key`, if a whole note is there.
+fn read_failure(cache: &Cache, key: &CacheKey) -> Option<String> {
+    decode_failure(&std::fs::read(cache.path_beside(key, FAIL_SUFFIX)).ok()?)
+}
+
+/// Keeps `reason` for `key`, unless a note is there already. Only for a
+/// refusal by the translator itself: never for a file that could not be
+/// written or read, nor a panic, which say nothing of the container. Any
+/// failure to write it is ignored (a folder that cannot be written has no
+/// notes, and the container is translated again as before).
+fn remember_failure(cache: &Cache, key: &CacheKey, reason: &str) {
+    if cache.path_beside(key, FAIL_SUFFIX).is_file() {
+        return;
+    }
+    let Some(note) = encode_failure(reason) else { return };
+    if let Err(error) = cache.store_beside(key, FAIL_SUFFIX, &note) {
+        tracing::debug!(%error, "shader failure not kept");
+    }
+}
+
 /// The file the cache keeps `container`'s translation in under the key a run
 /// with these settings on this card asks for, written or not; `None` when no
 /// cache folder is open. Opens the host first, as [`cached_already`] does,
@@ -423,12 +679,37 @@ fn variant_key(
 
 /// The translation of a variant, and whether it came from the cache.
 fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool) -> Result<(HostShader, bool), String> {
+    variant_with(container, link, masked, None, false).map(|made| (made.shader, made.there))
+}
+
+/// What [`variant_with`] gives: the translation, whether it came from the
+/// cache, and (when asked, and made now) the bytes it was kept as.
+struct Made {
+    shader: HostShader,
+    there: bool,
+    encoded: Option<Vec<u8>>,
+}
+
+/// [`shader_variant_as`], for a caller that has the plain variant's key and
+/// the container's hash already (`known`: both are only for the plain one),
+/// and that may want the encoded bytes of a translation made now (`keep`).
+fn variant_with(
+    container: &[u8],
+    link: Option<MeshLink<'_>>,
+    masked: bool,
+    known: Option<(&ShaderKey, &[u8; 32])>,
+    keep: bool,
+) -> Result<Made, String> {
     let masked = variant_masked(link.as_ref(), masked);
+    debug_assert!(known.is_none() || (link.is_none() && !masked), "a known key is the plain variant's");
     use victory_shader::emit;
     // (The container's name as run logs give it, for the settings that name programs.)
     let translate = |c: &[u8]| {
         let _turn = worker_turn();
-        let hash = blake3::hash(c).to_hex();
+        let hash = match known {
+            Some((_, hash)) => blake3::Hash::from_bytes(*hash).to_hex(),
+            None => blake3::hash(c).to_hex(),
+        };
         let run = || match &link {
             None => emit::translate(c),
             Some(MeshLink::Pixel { .. }) => emit::link_pixel(c),
@@ -451,23 +732,32 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
         })
         .map_err(|e| e.to_string())
     };
-    let key = variant_key(build(), link.as_ref(), masked);
-    let (shader, there) = match CACHE.get() {
-        Some(cache) => cached(cache, &key, container, translate)?,
+    let made = match CACHE.get() {
+        Some(cache) => {
+            let key = match known {
+                Some((key, _)) => key.0,
+                None => key_of(&variant_key(build(), link.as_ref(), masked), container),
+            };
+            cached_keyed(cache, &key, container, translate, keep, failures_remembered())?
+        }
         // No folder: translated, and kept nowhere.
-        None => (translate(container)?, false),
+        None => Made { shader: translate(container)?, there: false, encoded: None },
     };
     // Its static samplers into the list every process makes them from.
     #[cfg(windows)]
-    crate::pipeline::samplers::know(&shader.static_samplers);
-    Ok((shader, there))
+    crate::pipeline::samplers::know(&made.shader.static_samplers);
+    Ok(made)
 }
 
-/// The cache entry's converter: the build and the container in, the
-/// encoded translation out, retaining the shader for the caller.
+/// The cache entry's converter: the container in, the encoded translation
+/// out, retaining the shader for the caller. (The entry's key is made
+/// beside it, from the build and the container: [`key_of`].)
 struct Translate<F> {
     translate: F,
     produced: Mutex<Option<HostShader>>,
+    /// Whether the encoded bytes are kept for the caller too.
+    keep: bool,
+    kept: Mutex<Option<Vec<u8>>>,
 }
 
 impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
@@ -479,41 +769,73 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
         1
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
-        let shader = (self.translate)(&input[32..]).map_err(anyhow::Error::msg)?;
+        let shader = (self.translate)(input).map_err(anyhow::Error::msg)?;
         let encoded = encode(&shader);
+        // An entry that a run would not read back is not made: the
+        // translation fails here, where it is known, and is kept as a
+        // failure like any other.
+        if decode(&encoded).is_none() {
+            anyhow::bail!("the translation does not read back from its cache entry");
+        }
+        if self.keep {
+            *self.kept.lock().unwrap_or_else(|e| e.into_inner()) = Some(encoded.clone());
+        }
         *self.produced.lock().unwrap_or_else(|e| e.into_inner()) = Some(shader);
         Ok(encoded)
     }
 }
 
-/// Where the cache keeps the translation of `container` under `build`,
-/// made or not: the file [`cached`] reads and writes. The key is the
-/// converter's name and version over the same input, so the converter here
-/// is the same type with a translation that never runs.
-fn entry(cache: &Cache, build: &[u8; 32], container: &[u8]) -> PathBuf {
-    let input = [&build[..], container].concat();
+/// The key of the translation of `container` under `build` (the converter's
+/// name and version, then the build, then the container), worked out from
+/// the pieces: the container is hashed where it lies, not copied behind the
+/// build first.
+fn key_of(build: &[u8; 32], container: &[u8]) -> CacheKey {
     let converter = Translate {
         translate: |_: &[u8]| Err::<HostShader, String>(String::new()),
         produced: Mutex::new(None),
+        keep: false,
+        kept: Mutex::new(None),
     };
-    cache.path_for(&CacheKey::new(&converter, &input))
+    CacheKey::from_parts(&converter, &[&build[..], container])
+}
+
+/// Where the cache keeps the translation of `container` under `build`,
+/// made or not: the file [`cached`] reads and writes.
+fn entry(cache: &Cache, build: &[u8; 32], container: &[u8]) -> PathBuf {
+    cache.path_for(&key_of(build, container))
 }
 
 /// The translation of `container` under `build`, and whether it came from
 /// the cache (false when `translate` ran for it now).
+#[cfg(test)]
 fn cached(
     cache: &Cache,
     build: &[u8; 32],
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<(HostShader, bool), String> {
-    let input = [&build[..], container].concat();
+    cached_keyed(cache, &key_of(build, container), container, translate, false, false).map(|made| (made.shader, made.there))
+}
+
+/// [`cached`] under a key already made, which may also keep the bytes of a
+/// translation made now (`keep`). A container the translator refused is kept
+/// as refused ([`remember_failure`]) and, when `refusals` (`VICTORY_SHADER_FAILS=1`),
+/// not translated again while that note stands.
+fn cached_keyed(
+    cache: &Cache,
+    key: &CacheKey,
+    container: &[u8],
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+    keep: bool,
+    refusals: bool,
+) -> Result<Made, String> {
     let mut converter = Translate {
         translate,
         produced: Mutex::new(None),
+        keep,
+        kept: Mutex::new(None),
     };
-    let key = CacheKey::new(&converter, &input);
-    let path = cache.path_for(&key);
+    let path = cache.path_for(key);
     if let Some(shader) = std::fs::read(&path).ok().and_then(|bytes| decode(&bytes)) {
         if !victory_shader::emit::sampled_marks_on() && shader.root_uavs.contains(&victory_shader::emit::SLOT_SAMPLED) {
             tracing::debug!(
@@ -524,20 +846,34 @@ fn cached(
         } else {
             HITS.fetch_add(1, Ordering::Relaxed);
             tracing::debug!(path = %path.display(), "shader from the cache");
-            return Ok((shader, true));
+            return Ok(Made { shader, there: true, encoded: None });
         }
     }
+    // Refused before, under this very key (the translator and its settings
+    // are in it): the same refusal, without the translation.
+    if refusals
+        && let Some(reason) = read_failure(cache, key)
+    {
+        tracing::debug!(path = %path.display(), "shader refused in an earlier run");
+        return Err(reason);
+    }
 
-    let published = cache.convert_and_store(&key, &converter, &input);
+    let published = cache.convert_and_store(key, &converter, container);
     if let Some(shader) = converter.produced.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
         MISSES.fetch_add(1, Ordering::Relaxed);
         match published {
             Ok(()) => tracing::debug!(path = %path.display(), "shader translated and cached"),
             Err(error) => tracing::debug!(path = %path.display(), %error, "shader translated, cache write failed"),
         }
-        return Ok((shader, false));
+        let encoded = converter.kept.get_mut().unwrap_or_else(|e| e.into_inner()).take();
+        return Ok(Made { shader, there: false, encoded });
     }
-    Err(format!("{:#}", published.expect_err("successful conversion retains its shader")))
+    // No shader retained: the converter itself refused (the write is after
+    // it), so the reason is the translator's and is kept. A panic never gets
+    // here, and a file that could not be written has a shader above.
+    let reason = format!("{:#}", published.expect_err("successful conversion retains its shader"));
+    remember_failure(cache, key, &reason);
+    Err(reason)
 }
 
 const MAGIC: &[u8; 4] = b"VSH1";
@@ -1087,6 +1423,7 @@ mod tests {
         empty.root_indexed_views.clear();
         // 40, and this fork's two ray tracing dwords.
         assert_eq!(encoded_len(&empty), 48);
+        assert_eq!(encode(&empty).len(), 48);
         assert_eq!(decode(&encode(&empty)), Some(empty));
     }
 
@@ -1273,5 +1610,268 @@ mod tests {
         assert_eq!(miss, miss_builder_off, "a builder that is off changes nothing");
         assert_ne!(miss, neither);
         assert_eq!(neither, builder_alone, "without the switch the builder changes no translation");
+    }
+
+    /// The key made from the build and the container as two pieces is the
+    /// key `CacheKey::new` makes from them put together.
+    #[test]
+    fn a_key_from_parts_is_the_key_of_the_concatenation() {
+        let build = [9u8; 32];
+        for container in [b"".as_slice(), b"x", b"a console container", &[7u8; 5000]] {
+            let converter = Translate {
+                translate: |_: &[u8]| Err::<HostShader, String>(String::new()),
+                produced: Mutex::new(None),
+                keep: false,
+                kept: Mutex::new(None),
+            };
+            let joined = [&build[..], container].concat();
+            assert_eq!(key_of(&build, container), CacheKey::new(&converter, &joined));
+        }
+        assert_ne!(key_of(&build, b"one"), key_of(&build, b"two"));
+        assert_ne!(key_of(&build, b"one"), key_of(&[8u8; 32], b"one"));
+    }
+
+    /// A refusal by the translator is kept beside the entry, under the key
+    /// of the entry. Read back (when asked), the container is not translated
+    /// again and the reason is the first one's, word for word; not asked, it
+    /// is translated as before.
+    #[test]
+    fn a_refusal_is_kept_beside_the_entry_and_not_translated_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let build = [7u8; 32];
+        let container = b"a container the translator refuses".as_slice();
+        let key = key_of(&build, container);
+        let runs = AtomicU64::new(0);
+        let refuse = |_: &[u8]| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Err::<HostShader, _>("no wave32 lowering".to_owned())
+        };
+        let first = cached_keyed(&cache, &key, container, refuse, false, false).err().expect("refused");
+        assert!(first.contains("no wave32 lowering"), "{first}");
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+        // the note is beside the entry's path, and there is no entry
+        assert!(!cache.path_for(&key).exists());
+        let note = cache.path_beside(&key, FAIL_SUFFIX);
+        assert!(note.is_file());
+        assert_eq!(walk(dir.path()), std::slice::from_ref(&note));
+        assert_eq!(read_failure(&cache, &key), Some(first.clone()));
+
+        // not asked for: translated again, and the note stays
+        let again = cached_keyed(&cache, &key, container, refuse, false, false).err().expect("refused");
+        assert_eq!(again, first);
+        assert_eq!(runs.load(Ordering::Relaxed), 2);
+        // asked for: the same words, with no translation
+        let kept = cached_keyed(&cache, &key, container, refuse, false, true).err().expect("refused");
+        assert_eq!(kept, first);
+        assert_eq!(runs.load(Ordering::Relaxed), 2);
+
+        // an entry made since wins over the note
+        let ok = |_: &[u8]| Ok(shader());
+        assert!(cached_keyed(&cache, &key, container, ok, false, false).is_ok());
+        let hit = cached_keyed(&cache, &key, container, refuse, false, true).unwrap();
+        assert!(hit.there);
+        assert_eq!(runs.load(Ordering::Relaxed), 2);
+    }
+
+    /// A note that is not whole is no note: the container is translated.
+    #[test]
+    fn a_torn_note_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let key = key_of(&[7u8; 32], b"torn");
+        let whole = encode_failure("the reason").unwrap();
+        assert_eq!(decode_failure(&whole), Some("the reason".to_owned()));
+        // cut anywhere, grown, with another magic or invalid text
+        for cut in 0..whole.len() {
+            assert_eq!(decode_failure(&whole[..cut]), None, "cut at {cut}");
+        }
+        let mut grown = whole.clone();
+        grown.push(b'!');
+        assert_eq!(decode_failure(&grown), None);
+        let mut other = whole.clone();
+        other[0] = b'X';
+        assert_eq!(decode_failure(&other), None);
+        let mut text = encode_failure("ab").unwrap();
+        text[8] = 0xff;
+        assert_eq!(decode_failure(&text), None);
+        // a length that claims more than any reason
+        let mut huge = FAIL_MAGIC.to_vec();
+        huge.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(decode_failure(&huge), None);
+        // on disk
+        std::fs::create_dir_all(cache.path_beside(&key, FAIL_SUFFIX).parent().unwrap()).unwrap();
+        std::fs::write(cache.path_beside(&key, FAIL_SUFFIX), &whole[..whole.len() - 1]).unwrap();
+        let runs = AtomicU64::new(0);
+        let translate = |_: &[u8]| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok(shader())
+        };
+        assert!(cached_keyed(&cache, &key, b"torn", translate, false, true).is_ok());
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+    }
+
+    /// A cache folder that cannot be written has no notes, and the refusal
+    /// is still the answer.
+    #[test]
+    fn a_cache_that_cannot_be_written_keeps_no_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let key = key_of(&[7u8; 32], b"blocked");
+        // a file where the entry's folder would be
+        let folder = cache.path_for(&key).parent().unwrap().to_owned();
+        std::fs::write(&folder, b"in the way").unwrap();
+        let refuse = |_: &[u8]| Err::<HostShader, _>("refused".to_owned());
+        let why = cached_keyed(&cache, &key, b"blocked", refuse, false, true).err().expect("refused");
+        assert!(why.contains("refused"));
+        assert_eq!(walk(dir.path()), [folder]);
+        assert_eq!(read_failure(&cache, &key), None);
+    }
+
+    /// A translation whose file could not be written is no refusal: it keeps
+    /// the translation for the caller and no note.
+    #[test]
+    fn a_write_that_fails_is_not_a_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let key = key_of(&[7u8; 32], b"unwritable");
+        std::fs::create_dir_all(cache.path_for(&key)).unwrap();
+        let made = cached_keyed(&cache, &key, b"unwritable", |_: &[u8]| Ok(shader()), false, true).unwrap();
+        assert!(!made.there);
+        assert_eq!(read_failure(&cache, &key), None);
+        assert!(!cache.path_beside(&key, FAIL_SUFFIX).exists());
+    }
+
+    /// An entry that a run would not read back is not made: the translation
+    /// fails there, with a reason, and no entry is left.
+    #[test]
+    fn an_entry_that_would_not_read_back_fails_where_it_is_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let key = key_of(&[7u8; 32], b"odd");
+        let odd = || {
+            let mut s = shader();
+            // a shift no entry may hold (`decode` refuses it)
+            s.root_indexed_views[0].shift = 40;
+            s
+        };
+        assert!(decode(&encode(&odd())).is_none());
+        let why = cached_keyed(&cache, &key, b"odd", |_: &[u8]| Ok(odd()), false, false).err().expect("refused");
+        assert!(why.contains("does not read back"), "{why}");
+        assert!(!cache.path_for(&key).exists());
+    }
+
+    /// The bytes of a translation made now are kept for the caller when asked,
+    /// and are the entry's bytes.
+    #[test]
+    fn the_bytes_of_a_translation_are_the_entrys() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let key = key_of(&[7u8; 32], b"kept");
+        let made = cached_keyed(&cache, &key, b"kept", |_: &[u8]| Ok(shader()), true, false).unwrap();
+        assert_eq!(made.encoded.as_deref(), Some(std::fs::read(cache.path_for(&key)).unwrap().as_slice()));
+        let hit = cached_keyed(&cache, &key, b"kept", |_: &[u8]| Ok(shader()), true, false).unwrap();
+        assert!(hit.there && hit.encoded.is_none());
+    }
+
+    /// A group is one translation, its bytes under every key of it: both
+    /// entries exist and are the same file, and a run finds each.
+    #[test]
+    fn a_group_is_translated_once_and_kept_under_every_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let build = [7u8; 32];
+        let (lead, one, two) = (b"lead container".as_slice(), b"twin one".as_slice(), b"twin two".as_slice());
+        let (one_key, two_key) = (ShaderKey(key_of(&build, one)), ShaderKey(key_of(&build, two)));
+        let twins = [Twin { container: one, key: &one_key }, Twin { container: two, key: &two_key }];
+        let runs = AtomicU64::new(0);
+        let translate = |_: &[u8]| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok(shader())
+        };
+        let lead_key = key_of(&build, lead);
+        let made = cached_keyed(&cache, &lead_key, lead, translate, true, false);
+        let done = finish_group(Some(&cache), made, &twins, false, |_| panic!("no twin is translated by itself"));
+        assert_eq!(done.outcome, Ok(false));
+        assert_eq!(done.copied, [true, true]);
+        assert_eq!(done.different, 0);
+        assert_eq!(runs.load(Ordering::Relaxed), 1, "one translation for three containers");
+        let lead_bytes = std::fs::read(cache.path_for(&lead_key)).unwrap();
+        for key in [&one_key, &two_key] {
+            assert_eq!(std::fs::read(cache.path_for(&key.0)).unwrap(), lead_bytes);
+            assert_eq!(decode(&lead_bytes), Some(shader()));
+        }
+        // and a run asking for a twin gets the translation without translating
+        let hit = cached_keyed(&cache, &one_key.0, one, |_: &[u8]| panic!("cached"), false, false).unwrap();
+        assert!(hit.there);
+        assert_eq!(walk(dir.path()).len(), 3);
+    }
+
+    /// A lead that was found there already (another process made it) has no
+    /// bytes of ours: its twins are left to the caller.
+    #[test]
+    fn twins_of_a_lead_that_was_there_are_left_to_the_caller() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let build = [7u8; 32];
+        let (lead, one) = (b"lead".as_slice(), b"twin".as_slice());
+        let one_key = ShaderKey(key_of(&build, one));
+        let lead_key = key_of(&build, lead);
+        assert!(cached_keyed(&cache, &lead_key, lead, |_: &[u8]| Ok(shader()), false, false).is_ok());
+        let made = cached_keyed(&cache, &lead_key, lead, |_: &[u8]| panic!("cached"), true, false);
+        let done = finish_group(Some(&cache), made, &[Twin { container: one, key: &one_key }], false, |_| panic!("not translated"));
+        assert_eq!(done.outcome, Ok(true));
+        assert_eq!(done.copied, [false]);
+        assert!(!cache.path_for(&one_key.0).exists());
+    }
+
+    /// A lead that does not translate fails every twin the same way, and the
+    /// failure is kept under each twin's key.
+    #[test]
+    fn a_group_that_fails_fails_every_twin_under_its_own_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let build = [7u8; 32];
+        let (lead, one) = (b"lead".as_slice(), b"twin".as_slice());
+        let one_key = ShaderKey(key_of(&build, one));
+        let lead_key = key_of(&build, lead);
+        let made = cached_keyed(&cache, &lead_key, lead, |_: &[u8]| Err::<HostShader, _>("refused".to_owned()), true, false);
+        let done = finish_group(Some(&cache), made, &[Twin { container: one, key: &one_key }], false, |_| panic!("not translated"));
+        let why = done.outcome.expect_err("refused");
+        assert!(why.contains("refused"));
+        assert_eq!(done.copied, [false]);
+        assert_eq!(read_failure(&cache, &lead_key), Some(why.clone()));
+        assert_eq!(read_failure(&cache, &one_key.0), Some(why));
+        assert!(!cache.path_for(&one_key.0).exists());
+    }
+
+    /// The check translates every twin by itself and compares: equal bytes
+    /// are none different, other bytes (a translation that read something
+    /// the key leaves out) are counted.
+    #[test]
+    fn the_check_counts_twins_whose_bytes_differ() {
+        let build = [7u8; 32];
+        let (lead, one, two) = (b"lead".as_slice(), b"twin one".as_slice(), b"twin two".as_slice());
+        for (differs, expect) in [(false, 0), (true, 1)] {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = Cache::open(dir.path()).unwrap();
+            let (one_key, two_key) = (ShaderKey(key_of(&build, one)), ShaderKey(key_of(&build, two)));
+            let twins = [Twin { container: one, key: &one_key }, Twin { container: two, key: &two_key }];
+            let made = cached_keyed(&cache, &key_of(&build, lead), lead, |_: &[u8]| Ok(shader()), true, false);
+            let done = finish_group(Some(&cache), made, &twins, true, |twin| {
+                // the second twin reads something the first does not
+                let own = move |_: &[u8]| {
+                    let mut s = shader();
+                    if differs && twin.container == two {
+                        s.dxil.push(1);
+                    }
+                    Ok(s)
+                };
+                cached_keyed(&cache, &twin.key.0, twin.container, own, true, false)
+            });
+            assert_eq!(done.outcome, Ok(false));
+            assert_eq!(done.copied, [true, true]);
+            assert_eq!(done.different, expect);
+        }
     }
 }

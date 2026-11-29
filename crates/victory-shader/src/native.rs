@@ -516,20 +516,9 @@ pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
     if part.get(XDAT_OFFSET..XDAT_OFFSET + 4) != Some(b"XDAT") {
         return Ok(Vec::new());
     }
-    let count = u32_at(part, XDAT_OFFSET + 4)? as usize;
-    if count > MAX_XDAT_ENTRIES {
-        return Err(Malformed("implausible XDAT entry count"));
-    }
     let mut out = Vec::new();
-    for i in 0..count {
-        let at = XDAT_OFFSET + 12 + 12 * i;
-        let kind = u32_at(part, at)?;
-        if !matches!(kind, KIND_NATIVE_UNPACKED | KIND_NATIVE) {
-            continue;
-        }
-        let offset = u32_at(part, at + 4)?.into();
-        let size = u32_at(part, at + 8)?.into();
-        let blob = bytes(part, offset, size).ok_or(Malformed("XDAT entry out of bounds"))?;
+    for blob in xdat_blobs(part)? {
+        let (kind, blob) = blob?;
         if kind == KIND_NATIVE {
             out.extend(programs(&unpack(blob)?)?);
         } else {
@@ -537,6 +526,63 @@ pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
         }
     }
     Ok(out)
+}
+
+/// The native blobs of a part whose `XDAT` index is at [`XDAT_OFFSET`], in
+/// index order, as `(kind, bytes)`; entries of other kinds are skipped. Lazy,
+/// so a bad entry is met where [`native_programs`] meets it: after the
+/// programs of the entries before it were read.
+fn xdat_blobs(
+    part: &[u8],
+) -> Result<impl Iterator<Item = Result<(u32, &[u8]), ShaderError>>, ShaderError> {
+    let count = u32_at(part, XDAT_OFFSET + 4)? as usize;
+    if count > MAX_XDAT_ENTRIES {
+        return Err(Malformed("implausible XDAT entry count"));
+    }
+    Ok((0..count).filter_map(move |i| {
+        let at = XDAT_OFFSET + 12 + 12 * i;
+        let kind = match u32_at(part, at) {
+            Ok(kind) => kind,
+            Err(e) => return Some(Err(e)),
+        };
+        if !matches!(kind, KIND_NATIVE_UNPACKED | KIND_NATIVE) {
+            return None;
+        }
+        let (offset, size) = match (u32_at(part, at + 4), u32_at(part, at + 8)) {
+            (Ok(offset), Ok(size)) => (offset.into(), size.into()),
+            (Err(e), _) | (_, Err(e)) => return Some(Err(e)),
+        };
+        Some(
+            bytes(part, offset, size)
+                .map(|blob| (kind, blob))
+                .ok_or(Malformed("XDAT entry out of bounds")),
+        )
+    }))
+}
+
+/// What [`program_inputs`] gives for a part holding an `FSPX` program.
+pub const INPUT_FSPX: u32 = 0x100;
+/// What [`program_inputs`] gives for a part holding a program made from pieces.
+pub const INPUT_PIECES: u32 = 0x101;
+
+/// The bytes of a part that [`native_programs`] reads, and nothing else of
+/// it, as `(kind, bytes)`: the whole part for an `FSPX` program
+/// ([`INPUT_FSPX`]) or one made from pieces ([`INPUT_PIECES`]); else the
+/// native blobs its `XDAT` index lists, packed as they lie, each with its
+/// index kind (empty for the PC layout). Two parts that give the same list
+/// give the same programs, whatever else they hold (the bitcode, the
+/// compiler options and tables around the blobs). Nothing is inflated here.
+pub fn program_inputs(part: &[u8]) -> Result<Vec<(u32, &[u8])>, ShaderError> {
+    if part.starts_with(b"FSPX") {
+        return Ok(vec![(INPUT_FSPX, part)]);
+    }
+    if part.starts_with(crate::pieces::MAGIC) {
+        return Ok(vec![(INPUT_PIECES, part)]);
+    }
+    if part.get(XDAT_OFFSET..XDAT_OFFSET + 4) != Some(b"XDAT") {
+        return Ok(Vec::new());
+    }
+    xdat_blobs(part)?.collect()
 }
 
 /// The compute program of an `ACCC` part, which a container carries in place
@@ -2119,5 +2165,93 @@ mod tests {
         // group, no RSRC2.
         assert!(loose_compute(&loose_packet([0x49ef, 0, 1], 0), &code, &loose_v3()).is_err());
         assert!(loose_compute(&loose_packet([64, 32, 1], 0x8c), &code, &loose_v3()).is_err());
+    }
+
+    /// A container with the `DXIL` part of `blobs` and the signature parts
+    /// given, for the key tests.
+    fn container(blobs: &[(u32, &[u8])], parts: &[(crate::FourCC, &[u8])]) -> Vec<u8> {
+        let dxil = part(blobs);
+        let mut all: Vec<(crate::FourCC, &[u8])> = vec![(crate::FourCC::DXIL, &dxil)];
+        all.extend_from_slice(parts);
+        crate::dxbc::build(&all)
+    }
+
+    #[test]
+    fn program_inputs_are_the_blobs_native_programs_reads() {
+        let native = xbch(&fssm(&[(HwStage::Vs, &VS_CODE)]));
+        let raw = fssm(&[(HwStage::Ps, &PS_CODE)]);
+        let data = part(&[(0x0a, b"xbop"), (0x07, b"bitcode"), (KIND_NATIVE, &native), (KIND_NATIVE_UNPACKED, &raw)]);
+        assert_eq!(
+            program_inputs(&data).unwrap(),
+            [(KIND_NATIVE, native.as_slice()), (KIND_NATIVE_UNPACKED, raw.as_slice())]
+        );
+        // The programs those blobs hold are the ones native_programs finds.
+        assert_eq!(native_programs(&data).unwrap().len(), 2);
+        // Another layout of the part, or none: nothing, as for the programs.
+        assert_eq!(program_inputs(b"not a program part").unwrap(), []);
+        assert_eq!(program_inputs(b"FSPX and more").unwrap(), [(INPUT_FSPX, b"FSPX and more".as_slice())]);
+        // A blob outside the part, and an index cut short, fail where the
+        // programs' own reader fails.
+        let mut cut = data.clone();
+        cut.truncate(XDAT_OFFSET + 14);
+        assert_eq!(program_inputs(&cut), Err(native_programs(&cut).unwrap_err()));
+        let mut out_of_bounds = data.clone();
+        let size_at = XDAT_OFFSET + 12 + 12 * 2 + 8;
+        out_of_bounds[size_at..size_at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(program_inputs(&out_of_bounds), Err(native_programs(&out_of_bounds).unwrap_err()));
+    }
+
+    /// Containers that differ only where the translation of a vertex or
+    /// pixel program does not read share a key; one that differs in a part
+    /// it reads does not.
+    #[test]
+    fn canonical_keys_follow_what_the_translation_reads() {
+        use crate::FourCC;
+        let native = xbch(&fssm(&[(HwStage::Ps, &PS_CODE)]));
+        let isg = [1u8, 2, 3, 4];
+        let base = container(&[(KIND_NATIVE, &native)], &[(FourCC::ISG1, &isg), (FourCC::PSV0, &[7; 8])]);
+        let key = crate::canon::key(&base).expect("a pixel program has a key");
+
+        // Another bitcode, other tables and a different digest and debug
+        // names around the same native blob: the same key.
+        let twin = container(
+            &[(0x07, b"other bitcode"), (0x0a, b"xbop"), (KIND_NATIVE, &native)],
+            &[(FourCC::ISG1, &isg), (FourCC::PSV0, &[7; 8]), (FourCC::HASH, &[9; 20]), (FourCC::ILDN, b"name")],
+        );
+        assert_ne!(twin, base);
+        assert_eq!(crate::canon::key(&twin), Some(key));
+        let mut other_digest = base.clone();
+        other_digest[4..20].fill(0xAB);
+        assert_eq!(crate::canon::key(&other_digest), Some(key));
+
+        // A different signature, state validation, or program: another key.
+        let other_isg = container(&[(KIND_NATIVE, &native)], &[(FourCC::ISG1, &[1, 2, 3, 5]), (FourCC::PSV0, &[7; 8])]);
+        let other_psv = container(&[(KIND_NATIVE, &native)], &[(FourCC::ISG1, &isg), (FourCC::PSV0, &[8; 8])]);
+        let no_psv = container(&[(KIND_NATIVE, &native)], &[(FourCC::ISG1, &isg)]);
+        let swapped = container(&[(KIND_NATIVE, &native)], &[(FourCC::OSG1, &isg), (FourCC::PSV0, &[7; 8])]);
+        let other_code = xbch(&fssm(&[(HwStage::Ps, &[9, 9, 9, 9])]));
+        let other_program = container(&[(KIND_NATIVE, &other_code)], &[(FourCC::ISG1, &isg), (FourCC::PSV0, &[7; 8])]);
+        let keys = [&other_isg, &other_psv, &no_psv, &swapped, &other_program].map(|c| crate::canon::key(c));
+        for (i, other) in keys.iter().enumerate() {
+            assert!(other.is_some_and(|k| k != key), "variant {i} shares the key");
+            assert!(keys[..i].iter().all(|k| k != other), "variant {i} shares a key with an earlier one");
+        }
+    }
+
+    /// No key where the translation reads more than the key stands for, or
+    /// where there is nothing to translate.
+    #[test]
+    fn canonical_keys_are_left_out_for_compute_mesh_and_garbage() {
+        let compute = xbch(&fssm(&[(HwStage::Cs, &VS_CODE)]));
+        assert_eq!(crate::canon::key(&container(&[(KIND_NATIVE, &compute)], &[])), None);
+        let vertex = xbch(&fssm(&[(HwStage::Vs, &VS_CODE)]));
+        assert!(crate::canon::key(&container(&[(KIND_NATIVE, &vertex)], &[])).is_some());
+        assert_eq!(crate::canon::key(b""), None);
+        assert_eq!(crate::canon::key(b"DXBC but not a container"), None);
+        // A container without a native part, or without a program in it.
+        assert_eq!(crate::canon::key(&crate::dxbc::build(&[(crate::FourCC::ISG1, &[1])])), None);
+        assert_eq!(crate::canon::key(&container(&[(0x07, b"bitcode only")], &[])), None);
+        // A broken blob is the translator's to report.
+        assert_eq!(crate::canon::key(&container(&[(KIND_NATIVE, b"XBCH not a stream")], &[])), None);
     }
 }
