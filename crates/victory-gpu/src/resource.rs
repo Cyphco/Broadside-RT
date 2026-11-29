@@ -668,6 +668,25 @@ pub(crate) fn family(format: u32) -> u32 {
     }
 }
 
+/// Whether the driver refuses a copy between two formats (its message 0x36A,
+/// "formats are incompatible"): false if they are of one family (typed and
+/// typeless alike) or one of the pairs it approves for casting (four-channel
+/// 32-bit float with BC2, BC3, BC5, BC6H or BC7; 16-bit four-channel or
+/// two-channel 32-bit with BC1 or BC4; one 32-bit channel with shared
+/// exponent colour). A mirror of what the runtime's validation checks, and
+/// the one rule the region and whole-resource copies (`crate::list`) and the
+/// close autopsy's report share.
+pub(crate) fn copy_formats_refused(a: u32, b: u32) -> bool {
+    let (fa, fb) = (family(a), family(b));
+    if fa == fb {
+        return false;
+    }
+    // (typeless family, the families it may be cast to or from)
+    const APPROVED: [(u32, &[u32]); 4] = [(1, &[73, 76, 82, 94, 97]), (9, &[70, 79]), (15, &[70, 79]), (39, &[67])];
+    let approved = |x: u32, y: u32| APPROVED.iter().any(|&(wide, narrow)| x == wide && narrow.contains(&y));
+    !(approved(fa, fb) || approved(fb, fa))
+}
+
 /// sRGB formats and their linear twins.
 pub(crate) const SRGB: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
 
@@ -4235,8 +4254,25 @@ pub(crate) fn autopsy_line(this: This) -> String {
     };
     // SAFETY: a plain query of a live resource, which the copy holds.
     let h = unsafe { copy.texture.GetDesc() };
+    // Where the title's memory is (the other lines of the log name textures
+    // by it), the host object, its dimension and layout, how many
+    // subresources it has and the heap it lies in (an error: a reserved
+    // resource).
+    let address = texture_memory(this).map_or(std::ptr::null(), |(at, _)| at);
+    let subresources = u32::from(h.MipLevels.max(1)) * if h.Dimension == windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(h.DepthOrArraySize.max(1)) };
+    // SAFETY: a plain query of a live resource, which the copy holds.
+    let heap = unsafe {
+        let (mut properties, mut flags) = Default::default();
+        copy.texture.GetHeapProperties(Some(&mut properties), Some(&mut flags)).map_or("reserved or none".to_string(), |()| format!("type {}", properties.Type.0))
+    };
+    let placed = format!(
+        "; at {address:?}, host object {:?}, dimension {} layout {} subresources {subresources} (planes not counted), heap {heap}",
+        windows::core::Interface::as_raw(&copy.texture),
+        h.Dimension.0,
+        h.Layout.0
+    );
     format!(
-        "{title}; host {}x{}x{} levels {} format {} samples {} flags {:#x}; base {} grown {} serial {}",
+        "{title}{placed}; host {}x{}x{} levels {} format {} samples {} flags {:#x}; base {} grown {} serial {}",
         h.Width,
         h.Height,
         h.DepthOrArraySize,
@@ -5458,6 +5494,45 @@ mod tests {
         let top = (1u64 << 31) - 3;
         assert!(seen_since(stamp(top + 5), top, top + 10));
         assert!(!seen_since(stamp(top - 1), top, top + 10));
+    }
+
+    /// A BC7 view is a twin of a BC3 texture (same size of block) yet the
+    /// host refuses a copy between them: the twin loop of a region copy must
+    /// tell them apart by family, and copy UNORM and sRGB of one family.
+    #[test]
+    fn block_twins_of_another_family_differ_in_family() {
+        assert_eq!(element(78), element(98));
+        for other in [98, 99, 83, 95, 74] {
+            assert_eq!(element(78), element(other));
+            assert_ne!(family(78), family(other), "{other}");
+        }
+        assert_eq!(family(77), family(78));
+        assert_eq!(family(98), family(99));
+    }
+
+    /// The one rule the copy loops and the autopsy share: a twin of another
+    /// block family is refused (seeded, not copied); one family's typed and
+    /// sRGB formats and the approved casts are copied.
+    #[test]
+    fn copy_formats_refused_by_family_and_approved_pairs() {
+        // BC3 sRGB against BC7 sRGB and UNORM, BC5, BC6H and BC2.
+        for other in [98, 99, 83, 95, 74] {
+            assert!(copy_formats_refused(78, other), "{other}");
+            assert!(copy_formats_refused(other, 78), "{other}");
+        }
+        // The same family (UNORM and sRGB, itself) is copied.
+        for other in [77, 76, 78] {
+            assert!(!copy_formats_refused(78, other), "{other}");
+        }
+        assert!(!copy_formats_refused(98, 99));
+        // The approved casts: float RGBA with BC3, 16-bit RGBA with BC1, one
+        // 32-bit channel with shared exponent colour (41 against 67).
+        assert!(!copy_formats_refused(2, 78));
+        assert!(!copy_formats_refused(10, 71));
+        assert!(!copy_formats_refused(41, 67));
+        assert!(!copy_formats_refused(67, 41));
+        // BC1 against BC4 is not one.
+        assert!(copy_formats_refused(71, 80));
     }
 
     #[test]

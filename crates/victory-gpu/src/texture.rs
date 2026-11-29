@@ -929,12 +929,14 @@ fn let_go_from<T>(
 /// the host, not in title memory, which stays as it was.
 static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
 
+/// Marks `resource` as written by the host; whether it was not marked before.
+fn mark_written(resource: This) -> bool {
+    HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(resource as usize)
+}
+
 /// A host copy or resolve writes `resource`.
 pub(crate) fn host_written(resource: This) {
-    let new = {
-        let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-        set.get_or_insert_with(Default::default).insert(resource as usize)
-    };
+    let new = mark_written(resource);
     // Diagnostics (run 177): where its title memory is, for placed views
     // the title reads that memory through ([`placed_in_host_written`]).
     if new && let Some((at, desc)) = crate::resource::texture_memory(resource) {
@@ -948,6 +950,17 @@ pub(crate) fn host_written(resource: This) {
                 .insert(at as u64, (bytes, words[4], words[6], words[7], words[8], resource as usize));
         }
     }
+}
+
+/// A host copy writes `view`, a resource of a view placed over a title
+/// texture ([`crate::resource::placed_twins`]) that the copy was made into
+/// too. It lies at that texture's address, so [`HOST_WRITTEN_AT`] keeps naming
+/// the texture the title copied into: an entry of the view's own (another
+/// format) would replace it, and a view placed later in the texture's format
+/// would be filled from title memory, or seeded from a view whose own seed
+/// is still pending.
+pub(crate) fn host_written_view(view: This) {
+    mark_written(view);
 }
 
 /// The title memory of textures the host copied into, by address: bytes
@@ -993,8 +1006,14 @@ pub(crate) fn host_written_block_like(address: u64, desc: &[u32; 14]) -> Option<
 /// never from title memory (which the host's copies into `source` did not
 /// reach). Later copies into `source` reach it too (`crate::resource::placed_twins`).
 pub(crate) fn seed_later(view: This, source: This) {
-    SEEDS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(view as usize, source as usize);
-    host_written(view);
+    let first = SEEDS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(view as usize, source as usize).is_none();
+    // (The view lies at the source's address: only the set is marked, so the
+    // address entry keeps naming the source.)
+    host_written_view(view);
+    // One line per view, not one per copy into its source.
+    if !first {
+        return;
+    }
     tracing::info!(view = ?view, source = ?source, "a view over a texture the host copied into takes its levels from it");
 }
 
@@ -1015,18 +1034,25 @@ pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
     };
     const COPY_DEST: u32 = 0x400;
     const COPY_SOURCE: u32 = 0x800;
+    // The entry is gone: a return from here on leaves the view marked written
+    // and never filled, so each says why.
+    let gave_up = |why: &str| {
+        let address = crate::resource::texture_memory(view).map_or(std::ptr::null(), |(at, _)| at);
+        tracing::warn!(?view, ?source, ?address, why, "a view over a texture the host copied into could not take its levels from it: it keeps what it holds");
+        false
+    };
     crate::resource::want_level(view, 0);
     let (Some(to), Some(from), Some(host)) =
         (crate::resource::host_resource(view), crate::resource::host_resource(source), host())
     else {
-        return false;
+        return gave_up("no host copy of the view or the source, or no host");
     };
     // SAFETY: live textures.
     let (of_to, of_from) = unsafe { (to.GetDesc(), from.GetDesc()) };
     let layers = u32::from(of_to.DepthOrArraySize.max(1));
     let (levels_to, levels_from) = (u32::from(of_to.MipLevels.max(1)), u32::from(of_from.MipLevels.max(1)));
     if levels_to > levels_from || layers != u32::from(of_from.DepthOrArraySize.max(1)) {
-        return false;
+        return gave_up("the view has more levels or other layers than the source");
     }
     let mut parts = Vec::new();
     let mut at = 0u64;
@@ -1042,7 +1068,7 @@ pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
             }
             let (fa, fb) = (a.Footprint, b.Footprint);
             if (fa.Width, fa.Height, fa.Depth, fa.RowPitch) != (fb.Width, fb.Height, fb.Depth, fb.RowPitch) {
-                return false;
+                return gave_up("a level has another footprint in the view");
             }
             at = at.next_multiple_of(512);
             a.Offset = at;
@@ -1051,7 +1077,7 @@ pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
             at += u64::from(fa.RowPitch) * u64::from(rows) * u64::from(fa.Depth.max(1));
         }
     }
-    let Some(buffer) = host.uav_buffer(at.max(512)) else { return false };
+    let Some(buffer) = host.uav_buffer(at.max(512)) else { return gave_up("no buffer to copy through") };
     list.keep(&buffer);
     crate::list::ensure_state(list, source, COPY_SOURCE);
     crate::list::ensure_state(list, view, COPY_DEST);

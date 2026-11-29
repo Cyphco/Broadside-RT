@@ -357,6 +357,13 @@ fn describe(streams: &[&[u64]], call: &Call) -> String {
     thin::describe_op(call.op, arguments(streams, call))
 }
 
+/// Whether the driver refuses a copy between two formats
+/// ([`crate::resource::copy_formats_refused`], the rule the copy loops of
+/// `crate::list` decide by too): its message 0x36A, "formats incompatible".
+fn explain_formats(a: u32, b: u32) -> Option<&'static str> {
+    crate::resource::copy_formats_refused(a, b).then_some("formats incompatible")
+}
+
 /// The ways two textures' host descriptions differ that make the driver
 /// refuse a copy of the one into the other (what its validation of a
 /// resource copy compares: dimension, size, levels, format, samples).
@@ -377,14 +384,31 @@ fn explain_copy(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> Vec<&'stati
     if a.MipLevels != b.MipLevels {
         why.push("levels differ");
     }
-    // (A copy takes formats of one family: typed and typeless alike.)
-    if crate::resource::family(a.Format.0 as u32) != crate::resource::family(b.Format.0 as u32) {
+    // (A copy takes formats of one family: typed and typeless alike, or an
+    // approved pair of the driver's.)
+    if explain_formats(a.Format.0 as u32, b.Format.0 as u32).is_some() {
         why.push("format differs");
     }
     if a.SampleDesc.Count != b.SampleDesc.Count {
         why.push("sample counts differ");
     }
     why
+}
+
+/// The size of the level a subresource names: width, height and depth shifted
+/// by the level, and for a block format rounded up to whole blocks (a copy of
+/// a whole level of 2x2 texels takes the 4x4 block, and is no overrun).
+fn level_size(desc: &D3D12_RESOURCE_DESC, sub: u32) -> [u32; 3] {
+    let level = sub % u32::from(desc.MipLevels).max(1);
+    let shrunk = |size: u64| (size >> level.min(63)).max(1).min(u64::from(u32::MAX)) as u32;
+    let three = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    // (`element` reads a format number; the width of a block is 1 for the rest.)
+    let block = crate::resource::element(desc.Format.0 as u32).map_or(1, |(_, w)| w.max(1) as u32);
+    [
+        shrunk(desc.Width).next_multiple_of(block),
+        shrunk(u64::from(desc.Height)).next_multiple_of(block),
+        if three { shrunk(u64::from(desc.DepthOrArraySize)) } else { 1 },
+    ]
 }
 
 /// The ways a copy's place in a texture is refused: a subresource that is not
@@ -402,10 +426,7 @@ fn explain_location(desc: &D3D12_RESOURCE_DESC, sub: u32, extent: Option<[u32; 3
         why.push("subresource >= count");
         return why;
     }
-    let level = sub % levels;
-    let shrunk = |size: u64| (size >> level.min(63)).max(1).min(u64::from(u32::MAX)) as u32;
-    let (width, height) = (shrunk(desc.Width), shrunk(u64::from(desc.Height)));
-    let depth = if three { shrunk(u64::from(desc.DepthOrArraySize)) } else { 1 };
+    let [width, height, depth] = level_size(desc, sub);
     if let Some(extent) = extent {
         if origin[0].saturating_add(extent[0]) > width {
             why.push("box wider than the level");
@@ -447,7 +468,7 @@ fn resources(streams: &[&[u64]], call: &Call, list: Option<&HostList>) -> Vec<St
             lines.push(resource_line("destination", dst, list));
             lines.push(resource_line("source", src, list));
             if let (Some(a), Some(b)) = (crate::resource::host_desc(dst), crate::resource::host_desc(src)) {
-                lines.push(format!("host copies: {:?}", explain_copy(&a, &b)));
+                lines.push(format!("host copies: {:?}; formats: {:?}", explain_copy(&a, &b), explain_formats(a.Format.0 as u32, b.Format.0 as u32)));
             }
         }
         OP_RESOLVE => {
@@ -485,12 +506,20 @@ fn resources(streams: &[&[u64]], call: &Call, list: Option<&HostList>) -> Vec<St
             let extent = source_box.map(|b| [b[3].saturating_sub(b[0]), b[4].saturating_sub(b[1]), b[5].saturating_sub(b[2])]);
             lines.push(resource_line("destination", dst.resource, list));
             lines.push(resource_line("source", src.resource, list));
+            // Without a box the copy takes the whole source subresource, so
+            // its size is what the destination must hold.
+            let copied = extent.or_else(|| {
+                (src.kind == 0).then(|| crate::resource::host_desc(src.resource).map(|desc| level_size(&desc, src.footprint.offset as u32))).flatten()
+            });
             // (A subresource index is carried in the footprint's offset.)
             if dst.kind == 0
                 && let Some(desc) = crate::resource::host_desc(dst.resource)
             {
                 let sub = dst.footprint.offset as u32;
-                lines.push(format!("destination subresource {sub} at {origin:?}, box {extent:?}: {:?}", explain_location(&desc, sub, extent, origin)));
+                lines.push(format!(
+                    "destination subresource {sub} at {origin:?}, box {extent:?}, copies {copied:?}: {:?}",
+                    explain_location(&desc, sub, copied, origin)
+                ));
             }
             if src.kind == 0
                 && let Some(desc) = crate::resource::host_desc(src.resource)
@@ -498,6 +527,58 @@ fn resources(streams: &[&[u64]], call: &Call, list: Option<&HostList>) -> Vec<St
                 let sub = src.footprint.offset as u32;
                 let from = source_box.map_or([0; 3], |b| [b[0], b[1], b[2]]);
                 lines.push(format!("source subresource {sub} from {from:?}, box {extent:?}: {:?}", explain_location(&desc, sub, extent, from)));
+            }
+            // The title's copy as the host takes it: the two formats, and
+            // whether both sides are one host object.
+            if let (Some(a), Some(b)) = (crate::resource::host_desc(dst.resource), crate::resource::host_desc(src.resource)) {
+                lines.push(format!(
+                    "host formats {} and {}: {:?}; one host object: {}",
+                    a.Format.0,
+                    b.Format.0,
+                    explain_formats(b.Format.0 as u32, a.Format.0 as u32),
+                    crate::resource::made_copy(dst.resource).zip(crate::resource::made_copy(src.resource)).is_some_and(|(x, y)| std::sync::Arc::ptr_eq(&x, &y))
+                ));
+            }
+            // Each view placed over the destination before this copy gets the
+            // copy too (`crate::resource::placed_twins`): the subresource the
+            // loop names and what the host says of it, which this line of the
+            // report is the only place to show.
+            if dst.kind == 0
+                && let Some(dst_desc) = crate::resource::host_desc(dst.resource)
+            {
+                let dst_levels = crate::resource::texture_memory(dst.resource).map_or(1, |(_, d)| {
+                    // SAFETY: 56 bytes in the description's layout.
+                    (unsafe { std::ptr::from_ref(&d).cast::<[u32; 14]>().read_unaligned() }[7] >> 16).max(1)
+                });
+                let sub = dst.footprint.offset as u32;
+                let (level, layer) = (sub % dst_levels, sub / dst_levels);
+                for (twin, twin_levels) in crate::resource::placed_twins(dst.resource).into_iter().take(16) {
+                    lines.push(resource_line("twin", twin, list));
+                    // The decisions of the loop in `crate::list`: a twin of
+                    // fewer levels than the destination's level is left out,
+                    // one the host refuses the copy of is seeded at its next
+                    // use, the rest are copied into the same level and layer.
+                    if level >= twin_levels.max(1) {
+                        lines.push(format!("twin (levels {twin_levels}) left out: fewer levels than the level {level}"));
+                        continue;
+                    }
+                    let named = level + layer * twin_levels.max(1);
+                    let Some(desc) = crate::resource::host_desc(twin) else {
+                        lines.push(format!("twin subresource {named}: no host copy made"));
+                        continue;
+                    };
+                    let refused = explain_formats(dst_desc.Format.0 as u32, desc.Format.0 as u32);
+                    if refused.is_some() {
+                        lines.push(format!("twin (levels {twin_levels}) seeded, not copied: formats {} and {}: {refused:?}", dst_desc.Format.0, desc.Format.0));
+                        continue;
+                    }
+                    lines.push(format!(
+                        "twin subresource {named} (levels {twin_levels}) at {origin:?}, copies {copied:?}: {:?}; formats {} and {}",
+                        explain_location(&desc, named, copied, origin),
+                        dst_desc.Format.0,
+                        desc.Format.0
+                    ));
+                }
             }
         }
         BARRIER => {
@@ -1024,6 +1105,32 @@ mod tests {
         (a.Format, b.Format) = (typed, typeless);
         assert!(explain_copy(&a, &b).is_empty());
         b.Format = DXGI_FORMAT(2);
+        assert_eq!(explain_copy(&a, &b), ["format differs"]);
+    }
+
+    /// The driver refuses a copy between block formats of different
+    /// families (a BC3 texture into a BC7 view of it), and takes one family's
+    /// typed and sRGB formats and the pairs it approves.
+    #[test]
+    fn block_families_are_refused_across() {
+        // BC3 sRGB against BC7 sRGB, BC5, BC6H and BC2: refused.
+        for other in [99, 98, 83, 95, 74] {
+            assert!(explain_formats(78, other).is_some(), "{other}");
+            assert!(explain_formats(other, 78).is_some(), "{other}");
+        }
+        // UNORM and sRGB of one family, and itself.
+        assert_eq!(explain_formats(78, 77), None);
+        assert_eq!(explain_formats(98, 99), None);
+        assert_eq!(explain_formats(78, 78), None);
+        // The approved casts: float RGBA with BC3, 16-bit RGBA with BC1,
+        // 32-bit with shared exponent; BC1 against BC4 is not one.
+        assert_eq!(explain_formats(2, 78), None);
+        assert_eq!(explain_formats(10, 71), None);
+        assert_eq!(explain_formats(67, 41), None);
+        assert!(explain_formats(71, 80).is_some());
+        // And the description's way of saying it.
+        let (mut a, mut b) = (texture(256, 9), texture(256, 9));
+        (a.Format, b.Format) = (DXGI_FORMAT(78), DXGI_FORMAT(98));
         assert_eq!(explain_copy(&a, &b), ["format differs"]);
     }
 
