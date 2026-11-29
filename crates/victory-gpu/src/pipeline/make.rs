@@ -2540,6 +2540,7 @@ mod tests {
                 ours: None,
                 #[cfg(windows)]
                 ours_pieces: OnceLock::new(),
+                ours_slots: OnceLock::new(),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
                 #[cfg(windows)]
@@ -3043,6 +3044,7 @@ mod tests {
                 mirror: None,
                 ours: None,
                 ours_pieces: OnceLock::new(),
+                ours_slots: OnceLock::new(),
                 translated: OnceLock::from(Err(String::new())),
                 masked: false,
                 masked_twin: OnceLock::new(),

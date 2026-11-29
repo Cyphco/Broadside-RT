@@ -20,6 +20,8 @@
 // until the first real entry and the dispatch seam exist, the variants, `pick` and `Pick` are used only by the tests
 #![cfg_attr(not(test), allow(dead_code))]
 
+pub(crate) mod places;
+
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
@@ -41,6 +43,8 @@ pub(crate) struct Entry {
     /// The stage of the programs it replaces, as `Shader::stage` spells it.
     pub(crate) stage: &'static str,
     pub(crate) by: Recognise,
+    /// The views and constants its code needs, and where the title's program finds them ([`places`]). Empty for an entry that needs none.
+    pub(crate) slots: &'static [places::Slot],
 }
 
 impl Entry {
@@ -62,6 +66,32 @@ const ENTRIES: &[Entry] = &[
             name: b"CS_OursTestProgram_",
             rule: test_entry_rule,
         },
+        slots: &TEST_SLOTS,
+    },
+];
+
+/// The test entry's slots: an image read and a same-sized image written, each the only entry of its kind in the program.
+#[cfg(test)]
+const TEST_SLOTS: [places::Slot; 2] = [
+    places::Slot {
+        name: "in",
+        kind: places::Kind::Srv,
+        shape: places::Shape::Tex2D,
+        formats: &[],
+        size: places::Size::Any,
+        access: places::Access::Read,
+        keeps: places::Keeps::Frame,
+        at: places::At::Only,
+    },
+    places::Slot {
+        name: "out",
+        kind: places::Kind::Uav,
+        shape: places::Shape::Tex2D,
+        formats: &[],
+        size: places::Size::SameAs(0),
+        access: places::Access::Write,
+        keeps: places::Keeps::Frame,
+        at: places::At::Only,
     },
 ];
 
@@ -85,6 +115,18 @@ const COUNT: usize = ENTRIES.len();
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_OURS").is_some_and(|v| v == "1"))
+}
+
+/// Entry `index` of the registry, if there is one.
+pub(crate) fn entry(index: u8) -> Option<&'static Entry> {
+    ENTRIES.get(usize::from(index))
+}
+
+/// Whether `VICTORY_OURS_TABLES=1` (and the master is on): once per recognised container, at its first bind, one log line lists the entries its program reads (kind, root parameter and place, stride, and the view the title bound there: dimension, format, size), so that the slots of an entry can be written from an ordinary run, without a capture. Read once, on whichever thread asks first.
+pub(crate) fn tables_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    enabled()
+        && *ON.get_or_init(|| std::env::var_os("VICTORY_OURS_TABLES").is_some_and(|v| v == "1"))
 }
 
 /// How the entry's program is chosen, from its switch.
@@ -282,7 +324,18 @@ pub(crate) fn line() {
         .enumerate()
         .map(|(i, e)| {
             let count = RECOGNISED.get(i).map_or(0, |c| c.load(Relaxed));
-            format!("{} {:?}: {} containers", e.name(), mode_of(i), count)
+            let contract = places::summary(i);
+            let contract = if contract.is_empty() {
+                String::new()
+            } else {
+                format!(", {contract}")
+            };
+            format!(
+                "{} {:?}: {} containers{contract}",
+                e.name(),
+                mode_of(i),
+                count
+            )
         })
         .collect();
     let each = each.join(", ");
@@ -309,16 +362,19 @@ mod tests {
                 switch: "VICTORY_OURS_A",
                 stage: "compute",
                 by: Recognise::Name(b"CS_OursNamedA"),
+                slots: &[],
             },
             Entry {
                 switch: "VICTORY_OURS_B",
                 stage: "pixel",
                 by: Recognise::Name(b"PS_OursNamedB"),
+                slots: &[],
             },
             Entry {
                 switch: "VICTORY_OURS_EMPTY",
                 stage: "compute",
                 by: Recognise::Name(b""),
+                slots: &[],
             },
         ]
     }

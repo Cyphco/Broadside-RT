@@ -87,6 +87,9 @@ pub(crate) struct Shader {
     /// The same for a container made from pieces, which holds no names: found on first ask through the book of earlier runs (`ours_entry`).
     #[cfg(windows)]
     ours_pieces: OnceLock<Option<u8>>,
+    /// Its entry's slots matched against its program (`crate::ours::places`), made at its first bind by `ours_outcome`.
+    #[cfg(windows)]
+    ours_slots: OnceLock<crate::ours::places::Outcome>,
     /// Its translation, or why it does not translate ([`Shader::refusal`]).
     #[cfg(windows)]
     translated: OnceLock<Result<Translated, String>>,
@@ -193,6 +196,8 @@ fn shader_made(stage: &'static str, bytes: std::borrow::Cow<[u8]>, find_program:
         ours: crate::ours::known(stage, &bytes),
         #[cfg(windows)]
         ours_pieces: OnceLock::new(),
+        #[cfg(windows)]
+        ours_slots: OnceLock::new(),
         container: bytes.into_owned(),
         #[cfg(windows)]
         translated: OnceLock::new(),
@@ -437,7 +442,6 @@ impl Shader {
     }
 
     /// The registry entry of ours that replaces this program, if there is one (`crate::ours`): the entry its container's bytes gave when it was made, or for a container made from pieces, which holds no names, the entry whose name, or whose rule's verdict, the book of earlier runs has for its program (decided once, on the first ask, which may wait for the book's index as `has_name` does). None everywhere with `VICTORY_OURS` unset. Any thread; after the first ask it is a read.
-    #[allow(dead_code)] // the dispatch seam of a later step is its caller
     pub(crate) fn ours_entry(&self) -> Option<u8> {
         self.ours_entry_by(|| {
             crate::ours::known_in_book(
@@ -446,6 +450,12 @@ impl Shader {
                 |entry| self.program.is_some_and(|p| known::program_ruled(&p, entry)),
             )
         })
+    }
+
+    /// The slots of entry `index` (this program's, from `ours_entry`) matched against its translation `t`, made once on first ask: on the thread that first binds the program (a recording thread). A few comparisons over its used list; no device object and no lock but the `OnceLock`'s.
+    pub(crate) fn ours_outcome(&self, index: u8, t: &Translated) -> &crate::ours::places::Outcome {
+        self.ours_slots
+            .get_or_init(|| crate::ours::places::Outcome::of(index, &crate::ours::places::Facts::of(t), &self.hash))
     }
 
     /// `ours_entry` with the lookup through the book given: `find` runs at most once per shader, and only for a container made from pieces (a program, and no entry from its own bytes); a hit is counted once.
@@ -483,6 +493,7 @@ impl Shader {
                     // the registry replaces compute programs; a pixel twin is a later step's
                     ours: None,
                     ours_pieces: OnceLock::from(None),
+                    ours_slots: OnceLock::new(),
                     translated: OnceLock::new(),
                     masked: true,
                     masked_twin: OnceLock::new(),
@@ -1588,6 +1599,7 @@ mod tests {
             mirror: None,
             ours,
             ours_pieces: std::sync::OnceLock::new(),
+            ours_slots: std::sync::OnceLock::new(),
             translated: std::sync::OnceLock::from(Err(String::new())),
             masked: false,
             masked_twin: std::sync::OnceLock::new(),

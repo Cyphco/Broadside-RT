@@ -2406,6 +2406,7 @@ mod tests {
             mirror: None,
             ours: None,
             ours_pieces: std::sync::OnceLock::new(),
+            ours_slots: std::sync::OnceLock::new(),
         })
     }
 

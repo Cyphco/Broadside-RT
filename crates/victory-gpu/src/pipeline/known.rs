@@ -1301,6 +1301,7 @@ mod tests {
                 mirror: None,
                 ours: None,
                 ours_pieces: OnceLock::new(),
+                ours_slots: OnceLock::new(),
                 translated,
                 masked: false,
                 masked_twin: OnceLock::new(),

@@ -6628,6 +6628,25 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
     true
 }
 
+/// The format the host's view of `texture` has for a title view in `format`
+/// (the title's format word; 0: the view names none): what [`fits`] settles
+/// on for a shader view, or for an unordered one when `unordered` (an sRGB
+/// format becomes its linear one, a typed texture's other family formats its
+/// own, a target's refused format its stand-in), and the texture's own format
+/// where the view names none. `None` where the host refuses the view. Used by
+/// the checks of a program of ours, on the thread that records a dispatch.
+pub(crate) fn view_format(texture: &ID3D12Resource, format: u32, unordered: bool) -> Option<u32> {
+    let mut settled = DXGI_FORMAT(crate::resource::pc_format(format) as i32);
+    if !fits(texture, Some(&mut settled), unordered) {
+        return None;
+    }
+    if settled.0 != 0 {
+        return Some(settled.0 as u32);
+    }
+    // SAFETY: a live resource.
+    Some(unsafe { texture.GetDesc() }.Format.0 as u32)
+}
+
 /// The title's unordered access view of a depth texture, as a view of the
 /// texture's colour twin `twin` ([`crate::resource::Twin`]): the same mip
 /// and slices, in the colour format of the twin's family for a depth or

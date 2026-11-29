@@ -3005,9 +3005,16 @@ impl State {
             if !self.sampler_table(list, stage, compute) {
                 return false;
             }
-            if stage.shader.ambient.is_some() {
+            // A program of ours' entry (`VICTORY_OURS=1`; with it unset this is one load and
+            // None, and nothing below runs) keeps the table starts as ambient's programs do:
+            // the places of its slots are found from them.
+            let ours = (compute && crate::ours::enabled()).then(|| stage.shader.ours_entry()).flatten();
+            if stage.shader.ambient.is_some() || ours.is_some() {
                 self.ambient_tables.clear();
                 self.ambient_tables.extend(made.iter().copied());
+            }
+            if let Some(index) = ours {
+                self.ours_bound(stage, index);
             }
             // What the shader stores through root views and raw addresses is
             // copied back into title memory afterwards.
@@ -5270,6 +5277,108 @@ impl State {
             && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
             && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
     }
+    /// What bind learned about a program of ours: the resolve of its entry's slots against the container's program ([`Shader::ours_outcome`], once, so that its counts and refusals are there before the first dispatch asks for the places) and, with `VICTORY_OURS_TABLES=1`, its tables listed once per container. Called from `bind` on the thread that records the dispatch, after `ambient_tables` holds the table starts this bind made.
+    fn ours_bound(&self, stage: &crate::pipeline::host::Stage, index: u8) {
+        let t = stage.translated();
+        let outcome = stage.shader.ours_outcome(index, t);
+        if !crate::ours::tables_on() {
+            return;
+        }
+        // without a view heap there is nothing to list yet: the container keeps its listing for a later bind
+        let Some(titles) = self.ours_titles() else {
+            return;
+        };
+        if !outcome.first_listing() {
+            return;
+        }
+        let name = crate::ours::entry(index).map_or("?", |e| e.name());
+        let dimension = |d: u32| match d {
+            1 => "buffer".to_owned(),
+            4 => "2D".to_owned(),
+            8 => "3D".to_owned(),
+            9 => "cube".to_owned(),
+            n => format!("dimension {n}"),
+        };
+        // bounded: a program reads some dozens of entries at most
+        let mut text = String::new();
+        for u in t.used.iter().take(64) {
+            let kind = match u.kind {
+                ResourceType::Srv => "srv",
+                ResourceType::Uav => "uav",
+                ResourceType::Cbv => "cbv",
+                ResourceType::Sampler => "sampler",
+                ResourceType::Other(_) => "other",
+            };
+            let at = match u.root {
+                RootType::Table => {
+                    let seen = crate::ours::places::Titles::view(&titles, u.slot, u.table_offset_dwords);
+                    let view = match seen {
+                        Some(s) => format!(
+                            " {} format {} {}",
+                            dimension(s.dimension),
+                            s.format,
+                            s.extent.map_or("size unknown".to_owned(), |e| format!("{}x{}x{}", e[0], e[1], e[2]))
+                        ),
+                        None => " no view".to_owned(),
+                    };
+                    format!("table {}+{}{view}", u.slot, u.table_offset_dwords)
+                }
+                RootType::Descriptor => format!("root view {}", u.slot),
+                other => format!("{other:?} {}", u.slot),
+            };
+            text += &format!("; {kind} {at} stride {}", u.stride);
+        }
+        // the root constants the translation reads, with the values this bind set
+        let mut constants = String::new();
+        for d in t.host.user_data.iter().filter(|d| d.root == RootType::Constants).take(32) {
+            let value = crate::ours::places::Titles::constant(&titles, d.slot, d.dword);
+            constants += &match value {
+                Some(v) => format!("; constant {}+{} = {v:#x}", d.slot, d.dword),
+                None => format!("; constant {}+{} not set", d.slot, d.dword),
+            };
+        }
+        tracing::info!(
+            "our program {name} (container {}): reads {} entries, stores to buffers {}, to textures {}, by address {}{text}{constants}",
+            stage.shader.hash,
+            t.used.len(),
+            t.stores,
+            t.writes,
+            t.stores_by_address
+        );
+    }
+
+    /// The title's compute state as the contract of a program of ours looks at it ([`crate::ours::places::Titles`]): the roots the title set and the table starts of the last bind. None without a view heap bound.
+    fn ours_titles(&self) -> Option<OursTitles<'_>> {
+        let heap = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This).host()).flatten()?;
+        Some(OursTitles { state: self, tables: &self.ambient_tables, count: heap.count() })
+    }
+
+    /// The places block of a dispatch of the program of entry `index` (`Shader::ours_entry` of `p`'s first stage) with `groups` groups, for the twin's root constants; None when the title's own program runs this dispatch, with the reason counted for the entry's line. After `bind(p)`, on the thread that records the dispatch. The views are looked at as the title left them, in the state bind put them in for the title's program, and nothing is moved or copied here. Not lock-free: looking at a view takes what `State::ambient` takes (the views read lock in `descriptor::view`, the per-resource mutex of `host_resource` or `host_copy`, which can make the host copy), with no other lock held by `bind` or `dispatch` at that point.
+    #[allow(dead_code)] // the dispatch seam of the next step is its caller
+    fn ours_places(&self, p: &HostPipeline, index: u8, groups: [u32; 3]) -> Option<[u32; crate::ours::places::DWORDS]> {
+        use crate::ours::places::{Grid, Miss, note_miss, places};
+        let miss = |why: Miss| {
+            note_miss(index, why);
+            None
+        };
+        let (Some(stage), Some(entry)) = (p.stages.first(), crate::ours::entry(index)) else {
+            return miss(Miss::Unresolved);
+        };
+        let t = stage.translated();
+        let Ok(resolved) = &stage.shader.ours_outcome(index, t).resolved else {
+            return miss(Miss::Unresolved);
+        };
+        let Some(titles) = self.ours_titles() else {
+            return miss(Miss::NoView);
+        };
+        // a program that does not say its group size cannot have a size checked against its groups
+        let grid = Grid { groups, threads: t.threads.unwrap_or([0; 3]) };
+        match places(entry.slots, resolved, &grid, &titles) {
+            Ok(block) => Some(block),
+            Err(why) => miss(why),
+        }
+    }
+
 
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
@@ -8749,6 +8858,85 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
         Some(budget) if budget >= 20 * GIB => 384 * MIB,
         Some(budget) if budget > 12 * GIB => 256 * MIB,
         _ => 192 * MIB,
+    }
+}
+
+/// The title's compute state as a program of ours' contract looks at it. Borrowed for one dispatch (or one listing), on the thread that records it; reads the title's descriptor slot straight from title memory, as `descriptor::view` does everywhere, then takes the views read lock and, for a texture, the resource's `host.made` mutex (it can make the host copy); the same locks as `State::ambient`, none held around the call.
+struct OursTitles<'a> {
+    state: &'a State,
+    /// The tables the last bind made afresh: root parameter, bytes into the view heap (`State::ambient_tables`).
+    tables: &'a [(u8, u32)],
+    /// Descriptors in the host's view heap.
+    count: u32,
+}
+
+impl crate::ours::places::Titles for OursTitles<'_> {
+    /// The view at `dword` of the table at root parameter `root`, as `State::ambient` finds one: the title's view record (a placed texture as its host texture), the host resource's description, and the index in the host's view heap that the shader's `ResourceDescriptorHeap[]` takes, from the table's start in that heap.
+    fn view(&self, root: u8, dword: u32) -> Option<crate::ours::places::Seen> {
+        use crate::ours::places::{Kind, Seen, heap_index};
+        let Some(Root::Table(table)) = self.state.roots_ref(true).get(usize::from(root)) else {
+            return None;
+        };
+        let view = crate::descriptor::view(table.checked_add(u64::from(dword) * 4)?)?;
+        let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+        // a table made afresh for this bind starts where the bind put it; any other where the title's own does
+        let start = match self.tables.iter().find(|m| m.0 == root) {
+            Some(m) => m.1,
+            None => self.state.user_value(true, root, RootType::Table, 0),
+        };
+        let index = heap_index(start, dword, self.count)?;
+        let (kind, resource, desc) = match view {
+            View::Constant(_, size) => {
+                return Some(Seen { index, kind: Kind::Cbv, dimension: 0, format: 0, extent: Some([u64::from(size), 1, 1]) });
+            }
+            View::Shader(r, d) => (Kind::Srv, r, d),
+            View::Unordered(r, _, d) => (Kind::Uav, r, d),
+            // a buffer view of memory the title placed: no resource object, the size is the resource description's width
+            View::Placed(unordered, resource, d) if resource[0] == 1 => {
+                let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+                return Some(crate::ours::places::buffer_seen(index, if unordered { Kind::Uav } else { Kind::Srv }, d[0], len));
+            }
+            View::Placed(..) | View::Sampler(_) | View::ConsoleSampler(_) => return None,
+        };
+        let this = resource as This;
+        // a title buffer has no host texture (`host_resource` is None for buffers): its size is its memory's
+        if let Some((_, len)) = crate::resource::buffer_bytes(this) {
+            return Some(crate::ours::places::buffer_seen(index, kind, desc.map_or(0, |w| w[0]), len));
+        }
+        // a texture: the host copy (asking is a use, as for the title's own dispatch)
+        let copy = crate::resource::host_copy(this)?;
+        let host = &copy.texture;
+        // SAFETY: a live resource, held by `copy`.
+        let d = unsafe { host.GetDesc() };
+        let unordered = kind == Kind::Uav;
+        // the view's own dimension where it names one, else the one D3D12 gives the resource's default view
+        let dimension = match (desc.map(|w| w[1]).filter(|&n| n != 0), d.Dimension) {
+            (Some(n), _) => n,
+            (None, D3D12_RESOURCE_DIMENSION_TEXTURE2D) => {
+                crate::ours::places::default_dimension(false, u32::from(d.DepthOrArraySize), d.SampleDesc.Count)
+            }
+            (None, D3D12_RESOURCE_DIMENSION_TEXTURE3D) => crate::ours::places::default_dimension(true, 1, 1),
+            _ => return None,
+        };
+        // the format the host's view has, which is not always the title's; 0 where the host refuses the view
+        let format = crate::descriptor::host::view_format(host, desc.map_or(0, |w| w[0]), unordered).unwrap_or(0);
+        // what the view covers: from its first level on, counted from the level the host copy begins at
+        let extent = crate::ours::places::texture_extent(
+            dimension,
+            unordered,
+            desc.as_ref(),
+            copy.base,
+            [d.Width, u64::from(d.Height), u64::from(d.DepthOrArraySize)],
+        );
+        Some(Seen { index, kind, dimension, format, extent })
+    }
+
+    /// Dword `dword` of the root constants the title set at root parameter `root`: unlike `State::user_value`, a root the title did not set is None and not 0.
+    fn constant(&self, root: u8, dword: u32) -> Option<u32> {
+        match self.state.roots_ref(true).get(usize::from(root)) {
+            Some(Root::Constants(c)) => c.get(dword as usize).copied(),
+            _ => None,
+        }
     }
 }
 
