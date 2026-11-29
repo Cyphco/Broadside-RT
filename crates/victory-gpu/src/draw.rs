@@ -3439,7 +3439,7 @@ impl State {
         } else {
             let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
             let Some(index) = host.dynamic(1).or_else(|| unparked_room(key.0, host, 1)).or_else(|| {
-                crate::host::settle_for_fence();
+                crate::host::settle_for_tables();
                 host.dynamic(1)
             }) else {
                 return false;
@@ -3515,7 +3515,7 @@ impl State {
         } else {
             let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
             let Some(index) = host.dynamic(1).or_else(|| unparked_room(key.0, host, 1)).or_else(|| {
-                crate::host::settle_for_fence();
+                crate::host::settle_for_tables();
                 host.dynamic(1)
             }) else {
                 return false;
@@ -3727,7 +3727,7 @@ impl State {
             let need_settle = host.needs_gpu_settle_for_bake();
             if need_settle {
                 settled = true;
-                crate::host::settle_for_fence();
+                crate::host::settle_for_bake();
             }
             flipped += host.texture_views_remade();
             flipped += host.texture_slots_flip();
@@ -4117,7 +4117,7 @@ impl State {
                 // flights may still be writing (colour noise on skin). Settle
                 // them once first. `VICTORY_BAKE_SETTLE=0`: not.
                 if bake_settle() {
-                    crate::host::settle_for_fence();
+                    crate::host::settle_for_bake();
                 }
                 crate::texture::BAKING.set(exact);
                 self.flush_for_bake(bake_list, host, Some(&mut sync));
@@ -4160,7 +4160,7 @@ impl State {
                     gpu.execute_sync_internal(bake_list);
                     bake_list.reset();
                 } else if !sync.publish.is_empty() {
-                    crate::host::settle_for_fence();
+                    crate::host::settle_for_bake();
                 }
                 for (index, handle, key) in sync.publish {
                     let _ = host.publish_uploaded_slot(index, handle, key);
@@ -4363,6 +4363,10 @@ impl State {
         let baking = crate::texture::BAKING.get();
         let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
         let frame_pass = !required && !baking && sync.is_none();
+        // `VICTORY_STREAM_PACE=1`: the slots that already show their texture are served after the
+        // others and within a share of the pass's time (`crate::stream_pace`). Never for a bake,
+        // which samples its inputs at once and cannot be retried.
+        let paced = frame_pass && crate::stream_pace::on();
         static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
         let pressured = crate::residency::pressured();
@@ -4414,7 +4418,11 @@ impl State {
         }
         // (And what the queue knew of each, `known`: see `Tells`.)
         let (mut due, mut known, census) =
-            before(2, || host.texture_slots_due_known(frame, if baking { 1 << 16 } else { 4096 }));
+            before(2, || {
+                // (Ahead slots the last pass left waiting are still in the queue: more are
+                // taken, so that they do not push out the slots behind them.)
+                host.texture_slots_due_known(frame, if baking { 1 << 16 } else { 4096 + crate::stream_pace::left_waiting(paced) })
+            });
         // (Those that are due later after all that are due.)
         let on_time = due.len();
         if baking {
@@ -4509,6 +4517,28 @@ impl State {
             }
             _ => span,
         };
+        // Urgent and ahead, when paced. A slot that shows nothing of its texture yet is urgent: a
+        // draw that picks it by index shows the neutral texture until it is served. One that
+        // already shows this very texture (`texture_slot_made_from`: the test for "late" below)
+        // only has an update due, and is ahead. Urgent slots go first in the order they had, and
+        // the loop gives the ahead ones a share of the span. Copies: none; the split reads 12
+        // bytes of the title's descriptor slot and one atomic per due slot, and it is timed apart
+        // and before `began`, so that the urgent slots keep the whole of the span.
+        let mut first_ahead = usize::MAX;
+        let mut sorting = std::time::Duration::ZERO;
+        if paced {
+            let sorted = std::time::Instant::now();
+            let pairs: Vec<_> = std::mem::take(&mut due).into_iter().zip(std::mem::take(&mut known)).collect();
+            let (pairs, at) = crate::stream_pace::split(pairs, |&((index, _), _)| {
+                heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle))
+            });
+            (due, known) = pairs.into_iter().unzip();
+            first_ahead = at;
+            sorting = sorted.elapsed();
+        }
+        let ahead_total = if paced { due.len() - first_ahead } else { 0 };
+        let ahead_span = if paced { crate::stream_pace::ahead_span(span, crate::stream_pace::share()) } else { span };
+        let lifted = paced && crate::stream_pace::lifted(frame, crate::stream_pace::streak_from());
         let began = std::time::Instant::now();
         HEAP_TEXTURE_REST[7].fetch_add(began.duration_since(entered).as_nanos() as u64, Ordering::Relaxed);
         // The frame's pass, the early one, or the one before a bake.
@@ -4524,12 +4554,40 @@ impl State {
         let mut served = true;
         let mut tells = Tells { host, told: Vec::with_capacity(Tells::BATCH), rechecks: Vec::new() };
         use crate::descriptor::host::Told;
-        for ((index, write), knew) in due.into_iter().zip(known) {
-            let at_time = began.elapsed() > span;
+        // What the paced pass did, for `crate::stream_pace::pass_done`: slots reached by class,
+        // when the first ahead slot was reached, and whether the ahead share stopped the pass.
+        let (mut urgent_taken, mut ahead_taken) = (0u64, 0u64);
+        let mut ahead_began: Option<std::time::Instant> = None;
+        let mut urgent_took = std::time::Duration::ZERO;
+        let mut at_share = false;
+        for (position, ((index, write), knew)) in due.into_iter().zip(known).enumerate() {
+            let is_ahead = position >= first_ahead;
+            if position == first_ahead {
+                urgent_took = began.elapsed();
+                ahead_began = Some(std::time::Instant::now());
+            }
+            // A lifted pass serves one ahead slot whatever the time, and may run a little over
+            // the span for the ahead ones (`stream_pace::BOUND_FRAMES`).
+            let at_time = if is_ahead && lifted {
+                position != first_ahead && began.elapsed() > span + crate::stream_pace::RESERVE
+            } else {
+                began.elapsed() > span
+            };
             if at_time || SPENT.load(Ordering::Relaxed) >= bytes_at_most {
                 HEAP_TEXTURE_PASSES[if at_time { 6 } else { 7 }].fetch_add(1, Ordering::Relaxed);
                 served = false;
                 break;
+            }
+            // Ahead slots have their share of the span and no more; the rest stay due, untouched.
+            if is_ahead && !lifted && ahead_began.is_some_and(|from| from.elapsed() > ahead_span) {
+                at_share = true;
+                served = false;
+                break;
+            }
+            if is_ahead {
+                ahead_taken += 1;
+            } else {
+                urgent_taken += 1;
             }
             let mark = if queue_batch() { host.texture_slot_write(index) } else { None };
             if !baking && sync.is_none() && mark == Some(0) {
@@ -5064,8 +5122,24 @@ impl State {
                 None => Told::Done(again),
             });
         }
+        // The paced pass's account, of the loop alone (not of the tells below).
+        let loop_took = began.elapsed();
+        let ahead_took = ahead_began.map_or(std::time::Duration::ZERO, |from| from.elapsed());
         // Told before anything after the loop looks at the queue.
         tells.flush();
+        if paced {
+            crate::stream_pace::pass_done(crate::stream_pace::Ended {
+                frame,
+                urgent: urgent_taken,
+                ahead: ahead_taken,
+                left: (ahead_total as u64).saturating_sub(ahead_taken),
+                urgent_ns: if ahead_began.is_some() { urgent_took } else { loop_took }.as_nanos() as u64,
+                ahead_ns: ahead_took.as_nanos() as u64,
+                sorting_ns: sorting.as_nanos() as u64,
+                stopped: at_share,
+                lifted,
+            });
+        }
         if sync.is_none() && baking && served {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
         }
@@ -6553,7 +6627,7 @@ impl State {
                 continue;
             }
             let Some(first) = host.dynamic(n).or_else(|| unparked_room(heap_key.0, host, n)).or_else(|| {
-                crate::host::settle_for_fence();
+                crate::host::settle_for_tables();
                 host.dynamic(n)
             }) else {
                 // No room, but another list made a table of the same

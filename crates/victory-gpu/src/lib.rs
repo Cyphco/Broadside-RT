@@ -158,6 +158,8 @@ pub mod start_notice;
 pub mod streamline;
 #[cfg(windows)]
 pub mod upscale_fallback;
+#[cfg(windows)]
+mod stream_pace;
 mod switch;
 mod heap;
 mod hot;

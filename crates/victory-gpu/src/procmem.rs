@@ -24,7 +24,14 @@
 //! there; the process heaps' retained free blocks can be asked for with
 //! `VICTORY_PROCESS_HEAPS=1` (it walks the process heaps, which takes their
 //! locks: off by default). The walk runs on a thread of its own, so a slow
-//! one holds up no frame; `VICTORY_PROCESS_MEMORY=0` leaves the line out.
+//! one holds up no frame, but it takes the address space's lock for 525 to
+//! 716 ms of walking some 92,000 regions, which the write watch's protection
+//! changes and the title's mapping changes need too: the seconds that carry
+//! it had about 2.1 frames over 50 ms a second against 1.2 in the others (one
+//! run). So it is made once a minute, every twelfth of the frame-rate line's
+//! five-second parts and the first one included; `VICTORY_PROCESS_MEMORY=n`
+//! makes it every n-th part (`1` is every five seconds) and `0` leaves the
+//! line out.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
@@ -191,18 +198,40 @@ fn heaps() -> (u64, u64, usize) {
     }
 }
 
-/// Whether the line is made (`VICTORY_PROCESS_MEMORY=0`: not).
-fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PROCESS_MEMORY").is_none_or(|v| v != "0"))
+/// Every how many five-second parts the line is made, and 0 for never: what
+/// `VICTORY_PROCESS_MEMORY` says (`value`, unset is `None`). Unset or not a
+/// number is every 12th (a minute); `0` is off; `n` is every n-th.
+fn every_of(value: Option<&str>) -> u64 {
+    match value {
+        None => 12,
+        Some(v) => v.trim().parse().unwrap_or(12),
+    }
 }
 
-/// Starts the line on a thread of its own; called with the frame-rate
-/// line's five-second part. A walk still running when the next is due is
-/// not doubled.
+/// [`every_of`] for this run, read once.
+fn every() -> u64 {
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| every_of(std::env::var("VICTORY_PROCESS_MEMORY").ok().as_deref()))
+}
+
+/// Whether call number `calls` (from 0) of [`line`] makes the line, with one
+/// made every `every` calls ([`every_of`]): the first call always, none for 0.
+fn walk_due(calls: u64, every: u64) -> bool {
+    every != 0 && calls.is_multiple_of(every)
+}
+
+/// Starts the line on a thread of its own when one is due ([`walk_due`]);
+/// called with the frame-rate line's five-second part. A walk still running
+/// when the next is due is not doubled.
 pub(crate) fn line() {
     static WALKING: AtomicBool = AtomicBool::new(false);
-    if !on() || WALKING.swap(true, Relaxed) {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    let every = every();
+    if every == 0 {
+        return;
+    }
+    // counted by the calls, not by the walks, so a skipped part still moves on
+    if !walk_due(CALLS.fetch_add(1, Relaxed), every) || WALKING.swap(true, Relaxed) {
         return;
     }
     let started = std::thread::Builder::new().name("victory-process-memory".into()).spawn(|| {
@@ -301,6 +330,25 @@ mod tests {
 
     fn region(base: usize, size: u64, kind: Kind) -> Region {
         Region { base, size, kind }
+    }
+
+    #[test]
+    fn the_cadence_follows_the_switch() {
+        assert_eq!(every_of(None), 12);
+        assert_eq!(every_of(Some("0")), 0);
+        assert_eq!(every_of(Some("1")), 1);
+        assert_eq!(every_of(Some("6")), 6);
+        assert_eq!(every_of(Some("x")), 12);
+    }
+
+    #[test]
+    fn a_walk_is_due_on_the_first_call_and_every_nth() {
+        assert!(walk_due(0, 12));
+        assert!(walk_due(12, 12));
+        assert!(!walk_due(1, 12));
+        assert!(!walk_due(11, 12));
+        assert!((0..50).all(|n| !walk_due(n, 0)));
+        assert!((0..50).all(|n| walk_due(n, 1)));
     }
 
     #[test]

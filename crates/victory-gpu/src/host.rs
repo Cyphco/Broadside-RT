@@ -6249,6 +6249,27 @@ pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
 }
 
+/// How often a blocking fence settle was asked for by the layer's own recording, by caller:
+/// [0] a draw whose descriptor table found no free dynamic slots in a row
+/// ([`settle_for_tables`]), [1] a bake that needs the flights landed ([`settle_for_bake`]). Both
+/// are counted by the lines as "a blocking fence wait" ([`WHY_FENCE`]) with the title's own
+/// fence waits; these tell the callers apart. Growing, read by `long_frame`.
+pub(crate) static FENCE_BY: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// [`settle_for_fence`] for a draw that has no dynamic descriptor slots to use. On the thread
+/// that records the draw.
+pub(crate) fn settle_for_tables() {
+    FENCE_BY[0].fetch_add(1, Ordering::Relaxed);
+    settle_for_fence();
+}
+
+/// [`settle_for_fence`] for a bake that reads what flights in the air may still write. On the
+/// thread that records the bake.
+pub(crate) fn settle_for_bake() {
+    FENCE_BY[1].fetch_add(1, Ordering::Relaxed);
+    settle_for_fence();
+}
+
 /// Resets the host lists of settled flights and keeps them for reuse, as
 /// a queue does for the lists it ran (`crate::list::recycle`).
 fn land() {
@@ -15548,6 +15569,9 @@ impl Meter {
         crate::hot::presented(elapsed_frame.as_secs_f32() * 1000.0);
         // The counters of the frame that ended, before the frame-rate line below empties any.
         if interval.is_some() {
+            // (the pacing's share for the coming frame first: the long-frame line says what its
+            // passes did in this one)
+            crate::stream_pace::present(elapsed_frame.as_secs_f64() * 1000.0);
             self.long.present(elapsed_frame.as_secs_f64() * 1000.0);
         }
         self.last = now;
@@ -15615,6 +15639,7 @@ impl Meter {
         crate::shadow::exact_line(frames);
         crate::descriptor::sync_line(frames);
         crate::descriptor::host::log_dynamic(frames);
+        crate::stream_pace::line(frames);
         crate::device::log_pieces();
         late_line(frames);
         crate::queue::behind_line(frames);

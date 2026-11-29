@@ -75,7 +75,11 @@ const DONE_AT: usize = 2;
 const REMAP_AT: usize = 5;
 /// `crate::watch::READ_WAITED`, 4 places.
 const READ_AT: usize = 8;
-const GROWING: usize = 12;
+/// `super::FENCE_BY`, 2 places: the fence settles for a refused descriptor table and for a bake.
+const FENCE_AT: usize = 12;
+/// `crate::loading::DSTORAGE_NOTICED`, 2 places.
+const NOTICED_AT: usize = 14;
+const GROWING: usize = 16;
 
 /// The parts of the submitting thread's work, as the frame-rate line adds them up: its place in
 /// [`SPLIT`] and the name.
@@ -156,6 +160,12 @@ impl Reading {
         for (i, n) in crate::watch::READ_WAITED.iter().enumerate() {
             r.growing[READ_AT + i] = n.load(Relaxed);
         }
+        for (i, n) in super::FENCE_BY.iter().enumerate() {
+            r.growing[FENCE_AT + i] = n.load(Relaxed);
+        }
+        for (i, n) in crate::loading::DSTORAGE_NOTICED.iter().enumerate() {
+            r.growing[NOTICED_AT + i] = n.load(Relaxed);
+        }
         r
     }
 
@@ -203,6 +213,15 @@ fn describe(n: u64, ms: f64, usual: f64, d: &Reading, more: u32) -> String {
     if !reasons.is_empty() {
         let _ = write!(s, " ({})", reasons.join(", "));
     }
+    // of the fence settles, the ones the layer asked for itself (the rest are the title's)
+    if g[FENCE_AT] > 0 || g[FENCE_AT + 1] > 0 {
+        let _ = write!(
+            s,
+            "; of the fence settles {} for a refused descriptor table and {} before a bake",
+            g[FENCE_AT],
+            g[FENCE_AT + 1]
+        );
+    }
     let _ = write!(
         s,
         "; the card had nothing of ours queued {:.1} ms, {:.1} ms of that while the submitting thread worked; the line's thread \
@@ -216,7 +235,7 @@ fn describe(n: u64, ms: f64, usual: f64, d: &Reading, more: u32) -> String {
     );
     let _ = write!(
         s,
-        "; textures picked by index uploaded {} ({:.1} MB); storage finished {} requests, {:.1} MB, {:.1} ms of its workers; \
+        "; textures picked by index uploaded {} ({:.1} MB); storage finished {} requests, {:.1} MB, {:.1} ms of its workers, and its notices were {} and took {:.1} ms of them; \
          title memory changed {} times, waiting {:.1} ms for the lock (readers in place and other changes) and holding \
          {:.1} ms; {} reads under the lock met a change and waited {:.1} ms, and {} reads in place retried after a change \
          and waited {:.1} ms",
@@ -225,6 +244,8 @@ fn describe(n: u64, ms: f64, usual: f64, d: &Reading, more: u32) -> String {
         g[DONE_AT],
         g[DONE_AT + 1] as f64 / 1e6,
         g[DONE_AT + 2] as f64 / 1e6,
+        g[NOTICED_AT],
+        g[NOTICED_AT + 1] as f64 / 1e6,
         g[REMAP_AT],
         g[REMAP_AT + 1] as f64 / 1e6,
         g[REMAP_AT + 2] as f64 / 1e6,
@@ -233,6 +254,7 @@ fn describe(n: u64, ms: f64, usual: f64, d: &Reading, more: u32) -> String {
         g[READ_AT + 2],
         g[READ_AT + 3] as f64 / 1e6,
     );
+    crate::stream_pace::describe_frame(&mut s);
     if more > 0 {
         let _ = write!(s, "; {more} more long frames since the last of these lines were not written");
     }
@@ -421,5 +443,24 @@ mod tests {
         let line = describe(100, 80.0, 30.0, &d, 2);
         assert!(line.contains(&format!("worked {work:.1} ms")));
         assert!(line.contains("2 more long frames"));
+    }
+
+    #[test]
+    fn the_fence_callers_and_the_notices_are_said() {
+        let mut d = Reading { emptied: [0; EMPTIED], growing: [0; GROWING] };
+        d.emptied[SPLIT_AT + 2] = 4_000_000;
+        // none: no clause for the callers
+        assert!(!describe(1, 80.0, 30.0, &d, 0).contains("fence settles"));
+        d.growing[FENCE_AT] = 3;
+        d.growing[FENCE_AT + 1] = 1;
+        d.growing[NOTICED_AT] = 7;
+        d.growing[NOTICED_AT + 1] = 14_000_000;
+        let line = describe(1, 80.0, 30.0, &d, 0);
+        assert!(line.contains("of the fence settles 3 for a refused descriptor table and 1 before a bake"), "{line}");
+        assert!(line.contains("its notices were 7 and took 14.0 ms of them"), "{line}");
+        // the parts still add up to the work
+        let (parts, work) = work_parts(&d);
+        assert_eq!(parts.iter().sum::<f64>(), work);
+        assert!(line.contains(&format!("worked {work:.1} ms")));
     }
 }
