@@ -40,7 +40,7 @@ use super::{
     QueryVector, Ray, RayDesc, Shape, Term, UNASSISTED, V, flags, pred, rt_count,
 };
 use crate::bvh;
-use crate::emit::shader::{RT_SEAL_AT, candidate, ray_flags};
+use crate::emit::shader::{RT_PLACES_AT, RT_SEAL_AT, candidate, ray_flags};
 use crate::resource::Site;
 
 #[cfg(test)]
@@ -59,6 +59,39 @@ pub(in crate::emit) fn seal_at() -> u32 {
     }
     RT_SEAL_AT
 }
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`places_at`], for its thread only: the byte of the
+    /// leaves' view the table of places begins at.
+    pub(in crate::emit) static TEST_PLACES_AT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// The byte of the leaf tables' buffer the tables of places begin at
+/// ([`RT_PLACES_AT`]), or a test's choice ([`TEST_PLACES_AT`]).
+pub(in crate::emit) fn places_at() -> u32 {
+    #[cfg(test)]
+    if let Some(at) = TEST_PLACES_AT.get() {
+        return at;
+    }
+    RT_PLACES_AT
+}
+
+/// The counts a lane walk left to the title's own walk at its first step is
+/// told by, `nat_advance`'s reason 1 to 11 in order (reason 0 is none).
+const OWN_COUNTS: [u32; 11] = [
+    rt_count::OWN_PROCEDURAL,
+    rt_count::OWN_UNMAPPED,
+    rt_count::OWN_NAMED_LOW,
+    rt_count::OWN_NAMED_OTHER,
+    rt_count::OWN_NAMED_NONE,
+    rt_count::OWN_ROOT,
+    rt_count::OWN_NO_TABLE,
+    rt_count::OWN_ENTRY_OUT,
+    rt_count::OWN_NO_ENTRY,
+    rt_count::OWN_NOT_ELEMENT,
+    rt_count::OWN_OTHER_LEAF,
+];
 
 #[cfg(test)]
 thread_local! {
@@ -82,6 +115,9 @@ pub(super) struct Native {
     pub(super) card: bool,
     /// `check-native`: the counts.
     pub(super) check: Option<HardwareCheck>,
+    /// `VICTORY_RT_HW_PLACES`: the resolve finds the title's instance node by
+    /// the table of places ([`super::RAY_QUERY_PLACES`]).
+    pub(super) places: bool,
 }
 
 impl<'a> Lower<'a> {
@@ -106,6 +142,7 @@ impl<'a> Lower<'a> {
             made,
             card: hw.card,
             check: made.check,
+            places: hw.places,
         })
     }
 
@@ -505,7 +542,7 @@ impl<'a> Lower<'a> {
             phi
         });
         self.cur = step;
-        let (outcome, candidate_index, reason) = self.nat_advance(w, site);
+        let (outcome, candidate_index, reason, moved) = self.nat_advance(w, site);
         let s = self.cur;
         let found = self.nat_is(s, outcome, 1);
         let nothing = self.nat_is(s, outcome, 0);
@@ -567,7 +604,7 @@ impl<'a> Lower<'a> {
         if let (Some(check), Some(p_trace), Some(reason)) = (w.check, p_trace, reason) {
             // A lane that left the walk at this step: at a later step, or at the
             // first one, where `nat_advance`'s reason says which link failed
-            // (1 to 8, `rt_count::OWN_PROCEDURAL` on). Exclusive: one count
+            // (1 to 11, `OWN_COUNTS`). Exclusive: one count
             // for each lane walk left, so they add up to NAT_OWN.
             let later = self.nat_not(s, p_trace);
             let later = self.nat_and(s, anomaly, later);
@@ -577,10 +614,15 @@ impl<'a> Lower<'a> {
                 (rt_count::NAT_OWN, anomaly),
                 (rt_count::OWN_LATER, later),
             ];
-            for n in 1..=8 {
-                let is = self.nat_is(s, reason, n);
+            for (n, count) in OWN_COUNTS.into_iter().enumerate() {
+                let is = self.nat_is(s, reason, n as u32 + 1);
                 let is = self.nat_and(s, first, is);
-                counts.push((rt_count::OWN_PROCEDURAL + n - 1, is));
+                counts.push((count, is));
+            }
+            // (with places: the resolved lanes whose node is not at their own index)
+            if let Some(moved) = moved {
+                let moved = self.nat_and(s, found, moved);
+                counts.push((rt_count::PLACE_MOVED, moved));
             }
             self.hw_count(check, &counts);
         }
@@ -638,10 +680,13 @@ impl<'a> Lower<'a> {
     /// only ever a branch condition (`Shader::proceed`). In `check-native` a
     /// third value says, for an anomaly, which link failed: 0 none, 1 a
     /// procedural candidate, then the first that held of the resolve's
-    /// ([`Resolved::why`]): 2 a page with no copy, 3 not at the root, 4 no
-    /// table, 5 outside the table's prefix, 6 no entry, 7 not an element,
-    /// 8 another leaf.
-    pub(super) fn nat_advance(&mut self, w: Native, site: Site) -> (V, V, Option<V>) {
+    /// ([`Resolved::why`]): 2 a page with no copy, 3 the node names the index
+    /// in its low 16 bits only, 4 it names another instance, 5 it names none,
+    /// 6 not at the root, 7 no table, 8 outside the table's prefix, 9 no entry,
+    /// 10 not an element, 11 another leaf. With places in `check-native` a
+    /// fourth says whether the candidate's instance node was found at a place
+    /// other than its own index.
+    pub(super) fn nat_advance(&mut self, w: Native, site: Site) -> (V, V, Option<V>, Option<V>) {
         let q = w.n.query;
         let (step, cand, tri, resolve, out) = (
             self.s.m.new_block(),
@@ -668,6 +713,8 @@ impl<'a> Lower<'a> {
         self.s.m.terminate(tri, Term::CondBr(passed, step, resolve));
         // The candidate against the title's own structure.
         self.cur = resolve;
+        // (with places, the top-level slot the trace stored: the table's row)
+        let places = w.places.then(|| self.s.m.load(resolve, w.made.slot));
         let at = [
             self.s.m.load(resolve, w.n.head[0]),
             self.s.m.load(resolve, w.n.head[1]),
@@ -684,8 +731,9 @@ impl<'a> Lower<'a> {
             leaf,
             triangle,
             why,
+            moved,
             ..
-        } = self.hw_resolve(w.kept, q, at, None, HitOf::Candidate, true, w.check.is_some());
+        } = self.hw_resolve(w.kept, q, at, None, HitOf::Candidate, true, w.check.is_some(), places);
         // `check-native` with the mask asked for: whether the recognised mask
         // would have hidden this instance from the trace, from the mask byte
         // of its node (dword 12, bits 31:24) read through title memory as the
@@ -759,8 +807,14 @@ impl<'a> Lower<'a> {
                 .set_phi(reason, vec![(none, step), (procedural, cand), (code, e)]);
             reason
         });
+        let moved = moved.map(|moved| {
+            let (i1, never) = (self.s.t.i1, self.s.m.bool(false));
+            let phi = self.s.m.phi(out, i1);
+            self.s.m.set_phi(phi, vec![(never, step), (never, cand), (moved, e)]);
+            phi
+        });
         self.cur = out;
-        (outcome, candidate_index, reason)
+        (outcome, candidate_index, reason, moved)
     }
 
     /// Check native, in the current block of a triangle test (`own`, the

@@ -1185,6 +1185,35 @@ entered that the recognised mask would have hidden) only when the mask was
 asked for, through the lane's `hidden` variable. Without the switch,
 `check-native` emits no `MASK_WRONG` count and it reads 0.
 
+#### The places, `VICTORY_RT_HW_PLACES=1` (off by default, read once with `asked_for!`)
+
+The resolve of a candidate reads the title's instance node at
+`elements + 128 * CandidateInstanceIndex` and requires its dword 28 to hold the
+index. In the 164815 run that held for 0.05 to 0.27 % of the candidates, so
+the title's instance nodes are not at the place of their records (or dword 28
+holds a 16-bit name). With the switch, in the native modes alone, the host
+makes a table of places for each top level built on the card, after the
+title's own build of it and before any walk: dword `q` of slot `s`'s table is
+the place `j` of the instance node whose dword 28 holds `q` in its low 16 bits,
+`NO_LEAF` for none (`rt_leaves.rs`, `Places`, `places_reference`). The resolve
+then reads the node at `elements + 128 * places[slot][index]`, requires the
+place to be below the header's count and the node's dword 28 to name the index
+in its low 16 bits, and hands the title that node's pointer. Our top level and
+its records pass are unchanged: instance `r` is still the title's record `r`.
+
+Where the bytes are: the table is on the card, in the leaf tables' buffer
+after the seal (`PLACES_AT`, 16 slots of 32,768 dwords, 2 MiB; the buffer is
+made that much longer with the switch). The title's top level is read where its
+builder wrote it, through the copies of title memory, and nothing is refreshed.
+The CPU writes 32 bytes a page of each top level and one fill item (8 chunks)
+into the instance ring; the walks read one more dword a candidate, on the
+card. The pass is the leaves' pass (mode 0 with word 5 of the item set fills
+`NO_LEAF`; mode 1 with word 6 set reads the second half of each instance node,
+so every read lies in one page). The translator is told by
+`RAY_QUERY_PLACES` (0x200) or'ed into a native mode word, which keys the shader
+cache; without the switch the native programs are what they were.
+`check-native` counts `PLACE_MOVED`.
+
 #### What a driven walk costs (derived, not measured)
 
 Rounds: an instance run is 3 node tests (the top root, the instance node, the
@@ -1524,13 +1553,21 @@ guided modes, with `NOT_WHOLE` added. The same fields are on `RtCheck`
 `native_lost`, and the eleven below), filled by `RtCheck::of`.
 
 The count `NAT_OWN` says how many lane walks were left to the title's own walk,
-not why. Counts 31-40 split it, each lane walk in exactly one (so they add up
+not why. Counts 31-44 split it, each lane walk in exactly one (so they add up
 to `NAT_OWN`): `OWN_STRAY` (sent to a node it was not sent to), `OWN_LATER`
 (an anomaly at a step after the first), and at the first step, the first
 link of the title's structure that failed, in the order `hw_resolve` checks
 them (`explain`, `Resolved::why`): `OWN_PROCEDURAL`, `OWN_UNMAPPED` (a page
-with no copy, an instance past a 32-bit pointer, or the instance node not
-naming itself, which the title's encoder makes true of every node it writes),
+with no copy, or an instance past a 32-bit pointer), then, with every page
+there, the instance node at the candidate's index not naming the index in its
+dword 28, told apart by what dword 28 holds: `OWN_NAMED_LOW` (42: the index in
+its low 16 bits only, the title's own hit code reads it as 16 bits),
+`OWN_NAMED_OTHER` (43: the low 16 bits are another instance's number, below the
+header's count in dword 3: the title's instance nodes are not in the order of
+its records), `OWN_NAMED_NONE` (44: neither). The study of the 164815 run
+(2026-11-29) found nearly every walk at the first step in this link (the old
+`no copy or not named`, 99.9 % of the walks left to the title's own), and its
+read of the pages said they all had copies. Then
 `OWN_ROOT` (the first node tested is not the header's root), `OWN_NO_TABLE`,
 `OWN_ENTRY_OUT` ((geometry, primitive) outside the table's prefix),
 `OWN_NO_ENTRY` (the entry is `NO_LEAF`), `OWN_NOT_ELEMENT` (the entry is not
@@ -1538,7 +1575,12 @@ one of the bottom level's elements at the instance's base: the instance is
 another record than the card's, or a page is missing) and `OWN_OTHER_LEAF`
 (the node there holds another geometry or primitive). `LOST_ON_MISS` (41) is
 the part of `NATIVE_LOST` in walks no step of which found a candidate: hits the
-title's structure has and the card's has not. `LEAF_TESTED`, `T_OFF`, `UV_OFF`
+title's structure has and the card's has not. `PLACE_MOVED` (45, with
+`VICTORY_RT_HW_PLACES=1` only, not one of the causes): resolved lanes whose
+instance node is not at the place of their own index; its share of `entered`
+says the places are what made the resolve hold (high: the title's nodes are out
+of the records' order; 0: they were in order and only dword 28's high half was
+set). `LEAF_TESTED`, `T_OFF`, `UV_OFF`
 and `FACING_OFF` are counted in check-native too, at the title's test of the
 triangle the card presented (`nat_compared`), against the candidate's
 distance, barycentrics and face: the evidence `native-card` waits on.
@@ -1576,8 +1618,9 @@ The native check line is `native_said` in `bvh_builder.rs`, printed after
     ray tracing native check #key: native N (not whole W, no slot U); instances entered E, declined X;
     leaves handed F (f a walk), commits C; rounds R (r a walk); left to the title's own walk O;
     lost at most L (m on a miss; l of the walks that ended); mask wrong M;
-    own walk by cause: stray .., later .., procedural .., no copy or not named .., not at root .., no table ..,
-    outside table .., no entry .., not an element .., other leaf ..
+    own walk by cause: stray .., later .., procedural .., no copy .., names itself in 16 bits .., names another ..,
+    names none .., not at root .., no table .., outside table .., no entry .., not an element .., other leaf ..;
+    places moved ..
 
 The parts "a walk" are over `native` (1 for none): `f` is leaves handed over
 `native`, and `r` is `1 + (rounds + entered + declined) / native`. The lost

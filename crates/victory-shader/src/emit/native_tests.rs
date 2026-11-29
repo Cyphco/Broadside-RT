@@ -337,7 +337,7 @@ fn a_recognised_mask_is_the_traces_only_when_asked_for_and_never_in_check_native
 /// literal mask test, and its program is the one it was before `MASK_WRONG`: that count is made
 /// only when the mask is asked for, so plain check-native has no extra wave reduction. The bare
 /// lane walk's program is pinned (length and FNV-1a), as the older modes' are above; check native's was
-/// pinned again when it began to tell the causes of a walk left to the title's own apart.
+/// pinned again when it began to tell the causes of a walk left to the title's own apart, and again when it told apart what an instance node that does not name itself holds.
 #[test]
 fn plain_check_native_makes_no_mask_count() {
     let literal = masked_lane(&[], &[&and_literal(0x3C00_0000, 13)]);
@@ -346,7 +346,7 @@ fn plain_check_native_makes_no_mask_count() {
     let bare = lowered(&lane_program(LANE), RAY_QUERY_CHECK_NATIVE, false);
     assert_eq!(
         (bare.dxil.len(), fnv(&bare.dxil)),
-        (16404, 0xb90a_07ed_1d31_b354)
+        (16688, 0x6e6c_ef46_209c_ac53)
     );
 }
 
@@ -356,6 +356,9 @@ const ROUNDS: u32 = 6;
 
 /// Where the seal's slot words begin in the test's leaves view: past its one table.
 const SEAL_AT: u32 = 256;
+
+/// Where slot 0's table of places begins in the test's leaves view: past the seal's slot word.
+const PLACES_AT: u32 = SEAL_AT + 64;
 
 /// A driven lane walk on the card: the scene of `a_guided_walk_is_handed_its_instance_and_leaf_
 /// and_ends_on_the_card` (a top level of the title's holding one instance, a bottom level with a
@@ -390,6 +393,8 @@ fn a_walk_the_card_cannot_resolve_is_counted_by_its_cause() {
         Fault::Outside,
         Fault::Moved,
         Fault::Shifted,
+        Fault::Order,
+        Fault::HighHalf,
     ] {
         driven_card_scene(fault);
     }
@@ -414,13 +419,20 @@ enum Fault {
     Moved,
     /// The card's square is a unit further along the rays.
     Shifted,
+    /// The title's instance nodes are not in the order of its records: two instances, place 0 holds
+    /// instance 1 and place 1 holds instance 0 (dword 28 names it). Without the places the node at
+    /// the candidate's index names another instance; with the table of places it is found.
+    Order,
+    /// The title's instance node names the instance in its low 16 bits only (dword 28 holds
+    /// 0x0001_0000 for instance 0). Without the places it counts as such; with them it resolves.
+    HighHalf,
 }
 
 /// The driven card test's scene, with `fault` in it (`Fault::None`: the whole test above).
 fn driven_card_scene(fault: Fault) {
     use super::host::{Dispatch, Geometry, Host, Instance, Root, Stride, View};
-    use super::lower::intersect::TEST_SEAL_AT;
-    use super::{RT_LEAF_VIEW, RT_ROW_BYTES, RT_SLOTS, USER_RT_VIEWS};
+    use super::lower::intersect::{TEST_PLACES_AT, TEST_SEAL_AT};
+    use super::{RAY_QUERY_PLACES, RT_LEAF_VIEW, RT_ROW_BYTES, RT_SLOTS, USER_RT_VIEWS};
     use crate::bvh::{self, NONE, Ray, tests as nodes};
     use crate::native::RootType;
     let _one = super::valu_tests::ONE_AT_A_TIME
@@ -451,6 +463,8 @@ fn driven_card_scene(fault: Fault) {
     const ELEMENTS: u32 = 192;
     let instance = bvh::instance_child(ELEMENTS, 0).expect("a pointer");
     put(top + 48, &[ROOT_POINTER, ELEMENTS]);
+    // (the header's instance count, dword 3)
+    put(top + 12, &[if fault == Fault::Order { 2 } else { 1 }]);
     let scene = [-1.0f32, -1.0, -1.0, 10.0, 6.0, 1.0];
     let root = nodes::box32(
         [instance, NONE, NONE, NONE],
@@ -466,7 +480,21 @@ fn driven_card_scene(fault: Fault) {
         top + u64::from(ELEMENTS) + 56,
         &[ROOT_POINTER, (based >> 8) as u32],
     );
-    put(top + u64::from(ELEMENTS) + 112, &[0]);
+    // (the node's dword 28: the instance it is)
+    let named = match fault {
+        Fault::Order => 1,
+        Fault::HighHalf => 0x0001_0000,
+        _ => 0,
+    };
+    put(top + u64::from(ELEMENTS) + 112, &[named]);
+    if fault == Fault::Order {
+        // The node at place 1: the same bottom level, naming instance 0.
+        put(
+            top + u64::from(ELEMENTS) + 128 + 56,
+            &[ROOT_POINTER, (based >> 8) as u32],
+        );
+        put(top + u64::from(ELEMENTS) + 128 + 112, &[0]);
+    }
     // The bottom level: its root's one child the leaf (in a box behind the rays: the title's own
     // test of it enters nothing), and the leaf, the square's two triangles A B C and A C D as the
     // title's builder keeps a pair (vertices B A C D; dword 15 naming each triangle's I and J;
@@ -510,7 +538,9 @@ fn driven_card_scene(fault: Fault) {
         Fault::Shifted => square.map(|v| [v[0] + 1.0, v[1], v[2]]),
         _ => square,
     };
-    let instances = [Instance {
+    // (`Fault::Order`: a second instance, its square far from the rays)
+    let far = square.map(|v| [v[0], v[1] + 100.0, v[2]]);
+    let mut instances = vec![Instance {
         transform: Instance::IDENTITY,
         id: 0,
         mask: 0xFF,
@@ -520,6 +550,18 @@ fn driven_card_scene(fault: Fault) {
             opaque: true,
         },
     }];
+    if fault == Fault::Order {
+        instances.push(Instance {
+            transform: Instance::IDENTITY,
+            id: 1,
+            mask: 0xFF,
+            flags: 0,
+            geometry: Geometry::Triangles {
+                vertices: &far,
+                opaque: true,
+            },
+        });
+    }
     // How each lane's title code goes on: its hit taken (the extent the hit's distance at the
     // bottom level's root again), declined (the whole ray still), or a ray beside the square;
     // and which half of the pair the ray crosses.
@@ -602,24 +644,39 @@ fn driven_card_scene(fault: Fault) {
     }
     let miss = bvh::MISS.map(f32::to_bits);
     let program = guided_walk_program(ROUNDS);
-    let modes: &[(u32, bool)] = if fault == Fault::None {
-        &[
-            (RAY_QUERY_NATIVE, true),
-            (RAY_QUERY_NATIVE, false),
-            (RAY_QUERY_NATIVE_CARD, true),
-            (RAY_QUERY_NATIVE_CARD, false),
-            (RAY_QUERY_CHECK_NATIVE, true),
-        ]
-    } else {
-        &[(RAY_QUERY_CHECK_NATIVE, true)]
+    // (mode, the slot's seal whole, the places asked for)
+    let modes: &[(u32, bool, bool)] = match fault {
+        Fault::None => &[
+            (RAY_QUERY_NATIVE, true, false),
+            (RAY_QUERY_NATIVE, false, false),
+            (RAY_QUERY_NATIVE_CARD, true, false),
+            (RAY_QUERY_NATIVE_CARD, false, false),
+            (RAY_QUERY_CHECK_NATIVE, true, false),
+            // (the table of places with every node at its own place: nothing moves)
+            (RAY_QUERY_CHECK_NATIVE, true, true),
+        ],
+        Fault::Order | Fault::HighHalf => &[(RAY_QUERY_CHECK_NATIVE, true, false), (RAY_QUERY_CHECK_NATIVE, true, true)],
+        _ => &[(RAY_QUERY_CHECK_NATIVE, true, false)],
     };
-    for &(mode, whole) in modes {
+    for &(mode, whole, places) in modes {
         // (check native: the title's own walk runs on once the card has no more candidates, and
         // the walks count into the one root UAV)
         let checking = mode == RAY_QUERY_CHECK_NATIVE;
+        // (with the places, the faults of the instance nodes' order and naming are healed: the
+        // walk is driven and answered as the scene without a fault is)
+        let healed = places && matches!(fault, Fault::Order | Fault::HighHalf);
+        let clean = fault == Fault::None || healed;
+        // (the title's instance node the card hands over: place 1 for `Fault::Order`'s table)
+        let given = if healed && fault == Fault::Order {
+            bvh::instance_child(ELEMENTS, 1).expect("a pointer")
+        } else {
+            instance
+        };
         TEST_SEAL_AT.set(Some(SEAL_AT));
-        let shader = card_shader(&program, mode);
+        TEST_PLACES_AT.set(Some(PLACES_AT));
+        let shader = card_shader(&program, mode | if places { RAY_QUERY_PLACES } else { 0 });
         TEST_SEAL_AT.set(None);
+        TEST_PLACES_AT.set(None);
         assert_eq!(shader.root_srvs, vec![super::SLOT_RT_TABLE], "mode {mode}");
         assert_eq!(
             shader.root_uavs == vec![super::SLOT_RT_COUNTS],
@@ -631,7 +688,7 @@ fn driven_card_scene(fault: Fault) {
         // table of leaves and, at `SEAL_AT`, the seal's slot word: whole, the row's start, a frame.
         const STRUCTURE: u32 = 2;
         let filler = [0u32; 4];
-        let mut leaves = vec![0u32; (SEAL_AT / 4) as usize + 4];
+        let mut leaves = vec![0u32; (PLACES_AT / 4) as usize + 2];
         let entry = match fault {
             Fault::NoEntry => NONE,
             Fault::Header => 0,
@@ -641,13 +698,13 @@ fn driven_card_scene(fault: Fault) {
         let prefix_end = if fault == Fault::Outside { 0 } else { 2 };
         leaves[..5].copy_from_slice(&[1, 0, prefix_end, entry, entry]);
         if whole {
-            leaves[(SEAL_AT / 4) as usize..].copy_from_slice(&[
-                1,
-                top as u32,
-                (top >> 32) as u32,
-                7,
-            ]);
+            let at = (SEAL_AT / 4) as usize;
+            leaves[at..at + 4].copy_from_slice(&[1, top as u32, (top >> 32) as u32, 7]);
         }
+        // (slot 0's table of places: where the node of each instance is, by the instance)
+        let table_of_places: &[u32] = if fault == Fault::Order { &[1, 0] } else { &[0] };
+        let at = (PLACES_AT / 4) as usize;
+        leaves[at..at + table_of_places.len()].copy_from_slice(table_of_places);
         let mut views = vec![
             View::Buffer {
                 data: &memory,
@@ -710,7 +767,7 @@ fn driven_card_scene(fault: Fault) {
             if fault == Fault::Shifted {
                 break;
             }
-            let own_walk = !matches!(fault, Fault::None);
+            let own_walk = !clean;
             let own = |kind| bvh::intersect(&pair, kind, ray, true);
             let want: [[u32; 4]; ROUNDS as usize] = if !whole || own_walk {
                 // The seal says no, or the card could not resolve the walk: every round is the
@@ -743,7 +800,7 @@ fn driven_card_scene(fault: Fault) {
                 // half a miss, then nothing twice: the card has no more candidates.
                 let handed = |kind: u32| if kind == *half { own(kind) } else { miss };
                 [
-                    [instance, ROOT_POINTER, NONE, NONE],
+                    [given, ROOT_POINTER, NONE, NONE],
                     [leaf, (bottom_pointer(ROOT_POINTER)), NONE, NONE],
                     handed(0),
                     handed(1),
@@ -808,12 +865,14 @@ fn driven_card_scene(fault: Fault) {
             let lanes_of = |k: Lane| lanes.iter().filter(|(_, lane, _)| *lane == k).count() as u64;
             let crossing = lanes_of(Lane::Takes) + lanes_of(Lane::Declines);
             // (the lanes the card hands their leaf, and the lanes that left at the first step)
-            let handed = if matches!(fault, Fault::None | Fault::Shifted) {
+            let handed = if matches!(fault, Fault::None | Fault::Shifted) || healed {
                 crossing
             } else {
                 0
             };
             let cause = match fault {
+                Fault::Order if !places => Some(rt_count::OWN_NAMED_OTHER),
+                Fault::HighHalf if !places => Some(rt_count::OWN_NAMED_LOW),
                 Fault::NoEntry => Some(rt_count::OWN_NO_ENTRY),
                 Fault::Header | Fault::OtherBottom => Some(rt_count::OWN_NOT_ELEMENT),
                 Fault::Primitive => Some(rt_count::OWN_OTHER_LEAF),
@@ -840,11 +899,16 @@ fn driven_card_scene(fault: Fault) {
                     rt_count::T_OFF,
                     if fault == Fault::Shifted { handed } else { 0 },
                 ),
+                // (the instances found at a place other than their own index)
+                (
+                    rt_count::PLACE_MOVED,
+                    if healed && fault == Fault::Order { handed } else { 0 },
+                ),
                 (rt_count::UV_OFF, 0),
                 (rt_count::FACING_OFF, 0),
             ];
             // (every cause, each in the one fault that has it)
-            for n in rt_count::OWN_STRAY..=rt_count::OWN_OTHER_LEAF {
+            for n in (rt_count::OWN_STRAY..=rt_count::OWN_OTHER_LEAF).chain(rt_count::OWN_NAMED_LOW..=rt_count::OWN_NAMED_NONE) {
                 want.push((n, if cause == Some(n) { crossing } else { 0 }));
             }
             let got: Vec<(u32, u64)> = want.iter().map(|&(n, _)| (n, count(n))).collect();

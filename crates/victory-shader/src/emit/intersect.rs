@@ -113,7 +113,7 @@ mod guide;
 #[path = "native.rs"]
 mod native;
 #[cfg(test)]
-pub(in crate::emit) use native::{TEST_MASKS, TEST_SEAL_AT};
+pub(in crate::emit) use native::{TEST_MASKS, TEST_PLACES_AT, TEST_SEAL_AT};
 
 /// The slot a lane's walk is marked with once it is known to run without a
 /// trace (-2: neither a slot's number nor -1, none traced): its first node
@@ -167,6 +167,12 @@ pub const RAY_QUERY_CHECK_NATIVE: u32 = 7;
 /// [`RAY_QUERY_CHECK_NATIVE`]): the trace uses the walk's own instance mask
 /// where one is recognised (`VICTORY_RT_HW_MASK=1`).
 pub const RAY_QUERY_MASKED: u32 = 0x100;
+/// Or'ed into a native mode ([`RAY_QUERY_NATIVE`] to
+/// [`RAY_QUERY_CHECK_NATIVE`]), beside [`RAY_QUERY_MASKED`] or alone: the
+/// resolve finds the title's instance node of a candidate by the table of
+/// places the host fills on the card, not at the candidate's own index
+/// (`VICTORY_RT_HW_PLACES=1`, `guide.rs` `hw_resolve`).
+pub const RAY_QUERY_PLACES: u32 = 0x200;
 
 static HOST_RAY_QUERY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(RAY_QUERY_OFF);
 
@@ -184,8 +190,9 @@ pub fn set_host_ray_query(mode: u32) {
 }
 
 /// The mode [`set_host_ray_query`] keeps for `word`: itself when it is one
-/// of the eight, or a native one with [`RAY_QUERY_MASKED`] or'ed in, else
-/// [`RAY_QUERY_OFF`]. Pure, for testing.
+/// of the eight, or a native one with [`RAY_QUERY_MASKED`] or
+/// [`RAY_QUERY_PLACES`] (or both) or'ed in, else [`RAY_QUERY_OFF`]. Pure, for
+/// testing.
 pub(crate) fn ray_query_mode(word: u32) -> u32 {
     let (mode, flags) = (word & 0xFF, word & !0xFF);
     if mode > RAY_QUERY_CHECK_NATIVE {
@@ -194,10 +201,11 @@ pub(crate) fn ray_query_mode(word: u32) -> u32 {
     if flags == 0 {
         return mode;
     }
-    if flags == RAY_QUERY_MASKED && mode >= RAY_QUERY_NATIVE { word } else { RAY_QUERY_OFF }
+    if flags & !(RAY_QUERY_MASKED | RAY_QUERY_PLACES) == 0 && mode >= RAY_QUERY_NATIVE { word } else { RAY_QUERY_OFF }
 }
 
-/// The mode of a host word without its flags ([`RAY_QUERY_MASKED`]).
+/// The mode of a host word without its flags ([`RAY_QUERY_MASKED`],
+/// [`RAY_QUERY_PLACES`]).
 pub(in crate::emit) fn base(mode: u32) -> u32 {
     mode & 0xFF
 }
@@ -252,6 +260,10 @@ pub(super) struct HardwareWalks<'a> {
     /// uses the walk's own instance mask where one is recognised
     /// ([`super::super::walks::WalkMask`], `native.rs` `nat_mask`).
     pub(super) masked: bool,
+    /// [`RAY_QUERY_PLACES`] is or'ed into the host word: the resolve takes the
+    /// title's instance node of a candidate from the table of places
+    /// (`native.rs` `nat_advance`).
+    pub(super) places: bool,
     /// Made in the entry block before the first IR block is lowered.
     pub(super) made: Option<HardwareMade>,
 }
@@ -274,6 +286,7 @@ impl<'a> HardwareWalks<'a> {
             native: native(word),
             card: mode == RAY_QUERY_NATIVE_CARD,
             masked: native(word) && word & RAY_QUERY_MASKED != 0,
+            places: native(word) && word & RAY_QUERY_PLACES != 0,
             made: None,
         }
     }

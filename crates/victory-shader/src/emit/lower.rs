@@ -47,7 +47,7 @@ use intersect::HardwareWalks;
 pub(super) use intersect::{TEST_RAY_QUERY, counts_bound, ray_query_mode};
 pub use intersect::{
     RAY_QUERY_BOUND, RAY_QUERY_CHECK, RAY_QUERY_CHECK_GUIDED, RAY_QUERY_CHECK_NATIVE, RAY_QUERY_MASKED, RAY_QUERY_NATIVE, RAY_QUERY_NATIVE_CARD, RAY_QUERY_OFF,
-    RAY_QUERY_ON, set_host_ray_query,
+    RAY_QUERY_ON, RAY_QUERY_PLACES, set_host_ray_query,
 };
 pub(super) use intersect::host_ray_query;
 

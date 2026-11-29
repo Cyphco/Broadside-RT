@@ -47,6 +47,20 @@
 //! (dword 3) and the elements' offset (dword 13), and the geometry and
 //! primitive indices of each leaf (dwords 12-14), and writes its entries.
 //!
+//! # The places (`VICTORY_RT_HW_PLACES=1`)
+//!
+//! The native walks find the title's instance node of a candidate by the
+//! candidate's index (`victory_shader::emit` `hw_resolve`), and test that the
+//! node names that index in its dword 28. The title's top level need not hold
+//! its instance nodes in the order of its records, so for each top level built
+//! on the card a table of places is made after the title's own build: dword
+//! `q` of slot `s`'s table ([`PLACES_AT`], [`PLACES_COUNT`] dwords a slot) is the
+//! place `j` of the instance node whose dword 28 holds `q` in its low 16 bits,
+//! [`NO_LEAF`] for no node. The same pass fills it (every dword [`NO_LEAF`], then
+//! one scatter item a page of the top level, [`Places`]): a fill item with its
+//! word 5 set, a scatter item with its word 6 set. Our instance `r` is still the
+//! title's record `r`; only where its node is read changes.
+//!
 //! Where the bytes are: the title's structures lie in title memory by
 //! address (`crate::memory`), page by page in the arenas or in title
 //! buffers' copies, on the card, where the title's builder wrote them; they
@@ -59,7 +73,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use super::{Alloc, Entry, GeometryDesc, STRUCTURE_ALIGN, Signature, Suballocator, TOP_SLOTS, index_bytes, index_format};
+use super::{Alloc, Entry, GeometryDesc, STRUCTURE_ALIGN, Signature, Suballocator, TOP_CAPACITY, TOP_SLOTS, index_bytes, index_format, seal};
 
 /// Bytes of the one buffer every table lies in: 16 Mi entries, the most one
 /// table may hold ([`ENTRIES_MOST`]), and room for some 300 bottom levels of
@@ -86,6 +100,24 @@ const _: () = assert!(
         && STRUCTURE_ALIGN == victory_shader::emit::RT_LEAF_STEP as u64
         && NO_LEAF == victory_shader::bvh::NONE
         && NO_LEAVES as u64 * STRUCTURE_ALIGN >= LEAF_TABLE_BYTES
+);
+/// Instances one slot's table of places holds: a top level's most.
+pub(crate) const PLACES_COUNT: u32 = TOP_CAPACITY;
+/// Bytes of one slot's table of places.
+pub(crate) const PLACES_STEP: u64 = PLACES_COUNT as u64 * 4;
+/// Bytes of the tables of places of every slot, which follow the seal in the
+/// tables' buffer when the places are asked for.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const PLACES_BYTES: u64 = TOP_SLOTS as u64 * PLACES_STEP;
+/// The byte of the tables' buffer the tables of places begin at: after the
+/// tables and the seal.
+pub(crate) const PLACES_AT: u64 = LEAF_TABLE_BYTES + seal::SEAL_BYTES;
+// The walks read the tables of places as the translator knows them.
+const _: () = assert!(
+    PLACES_AT == victory_shader::emit::RT_PLACES_AT as u64
+        && PLACES_COUNT == victory_shader::emit::RT_PLACES_COUNT
+        && PLACES_STEP == victory_shader::emit::RT_PLACES_STEP as u64
+        && TOP_SLOTS as u32 == victory_shader::emit::RT_SLOTS
 );
 /// Dwords of one item of the pass's job list ([`Planned`]).
 pub(crate) const ITEM_WORDS: usize = 8;
@@ -276,6 +308,15 @@ pub(crate) struct Fill {
     pub layout: Layout,
 }
 
+/// The table of places of the top-level slot `slot`, for the title's top level
+/// at `dest`, `title_len` bytes long, to be filled by the pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Places {
+    pub slot: u32,
+    pub dest: u64,
+    pub title_len: u64,
+}
+
 /// The pass's job list for some [`Fill`]s, in the order it is written:
 ///
 /// - `fills`, one item a [`FILL_CHUNK`] of a table's words: its first dword,
@@ -289,14 +330,19 @@ pub(crate) struct Fill {
 ///   page's first node's byte in its copy, that node's offset from the
 ///   header, the nodes of the structure in the page.
 ///
+/// A table of places is planned in the same list ([`Places`]): fill items of
+/// [`NO_LEAF`] (word 5 set; no prefix) and scatter items (word 6 set) in place
+/// of a table's.
+///
 /// `unread` counts the tables whose header was in no copy (filled, but no
-/// leaf of theirs is read).
+/// leaf of theirs is read), `places_unread` the same for the places.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Planned<C> {
     pub fills: Vec<[u32; ITEM_WORDS]>,
     pub prefixes: Vec<u32>,
     pub scatters: Vec<(C, C, [u32; ITEM_WORDS])>,
     pub unread: u64,
+    pub places_unread: u64,
 }
 
 impl<C> Planned<C> {
@@ -318,62 +364,105 @@ impl<C> Planned<C> {
 /// a page that is not held is passed over; a byte past 32 bits in its copy
 /// is not read either. Items name tables by dword, which the tables'
 /// buffer keeps under 32 bits.
+#[cfg(test)]
 pub(crate) fn planned<C: Clone>(
     fills: &[&Fill],
+    page_bytes: u64,
+    pages: impl FnMut(u64, u64) -> Vec<Option<(C, u64)>>,
+    key: impl Fn(&C) -> u64,
+) -> Planned<C> {
+    planned_with(fills, &[], page_bytes, pages, key)
+}
+
+/// [`planned`] with the tables of places of `places` after the bottom levels'
+/// (a slot past [`TOP_SLOTS`] has none): their fill items come after the
+/// tables' and their scatter items are one a page of the top level, read from
+/// its header's copy and the page's copy as a bottom level's are.
+pub(crate) fn planned_with<C: Clone>(
+    fills: &[&Fill],
+    places: &[Places],
     page_bytes: u64,
     mut pages: impl FnMut(u64, u64) -> Vec<Option<(C, u64)>>,
     key: impl Fn(&C) -> u64,
 ) -> Planned<C> {
-    let mut planned = Planned { fills: Vec::new(), prefixes: Vec::new(), scatters: Vec::new(), unread: 0 };
+    let mut planned = Planned { fills: Vec::new(), prefixes: Vec::new(), scatters: Vec::new(), unread: 0, places_unread: 0 };
     if page_bytes == 0 || !page_bytes.is_multiple_of(NODE) {
         return planned;
     }
     // Where the prefixes begin: after every fill item.
-    let chunks: u64 = fills.iter().map(|f| f.layout.words.div_ceil(FILL_CHUNK)).sum();
+    let chunks: u64 = fills.iter().map(|f| f.layout.words.div_ceil(FILL_CHUNK)).sum::<u64>()
+        + places.iter().filter(|p| (p.slot as usize) < TOP_SLOTS).count() as u64 * u64::from(PLACES_COUNT).div_ceil(FILL_CHUNK);
     let prefix_base = chunks as usize * ITEM_WORDS;
-    for fill in fills {
+    // What each table is: the first dword it lies at and its words, the
+    // geometries and prefix of a bottom level's, and the structure it is
+    // scanned from.
+    struct Work<'a> {
+        table: u32,
+        words: u32,
+        g: u32,
+        prefix: &'a [u32],
+        dest: u64,
+        title_len: u64,
+        places: bool,
+    }
+    let bottoms = fills.iter().filter_map(|fill| {
         let (Ok(table), Ok(words)) = (u32::try_from(fill.table.offset / 4), u32::try_from(fill.layout.words)) else {
-            continue;
+            return None;
         };
+        Some(Work { table, words, g: fill.layout.g, prefix: &fill.layout.prefix, dest: fill.dest, title_len: fill.title_len, places: false })
+    });
+    let tops = places.iter().filter(|p| (p.slot as usize) < TOP_SLOTS).filter_map(|p| {
+        let table = u32::try_from((PLACES_AT + u64::from(p.slot) * PLACES_STEP) / 4).ok()?;
+        Some(Work { table, words: PLACES_COUNT, g: 0, prefix: &[], dest: p.dest, title_len: p.title_len, places: true })
+    });
+    for work in bottoms.chain(tops) {
+        let (table, words) = (work.table, work.words);
         // The table's fill items, a chunk of words each.
-        let prefix_at = (prefix_base + planned.prefixes.len()) as u32;
+        let prefix_at = if work.places { 0 } else { (prefix_base + planned.prefixes.len()) as u32 };
         let mut first = 0u64;
         while first < u64::from(words) {
-            planned.fills.push([table, words, fill.layout.g, prefix_at, first as u32, 0, 0, 0]);
+            planned.fills.push([table, words, work.g, prefix_at, first as u32, u32::from(work.places), 0, 0]);
             first += FILL_CHUNK;
         }
-        planned.prefixes.extend_from_slice(&fill.layout.prefix);
+        planned.prefixes.extend_from_slice(work.prefix);
         // Its pages, from the one its header is in.
-        let Some(end) = fill.dest.checked_add(fill.title_len).filter(|_| fill.title_len != 0) else {
-            planned.unread += 1;
+        let unread = |planned: &mut Planned<C>| {
+            if work.places {
+                planned.places_unread += 1
+            } else {
+                planned.unread += 1
+            }
+        };
+        let Some(end) = work.dest.checked_add(work.title_len).filter(|_| work.title_len != 0) else {
+            unread(&mut planned);
             continue;
         };
-        let held = pages(fill.dest, fill.title_len);
-        let page0 = fill.dest / page_bytes * page_bytes;
+        let held = pages(work.dest, work.title_len);
+        let page0 = work.dest / page_bytes * page_bytes;
         // (The header whole in its page: the pass reads up to its dword 13.)
-        let head = held.first().cloned().flatten().filter(|_| fill.dest - page0 + NODE <= page_bytes).and_then(|(copy, at)| {
-            let byte = at.checked_add(fill.dest - page0)?;
+        let head = held.first().cloned().flatten().filter(|_| work.dest - page0 + NODE <= page_bytes).and_then(|(copy, at)| {
+            let byte = at.checked_add(work.dest - page0)?;
             Some((copy, u32::try_from(byte).ok()?))
         });
         let Some((head_copy, head_byte)) = head else {
-            planned.unread += 1;
+            unread(&mut planned);
             continue;
         };
         for (n, page) in held.into_iter().enumerate().take(PAGES_MOST) {
             let Some((copy, at)) = page else { continue };
             let start = page0 + n as u64 * page_bytes;
             // The structure's nodes in this page.
-            let from = start.max(fill.dest);
+            let from = start.max(work.dest);
             let to = (start + page_bytes).min(end);
             if to <= from {
                 continue;
             }
             let nodes = (to - from) / NODE;
-            let (Some(byte), Ok(rel)) = (at.checked_add(from - start).and_then(|b| u32::try_from(b).ok()), u32::try_from(from - fill.dest))
+            let (Some(byte), Ok(rel)) = (at.checked_add(from - start).and_then(|b| u32::try_from(b).ok()), u32::try_from(from - work.dest))
             else {
                 continue;
             };
-            planned.scatters.push((head_copy.clone(), copy, [table, words, head_byte, byte, rel, nodes as u32, 0, 0]));
+            planned.scatters.push((head_copy.clone(), copy, [table, words, head_byte, byte, rel, nodes as u32, u32::from(work.places), 0]));
         }
     }
     // One dispatch a pair of copies: their items side by side.
@@ -416,6 +505,40 @@ pub(crate) fn pass_reference(layout: &Layout, structure: &[u8]) -> Vec<u32> {
         put(p0);
         if kinds & PAIR != 0 {
             put(p1);
+        }
+    }
+    table
+}
+
+/// What the pass writes into the table of places of a top level whose bytes
+/// from its header on are `structure`, as the card does it (the fill, then
+/// the scatter of the second half of every instance node): dword `q` the
+/// place `j` of the node whose dword 28 holds `q` in its low 16 bits, [`NO_LEAF`]
+/// for none. The header's dword 3 is the instances' count and dword 13 where
+/// they begin (a multiple of 64); a node is 128 bytes, its second half the
+/// last 64. Where two nodes name one `q` the later one in the scatter's order
+/// stands on the card: the reference takes the last place. The reference is
+/// what the shader is written after, and what the tests check.
+#[cfg(test)]
+pub(crate) fn places_reference(structure: &[u8]) -> Vec<u32> {
+    let word = |at: usize| structure.get(at..at + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let mut table = vec![NO_LEAF; PLACES_COUNT as usize];
+    let (count, elements) = (word(12), word(52));
+    if !elements.is_multiple_of(NODE as u32) {
+        return table;
+    }
+    for rel in (0..structure.len() as u64 / NODE * NODE).step_by(NODE as usize) {
+        let rel = rel as u32;
+        // (the second half of an instance node: past the first half, a
+        // whole node's step from the elements' start)
+        let Some(inside) = rel.checked_sub(elements) else { continue };
+        let Some(inside) = inside.checked_sub(NODE as u32) else { continue };
+        if inside % 128 != 0 || inside / 128 >= count {
+            continue;
+        }
+        let q = word(rel as usize + 48) & 0xFFFF;
+        if q < PLACES_COUNT {
+            table[q as usize] = inside / 128;
         }
     }
     table
@@ -510,7 +633,7 @@ mod card {
 
     use super::super::card::{committed, job_space, uav_barrier};
     use super::super::{Alloc, Suballocator};
-    use super::{BUILT, FILL_CHUNK, Fill, GEOMETRIES_MOST, ITEM_WORDS, LEAF_TABLE_BYTES, NO_LEAF, NO_ROOM, PAIR, Planned, UNREAD, count, planned};
+    use super::{BUILT, FILL_CHUNK, Fill, GEOMETRIES_MOST, ITEM_WORDS, LEAF_TABLE_BYTES, NO_LEAF, NO_ROOM, PAIR, Planned, UNREAD, count};
     use crate::host::HostList;
     use crate::host::call_stamps::{CALL_STAMP_HW_BOTTOM, stamp_done, stamp_here_keyed};
     use crate::shadow::Shadow;
@@ -534,7 +657,8 @@ mod card {
     const BODY: &str = r#"
 #define RS "RootConstants(num32BitConstants=3, b0), SRV(t0), UAV(u0), UAV(u1), UAV(u2)"
 cbuffer Step : register(b0) {
-    // 0: fill the tables; 1: scatter the leaves of one pair of copies.
+    // 0: fill the tables (and the tables of places); 1: scatter the leaves
+    // (and the instance nodes' places) of one pair of copies.
     uint mode;
     // The items of this dispatch: group x takes item first + x, below end.
     uint first;
@@ -561,13 +685,16 @@ void main(uint3 group : SV_GroupID, uint gi : SV_GroupIndex) {
     if (mode == 0) {
         // A chunk of one table: its first dword, its words, g, where its
         // prefix is in the job list, the first word written.
+        // (a table of places, word 5 of the item set: every word none)
         uint stop = min(b.x + CHUNK, a.y);
         for (uint w = b.x + gi; w < stop; w += 256) {
             uint v = NO_LEAF;
-            if (w == 0) {
-                v = a.z;
-            } else if (w <= a.z + 1) {
-                v = jobs.Load((a.w + w - 1) * 4);
+            if (b.y == 0) {
+                if (w == 0) {
+                    v = a.z;
+                } else if (w <= a.z + 1) {
+                    v = jobs.Load((a.w + w - 1) * 4);
+                }
             }
             tables.Store((a.x + w) * 4, v);
         }
@@ -581,6 +708,36 @@ void main(uint3 group : SV_GroupID, uint gi : SV_GroupIndex) {
     // The header's element count (dword 3) and where they begin (dword 13).
     uint count = heads.Load(a.z + 12);
     uint elements = heads.Load(a.z + 52);
+    if (b.z == 1) {
+        // A page of a top level's instance nodes (word 6 of the item set):
+        // each node is 128 bytes from `elements`, and the second half's
+        // dword 12 (the node's dword 28) holds the number of the instance
+        // the node is, in its low 16 bits. Only the second half is read, so
+        // every read lies in the page of its own unit; the table of places
+        // has that number's entry say where the node is.
+        if ((elements & 63) != 0) {
+            return;
+        }
+        for (uint k = gi; k < b.y; k += 256) {
+            uint rel = b.x + k * 64;
+            if (rel < elements) {
+                continue;
+            }
+            uint inside = rel - elements;
+            if (inside < 64 || ((inside - 64) & 127) != 0) {
+                continue;
+            }
+            uint j = (inside - 64) >> 7;
+            if (j >= count) {
+                continue;
+            }
+            uint q = leaves.Load(a.w + k * 64 + 48) & 0xFFFF;
+            if (q < words) {
+                tables.Store((table + q) * 4, j);
+            }
+        }
+        return;
+    }
     // The table as the fill left it (a barrier between).
     uint g = tables.Load(table * 4);
     if (g == 0 || g > GEOMETRIES_MOST || g + 2 > words || (elements & 63) != 0) {
@@ -752,12 +909,33 @@ void main(uint3 group : SV_GroupID, uint gi : SV_GroupIndex) {
     /// translated, after the title's builder dispatches before it gave them
     /// their place.
     pub(crate) fn record(host: &HostList, fills: &[&Fill]) -> bool {
-        if fills.is_empty() {
+        record_with(host, fills, &[])
+    }
+
+    /// [`record`] with the tables of places of `places` filled in the same
+    /// pass (the title's top levels built on the card, native modes with
+    /// `VICTORY_RT_HW_PLACES`): after the title's own build of each, which
+    /// the caller's place in the list guarantees. A slot with no room for
+    /// its table (the buffer made without the places) is passed over.
+    pub(crate) fn record_with(host: &HostList, fills: &[&Fill], places: &[super::Places]) -> bool {
+        if fills.is_empty() && places.is_empty() {
             return false;
         }
         let Some(t) = TABLES.get() else { return false };
-        let planned: Planned<Arc<Shadow>> =
-            planned(fills, crate::memory::PAGE, |at, len| crate::memory::card_pages(at, len, super::PAGES_MOST), |c: &Arc<Shadow>| c.id());
+        // (the places lie after the tables and the seal: the buffer holds them
+        // only when it was made with them)
+        let room = t.bytes >= super::PLACES_AT + super::PLACES_BYTES;
+        let places: &[super::Places] = if room { places } else { &[] };
+        if fills.is_empty() && places.is_empty() {
+            return false;
+        }
+        let planned: Planned<Arc<Shadow>> = super::planned_with(
+            fills,
+            places,
+            crate::memory::PAGE,
+            |at, len| crate::memory::card_pages(at, len, super::PAGES_MOST),
+            |c: &Arc<Shadow>| c.id(),
+        );
         let Some(space) = job_space(planned.bytes()) else {
             count(NO_ROOM, fills.len() as u64);
             unfilled(fills.iter().map(|f| (f.dest, f.table)));
@@ -1072,9 +1250,10 @@ mod tests {
         assert!(tables.alloc(STRUCTURE_ALIGN, 10).is_err());
     }
 
-    /// On the software adapter: the buffer made with extra is that much
-    /// longer than the tables, `seal_memory` names its address after them,
-    /// and the real pool, filled, hands out tables only inside the tables
+    /// On the software adapter: the buffer made with extra (the seal, and the
+    /// tables of places after it) is that much longer than the tables,
+    /// `seal_memory` names its address after them, the places lie after the
+    /// seal inside the buffer, and the real pool, filled, hands out tables only inside the tables
     /// and then none. Returns early only without the software adapter or
     /// the host's mapping on it; a failure to make the buffer fails the
     /// test. (The buffer is one static of the process, so this is the one
@@ -1084,13 +1263,16 @@ mod tests {
     fn the_made_buffer_holds_the_seal_after_the_tables() {
         // Holds the adapter's turn for the whole test: the pass compiles.
         let Some(gpu) = crate::indirect::tests::WarpHarness::new() else { return };
-        let extra = 1u64 << 20;
+        let extra = seal::SEAL_BYTES + PLACES_BYTES;
         make_with(&gpu.device, extra).expect("the tables' buffer on the software adapter");
         let (buffer, at) = seal_memory().expect("made with extra");
         // SAFETY: a live buffer.
         let (va, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
         assert_eq!(width, LEAF_TABLE_BYTES + extra);
         assert_eq!(at, va + LEAF_TABLE_BYTES);
+        // The tables of places begin where the seal ends and end with the buffer.
+        assert_eq!(at + seal::SEAL_BYTES, va + PLACES_AT);
+        assert_eq!(PLACES_AT + PLACES_BYTES, width);
         // Fill the made pool: every table lies before the seal, and then there is no room.
         let chunk = 1u64 << 20;
         let mut tables = Vec::new();
@@ -1197,6 +1379,100 @@ mod tests {
         assert_eq!(table.len() as u64, l.words);
     }
 
+    /// A top level of the title's, as the header says it: 64 bytes of
+    /// header, two box nodes (elements begin at 192), then an instance node
+    /// of 128 bytes for each of `names`, whose dword 28 (the second half's
+    /// dword 12) holds the name; `count` is the header's dword 3. Synthetic.
+    fn top_structure(names: &[u32], count: u32) -> Vec<u8> {
+        let elements = 192usize;
+        let mut bytes = vec![0u8; elements + 128 * names.len()];
+        let mut put = |at: usize, w: u32| bytes[at..at + 4].copy_from_slice(&w.to_le_bytes());
+        put(12, count);
+        put(52, elements as u32);
+        // (A box node whose dword 28 looks like a name: never read as one.)
+        put(64 + 112, 0x77);
+        for (j, &name) in names.iter().enumerate() {
+            put(elements + 128 * j + 64 + 48, name);
+        }
+        bytes
+    }
+
+    /// The places' reference: dword `q` the place of the instance node whose
+    /// dword 28 holds `q` in its low 16 bits, nothing for a node past the
+    /// header's count, nothing where no node names it, and nothing at all for
+    /// elements that are not on a node.
+    #[test]
+    fn the_places_say_where_each_instance_node_is() {
+        // Nodes 0, 1, 2 name instances 2, 0 and 1 (the last with its high half
+        // set: the low 16 bits count); a fourth past the count names 0 again.
+        let table = places_reference(&top_structure(&[2, 0, 0x0001_0001, 0], 3));
+        assert_eq!(table.len(), PLACES_COUNT as usize);
+        assert_eq!(&table[..4], &[1, 2, 0, NO_LEAF]);
+        assert!(table[4..].iter().all(|&p| p == NO_LEAF));
+        // A count past what the structure holds reads what is there, and a name
+        // past the table's words is dropped.
+        let table = places_reference(&top_structure(&[PLACES_COUNT, 0xFFFF_0000 | 5], 9));
+        assert_eq!(table.iter().filter(|&&p| p != NO_LEAF).count(), 1);
+        assert_eq!(table[5], 1);
+        // Elements that do not begin on a node: nothing.
+        let mut bytes = top_structure(&[0, 1], 2);
+        bytes[52..56].copy_from_slice(&100u32.to_le_bytes());
+        assert!(places_reference(&bytes).iter().all(|&p| p == NO_LEAF));
+    }
+
+    /// The job list of a table of places: its fill items (a chunk of
+    /// [`NO_LEAF`] words, word 5 set, no prefix), and one scatter item a page
+    /// of the top level with word 6 set, an instance node that begins in the
+    /// last 64 bytes of a page having its second half in the next page's item.
+    /// A header in no copy is unread (and counted apart from the tables'),
+    /// and a slot past the slots has no table.
+    #[test]
+    fn a_table_of_places_is_chunks_of_none_and_an_item_a_page_of_its_top_level() {
+        const PAGE: u64 = 1 << 16;
+        // The top level lies 256 bytes before the end of its page: header, two
+        // boxes, then the first instance node in the page's last 64 bytes (its
+        // first half; its second half is the next page's first 64 bytes).
+        let dest = 0x5_0000_0000 + PAGE - 256;
+        let len = 192 + 3 * 128;
+        let top = Places { slot: 2, dest, title_len: len };
+        let lost = Places { slot: 3, dest: 0x7_0000_0000, title_len: len };
+        let past = Places { slot: TOP_SLOTS as u32, dest, title_len: len };
+        let pages = |at: u64, len: u64| -> Vec<Option<(u32, u64)>> {
+            let first = at / PAGE;
+            let last = (at + len - 1) / PAGE;
+            (first..=last)
+                .map(|p| (p == 0x5_0000_0000 / PAGE).then_some((4, 0x2_0000)).or((p == 0x5_0000_0000 / PAGE + 1).then_some((9, 0x4_0000))))
+                .collect()
+        };
+        let got = planned_with(&[], &[top, lost, past], PAGE, pages, |&c| u64::from(c));
+        // (a slot's table is PLACES_COUNT words: eight chunks of FILL_CHUNK, for each of the two)
+        let table = ((PLACES_AT + 2 * PLACES_STEP) / 4) as u32;
+        let chunks = (u64::from(PLACES_COUNT) / FILL_CHUNK) as usize;
+        assert_eq!(got.fills.len(), 2 * chunks);
+        assert_eq!(got.fills[0], [table, PLACES_COUNT, 0, 0, 0, 1, 0, 0]);
+        assert_eq!(got.fills[chunks - 1], [table, PLACES_COUNT, 0, 0, (FILL_CHUNK * (chunks as u64 - 1)) as u32, 1, 0, 0]);
+        assert!(got.prefixes.is_empty());
+        assert_eq!((got.unread, got.places_unread), (0, 1));
+        // The two pages of the top level: its first four nodes in the first
+        // (header, boxes, the first instance's first half), the rest from the
+        // node whose second half begins the second page.
+        assert_eq!(
+            got.scatters,
+            vec![
+                (4, 4, [table, PLACES_COUNT, 0x2_0000 + (PAGE - 256) as u32, 0x2_0000 + (PAGE - 256) as u32, 0, 4, 1, 0]),
+                (4, 9, [table, PLACES_COUNT, 0x2_0000 + (PAGE - 256) as u32, 0x4_0000, 256, 5, 1, 0]),
+            ]
+        );
+        assert_eq!(got.bytes(), ((2 * chunks + 2) * ITEM_WORDS) as u64 * 4);
+        // A bottom level's fills in the same list keep their prefixes where the
+        // places' chunks leave them: after every fill item.
+        let small = Fill { table: table_at(0x100, 0x40), dest: 0x5_0000_FF00, title_len: 0x200, layout: layout(&[geometry(0, 6)]).unwrap() };
+        let both = planned_with(&[&small], &[top], PAGE, |_, _| Vec::<Option<(u32, u64)>>::new(), |&c| u64::from(c));
+        assert_eq!(both.fills.len(), 1 + chunks);
+        assert_eq!(both.fills[0], [0x40, 5, 1, ((1 + chunks) * ITEM_WORDS) as u32, 0, 0, 0, 0]);
+        assert_eq!((both.unread, both.places_unread), (1, 1));
+    }
+
     /// The job list: chunks of each table's words, every prefix after them,
     /// a scatter item a page held, side by side for the same two copies; a
     /// header in no copy is unread, a page in none passed over.
@@ -1266,8 +1542,13 @@ mod tests {
         let l = layout(&[geometry(0, 9), geometry(0, 6)]).unwrap();
         let leaves = [(0x000, 2, 0), (0x100 | PAIR | 1, 0, 1), (0x000, 0, 7), (0x200, 0, 0), (0x000, 3, 0), (0x000, 1, 0)];
         let bytes = structure(&leaves, 5);
+        // A top level (its instance nodes naming 2, 0 and 0x1_0001, a fourth past
+        // the header's count): its table of places is filled in the same pass.
+        let top = top_structure(&[2, 0, 0x0001_0001, 0], 3);
         // Pages of 512 bytes; the structure at 0x1100 lies over the page at
-        // 0x1000 (in copy 1 at 0x400) and the one at 0x1200 (copy 2, 0x200).
+        // 0x1000 (in copy 1 at 0x400) and the one at 0x1200 (copy 2, 0x200); the
+        // top level at 0x1400 over the pages at 0x1400 (copy 1, 0x800) and 0x1600
+        // (copy 2, 0x600).
         const PAGE: u64 = 512;
         let (dest, len) = (0x1100u64, bytes.len() as u64);
         let fill = Fill { table: table_at(0x100, l.bytes().next_multiple_of(STRUCTURE_ALIGN)), dest, title_len: len, layout: l.clone() };
@@ -1276,12 +1557,15 @@ mod tests {
                 .map(|p| match p * PAGE {
                     0x1000 => Some((1, 0x400)),
                     0x1200 => Some((2, 0x200)),
+                    0x1400 => Some((1, 0x800)),
+                    0x1600 => Some((2, 0x600)),
                     _ => None,
                 })
                 .collect()
         };
-        let planned = planned(&[&fill], PAGE, pages, |&c| u64::from(c));
-        assert_eq!((planned.unread, planned.scatters.len()), (0, 2));
+        let places = Places { slot: 0, dest: 0x1400, title_len: top.len() as u64 };
+        let planned = planned_with(&[&fill], &[places], PAGE, pages, |&c| u64::from(c));
+        assert_eq!((planned.unread, planned.places_unread, planned.scatters.len()), (0, 0, 4));
         // What each buffer starts as: garbage, and the structure's bytes
         // where the copies hold them.
         const BYTES: usize = 4096;
@@ -1290,6 +1574,11 @@ mod tests {
         let mut two = vec![0xCDu8; BYTES];
         one[0x500..0x600].copy_from_slice(&bytes[..0x100]);
         two[0x200..0x200 + bytes.len() - 0x100].copy_from_slice(&bytes[0x100..]);
+        one[0x800..0xA00].copy_from_slice(&top[..0x200]);
+        two[0x600..0x600 + top.len() - 0x200].copy_from_slice(&top[0x200..]);
+        // (the places' table, slot 0, is read back from the tables' buffer's
+        // memory after the seal: the buffer is made that long)
+        let mut table_of_places = vec![0u32; PLACES_COUNT as usize];
         let before = tables.clone();
 
         // SAFETY: a device, buffers, one list recorded, run and waited for,
@@ -1331,8 +1620,8 @@ mod tests {
                 std::ptr::copy_nonoverlapping(start.as_ptr(), up.add(n * BYTES), BYTES);
             }
             written(&planned, up.add(3 * BYTES).cast::<u32>());
-            let cards = [0, 1, 2].map(|_| buffer(D3D12_HEAP_TYPE_DEFAULT, BYTES, D3D12_RESOURCE_STATE_COPY_DEST, true));
-            let back = buffer(D3D12_HEAP_TYPE_READBACK, BYTES, D3D12_RESOURCE_STATE_COPY_DEST, false);
+            let cards = [PLACES_AT as usize + PLACES_STEP as usize, BYTES, BYTES].map(|n| buffer(D3D12_HEAP_TYPE_DEFAULT, n, D3D12_RESOURCE_STATE_COPY_DEST, true));
+            let back = buffer(D3D12_HEAP_TYPE_READBACK, BYTES + PLACES_STEP as usize, D3D12_RESOURCE_STATE_COPY_DEST, false);
             let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
             let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
@@ -1357,18 +1646,23 @@ mod tests {
             dispatched(&list, (&root, &pso), t, jobs, &planned, |&c| u64::from(c), |&c| if c == 1 { a } else { b });
             list.ResourceBarrier(&[state(&cards[0], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
             list.CopyBufferRegion(&back, 0, &cards[0], 0, BYTES as u64);
+            list.CopyBufferRegion(&back, BYTES as u64, &cards[0], PLACES_AT, PLACES_STEP);
             list.Close().unwrap();
             queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
             queue.Signal(&fence, 1).unwrap();
             // (No event: returns once the card has done it.)
             fence.SetEventOnCompletion(1, HANDLE::default()).unwrap();
-            std::ptr::copy_nonoverlapping(mapped(&back), tables.as_mut_ptr(), BYTES);
+            let read = mapped(&back);
+            std::ptr::copy_nonoverlapping(read, tables.as_mut_ptr(), BYTES);
+            std::ptr::copy_nonoverlapping(read.add(BYTES), table_of_places.as_mut_ptr().cast::<u8>(), PLACES_STEP as usize);
         }
         // The table where it was put, word for word the reference's.
         let words: Vec<u32> = tables.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
         let at = 0x100 / 4;
         assert_eq!(&words[at..at + l.words as usize], &pass_reference(&l, &bytes)[..]);
+        // The top level's table of places, word for word the reference's.
+        assert_eq!(table_of_places, places_reference(&top));
         // And nothing else of the tables' memory written.
         assert_eq!(&tables[..0x100], &before[..0x100]);
         assert_eq!(&tables[0x100 + l.bytes() as usize..], &before[0x100 + l.bytes() as usize..]);

@@ -424,7 +424,7 @@ fn walks_say_whether_they_run_guided_or_bound() {
 fn the_host_fact_is_one_of_eight_and_keys_the_cache() {
     use super::{
         RAY_QUERY_BOUND, RAY_QUERY_CHECK, RAY_QUERY_CHECK_GUIDED, RAY_QUERY_CHECK_NATIVE, RAY_QUERY_MASKED, RAY_QUERY_NATIVE, RAY_QUERY_NATIVE_CARD, RAY_QUERY_OFF,
-        RAY_QUERY_ON,
+        RAY_QUERY_ON, RAY_QUERY_PLACES,
     };
     for (asked, kept) in [
         (0, RAY_QUERY_OFF),
@@ -442,7 +442,14 @@ fn the_host_fact_is_one_of_eight_and_keys_the_cache() {
         (0x107, RAY_QUERY_CHECK_NATIVE | RAY_QUERY_MASKED),
         (0x101, RAY_QUERY_OFF),
         (0x104, RAY_QUERY_OFF),
-        (0x205, RAY_QUERY_OFF),
+        // (so does the places flag, alone or with the mask's, and no other flag does)
+        (0x205, RAY_QUERY_NATIVE | RAY_QUERY_PLACES),
+        (0x206, RAY_QUERY_NATIVE_CARD | RAY_QUERY_PLACES),
+        (0x207, RAY_QUERY_CHECK_NATIVE | RAY_QUERY_PLACES),
+        (0x307, RAY_QUERY_CHECK_NATIVE | RAY_QUERY_MASKED | RAY_QUERY_PLACES),
+        (0x201, RAY_QUERY_OFF),
+        (0x204, RAY_QUERY_OFF),
+        (0x405, RAY_QUERY_OFF),
         (0x108, RAY_QUERY_OFF),
         (u32::MAX, RAY_QUERY_OFF),
     ] {

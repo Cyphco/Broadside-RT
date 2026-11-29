@@ -210,6 +210,19 @@ pub const RT_LEAF_STEP: u32 = 256;
 pub const RT_SEAL_AT: u32 = LEAF_TABLE_BYTES;
 /// Bytes of one slot's word of the seal ([`RT_SEAL_AT`]).
 pub const RT_SEAL_SLOT_BYTES: u32 = 16;
+/// The byte of the [`RT_LEAF_VIEW`] buffer at which the instance places begin
+/// (`VICTORY_RT_HW_PLACES`, `native.rs`): one megabyte past [`RT_SEAL_AT`], the
+/// seal's own length (`victory-gpu`'s `rt_seal.rs` `SEAL_BYTES`). A table of
+/// [`RT_PLACES_COUNT`] dwords for each of [`RT_SLOTS`], [`RT_PLACES_STEP`] bytes
+/// apart: for a top level built on the card into slot `s`, dword `q` of its
+/// table is the place of the title's instance node whose dword 28 names
+/// instance `q` in its low 16 bits, or `0xffff_ffff`. On the card only,
+/// written by a pass after the title's own top-level build, read by the walks.
+pub const RT_PLACES_AT: u32 = RT_SEAL_AT + (1 << 20);
+/// Instances one slot's table of places holds (`victory-gpu`'s `TOP_CAPACITY`).
+pub const RT_PLACES_COUNT: u32 = 32_768;
+/// Bytes of one slot's table of places ([`RT_PLACES_AT`]).
+pub const RT_PLACES_STEP: u32 = RT_PLACES_COUNT * 4;
 /// `RootType::Other` code of a user-data dword the host computes: the byte
 /// in the [`SLOT_RT_COUNTS`] buffer at which the counts of the dispatch's
 /// program begin (check mode only).
@@ -220,7 +233,7 @@ pub const USER_RT_COUNTS: u32 = 0x108;
 /// two dwords (the high one gets the carry of the low one's add, from the
 /// one wave whose add went past it). The host never zeroes them: it reads
 /// what they are and takes the last read away.
-pub const RT_COUNTS: u32 = 42;
+pub const RT_COUNTS: u32 = 46;
 /// Bytes of one count (a low and a high dword).
 pub const RT_COUNT_BYTES: u32 = 8;
 /// Bytes of one program's counts: the step between two programs'
@@ -350,8 +363,10 @@ pub mod rt_count {
     /// At the first step: the candidate was procedural.
     pub const OWN_PROCEDURAL: u32 = 33;
     /// At the first step: a page of the header, the instance node or its
-    /// second half had no copy, the instance lies past a 32-bit pointer, or
-    /// the instance node does not name itself.
+    /// second half had no copy, or the instance lies past a 32-bit pointer.
+    /// (An instance node that does not name itself is counted apart, by what
+    /// its dword 28 holds: [`OWN_NAMED_LOW`], [`OWN_NAMED_OTHER`],
+    /// [`OWN_NAMED_NONE`].)
     pub const OWN_UNMAPPED: u32 = 34;
     /// At the first step: the first node tested is not the header's root.
     pub const OWN_ROOT: u32 = 35;
@@ -373,8 +388,25 @@ pub mod rt_count {
     /// card found a candidate (the card said miss; the title's structure has
     /// a hit).
     pub const LOST_ON_MISS: u32 = 41;
+    /// At the first step, with every page of the resolve there: the title's
+    /// instance node at the candidate's place does not hold the candidate's
+    /// index in all 32 bits of its dword 28, but its low 16 bits do. Exclusive
+    /// with the two after it; together with them and [`OWN_UNMAPPED`] they add
+    /// up to what [`OWN_UNMAPPED`] counted before the split.
+    pub const OWN_NAMED_LOW: u32 = 42;
+    /// As [`OWN_NAMED_LOW`], the low 16 bits of dword 28 differ from the index
+    /// and are below the header's instance count (dword 3): the node holds
+    /// another instance's number.
+    pub const OWN_NAMED_OTHER: u32 = 43;
+    /// As [`OWN_NAMED_LOW`], neither of the above: the low 16 bits are past the
+    /// instance count, or no node names the index (with places).
+    pub const OWN_NAMED_NONE: u32 = 44;
+    /// With places (`VICTORY_RT_HW_PLACES`): lanes resolved to a leaf whose
+    /// instance node is not at the place of its own index. Not exclusive with
+    /// any other count: it is of the walks entered.
+    pub const PLACE_MOVED: u32 = 45;
 }
-const _: () = assert!(rt_count::LOST_ON_MISS + 1 == RT_COUNTS);
+const _: () = assert!(rt_count::PLACE_MOVED + 1 == RT_COUNTS);
 
 /// Ray flags of DXR (`RAY_FLAG_*`), for [`Shader::ray_query`] and
 /// [`Shader::trace_ray_inline`].
