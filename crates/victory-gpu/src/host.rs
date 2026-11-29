@@ -16951,7 +16951,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             if let Some((buffer, footprint)) = capture {
                 if slot.is_some() {
-                    crate::capture::save_after(frame, buffer, footprint, flown);
+                    crate::capture::save_after(frame, buffer, footprint, flown, capture_pq);
                 } else {
                     crate::capture::save_read_back(frame, &buffer, &footprint, capture_pq);
                 }

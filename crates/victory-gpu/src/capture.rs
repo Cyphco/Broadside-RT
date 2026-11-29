@@ -518,31 +518,31 @@ pub(crate) fn ahead() -> bool {
 }
 
 /// Saves frame `frame`, read back into `buffer`, once submission `flown` has
-/// finished (0: it has).
-pub(crate) fn save_after(frame: u64, buffer: ID3D12Resource, footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT, flown: u64) {
-    type Job = (u64, ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u64);
+/// finished (0: it has). `pq`: as [`save_read_back`] takes it.
+pub(crate) fn save_after(frame: u64, buffer: ID3D12Resource, footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT, flown: u64, pq: bool) {
+    type Job = (u64, ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u64, bool);
     static THREAD: std::sync::OnceLock<Option<std::sync::mpsc::Sender<Job>>> = std::sync::OnceLock::new();
     let to = THREAD.get_or_init(|| {
         let (to, from) = std::sync::mpsc::channel::<Job>();
         let saver = move || {
-            while let Ok((frame, buffer, footprint, flown)) = from.recv() {
+            while let Ok((frame, buffer, footprint, flown, pq)) = from.recv() {
                 while crate::host::submissions().1 < flown {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
-                save_read_back(frame, &buffer, &footprint);
+                save_read_back(frame, &buffer, &footprint, pq);
             }
         };
         std::thread::Builder::new().name("frame saver".into()).spawn(saver).ok().map(|_| to)
     });
     match to {
         Some(to) => {
-            let _ = to.send((frame, buffer, footprint, flown));
+            let _ = to.send((frame, buffer, footprint, flown, pq));
         }
         None => {
             while crate::host::submissions().1 < flown {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
-            save_read_back(frame, &buffer, &footprint);
+            save_read_back(frame, &buffer, &footprint, pq);
         }
     }
 }

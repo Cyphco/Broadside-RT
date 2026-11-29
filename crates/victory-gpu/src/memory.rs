@@ -3254,6 +3254,30 @@ mod trace {
         tally: Tally,
     }
 
+    /// What the trace counted since its last summary, written out once
+    /// over [`SUMMARY`] frames: the line "bvh trace summary" (not bounded by
+    /// the per-event lines' count, so the whole run is seen).
+    #[derive(Default)]
+    struct Tally {
+        since: u64,
+        copies: u64,
+        /// Copies of a structure whose size never came to title memory.
+        unseen: u64,
+        /// Copies made while the size's place held another value than the
+        /// one that came: what the title read there was not the size.
+        stale: u64,
+        /// Copies that land on another copy of the same frame, or of the
+        /// [`NEAR`] frames before, and the bytes written over.
+        same: u64,
+        near: u64,
+        over: u64,
+    }
+
+    /// Frames between two summaries.
+    const SUMMARY: u64 = 600;
+    /// How many frames back a copy to the same place counts as near.
+    const NEAR: u64 = 10;
+
     pub(super) fn on() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_TRACE").is_some_and(|v| v == "1"))
