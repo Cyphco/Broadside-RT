@@ -146,6 +146,9 @@ pub(super) struct Resolved {
     pub(super) t: V,
     /// The instance's pointer as the title's box nodes hold it (kind 6).
     pub(super) instance: V,
+    /// The instance's node address in title memory, low and high dwords
+    /// (where its mask word is, `native.rs` `nat_advance`).
+    pub(super) instance_at: [V; 2],
     /// The top level's root pointer.
     pub(super) root_pointer: V,
     /// The bottom level's root: its address, low and high dwords.
@@ -702,6 +705,7 @@ impl<'a> Lower<'a> {
             valid,
             t,
             instance,
+            instance_at: [instance_lo, instance_hi],
             root_pointer,
             bottom: [bottom_lo, bottom_hi],
             bottom_pointer: bottom_root,

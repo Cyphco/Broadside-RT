@@ -79,12 +79,24 @@ fn descriptor(a: &mut Asm, sort: bool, word3: u32) {
 
 /// `image_bvh64_intersect_ray v[vdata:vdata+3], [v1 .. v12], s[24:27]`.
 fn bvh64(a: &mut Asm, vdata: u32) {
-    a.put(&[0xF19C_9F07, 0x0000_0001 | vdata << 8 | (RSRC >> 2) << 16, 0x0504_0302, 0x0908_0706, 0x000C_0B0A]);
+    a.put(&[
+        0xF19C_9F07,
+        0x0000_0001 | vdata << 8 | (RSRC >> 2) << 16,
+        0x0504_0302,
+        0x0908_0706,
+        0x000C_0B0A,
+    ]);
 }
 
 /// `image_bvh_intersect_ray v[vdata:vdata+3], [v1, v3 .. v12], s[24:27]`.
 fn bvh32(a: &mut Asm, vdata: u32) {
-    a.put(&[0xF198_9F07, 0x0000_0001 | vdata << 8 | (RSRC >> 2) << 16, 0x0605_0403, 0x0A09_0807, 0x0000_0C0B]);
+    a.put(&[
+        0xF198_9F07,
+        0x0000_0001 | vdata << 8 | (RSRC >> 2) << 16,
+        0x0605_0403,
+        0x0A09_0807,
+        0x0000_0C0B,
+    ]);
 }
 
 /// `ds_write_b32 v[addr], v[data] offset:offset`.
@@ -111,9 +123,9 @@ fn ds_pop(a: &mut Asm, vdst: u32, addr: u32, data: u32) {
 /// lanes gathered in `s[done]`: back to `head` while some lane walks on.
 fn lane_latch(a: &mut Asm, node: u32, done: u32, head: &'static str) {
     a.put(&[
-        0x7D84_00C1 | node << 9,                  // v_cmp_eq_u32 vcc_lo, -1, v[node]
-        0x8800_006A | done << 16 | done << 8,     // s_or_b32 s[done], vcc_lo, s[done]
-        0x8A7E_007E | done << 8,                  // s_andn2_b32 exec_lo, exec_lo, s[done]
+        0x7D84_00C1 | node << 9,              // v_cmp_eq_u32 vcc_lo, -1, v[node]
+        0x8800_006A | done << 16 | done << 8, // s_or_b32 s[done], vcc_lo, s[done]
+        0x8A7E_007E | done << 8,              // s_andn2_b32 exec_lo, exec_lo, s[done]
     ]);
     a.branch(0x9, head); // s_cbranch_execnz head
     a.put(&[0x887E_007E | done << 8]); // s_or_b32 exec_lo, exec_lo, s[done]
@@ -129,7 +141,13 @@ pub(super) struct Lane {
     pub(super) push: bool,
 }
 
-pub(super) const LANE: Lane = Lane { wide: true, sort: true, word3: WORD3, pop: true, push: true };
+pub(super) const LANE: Lane = Lane {
+    wide: true,
+    sort: true,
+    word3: WORD3,
+    pop: true,
+    push: true,
+};
 
 /// A lane walk: the descriptor, a stack pointer, then a loop of one node test, the pushes of
 /// two children and the pop of the next node into v1, which the lane leaves at no node.
@@ -137,7 +155,11 @@ pub(super) fn lane_walk(a: &mut Asm, l: Lane, head: &'static str) {
     descriptor(a, l.sort, l.word3);
     a.put(&[0xBE82_0380, 0x7E28_0280]); // s_mov_b32 s2, 0; v_mov_b32 v20, 0
     a.label(head);
-    if l.wide { bvh64(a, 13) } else { bvh32(a, 13) }
+    if l.wide {
+        bvh64(a, 13)
+    } else {
+        bvh32(a, 13)
+    }
     if l.push {
         ds_write(a, 20, 13, 0);
         ds_write(a, 20, 14, 0x80);
@@ -148,6 +170,38 @@ pub(super) fn lane_walk(a: &mut Asm, l: Lane, head: &'static str) {
     lane_latch(a, 1, 2, head);
 }
 
+/// A lane walk as [`lane_walk`] makes it with `pre` (instruction dwords) before its loop and
+/// `tests` (each one instruction with its literal, if any) right after its node test, where the
+/// title tests the instance node's mask word `v13` the node test returned.
+pub(super) fn lane_walk_masked(a: &mut Asm, pre: &[u32], tests: &[&[u32]]) {
+    descriptor(a, true, WORD3);
+    a.put(&[0xBE82_0380, 0x7E28_0280]); // s_mov_b32 s2, 0; v_mov_b32 v20, 0
+    a.put(pre);
+    a.label("head");
+    bvh64(a, 13);
+    for t in tests {
+        a.put(t);
+    }
+    ds_write(a, 20, 13, 0);
+    ds_write(a, 20, 14, 0x80);
+    ds_pop(a, 1, 20, 15);
+    lane_latch(a, 1, 2, "head");
+}
+
+/// `v_and_b32 v30, <literal>, v[src]`.
+pub(super) fn and_literal(literal: u32, src: u32) -> [u32; 2] {
+    [0x3600_0000 | 30 << 17 | src << 9 | 0xFF, literal]
+}
+
+/// `v_and_b32 v30, s[scalar], v[src]`.
+pub(super) fn and_scalar(scalar: u32, src: u32) -> [u32; 1] {
+    [0x3600_0000 | 30 << 17 | src << 9 | scalar]
+}
+
+/// `s_lshl_b32 s5, s6, 24` and `s_mov_b32 s6, 58`.
+pub(super) const SHIFT_S6_TO_S5: u32 = 0x8F00_0000 | 5 << 16 | 0x98 << 8 | 6;
+pub(super) const S6_IS_58: u32 = 0xBE86_03BA;
+
 /// What a wave walk is made of.
 #[derive(Clone, Copy)]
 pub(super) struct Wave {
@@ -156,7 +210,11 @@ pub(super) struct Wave {
     lane_pop: bool,
 }
 
-pub(super) const WAVE: Wave = Wave { push: true, pop: true, lane_pop: true };
+pub(super) const WAVE: Wave = Wave {
+    push: true,
+    pop: true,
+    lane_pop: true,
+};
 
 /// A wave walk: a loop of the top level's node test with the wave's stack (pushes of pairs, a
 /// pop of a pair into v21), holding a loop of a bottom level's node test with a lane's stack
@@ -185,7 +243,9 @@ pub(super) fn wave_walk(a: &mut Asm, w: Wave) {
 /// The node tests of `p` and where their nodes are, as the lowering gets them.
 fn sites(p: &ir::Program) -> Vec<(resource::Site, BvhNodes)> {
     let st = structure::structure(p).expect("structure");
-    resource::track(p, &[], HwStage::Cs, Some(&st)).expect("resource::track").bvh
+    resource::track(p, &[], HwStage::Cs, Some(&st))
+        .expect("resource::track")
+        .bvh
 }
 
 fn found(p: &ir::Program) -> Result<Walks, &'static str> {
@@ -212,7 +272,12 @@ fn the_programs_hold_what_they_are_written_with() {
     lane_walk(&mut a, LANE, "head");
     wave_walk(&mut a, WAVE);
     let p = a.program();
-    let names: Vec<&str> = p.blocks.iter().flat_map(|b| &b.insts).map(|i| i.name()).collect();
+    let names: Vec<&str> = p
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .map(|i| i.name())
+        .collect();
     for n in [
         "image_bvh64_intersect_ray",
         "image_bvh_intersect_ray",
@@ -230,7 +295,11 @@ fn the_programs_hold_what_they_are_written_with() {
     }
     let s = sites(&p);
     assert_eq!(s.len(), 3);
-    assert!(s.iter().all(|&(_, n)| n == BvhNodes::Memory { word1: crate::bvh::BOX_SORT, word3: WORD3 }));
+    assert!(s.iter().all(|&(_, n)| n
+        == BvhNodes::Memory {
+            word1: crate::bvh::BOX_SORT,
+            word3: WORD3
+        }));
 }
 
 #[test]
@@ -248,8 +317,10 @@ fn a_lane_walk_is_one_nest_reset_where_it_is_entered() {
     // (entered from the block before it, which sets the descriptor and the stack)
     let st = structure::structure(&p).unwrap();
     assert_eq!(nest.resets.len(), 1);
-    assert!(matches!(st.exits[nest.resets[0]], LaneExit::Jump(h) if h == nest.header)
-        || matches!(st.exits[nest.resets[0]], LaneExit::Branch { taken, not_taken, .. } if taken == nest.header || not_taken == nest.header));
+    assert!(
+        matches!(st.exits[nest.resets[0]], LaneExit::Jump(h) if h == nest.header)
+            || matches!(st.exits[nest.resets[0]], LaneExit::Branch { taken, not_taken, .. } if taken == nest.header || not_taken == nest.header)
+    );
     assert!(!nest.blocks.contains(&nest.resets[0]));
     assert!(nest.blocks.contains(&block_of(&p, "ds_wrxchg_rtn_b32", 0)));
 }
@@ -284,7 +355,12 @@ fn two_lane_walks_one_after_the_other_are_two_nests() {
     assert_eq!((w.nest_of[&s[0].0], w.nest_of[&s[1].0]), (0, 1));
     // (the second is entered from where the first was left)
     assert!(w.nests[0].header < w.nests[1].header);
-    assert!(w.nests[1].resets.iter().all(|r| !w.nests[0].blocks.contains(r)));
+    assert!(
+        w.nests[1]
+            .resets
+            .iter()
+            .all(|r| !w.nests[0].blocks.contains(r))
+    );
 }
 
 #[test]
@@ -307,8 +383,16 @@ fn a_lane_walk_in_a_loop_of_samples_is_reset_in_the_samples_loop() {
     let succ = walks::successors(&st.exits).unwrap();
     let loops = walks::loops(&succ).unwrap();
     assert_eq!(loops.headers.len(), 2);
-    let samples = loops.headers.iter().position(|&h| h != nest.header).unwrap();
-    let walk = loops.headers.iter().position(|&h| h == nest.header).unwrap();
+    let samples = loops
+        .headers
+        .iter()
+        .position(|&h| h != nest.header)
+        .unwrap();
+    let walk = loops
+        .headers
+        .iter()
+        .position(|&h| h == nest.header)
+        .unwrap();
     assert_eq!(loops.parent[walk], Some(samples));
     // Its reset is in the samples' loop: each sample starts a new walk.
     assert_eq!(nest.resets.len(), 1);
@@ -343,10 +427,34 @@ fn two_node_tests_in_one_loop_are_refused() {
 fn lane_walks_without_what_the_shape_needs_are_refused() {
     for (what, l) in [
         ("no pop", Lane { pop: false, ..LANE }),
-        ("no push", Lane { push: false, ..LANE }),
-        ("a 32-bit node test", Lane { wide: false, ..LANE }),
-        ("boxes not sorted", Lane { sort: false, ..LANE }),
-        ("no barycentrics", Lane { word3: WORD3 & !crate::bvh::RETURN_BARYCENTRICS, ..LANE }),
+        (
+            "no push",
+            Lane {
+                push: false,
+                ..LANE
+            },
+        ),
+        (
+            "a 32-bit node test",
+            Lane {
+                wide: false,
+                ..LANE
+            },
+        ),
+        (
+            "boxes not sorted",
+            Lane {
+                sort: false,
+                ..LANE
+            },
+        ),
+        (
+            "no barycentrics",
+            Lane {
+                word3: WORD3 & !crate::bvh::RETURN_BARYCENTRICS,
+                ..LANE
+            },
+        ),
     ] {
         let mut a = Asm::default();
         lane_walk(&mut a, l, "head");
@@ -357,9 +465,21 @@ fn lane_walks_without_what_the_shape_needs_are_refused() {
 #[test]
 fn wave_walks_without_what_the_shape_needs_are_refused() {
     for (what, w) in [
-        ("no pushes of pairs", Wave { push: false, ..WAVE }),
+        (
+            "no pushes of pairs",
+            Wave {
+                push: false,
+                ..WAVE
+            },
+        ),
         ("no pop of a pair", Wave { pop: false, ..WAVE }),
-        ("no pop of a lane's stack", Wave { lane_pop: false, ..WAVE }),
+        (
+            "no pop of a lane's stack",
+            Wave {
+                lane_pop: false,
+                ..WAVE
+            },
+        ),
     ] {
         let mut a = Asm::default();
         wave_walk(&mut a, w);
@@ -385,7 +505,10 @@ fn a_loop_that_begins_the_program_has_no_entry_to_reset_at() {
     a.label("head");
     descriptor(&mut a, true, WORD3);
     a.branch(0x5, "head"); // s_cbranch_scc1 head
-    assert!(ir::build(&a.code(), false, 64).is_err(), "a branch to the entry");
+    assert!(
+        ir::build(&a.code(), false, 64).is_err(),
+        "a branch to the entry"
+    );
 }
 
 #[test]
@@ -411,7 +534,10 @@ fn an_indirect_exit_is_refused() {
     let exits = [LaneExit::Jump(1), LaneExit::Indirect];
     assert_eq!(walks::successors(&exits), Err(walks::INDIRECT));
     // (a branch to no block)
-    assert_eq!(walks::successors(&[LaneExit::Jump(2), LaneExit::End]), Err(walks::NOT_HELD));
+    assert_eq!(
+        walks::successors(&[LaneExit::Jump(2), LaneExit::End]),
+        Err(walks::NOT_HELD)
+    );
     // In a program: the handover to an address in registers.
     let mut a = Asm::default();
     lane_walk(&mut a, LANE, "head");
@@ -432,7 +558,15 @@ fn an_edge_into_a_loop_past_its_header_is_refused() {
 #[test]
 fn dominators_follow_the_lanes_edges() {
     // 0 -> 1 | 2 -> 3 (a diamond), 3 -> 4 -> 3 (a loop), 4 -> 5; 6 unreached.
-    let succ = vec![vec![1, 2], vec![3], vec![3], vec![4], vec![3, 5], vec![], vec![5]];
+    let succ = vec![
+        vec![1, 2],
+        vec![3],
+        vec![3],
+        vec![4],
+        vec![3, 5],
+        vec![],
+        vec![5],
+    ];
     let order = walks::reverse_postorder(&succ);
     assert_eq!(order[0], 0);
     assert_eq!(order.len(), 6);
@@ -445,7 +579,10 @@ fn dominators_follow_the_lanes_edges() {
         (0..7).filter(|&b| loops.body[0][b]).collect::<Vec<_>>(),
         vec![3, 4]
     );
-    assert_eq!(loops.innermost, vec![None, None, None, Some(0), Some(0), None, None]);
+    assert_eq!(
+        loops.innermost,
+        vec![None, None, None, Some(0), Some(0), None, None]
+    );
     assert_eq!(loops.parent, vec![None]);
     assert!(!loops.reached[6]);
 }
@@ -483,13 +620,18 @@ fn the_saved_trace_programs_walks_are_counted() {
         eprintln!("VICTORY_WALKS_DIR is not set");
         return;
     };
-    let mut entries: Vec<_> = std::fs::read_dir(&dir).expect("the folder").filter_map(Result::ok).collect();
+    let mut entries: Vec<_> = std::fs::read_dir(&dir)
+        .expect("the folder")
+        .filter_map(Result::ok)
+        .collect();
     entries.sort_by_key(|e| e.file_name());
     let (mut lane, mut wave, mut mixed, mut without) = (0, 0, 0, 0);
     let (mut lane_walks, mut wave_walks) = (0, 0);
     let mut refused: std::collections::BTreeMap<String, usize> = Default::default();
     for e in entries {
-        let Ok(bytes) = std::fs::read(e.path()) else { continue };
+        let Ok(bytes) = std::fs::read(e.path()) else {
+            continue;
+        };
         // As the translation reads a container, up to the lowering.
         let found = (|| -> Result<Walks, String> {
             let c = crate::Container::parse(&bytes).map_err(|e| e.to_string())?;
@@ -497,7 +639,12 @@ fn the_saved_trace_programs_walks_are_counted() {
             let mut native = crate::native_programs(part.data)
                 .map_err(|e| e.to_string())?
                 .into_iter()
-                .find(|n| matches!(n.stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms))
+                .find(|n| {
+                    matches!(
+                        n.stage,
+                        HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
+                    )
+                })
                 .ok_or("no program")?;
             let p = crate::spill::build(&native).map_err(|e| e.to_string())?;
             let st = structure::structure(&p).map_err(|e| e.to_string())?;
@@ -527,5 +674,180 @@ fn the_saved_trace_programs_walks_are_counted() {
         "programs of lane walks {lane}, of wave walks {wave}, of both {mixed}, of none {without}; \
          walks: lane {lane_walks}, wave {wave_walks}; refused {:?}",
         refused
+    );
+}
+
+/// The mask of the one lane walk of the program `a` holds.
+fn mask_of_program(a: &mut Asm) -> (ir::Program, walks::WalkMask) {
+    let p = a.program();
+    let mask = found(&p).expect("a lane walk").nests[0].mask;
+    (p, mask)
+}
+
+/// The instruction dwords the mask helpers write decode as the instructions they say.
+#[test]
+fn the_mask_instructions_are_what_they_are_written_as() {
+    let mut a = Asm::default();
+    lane_walk_masked(
+        &mut a,
+        &[S6_IS_58, SHIFT_S6_TO_S5],
+        &[&and_literal(0x0400_0000, 13), &and_scalar(5, 13)],
+    );
+    let p = a.program();
+    let names: Vec<&str> = p
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .map(|i| i.name())
+        .collect();
+    assert_eq!(
+        names.iter().filter(|n| **n == "v_and_b32").count(),
+        2,
+        "{names:?}"
+    );
+    assert_eq!(
+        names.iter().filter(|n| **n == "s_lshl_b32").count(),
+        1,
+        "{names:?}"
+    );
+}
+
+/// A lane walk with no test of the kind is [`walks::WalkMask::All`], as is every wave walk.
+#[test]
+fn a_walk_with_no_mask_test_enters_every_instance() {
+    let mut a = Asm::default();
+    lane_walk(&mut a, LANE, "head");
+    assert_eq!(mask_of_program(&mut a).1, walks::WalkMask::All);
+    let mut a = Asm::default();
+    wave_walk(&mut a, WAVE);
+    let p = a.program();
+    assert_eq!(
+        found(&p).expect("a wave walk").nests[0].mask,
+        walks::WalkMask::All
+    );
+}
+
+/// A literal in the top byte, tested against the register the node test wrote, is the mask.
+#[test]
+fn a_literal_mask_test_is_recognised() {
+    let mut a = Asm::default();
+    lane_walk_masked(&mut a, &[], &[&and_literal(0x0400_0000, 13)]);
+    assert_eq!(mask_of_program(&mut a).1, walks::WalkMask::Literal(4));
+    // (the same test twice is still that mask)
+    let mut a = Asm::default();
+    lane_walk_masked(
+        &mut a,
+        &[],
+        &[&and_literal(0x0400_0000, 13), &and_literal(0x0400_0000, 14)],
+    );
+    assert_eq!(mask_of_program(&mut a).1, walks::WalkMask::Literal(4));
+}
+
+/// Two tests that differ say nothing; a literal that is the sign bit alone, one with bits below
+/// the top byte, zero, and a register the loop does not write are not mask tests.
+#[test]
+fn what_is_not_one_mask_is_every_instance() {
+    for (what, tests) in [
+        (
+            "two that differ",
+            vec![
+                and_literal(0x0400_0000, 13).to_vec(),
+                and_literal(0x0800_0000, 14).to_vec(),
+            ],
+        ),
+        (
+            "the sign bit alone",
+            vec![and_literal(0x8000_0000, 13).to_vec()],
+        ),
+        (
+            "bits below the top byte",
+            vec![and_literal(0x0400_0001, 13).to_vec()],
+        ),
+        ("zero", vec![and_literal(0, 13).to_vec()]),
+        // (v20 is set before the loop and never written in it)
+        (
+            "a register written outside the loop",
+            vec![and_literal(0x0400_0000, 20).to_vec()],
+        ),
+    ] {
+        let tests: Vec<&[u32]> = tests.iter().map(|t| t.as_slice()).collect();
+        let mut a = Asm::default();
+        lane_walk_masked(&mut a, &[], &tests);
+        assert_eq!(mask_of_program(&mut a).1, walks::WalkMask::All, "{what}");
+    }
+}
+
+/// A scalar that `s_lshl_b32` made by 24 of a value written before the loop is the mask: that
+/// value's low byte. The same scalar made inside the loop from a value the loop writes is not,
+/// nor is a shift by anything but 24.
+#[test]
+fn a_shifted_scalar_mask_test_is_recognised() {
+    let mut a = Asm::default();
+    lane_walk_masked(&mut a, &[S6_IS_58, SHIFT_S6_TO_S5], &[&and_scalar(5, 13)]);
+    let (p, mask) = mask_of_program(&mut a);
+    let walks::WalkMask::Scalar(v) = mask else {
+        panic!("{mask:?}")
+    };
+    // (s6 as the program's own `s_mov_b32` wrote it, before the loop)
+    let mov = p
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .find(|i| i.name() == "s_mov_b32" && i.write(ir::Reg::S(6)).is_some())
+        .expect("s_mov_b32 s6");
+    assert_eq!(mov.write(ir::Reg::S(6)), Some(v));
+    // (s6 read on entry, written nowhere: a program input)
+    let mut a = Asm::default();
+    lane_walk_masked(&mut a, &[SHIFT_S6_TO_S5], &[&and_scalar(5, 13)]);
+    let (p, mask) = mask_of_program(&mut a);
+    let walks::WalkMask::Scalar(v) = mask else {
+        panic!("{mask:?}")
+    };
+    assert!(p.inputs.contains(&(ir::Reg::S(6), v)), "{:?}", p.inputs);
+    // (a scalar nothing shifted)
+    let mut a = Asm::default();
+    lane_walk_masked(&mut a, &[S6_IS_58], &[&and_scalar(6, 13)]);
+    assert_eq!(mask_of_program(&mut a).1, walks::WalkMask::All);
+    // (the same shift made inside the loop, from a scalar the loop writes)
+    let mut a = Asm::default();
+    lane_walk_masked(
+        &mut a,
+        &[],
+        &[&[S6_IS_58], &[SHIFT_S6_TO_S5], &and_scalar(5, 13)],
+    );
+    assert_eq!(mask_of_program(&mut a).1, walks::WalkMask::All);
+    // (a shift by 16 is not the byte-3 mask)
+    let mut a = Asm::default();
+    lane_walk_masked(
+        &mut a,
+        &[S6_IS_58, SHIFT_S6_TO_S5 & !(0xFF << 8) | 0x90 << 8],
+        &[&and_scalar(5, 13)],
+    );
+    assert_eq!(mask_of_program(&mut a).1, walks::WalkMask::All);
+}
+
+/// A `v_and_b32` with an SDWA select reads a byte of its VGPR, not the whole word, so it is not
+/// the plain mask test even when its scalar is a shifted one.
+#[test]
+fn an_sdwa_and_is_not_a_mask_test() {
+    // v_and_b32_sdwa v30, s5, v13 src1_sel:BYTE_3
+    let sdwa = [
+        0x3600_0000 | 30 << 17 | 13 << 9 | 249,
+        5 | 6 << 8 | 6 << 16 | 1 << 23 | 3 << 24,
+    ];
+    let mut a = Asm::default();
+    lane_walk_masked(&mut a, &[S6_IS_58, SHIFT_S6_TO_S5], &[&sdwa]);
+    let p = a.program();
+    let sdwas = p.blocks.iter().flat_map(|b| &b.insts).filter(|i| {
+        matches!(&i.fields, crate::gfx10::Fields::Valu(v) if i.name() == "v_and_b32" && v.sdwa.is_some())
+    });
+    assert_eq!(
+        sdwas.count(),
+        1,
+        "the test dwords decode as an SDWA v_and_b32"
+    );
+    assert_eq!(
+        found(&p).expect("a lane walk").nests[0].mask,
+        walks::WalkMask::All
     );
 }

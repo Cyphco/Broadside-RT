@@ -60,6 +60,13 @@ pub(in crate::emit) fn seal_at() -> u32 {
     RT_SEAL_AT
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The masks [`Lower::nat_mask`] chose in a test's lowering, in order: the
+    /// constant, or `None` for one computed from a scalar's value.
+    pub(in crate::emit) static TEST_MASKS: std::cell::RefCell<Vec<Option<u32>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// What a node test of a lane walk the card drives works with.
 #[derive(Clone, Copy)]
 pub(super) struct Native {
@@ -103,10 +110,59 @@ impl<'a> Lower<'a> {
     }
 
     /// The instance mask of the driven walk's trace (an `i32`, its low byte
-    /// counts): every instance. `VICTORY_RT_HW_MASK` fills this in
-    /// ([`super::RAY_QUERY_MASKED`]).
-    pub(super) fn nat_mask(&mut self, _site: Site) -> V {
-        self.s.m.i32(0xFF)
+    /// counts), in the current block: the walk's own mask where the host asked
+    /// for it ([`super::RAY_QUERY_MASKED`]) and one was recognised
+    /// ([`Lower::nat_walk_mask`]), else every instance. `check-native` always
+    /// traces with every instance: it counts what the recognised mask would
+    /// have hidden instead (`MASK_WRONG`), so the title's own mask test is
+    /// what decides while the mask is being proved.
+    pub(super) fn nat_mask(&mut self, site: Site) -> V {
+        if self.hw_check().is_some() {
+            #[cfg(test)]
+            TEST_MASKS.with_borrow_mut(|m| m.push(Some(0xFF)));
+            return self.s.m.i32(0xFF);
+        }
+        self.nat_walk_mask(site)
+    }
+
+    /// The mask the nest of `site` is recognised to use
+    /// ([`crate::emit::walks::WalkMask`]), as an `i32` whose low byte counts,
+    /// in the current block: a literal's byte, a scalar's low byte (a value
+    /// the lowering cannot give is every instance), or 0xFF when the host did
+    /// not ask for the mask or none was recognised.
+    fn nat_walk_mask(&mut self, site: Site) -> V {
+        use crate::emit::walks::WalkMask;
+        let mask = self
+            .hw
+            .as_ref()
+            .filter(|hw| hw.masked)
+            .and_then(|hw| {
+                hw.walks
+                    .nest_of
+                    .get(&site)
+                    .and_then(|&n| hw.walks.nests.get(n))
+            })
+            .map_or(WalkMask::All, |nest| nest.mask);
+        // (the constants chosen are what the tests read back)
+        #[cfg(test)]
+        match mask {
+            WalkMask::All => TEST_MASKS.with_borrow_mut(|m| m.push(Some(0xFF))),
+            WalkMask::Literal(x) => TEST_MASKS.with_borrow_mut(|m| m.push(Some(x & 0xFF))),
+            WalkMask::Scalar(_) => {}
+        }
+        match mask {
+            WalkMask::All => self.s.m.i32(0xFF),
+            WalkMask::Literal(m) => self.s.m.i32(m & 0xFF),
+            WalkMask::Scalar(v) => match self.i32_of(v) {
+                Ok(x) => {
+                    #[cfg(test)]
+                    TEST_MASKS.with_borrow_mut(|m| m.push(None));
+                    let (c, low) = (self.cur, self.s.m.i32(0xFF));
+                    self.s.m.bin(c, Bin::And, x, low)
+                }
+                Err(_) => self.s.m.i32(0xFF),
+            },
+        }
     }
 
     /// `x == value`, in `block`.
@@ -374,14 +430,23 @@ impl<'a> Lower<'a> {
             .m
             .select(quiet, give_instance, root_pointer, q_second);
         if let Some(check) = w.check {
-            self.hw_count(
-                check,
-                &[
-                    (rt_count::ENTERED, give_leaf),
-                    (rt_count::LEAF_GIVEN, give_leaf),
-                    (rt_count::NAT_OWN, strayed),
-                ],
-            );
+            // The counts this walk makes. Only a walk that keeps the hidden variable (the
+            // mask asked for) counts MASK_WRONG: plain check-native emits no extra wave
+            // reduction, so its bytes stay as they were.
+            let mut counts = vec![
+                (rt_count::ENTERED, give_leaf),
+                (rt_count::LEAF_GIVEN, give_leaf),
+                (rt_count::NAT_OWN, strayed),
+            ];
+            if let Some(hidden) = w.n.hidden {
+                // (the title entered an instance the recognised mask would have
+                // hidden from the trace: the mask is wrong, and stays off)
+                let was = self.s.m.load(quiet, hidden);
+                let set = self.nat_is(quiet, was, 1);
+                let wrong = self.nat_and(quiet, give_leaf, set);
+                counts.push((rt_count::MASK_WRONG, wrong));
+            }
+            self.hw_count(check, &counts);
         }
         let quiet_end = self.cur;
         self.s.m.terminate(quiet_end, Term::Br(decided));
@@ -431,7 +496,7 @@ impl<'a> Lower<'a> {
             vec![(no, trace_end), (back, ask_end), (back, commit)],
         );
         self.cur = step;
-        let (outcome, candidate_index) = self.nat_advance(w);
+        let (outcome, candidate_index) = self.nat_advance(w, site);
         let s = self.cur;
         let found = self.nat_is(s, outcome, 1);
         let nothing = self.nat_is(s, outcome, 0);
@@ -544,7 +609,7 @@ impl<'a> Lower<'a> {
     /// procedural candidate or one that does not resolve) and the candidate's
     /// instance index (-1 for the first and the last). `Proceed`'s result is
     /// only ever a branch condition (`Shader::proceed`).
-    pub(super) fn nat_advance(&mut self, w: Native) -> (V, V) {
+    pub(super) fn nat_advance(&mut self, w: Native, site: Site) -> (V, V) {
         let q = w.n.query;
         let (step, cand, tri, resolve, out) = (
             self.s.m.new_block(),
@@ -580,6 +645,7 @@ impl<'a> Lower<'a> {
         let Resolved {
             valid,
             instance,
+            instance_at,
             root_pointer,
             bottom,
             bottom_pointer,
@@ -587,7 +653,31 @@ impl<'a> Lower<'a> {
             triangle,
             ..
         } = self.hw_resolve(w.kept, q, at, None, HitOf::Candidate, true);
+        // `check-native` with the mask asked for: whether the recognised mask
+        // would have hidden this instance from the trace, from the mask byte
+        // of its node (dword 12, bits 31:24) read through title memory as the
+        // resolve's own loads are, every lane in the block running. Zero
+        // where the node's page has no copy (the resolve is not valid then).
+        let hidden = match w.n.hidden {
+            Some(hidden) => {
+                let (node, there) = self.hw_node(instance_at[0], instance_at[1]);
+                let word = self.bvh_node_words(node, None, 48, 1)[0];
+                let c = self.cur;
+                let (k24, zero) = (self.s.m.i32(24), self.s.m.i32(0));
+                let byte = self.s.m.bin(c, Bin::LShr, word, k24);
+                let mask = self.nat_walk_mask(site);
+                let shared = self.s.m.bin(c, Bin::And, byte, mask);
+                let none = self.s.m.cmp(c, pred::EQ, shared, zero);
+                Some((hidden, self.nat_and(c, there, none)))
+            }
+            None => None,
+        };
         let e = self.cur;
+        if let Some((var, hid)) = hidden {
+            let (one, zero) = (self.s.m.i32(1), self.s.m.i32(0));
+            let hid = self.s.m.select(e, hid, one, zero);
+            self.s.m.store(e, var, hid);
+        }
         let none = self.s.m.i32(bvh::NONE);
         let has_leaf = self.s.m.cmp(e, pred::NE, leaf, none);
         let ok = self.nat_and(e, valid, has_leaf);

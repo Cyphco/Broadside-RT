@@ -16,7 +16,9 @@ use super::hw_walks_tests::{
     lane_program, lowered, lowered_reading, validate, wave_program,
 };
 use super::shader::{Query, SLOT_RT_COUNTS};
-use super::walks_tests::LANE;
+use super::walks_tests::{
+    Asm, LANE, S6_IS_58, SHIFT_S6_TO_S5, and_literal, and_scalar, lane_walk_masked,
+};
 use super::{
     RAY_QUERY_BOUND, RAY_QUERY_CHECK, RAY_QUERY_CHECK_GUIDED, RAY_QUERY_CHECK_NATIVE,
     RAY_QUERY_MASKED, RAY_QUERY_NATIVE, RAY_QUERY_NATIVE_CARD, RAY_QUERY_ON, RayTracing,
@@ -220,8 +222,8 @@ fn the_older_modes_lower_to_the_bytes_they_always_did() {
     }
 }
 
-/// The mask flag changes what the host word says, not yet the program: the walk's own mask is
-/// recognised by a later package, and until then the trace takes every instance.
+/// The mask flag changes nothing in a walk with no recognised mask test: the trace takes every
+/// instance and the program is the plain native one, byte for byte.
 #[test]
 fn the_mask_flag_leaves_the_driven_program_as_it_was() {
     let lane = lane_program(LANE);
@@ -236,6 +238,108 @@ fn the_mask_flag_leaves_the_driven_program_as_it_was() {
     assert_eq!(
         super::lower::ray_query_mode(RAY_QUERY_ON | RAY_QUERY_MASKED),
         0
+    );
+}
+
+/// The native program of a lane walk with the mask tests `tests` (and `pre` before its loop).
+fn masked_lane(pre: &[u32], tests: &[&[u32]]) -> crate::native::NativeProgram {
+    let mut a = Asm::default();
+    lane_walk_masked(&mut a, pre, tests);
+    super::hw_walks_tests::native(a.code())
+}
+
+/// The masks the trace took in a lowering of `program` in `mode`, then those the hidden count
+/// tested against (`TEST_MASKS`: a constant, or `None` for one made from a scalar), with the
+/// lowering.
+fn lowered_masks(
+    program: &crate::native::NativeProgram,
+    mode: u32,
+) -> (super::lower::Lowered, Vec<Option<u32>>) {
+    super::lower::intersect::TEST_MASKS.with_borrow_mut(Vec::clear);
+    let l = lowered(program, mode, false);
+    let masks = super::lower::intersect::TEST_MASKS.with_borrow_mut(std::mem::take);
+    (l, masks)
+}
+
+/// With the mask asked for, a lane walk with a literal mask test traces with that byte; in plain
+/// native and in `check-native` the trace takes every instance (0xFF), and `check-native` alone
+/// keeps what the recognised mask would have hidden (`walk_nat_hidden`, counted `MASK_WRONG`)
+/// and tests it against the recognised byte. A shifted scalar traces with that scalar's low
+/// byte, a different program from the literal's. All validate.
+#[test]
+fn a_recognised_mask_is_the_traces_only_when_asked_for_and_never_in_check_native() {
+    let literal = masked_lane(&[], &[&and_literal(0x3C00_0000, 13)]);
+    let masked = RAY_QUERY_NATIVE | RAY_QUERY_MASKED;
+    let checking = RAY_QUERY_CHECK_NATIVE | RAY_QUERY_MASKED;
+    // (what each way of asking does to the trace's mask and to the variable)
+    for (mode, trace, hidden) in [
+        (RAY_QUERY_NATIVE, vec![Some(0xFF)], false),
+        (RAY_QUERY_NATIVE_CARD, vec![Some(0xFF)], false),
+        (RAY_QUERY_CHECK_NATIVE, vec![Some(0xFF)], false),
+        (masked, vec![Some(0x3C)], false),
+        (
+            RAY_QUERY_NATIVE_CARD | RAY_QUERY_MASKED,
+            vec![Some(0x3C)],
+            false,
+        ),
+        // (the trace's constant, then the byte the hidden test is made against)
+        (checking, vec![Some(0xFF), Some(0x3C)], true),
+    ] {
+        let (l, got) = lowered_masks(&literal, mode);
+        assert_eq!(
+            l.ray_tracing,
+            RayTracing::Hardware { walks: 1, whole: 1 },
+            "mode {mode:#x}"
+        );
+        assert_eq!(got, trace, "mode {mode:#x}: the masks lowered");
+        assert_eq!(
+            declares(&l.dxil, "walk_nat_hidden"),
+            hidden,
+            "mode {mode:#x}: walk_nat_hidden"
+        );
+        validate(&l.dxil, "a driven walk with a recognised mask");
+    }
+    // (the mask is in the bytes: other than plain native's, and other than another mask's)
+    let plain = lowered(&literal, RAY_QUERY_NATIVE, false);
+    let four = lowered(&literal, masked, false);
+    assert_ne!(plain.dxil, four.dxil);
+    let eight = lowered(
+        &masked_lane(&[], &[&and_literal(0x5A00_0000, 13)]),
+        masked,
+        false,
+    );
+    assert_ne!(four.dxil, eight.dxil);
+    // (asked for or not, a walk with no mask test is the plain program)
+    let bare = lane_program(LANE);
+    assert_eq!(
+        lowered(&bare, masked, false).dxil,
+        lowered(&bare, RAY_QUERY_NATIVE, false).dxil
+    );
+    // A scalar of the walk's own: not a constant of ours.
+    let scalar = masked_lane(&[S6_IS_58, SHIFT_S6_TO_S5], &[&and_scalar(5, 13)]);
+    let (l, got) = lowered_masks(&scalar, masked);
+    assert_eq!(
+        got,
+        vec![None],
+        "a scalar's mask is made from its value, not a constant"
+    );
+    validate(&l.dxil, "a driven walk with a scalar mask");
+    assert_ne!(l.dxil, four.dxil);
+}
+
+/// Plain `check-native` (the mask not asked for) declares no `walk_nat_hidden` for a walk with a
+/// literal mask test, and its program is the one it was before `MASK_WRONG`: that count is made
+/// only when the mask is asked for, so plain check-native has no extra wave reduction. The bare
+/// lane walk's program is pinned (length and FNV-1a), as the older modes' are above.
+#[test]
+fn plain_check_native_makes_no_mask_count() {
+    let literal = masked_lane(&[], &[&and_literal(0x3C00_0000, 13)]);
+    let plain = lowered(&literal, RAY_QUERY_CHECK_NATIVE, false);
+    assert!(!declares(&plain.dxil, "walk_nat_hidden"));
+    let bare = lowered(&lane_program(LANE), RAY_QUERY_CHECK_NATIVE, false);
+    assert_eq!(
+        (bare.dxil.len(), fnv(&bare.dxil)),
+        (14564, 0x18a5_5a72_30ce_fb40)
     );
 }
 

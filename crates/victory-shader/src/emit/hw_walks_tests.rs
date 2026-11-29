@@ -26,7 +26,7 @@ pub(super) const THREADS: u32 = 32;
 const TIER_1_1: u64 = 0x10_0000;
 
 /// A compute program of `code` with no resources and 512 bytes of LDS (the walks' stacks).
-fn native(code: Vec<u8>) -> NativeProgram {
+pub(super) fn native(code: Vec<u8>) -> NativeProgram {
     NativeProgram {
         stage: HwStage::Cs,
         wave64: false,

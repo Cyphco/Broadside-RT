@@ -24,7 +24,8 @@
 use crate::structure::Map as HashMap;
 
 use crate::bvh;
-use crate::ir::Program;
+use crate::gfx10::{Fields, Operand};
+use crate::ir::{Program, Reg, Value};
 use crate::resource::{BvhNodes, Site};
 use crate::structure::{LaneExit, Structured};
 
@@ -48,8 +49,16 @@ pub(crate) const NO_ENTRY: &str = "a walk loop with no entry from outside";
 
 /// Every reason [`walks`] refuses with (`RayTracing::WHY` lists them for the shader cache).
 #[cfg(test)]
-pub(crate) const REFUSALS: [&str; 8] =
-    [INDIRECT, IRREDUCIBLE, NOT_HELD, OUTSIDE, TWO, NEITHER, RESOURCE, NO_ENTRY];
+pub(crate) const REFUSALS: [&str; 8] = [
+    INDIRECT,
+    IRREDUCIBLE,
+    NOT_HELD,
+    OUTSIDE,
+    TWO,
+    NEITHER,
+    RESOURCE,
+    NO_ENTRY,
+];
 
 /// Which of the two shapes a walk is, with its node tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +68,20 @@ pub(crate) enum Shape {
     /// The top level walked by the whole wave (`top`, held by the nest's loop itself) and each
     /// lane's bottom levels (`bottom`, in the one loop inside it).
     Wave { top: Site, bottom: Site },
+}
+
+/// The instances a walk enters, as its own code tests them (the title's instance mask test:
+/// an instance is entered when its node's mask byte and the walk's mask share a bit). Worked
+/// out once with the walks, by [`mask_of`], and used only when the host asks for it
+/// (`VICTORY_RT_HW_MASK`, `RAY_QUERY_MASKED`) to hand the trace the same mask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WalkMask {
+    /// Not known: every instance.
+    All,
+    /// A literal's high byte.
+    Literal(u32),
+    /// The low byte of a scalar's value, defined before the walk.
+    Scalar(Value),
 }
 
 /// One walk: its loop, where lanes start it, and its shape.
@@ -72,6 +95,8 @@ pub(crate) struct Nest {
     /// a new walk.
     pub resets: Vec<usize>,
     pub shape: Shape,
+    /// The instances the walk enters ([`mask_of`]); [`WalkMask::All`] for a wave walk.
+    pub mask: WalkMask,
 }
 
 /// The walks of a program.
@@ -88,7 +113,11 @@ impl Walks {
     /// How many walks are of the lane shape and how many of the wave shape.
     #[cfg(test)]
     pub(crate) fn counts(&self) -> (usize, usize) {
-        let lanes = self.nests.iter().filter(|n| matches!(n.shape, Shape::Lane { .. })).count();
+        let lanes = self
+            .nests
+            .iter()
+            .filter(|n| matches!(n.shape, Shape::Lane { .. }))
+            .count();
         (lanes, self.nests.len() - lanes)
     }
 }
@@ -151,7 +180,9 @@ pub(crate) fn walks(
         by_loop[nest_loop(l)].push((site, nodes, l));
     }
     let mut out = Walks::default();
-    let mut order: Vec<usize> = (0..loops.headers.len()).filter(|&l| !by_loop[l].is_empty()).collect();
+    let mut order: Vec<usize> = (0..loops.headers.len())
+        .filter(|&l| !by_loop[l].is_empty())
+        .collect();
     order.sort_by_key(|&l| loops.headers[l]);
     for l in order {
         let here = &by_loop[l];
@@ -175,14 +206,30 @@ pub(crate) fn walks(
         for &(site, _, _) in here {
             out.nest_of.insert(site, n);
         }
-        out.nests.push(Nest { header, blocks, resets, shape });
+        let mask = if matches!(shape, Shape::Lane { .. }) {
+            mask_of(p, &blocks)
+        } else {
+            WalkMask::All
+        };
+        out.nests.push(Nest {
+            header,
+            blocks,
+            resets,
+            shape,
+            mask,
+        });
     }
     Ok(out)
 }
 
 /// The shape of the walk of loop `l`, which holds the node tests `here` (each with its
 /// innermost loop) and no others.
-fn shape(p: &Program, loops: &Loops, l: usize, here: &[(Site, BvhNodes, usize)]) -> Result<Shape, &'static str> {
+fn shape(
+    p: &Program,
+    loops: &Loops,
+    l: usize,
+    here: &[(Site, BvhNodes, usize)],
+) -> Result<Shape, &'static str> {
     let name = |(b, i): Site| p.blocks[b].insts[i].name();
     // The instructions named `what` in the blocks `inside` says are in.
     let count = |what: &str, inside: &dyn Fn(usize) -> bool| -> usize {
@@ -203,7 +250,11 @@ fn shape(p: &Program, loops: &Loops, l: usize, here: &[(Site, BvhNodes, usize)])
                 && word3 & bvh::RETURN_BARYCENTRICS != 0
                 && count("ds_wrxchg_rtn_b32", &body) == 1
                 && count("ds_write_b32", &body) >= 1;
-            if ok { Ok(Shape::Lane { site }) } else { Err(NEITHER) }
+            if ok {
+                Ok(Shape::Lane { site })
+            } else {
+                Err(NEITHER)
+            }
         }
         // Wave: the top level's node test in the loop itself, the bottom level's in the one
         // loop inside it that holds one.
@@ -229,10 +280,105 @@ fn shape(p: &Program, loops: &Loops, l: usize, here: &[(Site, BvhNodes, usize)])
                 && count("ds_write2_b32", &outer) >= 1
                 && count("ds_read2_b32", &outer) >= 1
                 && count("ds_wrxchg_rtn_b32", &lane) == 1;
-            if ok { Ok(Shape::Wave { top: top.0, bottom: bottom.0 }) } else { Err(NEITHER) }
+            if ok {
+                Ok(Shape::Wave {
+                    top: top.0,
+                    bottom: bottom.0,
+                })
+            } else {
+                Err(NEITHER)
+            }
         }
         _ => Err(NEITHER),
     }
+}
+
+/// The instance mask of a lane walk whose loop is `blocks`, as the walk's own code tests it:
+/// every `v_and_b32` of the loop with one source a register whose value is written inside the
+/// loop (the instance node's mask word, read there) and the other either
+///
+/// - a literal that is a byte in the top eight bits (not 0, not the sign bit alone, which is
+///   a sign test): [`WalkMask::Literal`] of that byte, or
+/// - a scalar written by an `s_lshl_b32` by 24 of a scalar written outside the loop or read
+///   on entry: [`WalkMask::Scalar`] of that source, whose low byte is the mask.
+///
+/// One such instruction (or several that agree) names the mask; none, or two that differ,
+/// is [`WalkMask::All`]. Reads the IR only; the shader is not changed by this.
+fn mask_of(p: &Program, blocks: &[usize]) -> WalkMask {
+    // The values the loop writes: its instructions' results and its phis.
+    let mut inside: crate::structure::Set<Value> = crate::structure::Set::default();
+    for blk in blocks.iter().filter_map(|&b| p.blocks.get(b)) {
+        inside.extend(blk.phis.iter().map(|phi| phi.value));
+        inside.extend(blk.insts.iter().flat_map(|i| i.writes.iter().map(|w| w.1)));
+    }
+    // The scalar `v` holds as the title builds a mask: `x << 24` of a value written outside
+    // the loop, which is `x`.
+    let shifted = |v: Value| -> Option<Value> {
+        p.blocks
+            .iter()
+            .flat_map(|blk| blk.insts.iter())
+            .find_map(|i| {
+                if i.name() != "s_lshl_b32"
+                    || !i
+                        .writes
+                        .iter()
+                        .any(|w| matches!(w.0, Reg::S(_)) && w.1 == v)
+                {
+                    return None;
+                }
+                let Fields::Sop { src, .. } = &i.fields else {
+                    return None;
+                };
+                let [Operand::Scalar { code, .. }, by] = src[..] else {
+                    return None;
+                };
+                let by = match by {
+                    Operand::Const(c) => crate::resource::inline(c),
+                    Operand::Literal(x) => Some(x),
+                    _ => None,
+                };
+                let x = i.read(Reg::S(code))?;
+                (by == Some(24) && !inside.contains(&x)).then_some(x)
+            })
+    };
+    let mut found: Option<WalkMask> = None;
+    for blk in blocks.iter().filter_map(|&b| p.blocks.get(b)) {
+        for i in blk.insts.iter().filter(|i| i.name() == "v_and_b32") {
+            let Fields::Valu(v) = &i.fields else { continue };
+            // (an SDWA select, a DPP move or an abs/neg modifier changes what the operands
+            // are: `Lower::src` would apply them, so such an and is not a plain mask test)
+            if v.sdwa.is_some() || v.dpp.is_some() || v.abs != 0 || v.neg != 0 {
+                continue;
+            }
+            let [a, b] = v.src[..] else { continue };
+            // (either order: one source the register read in the loop, one the mask)
+            for (reg, other) in [(a, b), (b, a)] {
+                let Operand::Vector { reg: r, .. } = reg else {
+                    continue;
+                };
+                if !i.read(Reg::V(r)).is_some_and(|x| inside.contains(&x)) {
+                    continue;
+                }
+                let this = match other {
+                    Operand::Literal(m) if m & 0x00FF_FFFF == 0 && m != 0 && m != 0x8000_0000 => {
+                        Some(WalkMask::Literal(m >> 24))
+                    }
+                    Operand::Scalar { code, .. } => {
+                        i.read(Reg::S(code)).and_then(shifted).map(WalkMask::Scalar)
+                    }
+                    _ => None,
+                };
+                let Some(this) = this else { continue };
+                match found {
+                    None => found = Some(this),
+                    Some(was) if was == this => {}
+                    Some(_) => return WalkMask::All,
+                }
+                break;
+            }
+        }
+    }
+    found.unwrap_or(WalkMask::All)
 }
 
 /// The blocks outside loop `l` of `loops` (of `succ`) that lead to its header, in order: where
@@ -255,7 +401,9 @@ pub(crate) fn successors(exits: &[LaneExit]) -> Result<Vec<Vec<usize>>, &'static
     for e in exits {
         let to = match *e {
             LaneExit::Jump(t) => vec![t],
-            LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
+            LaneExit::Branch {
+                taken, not_taken, ..
+            } => vec![taken, not_taken],
             LaneExit::End => Vec::new(),
             LaneExit::Indirect => return Err(INDIRECT),
         };
@@ -334,7 +482,11 @@ pub(crate) fn dominators(succ: &[Vec<usize>], order: &[usize]) -> Vec<usize> {
         for &b in &order[1..] {
             let mut new = usize::MAX;
             for &q in preds[b].iter().filter(|&&q| idom[q] != usize::MAX) {
-                new = if new == usize::MAX { q } else { meet(&idom, q, new) };
+                new = if new == usize::MAX {
+                    q
+                } else {
+                    meet(&idom, q, new)
+                };
             }
             if new != usize::MAX && idom[b] != new {
                 idom[b] = new;
@@ -418,14 +570,26 @@ pub(crate) fn loops(succ: &[Vec<usize>]) -> Result<Loops, &'static str> {
         headers.push(h);
         body.push(inside);
     }
-    let size: Vec<usize> = body.iter().map(|inside| inside.iter().filter(|&&x| x).count()).collect();
+    let size: Vec<usize> = body
+        .iter()
+        .map(|inside| inside.iter().filter(|&&x| x).count())
+        .collect();
     // The smallest loop holding something is the innermost one around it (natural loops of
     // a reducible graph nest or keep apart).
     let smallest = |holds: &dyn Fn(usize) -> bool| -> Option<usize> {
-        (0..headers.len()).filter(|&k| holds(k)).min_by_key(|&k| size[k])
+        (0..headers.len())
+            .filter(|&k| holds(k))
+            .min_by_key(|&k| size[k])
     };
-    let parent: Vec<Option<usize>> =
-        (0..headers.len()).map(|l| smallest(&|k| k != l && body[k][headers[l]])).collect();
+    let parent: Vec<Option<usize>> = (0..headers.len())
+        .map(|l| smallest(&|k| k != l && body[k][headers[l]]))
+        .collect();
     let innermost: Vec<Option<usize>> = (0..n).map(|b| smallest(&|k| body[k][b])).collect();
-    Ok(Loops { headers, body, parent, innermost, reached })
+    Ok(Loops {
+        headers,
+        body,
+        parent,
+        innermost,
+        reached,
+    })
 }

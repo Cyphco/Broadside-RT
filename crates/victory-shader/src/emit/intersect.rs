@@ -113,7 +113,7 @@ mod guide;
 #[path = "native.rs"]
 mod native;
 #[cfg(test)]
-pub(in crate::emit) use native::TEST_SEAL_AT;
+pub(in crate::emit) use native::{TEST_MASKS, TEST_SEAL_AT};
 
 /// The slot a lane's walk is marked with once it is known to run without a
 /// trace (-2: neither a slot's number nor -1, none traced): its first node
@@ -248,6 +248,10 @@ pub(super) struct HardwareWalks<'a> {
     pub(super) native: bool,
     /// [`RAY_QUERY_NATIVE_CARD`]: the handed leaf's answer is the card's.
     pub(super) card: bool,
+    /// [`RAY_QUERY_MASKED`] is or'ed into the host word: a driven walk's trace
+    /// uses the walk's own instance mask where one is recognised
+    /// ([`super::super::walks::WalkMask`], `native.rs` `nat_mask`).
+    pub(super) masked: bool,
     /// Made in the entry block before the first IR block is lowered.
     pub(super) made: Option<HardwareMade>,
 }
@@ -269,6 +273,7 @@ impl<'a> HardwareWalks<'a> {
             guide: guides_to_leaves(mode),
             native: native(word),
             card: mode == RAY_QUERY_NATIVE_CARD,
+            masked: native(word) && word & RAY_QUERY_MASKED != 0,
             made: None,
         }
     }
@@ -358,6 +363,12 @@ pub(super) struct HardwareNative {
     /// The handed leaf's node address: the low dword with the half (0 or 1)
     /// or'ed in (`bvh::NONE` for none), then the high dword.
     pub(super) tri: [V; 2],
+    /// `check-native` with the mask asked for: whether the instance the last
+    /// candidate resolved to is one the walk's recognised mask would have
+    /// hidden from the trace, 0 or 1 (an `i32`; `native.rs` `nat_advance`
+    /// writes it, `nat_boxes` counts [`rt_count::MASK_WRONG`] from it). None
+    /// otherwise, which declare no such variable.
+    pub(super) hidden: Option<V>,
 }
 
 /// What a guided lane walk keeps of its trace's hit (`guide.rs`), made in
@@ -1198,7 +1209,7 @@ impl<'a> Lower<'a> {
         // The native modes: lane walks are driven by the card, so the guide's
         // own counts (check guided's) are not made, and a lane walk's state
         // is (`native.rs`).
-        let native_mode = hw.native;
+        let (native_mode, masked) = (hw.native, hw.masked);
         let lanes = hw.walks.nests.iter().any(|n| matches!(n.shape, Shape::Lane { .. }));
         // FORCE_OPAQUE: every triangle is committed as the card finds it,
         // without a step; only the veto's box is a candidate.
@@ -1265,6 +1276,7 @@ impl<'a> Lower<'a> {
                 bottom_ptr: self.s.m.private_global("walk_nat_bottom", none),
                 head: [self.s.m.private_global("walk_nat_head_lo", word), self.s.m.private_global("walk_nat_head_hi", word)],
                 tri: [self.s.m.private_global("walk_nat_tri_lo", none), self.s.m.private_global("walk_nat_tri_hi", word)],
+                hidden: (check_mode && masked).then(|| self.s.m.private_global("walk_nat_hidden", word)),
             }
         });
         // Check mode: the counts buffer, where this program's counts begin,
