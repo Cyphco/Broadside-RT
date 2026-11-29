@@ -198,6 +198,9 @@ pub(crate) extern "system" fn wait(
     flags: u32,
     token: *mut u64,
 ) -> HRESULT {
+    // The meter's split of the title's thread: the call is timed with its sleeps (and Reflex's, in `frame_begins`) taken off.
+    #[cfg(windows)]
+    let _fb = crate::frame_bound::call(crate::frame_bound::Call::Clock);
     let origin = kind == ORIGIN;
     let (mut tick, mut wait) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
@@ -216,6 +219,8 @@ pub(crate) extern "system" fn wait(
         wait = Duration::ZERO;
     }
     let _called = crate::timeline::span("the title's frame wait");
+    #[cfg(windows)]
+    let sleeping = crate::frame_bound::wait(crate::frame_bound::Wait::ClockSleep);
     let hr = if wait > limit {
         std::thread::sleep(limit);
         TIMEOUT
@@ -226,6 +231,8 @@ pub(crate) extern "system" fn wait(
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
     };
+    #[cfg(windows)]
+    drop(sleeping);
     #[cfg(all(windows, feature = "diagnostics"))]
     {
         use crate::copystat::{C, add};

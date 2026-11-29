@@ -131,9 +131,16 @@ impl Front {
 
     /// Begins a recording, with `pipeline` bound.
     pub(super) fn begin(&mut self, kind: u32, pipeline: This) {
+        // The meter's split of the title's thread (`crate::frame_bound`): these calls are ours, and a lock of ours
+        // that has to be waited for is a wait.
+        #[cfg(windows)]
+        let _fb = crate::frame_bound::call(crate::frame_bound::Call::List);
         self.leave();
         let recording = Arc::new(Recording::new(kind));
         {
+            #[cfg(windows)]
+            let mut live = crate::frame_bound::lock(&LIVE);
+            #[cfg(not(windows))]
             let mut live = held(&LIVE);
             if live.len() >= 256 && live.len().is_power_of_two() {
                 live.retain(|r| r.strong_count() > 0);
@@ -188,6 +195,8 @@ impl Front {
 
     #[inline]
     fn put(&mut self, op: u64, args: &[u64]) {
+        #[cfg(windows)]
+        let _fb = crate::frame_bound::sampled(crate::frame_bound::Call::List);
         if self.closed || self.recording.is_none() {
             return;
         }
@@ -207,6 +216,8 @@ impl Front {
 
     /// [`Self::put`] of some words and then the bytes of some things.
     fn put_with(&mut self, op: u64, args: &[u64], blobs: &[&[u8]]) {
+        #[cfg(windows)]
+        let _fb = crate::frame_bound::sampled(crate::frame_bound::Call::List);
         if self.closed || self.recording.is_none() {
             return;
         }
@@ -236,11 +247,19 @@ impl Front {
         if self.words.is_empty() {
             return;
         }
+        #[cfg(windows)]
+        let _fb = crate::frame_bound::call(crate::frame_bound::Call::List);
+        #[cfg(windows)]
+        let fresh = crate::frame_bound::lock(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
+        #[cfg(not(windows))]
         let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
         let words = std::mem::replace(&mut self.words, fresh);
         self.last = None;
         CHUNKS.fetch_add(1, Relaxed);
         let schedule = {
+            #[cfg(windows)]
+            let mut inner = crate::frame_bound::lock(&recording.inner);
+            #[cfg(not(windows))]
             let mut inner = held(&recording.inner);
             inner.chunks.push_back(words);
             inner.handed += 1;
@@ -248,6 +267,9 @@ impl Front {
         };
         if schedule {
             {
+                #[cfg(windows)]
+                let mut ready = crate::frame_bound::lock(&READY);
+                #[cfg(not(windows))]
                 let mut ready = held(&READY);
                 ready.push_back(recording.clone());
                 crate::timeline::point("recording queued", std::sync::Arc::as_ptr(recording) as u64);
@@ -260,6 +282,8 @@ impl Front {
         if self.closed {
             return;
         }
+        #[cfg(windows)]
+        let _fb = crate::frame_bound::call(crate::frame_bound::Call::List);
         self.put(CLOSE, &[]);
         self.closed = true;
         self.hand_over();
@@ -790,6 +814,8 @@ pub(super) fn put_external(this: This, work: super::External) -> Result<(), supe
     if front.closed || front.recording.is_none() {
         return Err(work);
     }
+    #[cfg(windows)]
+    let _fb = crate::frame_bound::call(crate::frame_bound::Call::List);
     front.put(EXTERNAL, &[Box::into_raw(Box::new(work)) as u64]);
     Ok(())
 }

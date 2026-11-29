@@ -805,6 +805,14 @@ fn execute_tagged(this: This, count: u32, lists: *const This, token: u64) {
     if lists.is_null() {
         return;
     }
+    // The meter's split of the title's thread (`crate::frame_bound`): this call is ours, and the frame's first
+    // submission on the direct queue is where its path through our threads begins.
+    #[cfg(windows)]
+    let _fb = crate::frame_bound::call(crate::frame_bound::Call::Submit);
+    #[cfg(windows)]
+    if !this.is_null() && queue(this).kind == DIRECT {
+        crate::frame_bound::first_submission();
+    }
     // `VICTORY_REFLEX`: a frame's first submission ends its simulation and
     // begins its submissions. Marked here, at the title's call and on its
     // thread, whichever way the lists then go (at once, held by a queue, or
@@ -1041,6 +1049,8 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
+    #[cfg(windows)]
+    let _fb = crate::frame_bound::call(crate::frame_bound::Call::Submit);
     let _called = crate::timeline::span("the title's queue Signal");
     #[cfg(windows)]
     if behind::on() && !this.is_null() {
@@ -1080,6 +1090,8 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
+    #[cfg(windows)]
+    let _fb = crate::frame_bound::call(crate::frame_bound::Call::Submit);
     let _called = crate::timeline::span("the title's queue Wait");
     #[cfg(windows)]
     if !this.is_null() {
@@ -1304,6 +1316,9 @@ extern "system" fn present(
 ) -> HRESULT {
     #[cfg(not(windows))]
     let _ = this;
+    // The meter's split: this thread presents, and the call is timed (the wait for the line is taken off it).
+    #[cfg(windows)]
+    let _fb = crate::frame_bound::present();
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::copystat::present_begins();
     let called = crate::timeline::span("the title's Present");
@@ -1453,7 +1468,7 @@ extern "system" fn present(
             this,
             texture.map(|(_, copy, state)| (copy, state)),
             overlay.map(|(_, copy, state)| (copy, state)),
-            Shown { frame, resource, spaces, video, placement },
+            Shown { frame, resource, spaces, video, placement, first: crate::frame_bound::take_first() },
         );
         called.end();
         #[cfg(feature = "diagnostics")]
@@ -1493,7 +1508,7 @@ extern "system" fn present(
             texture,
             state,
             overlay.as_ref().map(|(_, tex, st)| (*tex, *st)),
-            Shown { frame, resource: resource as usize, spaces, video, placement },
+            Shown { frame, resource: resource as usize, spaces, video, placement, first: crate::frame_bound::take_first() },
         );
         crate::resource::host_transition(resource, state);
         if let Some((over_res, _, over_state)) = overlay {
@@ -1583,6 +1598,8 @@ struct Shown {
     video: bool,
     /// Where the base plane and the overlay are shown.
     placement: [crate::compose::Placement; 2],
+    /// The meter's tick of the frame's first submission (`crate::frame_bound`), 0 when it is off.
+    first: u64,
 }
 
 /// Where the base plane (`base`) and the overlay (`overlay`) of a present
@@ -1609,6 +1626,7 @@ fn show_planes(
     if held(what.frame) {
         return;
     }
+    crate::frame_bound::present_begins(what.first);
     let shown = host.present_placed(texture, state, overlay, what.placement, what.spaces, what.frame, what.video);
     #[cfg(feature = "diagnostics")]
     blinks(what.frame, what.resource as This, state, shown);
@@ -1780,6 +1798,8 @@ extern "system" fn copy_page_mappings(
     pool_pages: u32,
     _flags: u32,
 ) -> HRESULT {
+    #[cfg(windows)]
+    let _fb = crate::frame_bound::call(crate::frame_bound::Call::Submit);
     let Some(map) = crate::resource::page_mapper() else {
         return E_INVALIDARG;
     };

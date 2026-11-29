@@ -361,6 +361,7 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
     if !wait_resident() {
         return Ok(());
     }
+    let _fb = crate::frame_bound::new_memory();
     let started = std::time::Instant::now();
     let flushed = ASIDE.wait(|aside| -> windows::core::Result<()> {
         // SAFETY: plain object creation; the objects the list names are kept.
@@ -509,6 +510,7 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     if !wait_resident() {
         return Ok(());
     }
+    let _fb = crate::frame_bound::new_memory();
     let started = std::time::Instant::now();
     let object: ID3D12Pageable = object.cast()?;
     // SAFETY: a live heap or resource of the device's.
@@ -15644,6 +15646,7 @@ impl Meter {
         crate::device::log_pieces();
         late_line(frames);
         crate::queue::behind_line(frames);
+        crate::frame_bound::line(frames);
         crate::streamline::line(frames);
         crate::resource::slot_evict_line();
         card_clock_line(frames, ms);
@@ -17005,6 +17008,7 @@ impl Host {
             // (0x887A002B). Streamline's frame generation proxy hid this by
             // presenting on its own queue; DLSS alone or no DLSS did not.
             send_thread::wait_idle();
+            crate::frame_bound::send_idle();
             let called = crate::streamline::present_called(&presenting);
             let shown = p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
             let mut retry = None;

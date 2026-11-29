@@ -1058,6 +1058,8 @@ pub(crate) extern "system" fn create_graphics(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    #[cfg(windows)]
+    let _fb = crate::frame_bound::call(crate::frame_bound::Call::Made);
     // SAFETY: the title passes a description (null is tolerated).
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -1085,6 +1087,8 @@ pub(crate) extern "system" fn create_compute(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    #[cfg(windows)]
+    let _fb = crate::frame_bound::call(crate::frame_bound::Call::Made);
     compute(desc, iid, out, false)
 }
 
@@ -1417,6 +1421,8 @@ pub(crate) extern "system" fn create_stream(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    #[cfg(windows)]
+    let _fb = crate::frame_bound::call(crate::frame_bound::Call::Made);
     // SAFETY: the title passes a description (null is tolerated).
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;

@@ -2014,9 +2014,11 @@ fn reflex_sleep(sl: &Sl, sleep: abi::SlReflexSleep, index: u32, at: usize) {
         return;
     };
     let began = std::time::Instant::now();
+    let slept = crate::frame_bound::wait(crate::frame_bound::Wait::Reflex);
     // SAFETY: this frame's token, made just above; the header calls the
     // sleep thread safe.
     let code = unsafe { sleep(token) };
+    drop(slept);
     let took = began.elapsed().as_micros() as u64;
     REFLEX_SLEEPS[at].fetch_add(1, Relaxed);
     REFLEX_SLEPT[at].fetch_add(took, Relaxed);
@@ -2076,7 +2078,17 @@ pub(crate) fn frame_begins(origin: u64) {
         reflex::Begin::Adopted(_) => return,
         reflex::Begin::Unpaced(index) => index,
         reflex::Begin::Paced(index) => {
-            reflex_sleep(sl, sleep, index, AT_ORIGIN);
+            // `VICTORY_REFLEX_ORIGIN_SLEEP`: on unless "0" (unset, nothing changes). With "0" a frame that took no
+            // simulation begins as an unpaced one does, with no sleep here (sleeps at a reading stay, and so do all
+            // the markers). Why it is there: the sleep at this wait was 70 to 82 % of the presenting thread's frame
+            // in two autopilot runs, and the frame did not follow what we saved in the submitting thread's work
+            // (`frame_bound`'s line says what the rest of the thread's frame is). Reflex ends the sleep so that the
+            // title's own part ends as the frame before it ends on the card, but here the frame's submissions are
+            // still prepared by our threads after the title's part, so the frames overlap by less than they could.
+            // What changes is the pacing of the frame, never what is drawn.
+            if crate::toggled!("VICTORY_REFLEX_ORIGIN_SLEEP") {
+                reflex_sleep(sl, sleep, index, AT_ORIGIN);
+            }
             index
         }
     };

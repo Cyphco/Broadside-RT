@@ -197,6 +197,9 @@ fn install() {
 }
 
 unsafe extern "system" fn on_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
+    // Counted as a guard fault only once the page is one kept here: every exception of every thread comes here.
+    #[cfg(windows)]
+    let mut _fb = crate::frame_bound::on_title_thread(crate::frame_bound::Call::Fault);
     // SAFETY: the system passes the exception being dispatched.
     let r = unsafe { &*(*info).ExceptionRecord };
     if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS || r.NumberParameters < 2 {
@@ -211,6 +214,8 @@ unsafe extern "system" fn on_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
         let readable = query(at).is_some_and(|q| q.0 != PAGE_NOACCESS);
         return if !write && readable { EXCEPTION_CONTINUE_EXECUTION } else { EXCEPTION_CONTINUE_SEARCH };
     };
+    #[cfg(windows)]
+    _fb.own();
     let opened = open(at / PAGE, old);
     drop(kept);
     if !opened {

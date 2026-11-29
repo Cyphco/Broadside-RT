@@ -52,6 +52,20 @@ impl Drop for Fence {
     }
 }
 
+/// Whether `address` is where a live fence keeps its value (the title waits on it in memory).
+#[cfg(windows)]
+///
+/// Called on the title's own threads at every wait on an address (the frame bound meter, `crate::frame_bound`), so it
+/// never waits for the lock: held by someone else it says no, and the wait counts as one on a value in memory.
+pub(crate) fn is_value_address(address: usize) -> bool {
+    use std::sync::TryLockError;
+    match LIVE.try_lock() {
+        Ok(live) => live.contains_key(&address),
+        Err(TryLockError::Poisoned(e)) => e.into_inner().contains_key(&address),
+        Err(TryLockError::WouldBlock) => false,
+    }
+}
+
 fn fence<'a>(this: This) -> &'a Fence {
     // SAFETY: called from fence methods only.
     unsafe { &*this.cast::<Fence>() }
@@ -83,6 +97,9 @@ fn set_event(event: usize) {
     unsafe {
         windows_sys::Win32::System::Threading::SetEvent(event as *mut c_void)
     };
+    // The meter stops classing waits on this handle as fence waits (the title may close it and have it reused).
+    #[cfg(windows)]
+    crate::frame_bound::event_set(event);
     #[cfg(not(windows))]
     let _ = event;
 }
@@ -145,12 +162,19 @@ pub(crate) extern "system" fn completed(this: This) -> u64 {
 }
 /// The title's `GetCompletedValue`.
 extern "system" fn completed_called(this: This) -> u64 {
+    #[cfg(windows)]
+    crate::frame_bound::polled();
     let value = completed(this);
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::polled(this as usize, value);
     value
 }
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
+    #[cfg(windows)]
+    let _fb = crate::frame_bound::call(crate::frame_bound::Call::Fence);
+    // The meter classes the title's waits on this event as waits for a fence.
+    #[cfg(windows)]
+    crate::frame_bound::event_given(event as usize);
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     if fence.value.load(Ordering::Acquire) >= value {
@@ -237,6 +261,9 @@ fn block_until(this: This, value: u64) -> HRESULT {
             told = waited;
             tracing::warn!(value, current, ?waited, "a blocking fence wait is still waiting");
         }
+        // Only this wait is the card's fence: the drain, the settling and the releases around it are our own work, which
+        // the meter counts as the calling fence call's time and as our line's drain.
+        let waiting = crate::frame_bound::wait(crate::frame_bound::Wait::FenceBlock);
         // SAFETY: waits on the fence's value until a signal wakes it
         // (`WakeByAddressAll` in `set`) or 10 ms pass.
         unsafe {
@@ -247,6 +274,7 @@ fn block_until(this: This, value: u64) -> HRESULT {
                 10,
             );
         }
+        drop(waiting);
         if !reached() {
             settle();
             crate::queue::release_held(false);
@@ -308,6 +336,8 @@ pub(crate) fn written(at: usize, bytes: usize) {
     });
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
+    #[cfg(windows)]
+    let _fb = crate::frame_bound::call(crate::frame_bound::Call::Fence);
     let _called = crate::timeline::span("a fence set");
     set(this, value);
     // A queue may have waited for it: what it held runs now.

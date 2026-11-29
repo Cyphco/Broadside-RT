@@ -4243,6 +4243,9 @@ pub(crate) fn install() {
         EXCEPTION_POINTERS,
     };
     unsafe extern "system" fn on_write(info: *mut EXCEPTION_POINTERS) -> i32 {
+        #[cfg(windows)]
+        // Counted as a guard fault only once it is one of ours (below): every exception of every thread comes here.
+        let mut _fb = crate::frame_bound::on_title_thread(crate::frame_bound::Call::Fault);
         let _fault = crate::timeline::span("a fault looked at");
         // SAFETY: the system passes the exception being dispatched.
         let r = unsafe { &*(*info).ExceptionRecord };
@@ -4269,6 +4272,8 @@ pub(crate) fn install() {
                 None => materialize(r.ExceptionInformation[1], 1),
             }
         {
+            #[cfg(windows)]
+            _fb.own();
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
@@ -4287,6 +4292,9 @@ pub(crate) fn install() {
                 None => EXCEPTION_CONTINUE_SEARCH,
             };
         }
+        // A write to memory: a fault on a block of ours, or one that goes on to the next handler.
+        #[cfg(windows)]
+        _fb.own();
         let at = r.ExceptionInformation[1];
         let block = at / BLOCK;
         // Descriptor heap hooks: the hooked view heap is written through its hooks

@@ -339,6 +339,8 @@ const ITEMS: &[Item] = &[
     // Reflex by itself (`streamline::reflex`): its sleep and the frame's own markers. Needs DLSS or frame
     // generation on, which load Streamline.
     Item { var: "VICTORY_REFLEX", label: "REFLEX", values: &[("", "OFF"), ("on", "ON"), ("boost", "ON + BOOST")], live: false },
+    // On unless "0": Reflex's sleep at the frame origin wait of a frame with no simulation to take (`streamline::frame_begins`).
+    Item { var: "VICTORY_REFLEX_ORIGIN_SLEEP", label: "REFLEX SLEEP AT FRAME START", values: &[("", "ON"), ("0", "OFF")], live: false },
     // On unless "0": a file saved by an earlier version holds an empty value (its OFF) or "1",
     // and both start it on, so nobody keeps it off from before by accident (2026-11-27).
     Item { var: "VICTORY_WATER_LIGHT", label: "WATER LIGHT", values: &[("", "ON"), ("0", "OFF")], live: false },
@@ -651,6 +653,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "NVIDIA REFLEX: LESS DELAY BETWEEN YOUR INPUT AND THE",
             "PICTURE. BOOST KEEPS THE CARD CLOCKED UP. NEEDS DLSS OR",
             "FRAME GENERATION ON.",
+        ],
+        "VICTORY_REFLEX_ORIGIN_SLEEP" => [
+            "THE REFLEX WAIT BEFORE A FRAME THAT TAKES NO INPUT. OFF: THE",
+            "FRAME STARTS AT ONCE. THE MARKERS STAY AND NOTHING DRAWN",
+            "CHANGES. NEEDS REFLEX ON.",
         ],
         "VICTORY_BAKE_TEXTURES_MS" => [
             "BEFORE THE GAME BAKES A PICTURE OF ITS OWN, ON BRINGS",

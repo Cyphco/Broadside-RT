@@ -100,8 +100,15 @@ impl HostPolicy {
         }
         // With a timeline asked for, what threads wait with is wrapped.
         #[cfg(all(windows, feature = "diagnostics"))]
+        let address = match symbol {
+            ImportSymbol::Name { name, .. } => victory_gpu::timeline::import(name, address),
+            _ => address,
+        };
+        // The waits of the title's threads are timed by name (`VICTORY_FRAME_BOUND`, measurement only), over a timeline's
+        // wrapper when there is one.
+        #[cfg(windows)]
         if let ImportSymbol::Name { name, .. } = symbol {
-            return Some(victory_gpu::timeline::import(name, address));
+            return Some(victory_gpu::frame_bound::import(name, address));
         }
         Some(address)
     }

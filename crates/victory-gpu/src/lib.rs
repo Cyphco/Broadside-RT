@@ -16,6 +16,8 @@
 //! `present` (swap chain).
 
 #[cfg(windows)]
+pub mod frame_bound;
+#[cfg(windows)]
 mod ahead;
 #[cfg(windows)]
 mod alias_rt;

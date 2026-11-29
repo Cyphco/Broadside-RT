@@ -1323,6 +1323,8 @@ pub(crate) extern "system" fn create_rtv(
     if handle == 0 {
         return;
     }
+    #[cfg(windows)]
+    let _fb = crate::frame_bound::sampled(crate::frame_bound::Call::Desc);
     // SAFETY: the title passes a description or null.
     let described = unsafe { desc.as_ref() };
     let record = RtvRecord {
@@ -2149,6 +2151,9 @@ fn record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
+    // The meter's split (`crate::frame_bound`): counted, and timed one in a few.
+    #[cfg(windows)]
+    let _fb = crate::frame_bound::sampled(crate::frame_bound::Call::Desc);
     let [i, generation] = words_for(view);
     let words = [VIEW_TAG, i, generation];
     // Descriptor heap hooks: into the hooked view heap through our view of
@@ -2421,6 +2426,8 @@ pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], 
 
 /// Device method: `count` descriptors of `kind` from `src` to `dst`.
 pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u64, kind: u32) {
+    #[cfg(windows)]
+    let _fb = crate::frame_bound::sampled(crate::frame_bound::Call::Desc);
     let Some(step) = increment(kind).map(u64::from) else {
         return;
     };
@@ -2457,6 +2464,8 @@ pub(crate) extern "system" fn copy(
     src_sizes: *const u32,
     kind: u32,
 ) {
+    #[cfg(windows)]
+    let _fb = crate::frame_bound::sampled(crate::frame_bound::Call::Desc);
     let Some(step) = increment(kind).map(u64::from) else {
         return;
     };
@@ -2591,6 +2600,8 @@ pub(crate) extern "system" fn create_heap(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    #[cfg(windows)]
+    let _fb = crate::frame_bound::call(crate::frame_bound::Call::Made);
     // SAFETY: the title passes a description (null is tolerated).
     let Some(&desc) = (unsafe { desc_ptr.as_ref() }) else {
         return E_INVALIDARG;
