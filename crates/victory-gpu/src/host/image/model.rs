@@ -497,4 +497,50 @@ mod tests {
     fn twins_made_from_live_merge_by_dword_as_a_whole_merge_would() {
         run(10);
     }
+
+    /// The statement `submit::plan_begin` rests on: a run found before this
+    /// submission's declared ranges are pending is merged whole, where the plan made
+    /// after the steps would have it merged by dword. With standing twins and no
+    /// landing pending (SEEN and GATHERED equal LIVE), both leave LIVE, SEEN and
+    /// GATHERED the same, for every relation of the title's new value to the old.
+    #[test]
+    fn a_whole_merge_where_nothing_is_pending_is_a_merge_by_dword() {
+        let n = 8;
+        let mut o = ModelOps::new(2048);
+        // Two ranges that start alike: a title value, a shader's write over it that
+        // was gathered and landed (so no landing is pending), twins standing.
+        let (whole, words) = (100, 300);
+        for at in [whole, words] {
+            for i in 0..n {
+                o.title_write(at + i, 0x10 + i as u32);
+            }
+            o.merge_whole(at, n);
+            for i in (0..n).step_by(2) {
+                o.shader_write(at + i, 0x90 + i as u32);
+            }
+            let (pairs, _) = o.gather(at, n, n);
+            o.land(&pairs);
+        }
+        o.make_twins();
+        // The title then stores: a new value, the same value it has, and the value
+        // a shader put there.
+        for at in [whole, words] {
+            for i in 0..n {
+                let v = match i % 4 {
+                    0 => 0x500 + i as u32,
+                    1 => 0x10 + i as u32,
+                    2 => 0x90 + i as u32,
+                    _ => 0x10 + i as u32 + 1,
+                };
+                o.title_write(at + i, v);
+            }
+        }
+        o.merge_whole(whole, n);
+        o.merge_words(words, n);
+        for i in 0..n {
+            assert_eq!(dword(&o, whole + i), dword(&o, words + i), "dword {i}");
+            let v = o.model().title[words + i];
+            assert_eq!(dword(&o, words + i), [v, v, v, v], "dword {i}");
+        }
+    }
 }

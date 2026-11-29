@@ -18,18 +18,25 @@
 //!    number (`submit.rs`, frame-build P8).
 //!
 //! Threads. [`capture`] runs on the submitting thread, under the submission
-//! lock: it lays the runs out, resolves their sources while it holds
-//! `crate::watch::title_memory_reading()` and hands the job to the capture
-//! thread under the gate (`GATE.issue`). The capture thread
-//! (`victory-image-capture`) does the memcpys, records and executes the copy
-//! list and signals the fence, one job at a time in the order sent: a
-//! capture's number is the order of its read of title memory against every
+//! lock, and does only what must be ordered with the submission: it checks the
+//! runs, lays them out in the stage, takes the stage from its pool and hands
+//! the job (the runs as title addresses) to the capture thread under the gate
+//! (`GATE.issue`). The first run measured the rest of it, done there, at 9 to
+//! 18 ms a frame (a buffer made 13 times a frame, 859 runs resolved): none
+//! of it is the submitting thread's. The capture thread
+//! (`victory-image-capture`) resolves where each run is read from (while it
+//! holds `crate::watch::title_memory_reading()`), takes its upload slot and
+//! copy list from what it has kept, does the memcpys, records and executes
+//! the copy list and signals the fence, one job at a time in the order sent:
+//! a capture's number is the order of its read of title memory against every
 //! landing (`gate.rs`). [`give_back`] runs on the thread that learns the
 //! merging submission has landed.
 
+use std::collections::VecDeque;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
@@ -40,30 +47,29 @@ use super::{GATE, STATS, Stream, source, stat};
 use crate::host::{Host, Prelude, fail, name};
 use crate::shadow::{ImageRun, Shadow};
 
-/// The stage buffers kept for reuse: card memory, 256 MiB at most.
-static STAGES: Pool<ID3D12Resource> = Pool::new(256 << 20);
-/// The upload slots kept for reuse (a mapped buffer and its address): 64 MiB
-/// at most.
-static UPLOADS: Pool<(ID3D12Resource, usize)> = Pool::new(64 << 20);
-/// Copy lists with their allocators, free to be reset.
-static LISTS: Mutex<Vec<Prelude>> = Mutex::new(Vec::new());
-/// Most free lists kept.
-const LISTS_KEPT: usize = 64;
+/// The stage buffers kept for reuse: card memory, 512 MiB at most (256 MiB in
+/// the first run).
+static STAGES: Pool<ID3D12Resource> = Pool::new(512 << 20);
+/// The upload slots kept for reuse (a mapped buffer and its address): 256 MiB
+/// at most (64 MiB in the first run).
+static UPLOADS: Pool<(ID3D12Resource, usize)> = Pool::new(256 << 20);
 
-/// What the capture thread takes: everything one capture needs, so it
-/// touches no state of the submitting thread. Every object is a clone (a
-/// reference count): the owner is the [`Capture`].
+/// Copy lists made by the capture thread, for the tests: a capture whose
+/// predecessors have finished makes none.
+#[cfg(test)]
+static LISTS_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What the capture thread takes: the stage and where its runs are, so it
+/// touches no state of the submitting thread.
 struct Job {
     number: u64,
-    /// A COPY-type allocator and list, closed; the thread resets them.
-    list: Prelude,
+    /// The landing that was open when the capture was issued (0 when none): the
+    /// capture thread waits for it to end before it reads title memory
+    /// (`Gate::wait_landing`).
+    after_landing: u64,
     stage: ID3D12Resource,
-    /// Source, offset in it, offset in the stage, bytes.
-    copies: Vec<(ID3D12Resource, u64, u64, u64)>,
-    /// Title address, offset in the upload slot, bytes.
-    memcpys: Vec<(usize, u64, u64)>,
-    /// The upload slot and the address it is mapped at.
-    upload: Option<(ID3D12Resource, usize)>,
+    /// Title address, offset in the stage, bytes: one per run, in plan order.
+    runs: Vec<(usize, u64, u64)>,
 }
 
 /// One capture, as the submission holds it until its merge has landed.
@@ -76,12 +82,6 @@ pub(in crate::host) struct Capture {
     pub offsets: Vec<Vec<u64>>,
     /// The stage's size (a pool bucket).
     stage_bytes: u64,
-    /// Owned here, given back with the capture: the allocator may be reset
-    /// only once the queue is done with it, which the merging submission's
-    /// drawing fence says.
-    list: Prelude,
-    /// The upload slot, its mapping and its bucket.
-    upload: Option<(ID3D12Resource, usize, u64)>,
 }
 
 /// One piece of a run, where its bytes come from.
@@ -179,10 +179,9 @@ pub(super) fn start(queue: &'static CopyQueue) -> bool {
     }
 }
 
-/// Lays the runs of `plan` out in the stage, resolves where each is read from,
-/// and enqueues the capture under the gate. Submitting thread, under the
-/// submission lock, and not inside `crate::watch::title_memory_reading()` (it
-/// is taken here).
+/// Checks the runs of `plan`, lays them out in the stage and enqueues the
+/// capture under the gate. Submitting thread, under the submission lock. Where
+/// each run is read from is resolved later, by the capture thread.
 ///
 /// `plan`: per copy, the runs of it that are stale (`Shadow::image_stale`).
 /// Returns the capture and the streams that were on the gate's list when its
@@ -191,8 +190,9 @@ pub(super) fn start(queue: &'static CopyQueue) -> bool {
 /// lie in its copy, or the capture thread is not there; the gate is as it was
 /// and the caller calls `Shadow::image_untaken` with the runs it gave.
 ///
-/// A stage, a list or an upload slot that cannot be made ends the run
-/// ([`fail`]): an imaged copy has no other way up.
+/// A stage that cannot be made ends the run ([`fail`]): an imaged copy has no
+/// other way up. (A list or an upload slot that cannot be made ends it too, on
+/// the capture thread.)
 pub(in crate::host) fn capture(
     host: &Host,
     plan: &[(Arc<Shadow>, Vec<ImageRun>)],
@@ -228,6 +228,11 @@ pub(in crate::host) fn capture(
 
 /// [`capture`] over title addresses. Kept apart so the tests can capture from
 /// memory of their own.
+///
+/// What this thread does, and nothing else: the layout, the stage from its
+/// pool (a buffer is made here only when the pool holds nothing near the
+/// size), and the gate. No list, no upload slot, no lookup of where a run is
+/// read from: those are the capture thread's.
 fn enqueue(host: &Host, spans: &[Vec<(usize, usize)>]) -> Option<(Capture, Vec<Arc<Stream>>)> {
     // 1. The layout: one run after the other, in plan order.
     let lens: Vec<Vec<usize>> = spans
@@ -243,66 +248,214 @@ fn enqueue(host: &Host, spans: &[Vec<(usize, usize)>]) -> Option<(Capture, Vec<A
     if total == 0 {
         return None;
     }
-    // The stage, in the card's memory, a bucket of the pool.
-    let Some((stage_bytes, stage)) = STAGES.take(total, |class| host.uav_buffer(class)) else {
+    // The stage, in the card's memory, a bucket of the pool. A stage is named
+    // when it is made, not each time it is taken.
+    let Some((stage_bytes, stage)) = STAGES.take(total, |class| {
+        let buffer = host.uav_buffer(class)?;
+        name(&buffer, || "victory: the image's stage".into());
+        Some(buffer)
+    }) else {
         fail(format_args!(
             "no stage buffer of {total} bytes for the image's capture"
         ));
     };
-    name(&stage, || "victory: the image's stage".into());
-    // The list and its allocator, free ones first.
-    let list = LISTS.lock().unwrap_or_else(|e| e.into_inner()).pop();
-    let Some(list) = list.or_else(|| super::queue::copy_list(&host.device)) else {
-        fail(format_args!("no copy list for the image's capture"));
+    // The runs for the capture thread: title address, offset in the stage,
+    // bytes.
+    let mut runs: Vec<(usize, u64, u64)> =
+        Vec::with_capacity(spans.iter().map(|of_copy| of_copy.len()).sum());
+    for (copy, of_copy) in spans.iter().enumerate() {
+        for (run, &(title, len)) in of_copy.iter().enumerate() {
+            runs.push((title, offsets[copy][run], len as u64));
+        }
+    }
+    let count = runs.len() as u64;
+
+    // 2. Under the gate: the number is given and the job is on its way
+    // before any landing can be written.
+    let mut capture = Capture {
+        number: 0,
+        stage: stage.clone(),
+        offsets,
+        stage_bytes,
+    };
+    let job = Job {
+        number: 0,
+        after_landing: 0,
+        stage,
+        runs,
+    };
+    let gating = Instant::now();
+    let issued = GATE.issue(move |number, after_landing| {
+        let job = Job {
+            number,
+            after_landing,
+            ..job
+        };
+        SENDER.get().is_some_and(|sender| sender.send(job).is_ok())
+    });
+    STATS[stat::US_ISSUE].fetch_add(gating.elapsed().as_micros() as u64, Relaxed);
+    let Some((number, landed)) = issued else {
+        // The gate is as it was; what was taken goes back.
+        give_back(capture);
+        return None;
+    };
+    capture.number = number;
+    STATS[stat::CAPTURES].fetch_add(1, Relaxed);
+    STATS[stat::RUNS].fetch_add(count, Relaxed);
+    Some((capture, landed))
+}
+
+/// Puts a capture's stage back in its pool. The caller calls it only when the
+/// submission that merged from the capture has landed (its drawing fence
+/// passed), so no shader reads the stage. The copy list and the upload slot
+/// are the capture thread's: it reuses them once the copy fence has passed
+/// the capture.
+pub(in crate::host) fn give_back(capture: Capture) {
+    let Capture {
+        stage, stage_bytes, ..
+    } = capture;
+    STAGES.give(stage_bytes, stage);
+}
+
+/// What the stage and upload pools made, dropped and put out since the last
+/// call, cleared: `[stages, upload slots]`, each `[made, dropped, put out]`.
+pub(super) fn pool_counts() -> [[u64; 3]; 2] {
+    [STAGES.counts(), UPLOADS.counts()]
+}
+
+/// What the capture thread keeps between jobs. Jobs run in number order on
+/// that thread, so each queue below is in number order too and only its front
+/// is ever ready.
+#[derive(Default)]
+struct Lane {
+    /// Copy lists, each with the number of the job that last used it: free to
+    /// be reset once the copy fence has passed that number.
+    lists: VecDeque<(u64, Prelude)>,
+    /// Upload slots in use: the number of the job, the buffer, its mapping and
+    /// its pool class. Given back to `UPLOADS` once the copy fence has passed
+    /// the number (the copy out of the slot is done).
+    slots: VecDeque<(u64, ID3D12Resource, usize, u64)>,
+    /// Scratch of a job, cleared at its start: where each run comes from.
+    pieces: Vec<Piece>,
+    /// Source, offset in it, offset in the stage, bytes.
+    copies: Vec<(ID3D12Resource, u64, u64, u64)>,
+    /// Title address, offset in the upload slot, bytes.
+    memcpys: Vec<(usize, u64, u64)>,
+}
+
+/// The capture thread, `victory-image-capture`: one job at a time, in the
+/// order sent. A job that cannot be done ends the run: its number would
+/// never be signalled and the merge waits for it.
+fn capture_thread(queue: &'static CopyQueue, jobs: Receiver<Job>) {
+    let mut lane = Lane::default();
+    for job in jobs {
+        let number = job.number;
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run(queue, &mut lane, job)
+        }));
+        match done {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => fail(format_args!("the image's capture {number} failed ({e})")),
+            Err(_) => fail(format_args!(
+                "the image's capture thread panicked in capture {number}"
+            )),
+        }
+    }
+}
+
+/// One job, on the capture thread: where each run is read from, the upload
+/// slot, the memcpys, then the copy list, then the fence. Hops: title memory
+/// -> upload slot (CPU, only the runs with no opened part), then upload slot
+/// or opened part -> stage (the bus).
+fn run(queue: &CopyQueue, lane: &mut Lane, job: Job) -> windows::core::Result<()> {
+    let Job {
+        number,
+        after_landing,
+        stage,
+        runs,
+    } = job;
+    // A capture issued while a landing was open reads after that landing's
+    // writes (`gate.rs`). Nothing of the job is touched before it.
+    if after_landing != 0 {
+        let waiting = Instant::now();
+        GATE.wait_landing(after_landing);
+        STATS[stat::US_AFTER_LANDING].fetch_add(waiting.elapsed().as_micros() as u64, Relaxed);
+    }
+    let Some(host) = crate::host::host_made() else {
+        fail(format_args!(
+            "the image's capture {number} has no host to take its copy list and upload slot from"
+        ));
+    };
+    // What the copy queue has finished: the slots and the list of those
+    // captures are free.
+    // SAFETY: a plain query of a live fence.
+    let finished = unsafe { queue.captured.GetCompletedValue() };
+    while lane.slots.front().is_some_and(|slot| slot.0 <= finished) {
+        if let Some((_, buffer, at, class)) = lane.slots.pop_front() {
+            UPLOADS.give(class, (buffer, at));
+        }
+    }
+    let reused = if lane.lists.front().is_some_and(|list| list.0 <= finished) {
+        lane.lists.pop_front().map(|(_, list)| list)
+    } else {
+        None
+    };
+    let Some(list) = reused.or_else(|| {
+        #[cfg(test)]
+        LISTS_MADE.fetch_add(1, Relaxed);
+        super::queue::copy_list(&host.device)
+    }) else {
+        fail(format_args!("no copy list for the image's capture {number}"));
     };
 
-    // 2. Where each run is read from. While this is held the title changes no
-    // mapping, so the address `beside` gives is of the same pages the
-    // title's address is.
-    let mut pieces: Vec<Piece> = Vec::new();
+    // 1. Where each run is read from. While `_reading` is held the title
+    // changes no mapping, so the address `beside` gives is of the same pages
+    // the title's address is.
+    let resolving = Instant::now();
+    lane.pieces.clear();
     let part = source::part_bytes();
     {
         let _reading = crate::watch::title_memory_reading();
-        for (copy, runs) in spans.iter().enumerate() {
-            for (run, &(title, len)) in runs.iter().enumerate() {
-                let stage_at = offsets[copy][run];
-                // Our own address of the same pages, if the title's memory
-                // there is one run of a section; private memory has none and
-                // is never opened (its pages cannot be protected while a
-                // heap stands on them, and the write watch protects them).
-                let Some(ours) = crate::inplace::beside(title, len) else {
-                    push(
-                        &mut pieces,
-                        Piece::Memory {
-                            title,
-                            stage: stage_at,
-                            len: len as u64,
-                        },
-                    );
-                    continue;
+        for &(title, stage_at, len) in &runs {
+            let len = len as usize;
+            // Our own address of the same pages, if the title's memory there
+            // is one run of a section; private memory has none and is never
+            // opened (its pages cannot be protected while a heap stands on
+            // them, and the write watch protects them).
+            let Some(ours) = crate::inplace::beside(title, len) else {
+                push(
+                    &mut lane.pieces,
+                    Piece::Memory {
+                        title,
+                        stage: stage_at,
+                        len: len as u64,
+                    },
+                );
+                continue;
+            };
+            for (at, n) in source::cut(title, ours, len, part) {
+                let piece = match source::of(ours + at, n) {
+                    Some((source, offset)) => Piece::Card {
+                        source,
+                        at: offset,
+                        stage: stage_at + at as u64,
+                        len: n as u64,
+                    },
+                    None => Piece::Memory {
+                        title: title + at,
+                        stage: stage_at + at as u64,
+                        len: n as u64,
+                    },
                 };
-                for (at, n) in source::cut(title, ours, len, part) {
-                    let piece = match source::of(ours + at, n) {
-                        Some((source, offset)) => Piece::Card {
-                            source,
-                            at: offset,
-                            stage: stage_at + at as u64,
-                            len: n as u64,
-                        },
-                        None => Piece::Memory {
-                            title: title + at,
-                            stage: stage_at + at as u64,
-                            len: n as u64,
-                        },
-                    };
-                    push(&mut pieces, piece);
-                }
+                push(&mut lane.pieces, piece);
             }
         }
     }
+    STATS[stat::US_RESOLVE].fetch_add(resolving.elapsed().as_micros() as u64, Relaxed);
 
-    // 3. The upload slot for what goes by memcpy, laid out in the same order.
-    let memory_bytes: u64 = pieces
+    // 2. The upload slot for what goes by memcpy, laid out in the same order.
+    let memory_bytes: u64 = lane
+        .pieces
         .iter()
         .map(|p| match p {
             Piece::Memory { len, .. } => *len,
@@ -316,137 +469,72 @@ fn enqueue(host: &Host, spans: &[Vec<(usize, usize)>]) -> Option<(Capture, Vec<A
         });
         let Some((class, (buffer, at))) = taken else {
             fail(format_args!(
-                "no upload memory of {memory_bytes} bytes for the image's capture"
+                "no upload memory of {memory_bytes} bytes for the image's capture {number}"
             ));
         };
         Some((buffer, at, class))
     } else {
         None
     };
-    let mut copies = Vec::with_capacity(pieces.len());
-    let mut memcpys = Vec::new();
+    lane.copies.clear();
+    lane.memcpys.clear();
     let mut slot_at = 0u64;
-    for piece in pieces {
+    for piece in lane.pieces.drain(..) {
         match piece {
             Piece::Card {
                 source,
                 at,
                 stage,
                 len,
-            } => copies.push((source, at, stage, len)),
+            } => lane.copies.push((source, at, stage, len)),
             Piece::Memory { title, stage, len } => {
                 // `slot` is there whenever a piece goes by memory.
                 let Some((buffer, _, _)) = slot.as_ref() else {
                     continue;
                 };
-                memcpys.push((title, slot_at, len));
-                copies.push((buffer.clone(), slot_at, stage, len));
+                lane.memcpys.push((title, slot_at, len));
+                lane.copies.push((buffer.clone(), slot_at, stage, len));
                 slot_at += len;
             }
         }
     }
 
-    // 4. Under the gate: the number is given and the job is on its way
-    // before any landing can be written.
-    let mut capture = Capture {
-        number: 0,
-        stage: stage.clone(),
-        offsets,
-        stage_bytes,
-        list: list.clone(),
-        upload: slot.clone(),
+    // 3. The memcpys, the copy list, the fence.
+    let memory = match &slot {
+        Some((_, at, _)) => memcpy(*at, &lane.memcpys),
+        None => 0,
     };
-    let job = Job {
-        number: 0,
-        list,
-        stage,
-        copies,
-        memcpys,
-        upload: slot.map(|(buffer, at, _)| (buffer, at)),
-    };
-    let runs: u64 = spans.iter().map(|r| r.len() as u64).sum();
-    let issued = GATE.issue(move |number| {
-        let job = Job { number, ..job };
-        SENDER.get().is_some_and(|sender| sender.send(job).is_ok())
-    });
-    let Some((number, landed)) = issued else {
-        // The gate is as it was; what was taken goes back.
-        give_back(capture);
-        return None;
-    };
-    capture.number = number;
-    STATS[stat::CAPTURES].fetch_add(1, Relaxed);
-    STATS[stat::RUNS].fetch_add(runs, Relaxed);
-    Some((capture, landed))
-}
-
-/// Puts a capture's stage, upload slot and list back in their pools. The
-/// caller calls it only when the submission that merged from the capture has
-/// landed (its drawing fence passed), so the list's allocator is free to
-/// reset and no shader reads the stage.
-pub(in crate::host) fn give_back(capture: Capture) {
-    let Capture {
-        stage,
-        stage_bytes,
-        list,
-        upload,
-        ..
-    } = capture;
-    STAGES.give(stage_bytes, stage);
-    if let Some((buffer, at, class)) = upload {
-        UPLOADS.give(class, (buffer, at));
-    }
-    let mut lists = LISTS.lock().unwrap_or_else(|e| e.into_inner());
-    if lists.len() < LISTS_KEPT {
-        lists.push(list);
-    }
-}
-
-/// The capture thread, `victory-image-capture`: one job at a time, in the
-/// order sent. A job that cannot be done ends the run: its number would
-/// never be signalled and the merge waits for it.
-fn capture_thread(queue: &'static CopyQueue, jobs: Receiver<Job>) {
-    for job in jobs {
-        let number = job.number;
-        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(queue, job)));
-        match done {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => fail(format_args!("the image's capture {number} failed ({e})")),
-            Err(_) => fail(format_args!(
-                "the image's capture thread panicked in capture {number}"
-            )),
+    let total: u64 = lane.copies.iter().map(|c| c.3).sum();
+    {
+        let (allocator, list) = &list;
+        // SAFETY: the list and allocator are ours, free (the capture that
+        // last used them has passed the copy fence) and closed; every source
+        // and the stage are live buffers the job holds, and the ranges were
+        // laid out inside them.
+        unsafe {
+            allocator.Reset()?;
+            list.Reset(allocator, None)?;
+            for (source, from, to, len) in &lane.copies {
+                list.CopyBufferRegion(&stage, *to, source, *from, *len);
+            }
+            list.Close()?;
+            // The stage may be made resident later (VICTORY_RESIDENT_LATER):
+            // the queue waits for that before the copy runs.
+            crate::host::before_send(&queue.queue);
+            queue
+                .queue
+                .ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
+            queue.queue.Signal(&queue.captured, number)?;
         }
     }
-}
-
-/// One job, on the capture thread: the memcpys, then the copy list, then the
-/// fence. Hops: title memory -> upload slot (CPU, only the runs with no
-/// opened part), then upload slot or opened part -> stage (the bus).
-fn run(queue: &CopyQueue, job: Job) -> windows::core::Result<()> {
-    let mut memory = 0u64;
-    if let Some((_, at)) = &job.upload {
-        memory = memcpy(*at, &job.memcpys);
+    // The list and the slot are in flight until the fence reaches `number`.
+    lane.lists.push_back((number, list));
+    if let Some((buffer, at, class)) = slot {
+        lane.slots.push_back((number, buffer, at, class));
     }
-    let total: u64 = job.copies.iter().map(|c| c.3).sum();
-    let (allocator, list) = &job.list;
-    // SAFETY: the list and allocator are ours, free (the last capture that
-    // used them has landed) and closed; every source and the stage are live
-    // buffers the job holds, and the ranges were laid out inside them.
-    unsafe {
-        allocator.Reset()?;
-        list.Reset(allocator, None)?;
-        for (source, from, to, len) in &job.copies {
-            list.CopyBufferRegion(&job.stage, *to, source, *from, *len);
-        }
-        list.Close()?;
-        // The stage may be made resident later (VICTORY_RESIDENT_LATER): the
-        // queue waits for that before the copy runs.
-        crate::host::before_send(&queue.queue);
-        queue
-            .queue
-            .ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
-        queue.queue.Signal(&queue.captured, job.number)?;
-    }
+    // What the list copied from stays alive: the opened parts are kept for
+    // the run and the slot is on `lane.slots`; the clones are let go.
+    lane.copies.clear();
     STATS[stat::BYTES_MEMCPY].fetch_add(memory, Relaxed);
     STATS[stat::BYTES_CARD].fetch_add(total.saturating_sub(memory), Relaxed);
     Ok(())
@@ -571,6 +659,7 @@ mod tests {
     #[test]
     fn runs_from_private_memory_are_in_the_stage_byte_for_byte() {
         let Some(host) = host() else { return };
+        let _one = crate::watch::one_view_test();
         let Some(copy) = super::super::queue::ensure(&host.device) else {
             return;
         };
@@ -609,10 +698,15 @@ mod tests {
             }
         }
         give_back(capture);
-        // Nothing was asked of a thread that submits twice: a second capture
-        // gets the next number.
-        let (second, _) = enqueue(host, &spans[..1]).expect("a second capture");
+        // A second capture of the same runs, once the first is done on the copy
+        // queue, gets the next number and makes neither a list nor an upload
+        // slot: the thread reuses what the first one used.
+        let _ = UPLOADS.counts();
+        let lists = LISTS_MADE.load(Relaxed);
+        let (second, _) = enqueue(host, &spans).expect("a second capture");
         super::super::queue::wait(&copy.captured, second.number);
+        assert_eq!(UPLOADS.counts()[0], 0, "an upload slot was made");
+        assert_eq!(LISTS_MADE.load(Relaxed), lists, "a copy list was made");
         give_back(second);
     }
 }

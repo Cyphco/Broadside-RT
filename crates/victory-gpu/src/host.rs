@@ -1495,6 +1495,22 @@ pub(crate) fn host_made() -> Option<&'static Host> {
     HOST.get().and_then(|h| h.as_ref())
 }
 
+/// With the image (`VICTORY_IMAGE`): makes the twins of an imaged copy where a
+/// shader write that comes back is declared for it, on the recording thread
+/// that declares it, so the two buffers are not made by the submitting thread
+/// under the submission lock (the first run measured about 13 buffers a frame
+/// made there). The twins are filled from LIVE later, by the prelude of the
+/// first take that sees them. Does nothing for a copy that is not imaged, with
+/// the switch unset, or before the host exists.
+pub(crate) fn image_twins_ahead(shadow: &crate::shadow::Shadow) {
+    if !image::on() || !shadow.imaged() {
+        return;
+    }
+    if let Some(host) = host_made() {
+        image::twins_ahead(host, shadow);
+    }
+}
+
 pub(crate) fn host() -> Option<&'static Host> {
     HOST.get_or_init(|| match create() {
         Ok(host) => Some(host),
@@ -4975,8 +4991,33 @@ struct Sent {
     /// Published ([`split_send`]): what the thread that sends it does.
     handoff: Option<Box<Handoff>>,
     /// With `VICTORY_IMAGE=1`: what the image holds until the submission has
-    /// landed (not published: the prelude is recorded and executed already).
-    image: Option<image::Done>,
+    /// landed (not published: the prelude is recorded and executed already, or
+    /// is left by the send thread, which records it).
+    image: Option<Imaged>,
+}
+
+/// What the image holds for a flight: what its prelude and gather made, or
+/// the place the send thread leaves it in once it has recorded them.
+// A `Done` is far larger than a `Later`; boxing it would add an allocation per
+// flight, so it stays inline (as `Late::Run` does with its flight).
+#[allow(clippy::large_enum_variant)]
+enum Imaged {
+    Done(image::Done),
+    Later(image::Later),
+}
+
+impl Imaged {
+    /// Turns a `Later` in `slot` into its `Done`, or into nothing when the send
+    /// thread recorded nothing. Called only once the flight's fence is
+    /// reached: its job fills the place before it signals. A slot that is
+    /// resolved already stays as it is, so a second call changes nothing.
+    fn resolve(slot: &mut Option<Imaged>) {
+        let Some(Imaged::Later(later)) = slot else {
+            return;
+        };
+        let done = later.lock().unwrap_or_else(|e| e.into_inner()).take();
+        *slot = done.map(Imaged::Done);
+    }
 }
 
 /// Whether the descriptor slots a published submission's steps on the card
@@ -5245,8 +5286,32 @@ struct Flight {
     own: Option<card_steps::Taken>,
     texture_back_ranges: Vec<(usize, usize)>,
     /// With `VICTORY_IMAGE=1`: what the image holds until the flight lands
-    /// ([`image::land`], [`image::done`]).
-    image: Option<image::Done>,
+    /// ([`image::land`], [`image::done`]); resolved ([`Imaged::resolve`])
+    /// before either.
+    image: Option<Imaged>,
+}
+
+#[cfg(test)]
+mod imaged_tests {
+    use super::*;
+
+    /// A `Later` gives its `Done` once however often it is resolved, and a
+    /// `Later` nothing was left in gives nothing.
+    #[test]
+    fn a_later_resolved_twice_gives_its_done_once() {
+        let later: image::Later = std::sync::Arc::new(std::sync::Mutex::new(Some(image::Done::empty())));
+        let mut slot = Some(Imaged::Later(later.clone()));
+        Imaged::resolve(&mut slot);
+        assert!(matches!(slot, Some(Imaged::Done(_))));
+        Imaged::resolve(&mut slot);
+        assert!(matches!(slot, Some(Imaged::Done(_))));
+        assert!(later.lock().unwrap().is_none(), "the place was emptied once");
+        let mut empty = Some(Imaged::Later(later));
+        Imaged::resolve(&mut empty);
+        assert!(empty.is_none());
+        Imaged::resolve(&mut empty);
+        assert!(empty.is_none());
+    }
 }
 
 /// One thing in the line of what waits for the card, in order.
@@ -8021,8 +8086,9 @@ impl Host {
                     // submissions (the synchronous paths settle first, the
                     // relay's fetch runs after its flight's fence completed).
                     // This waits for the send thread only, and that thread
-                    // never takes `QUEUE_ORDER`, so holding it here cannot
-                    // deadlock.
+                    // never takes `QUEUE_ORDER` (its imaging job takes the
+                    // locks named at [`send_thread::Job::run`], none of which
+                    // is held here), so holding it here cannot deadlock.
                     send_thread::wait_idle();
                     let executing = std::time::Instant::now();
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -8792,7 +8858,17 @@ impl Host {
                 // fetched and written into title memory, flights in the line's
                 // order, before any range is done with or anything is told.
                 {
-                    let mut dones: Vec<&mut image::Done> = flights.iter_mut().filter_map(|f| f.image.as_mut()).collect();
+                    // Their fences are reached: a send thread's record is in its place.
+                    for flight in flights.iter_mut() {
+                        Imaged::resolve(&mut flight.image);
+                    }
+                    let mut dones: Vec<&mut image::Done> = flights
+                        .iter_mut()
+                        .filter_map(|f| match &mut f.image {
+                            Some(Imaged::Done(done)) => Some(done),
+                            _ => None,
+                        })
+                        .collect();
                     if !dones.is_empty() {
                         stage.next("landing: copies the image holds");
                         image::land(self, &mut dones);
@@ -8831,7 +8907,8 @@ impl Host {
                     if let Some(card) = flight.card {
                         self.card_done(card);
                     }
-                    if let Some(done) = flight.image {
+                    Imaged::resolve(&mut flight.image);
+                    if let Some(Imaged::Done(done)) = flight.image {
                         image::done(done);
                     }
                     if let Some(own) = flight.own {
@@ -9323,7 +9400,7 @@ impl Host {
         // gather goes behind the compare. What it holds goes with the flight the
         // same way, before the card can reach the lists.
         if let Some(take) = h.image.take() {
-            let (done, gather) = image::record(self, take);
+            let (done, gather) = image::record(self, take, false);
             h.lists.extend(gather.map(Some));
             if let Some(done) = done {
                 let mut line = line();
@@ -9331,7 +9408,7 @@ impl Host {
                     Late::Run(f) if f.number == h.number => Some(f),
                     _ => None,
                 }) {
-                    Some(flight) => flight.image = Some(done),
+                    Some(flight) => flight.image = Some(Imaged::Done(done)),
                     None => fail(format_args!("a published submission is not in the line (VICTORY_IMAGE)")),
                 }
             }
@@ -9377,9 +9454,13 @@ impl Host {
         // (`VICTORY_SEND_THREAD=1`), which hands over its job before that
         // lock is let go: its lists go on the queue first, so the fence
         // values complete in the order they were given. That thread takes
-        // none of the host's locks, so waiting for it here cannot close a
-        // circle. (Without the switch nothing is outstanding and this
-        // returns at once.)
+        // none of the queue-order, submission or line locks. A job that images
+        // also takes the image's lists and pools, the landing's gather plan,
+        // the host's buffer pools and spares and the residency barrier
+        // ([`send_thread::Job::run`]); no caller of `wait_idle` holds any of
+        // them (this one holds none), which is what keeps the wait from
+        // closing a circle. (Without the switch nothing is outstanding and
+        // this returns at once.)
         send_thread::wait_idle();
         // SAFETY: closed lists; the fence is ours, and its value was given
         // under the submission lock, in the order of this thread's sends.
@@ -9890,9 +9971,14 @@ impl Host {
         // that is not imaged) the last capture on the copy queue must have read
         // title memory, or it could read what the step writes. One or two such
         // steps a frame; a copy the card takes waits too, not worth telling apart.
-        if image::on() && writes_title_memory(runs) {
+        let title_writes = image::on() && writes_title_memory(runs);
+        if title_writes {
             image::wait_issued();
         }
+        // A submission whose steps store nothing into title memory plans beside
+        // them: the plan is the same one (`image::plan_begin`), and the helpers
+        // walk while this thread runs the steps. One that does plans in place below.
+        let planning = if image::on() && !title_writes { image::plan_begin(&batch.spans) } else { None };
         next("submit: refreshes ahead of writes");
         if refresh_front() {
             batch.refresh_front(runs, &parts);
@@ -9920,7 +10006,11 @@ impl Host {
         // submission reads, as runs (the pages are stamped as taken; the capture
         // follows below, once the declared ranges are known). Inside the
         // submission's asking, as the refreshes above were.
-        let image_plan = if image::on() { image::plan(&batch.spans) } else { Vec::new() };
+        let image_plan = match planning {
+            Some(planning) => image::plan_join(planning),
+            None if image::on() => image::plan(&batch.spans),
+            None => Vec::new(),
+        };
         // What by-address memory stored into its arenas and directory at
         // this submission's steps, after the refresh in front of them, goes
         // into the CPU side now, before the sends take it from there
@@ -10042,16 +10132,23 @@ impl Host {
             lists.push(Some(check));
         }
         // With the image: published, the sender records the prelude and the
-        // gather ([`Host::send_published`]); else here: the prelude is
-        // executed now, ahead of the lists, and the gather goes behind the
-        // compare.
+        // gather ([`Host::send_published`]); sent late to the send thread, that
+        // thread does ([`send_thread::Job::run`]) and leaves what it holds in
+        // the flight's `Later`; else here: the prelude is executed now, ahead
+        // of the lists, and the gather goes behind the compare.
+        let mut image_for_job = None;
         let (image_take, image_done) = if publish {
             (image_take, None)
+        } else if late && send_thread::on() {
+            let later = image::Later::default();
+            let held = image_take.is_some().then(|| Imaged::Later(later.clone()));
+            image_for_job = image_take.map(|take| (take, later));
+            (None, held)
         } else {
-            match image_take.map(|take| image::record(self, take)) {
+            match image_take.map(|take| image::record(self, take, false)) {
                 Some((done, gather)) => {
                     lists.extend(gather.map(Some));
-                    (None, done)
+                    (None, done.map(Imaged::Done))
                 }
                 None => (None, None),
             }
@@ -10109,6 +10206,12 @@ impl Host {
         split.part(15);
         let prepared = std::time::Instant::now();
         next("submit: sending");
+        // Lists pushed behind the title's that the image's gather must come before
+        // (the timeline's closing stamps): `Job::run` puts the gather ahead of them.
+        #[cfg(feature = "diagnostics")]
+        let mut trailing = 0usize;
+        #[cfg(not(feature = "diagnostics"))]
+        let trailing = 0usize;
         // When it runs on the card, for the timeline.
         #[cfg(feature = "diagnostics")]
         let stamp = stamps::take();
@@ -10116,6 +10219,7 @@ impl Host {
         if let Some((ahead, behind)) = stamp.and_then(stamps::lists) {
             lists.insert(0, Some(ahead));
             lists.push(Some(behind));
+            trailing += 1;
             firsts.iter_mut().for_each(|first| *first += 1);
         }
         #[cfg(feature = "diagnostics")]
@@ -10126,6 +10230,7 @@ impl Host {
             if let Some([front, behind]) = self.span_lists(*submitted) {
                 lists.insert(0, Some(front));
                 lists.push(Some(behind));
+                trailing += 1;
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
@@ -10155,6 +10260,10 @@ impl Host {
                 waits.push(wait);
             }
             let job = send_thread::Job::new(lists, cuts, fence, card.as_ref().map_or(0, |c| c.sent_as)).waiting(waits);
+            let job = match image_for_job {
+                Some((take, later)) => job.imaging(take, later, trailing),
+                None => job,
+            };
             #[cfg(feature = "diagnostics")]
             let job = job.timed(sending, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
             let signalled = if send_thread::on() {
@@ -10308,7 +10417,11 @@ impl Host {
         }
         // With the image: the pairs its gather found go into title memory
         // before the ranges are done with ([`hand_back`]) and the title is told.
-        let mut image_done = image_done;
+        // (Waited for: nothing was left to a send thread, so this is a `Done`.)
+        let mut image_done = match image_done {
+            Some(Imaged::Done(done)) => Some(done),
+            _ => None,
+        };
         if let Some(done) = image_done.as_mut() {
             image::land(self, &mut [done]);
         }
@@ -12052,6 +12165,7 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        image_twins_ahead(shadow);
         // (Where the copy's refreshes stop being joined too:
         // [`Deferred::gpu_write`].)
         self.deferred().gpu_write(shadow, address, len, declare_once());

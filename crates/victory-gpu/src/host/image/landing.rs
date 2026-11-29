@@ -60,6 +60,23 @@ static COUNTS: Pool<ID3D12Resource> = Pool::new(8 << 20);
 /// The read-back memory the counts are copied to, mapped.
 static BACKS: Pool<(ID3D12Resource, usize)> = Pool::new(8 << 20);
 
+/// What the four pools above made, dropped and put out since the last call,
+/// cleared, as one `[made, dropped, put out]` (the image's periodic line).
+pub(super) fn pool_counts() -> [u64; 3] {
+    let mut sum = [0u64; 3];
+    for counts in [
+        TABLES.counts(),
+        STREAMS.counts(),
+        COUNTS.counts(),
+        BACKS.counts(),
+    ] {
+        for (sum, count) in sum.iter_mut().zip(counts) {
+            *sum += count;
+        }
+    }
+    sum
+}
+
 /// Pairs each copy gave at its last landing, by the copy's number: the next
 /// stretch is sized from it ([`capacity`]). Locked for a lookup or an insert.
 static LAST: Mutex<Option<HashMap<u64, u32>>> = Mutex::new(None);
@@ -190,11 +207,27 @@ fn plan_parts(start: usize, len: usize, ranges: &[(usize, usize)]) -> Vec<[u32; 
     parts
 }
 
+/// Dwords up to which a copy's stretch holds all of them ([`capacity`]).
+const SMALL_COPY: u32 = 16_384;
+
+/// The figure kept in [`LAST`] after a landing that found `count` pairs for a
+/// copy whose figure was `before`: the larger of the two, with `before` lowered
+/// by a thirty-second. A copy that several submissions of a frame declare is
+/// written by one and gathered by all, so the landings that find nothing must
+/// not send the next full gather back to the floor.
+fn peak(before: u32, count: u32) -> u32 {
+    count.max(before - before / 32)
+}
+
 /// Pairs a copy's stretch of the stream holds, from the dwords its parts cover
 /// and the pairs it gave at its last landing: an eighth of the dwords and at
 /// least 4,096, or twice what it gave last, never more than the dwords nor
-/// 2^20.
+/// 2^20. A copy of at most 16,384 dwords (a stretch of 128 KiB) gets room for
+/// every one of them, so it can never overflow.
 fn capacity(dwords: u32, last: u32) -> u32 {
+    if dwords <= SMALL_COPY {
+        return dwords;
+    }
     let wanted = (dwords / 8).max(4096).max(last.saturating_mul(2));
     dwords.min(wanted).min(PAIRS_MOST)
 }
@@ -750,7 +783,8 @@ pub(in crate::host) fn land(host: &Host, gathered: &mut [&mut Gathered]) {
                 last.clear();
             }
             for (copy, &count) in g.copies.iter().zip(&counts) {
-                last.insert(copy.id, count);
+                let before = last.get(&copy.id).copied().unwrap_or(0);
+                last.insert(copy.id, peak(before, count));
             }
         }
         for (i, (copy, &count)) in g.copies.iter().zip(&counts).enumerate() {
@@ -787,7 +821,9 @@ pub(in crate::host) fn land(host: &Host, gathered: &mut [&mut Gathered]) {
     // applied after the first streams, in the flights' order.
     for (f, i, remaining) in over_all {
         let g: &Gathered = &*gathered[f];
+        let timed = Instant::now();
         let more = regather(host, rig, g, &g.copies[i], remaining);
+        add(stat::US_REGATHER, timed.elapsed().as_micros() as u64);
         segs.extend(more);
     }
     // Where each job's pairs lie in the read-back memory.
@@ -1084,9 +1120,15 @@ mod tests {
         // Small: all the dwords (under 4,096).
         assert_eq!(capacity(100, 0), 100);
         assert_eq!(capacity(4096, 0), 4096);
+        // Up to 16,384 dwords: all of them, whatever `last`.
+        assert_eq!(capacity(16_000, 0), 16_000);
+        assert_eq!(capacity(16_384, 0), 16_384);
+        assert_eq!(capacity(16_384, 9_000), 16_384);
         // Large: an eighth, at least 4,096.
         assert_eq!(capacity(80_000, 0), 10_000);
-        assert_eq!(capacity(16_000, 0), 4096);
+        assert_eq!(capacity(1_000_000, 0), 125_000);
+        assert_eq!(capacity(1_000_000, 400_000), 800_000);
+        assert_eq!(capacity(16_385, 0), 4096);
         // After a big count: twice it.
         assert_eq!(capacity(80_000, 30_000), 60_000);
         // Never over the dwords, never over 2^20, whatever `last` was.
@@ -1096,6 +1138,31 @@ mod tests {
         for (dwords, last) in [(1, 1), (7, 0), (1 << 22, 0), (1 << 22, 1 << 21)] {
             assert!(capacity(dwords, last) <= dwords);
         }
+    }
+
+    /// The figure kept after a landing is the count when nothing was held,
+    /// a thirty-second less than held when nothing was found, and never above
+    /// the larger of the two.
+    #[test]
+    fn peak_decays_by_a_thirty_second() {
+        assert_eq!(peak(0, 300_000), 300_000);
+        assert_eq!(peak(300_000, 0), 300_000 - 300_000 / 32);
+        assert_eq!(peak(0, 0), 0);
+        assert_eq!(peak(31, 0), 31);
+        for (before, count) in [(0, 5), (5, 0), (1000, 999), (1000, 2000), (u32::MAX, 0)] {
+            assert!(peak(before, count) <= before.max(count));
+        }
+    }
+
+    /// The run's sequence: a copy of 1,000,000 dwords gives 300,000 and then
+    /// finds nothing twice; the next gather's stretch still holds the first count.
+    #[test]
+    fn a_big_count_survives_empty_landings() {
+        let mut held = 0;
+        for count in [300_000, 0, 0] {
+            held = peak(held, count);
+        }
+        assert!(capacity(1_000_000, held) > 300_000);
     }
 
     const DWORDS: usize = 64 * 1024;

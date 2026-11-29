@@ -45,7 +45,10 @@ pub(super) mod submit;
 
 // What `Host::submit` and the relay call, as the build spec names them
 // (`image::plan`, `image::take`, ...).
-pub(super) use submit::{Done, Take, census, done, land, plan, record, take, wait_issued};
+pub(super) use submit::{
+    Done, Later, Take, census, done, land, plan, plan_begin, plan_join, record, take, twins_ahead,
+    wait_issued,
+};
 
 /// One copy's share of a stream: `pairs` (offset, value) pairs of 8 bytes
 /// each, starting `base` bytes into the stream buffer. The shadow is kept so
@@ -118,14 +121,16 @@ pub(super) mod stat {
     pub const WAITS_TITLE_WRITES: usize = 13;
     /// Microseconds of the plan (submitting thread, `submit::plan`).
     pub const US_PLAN: usize = 14;
-    /// Microseconds of `submit::take`, twins and capture enqueue included
+    /// Microseconds of `submit::take`, late twins and capture enqueue included
     /// (submitting thread).
     pub const US_TAKE: usize = 15;
     /// Microseconds of `submit::record`, the prelude's wait for the capture
     /// included (submitting thread).
     pub const US_RECORD: usize = 16;
-    /// Microseconds the gate's lock was waited for or held across a wait
-    /// (submitting and relay threads).
+    /// Microseconds spent waiting for the copy fence at the gate: the relay's
+    /// landing before its writes (relay thread, `landing::land`) and the
+    /// submitting thread before it writes title memory itself
+    /// and in `take_landed` (`submit::take`).
     pub const US_GATE: usize = 17;
     /// Microseconds of the landing's writes into title memory (relay thread).
     pub const US_LAND: usize = 18;
@@ -145,10 +150,39 @@ pub(super) mod stat {
     /// `landing::plan_gather`; relay thread, `landing::land`'s second
     /// gathers).
     pub const STREAM_BYTES: usize = 24;
-    /// Microseconds spent making twins (submitting thread, `submit::take`).
+    /// Microseconds spent making twins that were late: not made ahead by
+    /// `submit::twins_ahead` (submitting thread, `submit::take`).
     pub const TWINS_US: usize = 25;
+    /// Microseconds the capture thread spent resolving where the runs of a
+    /// capture are read from (capture thread, `ring::run`).
+    pub const US_RESOLVE: usize = 26;
+    /// Microseconds of the second gathers, each waited for whole (relay
+    /// thread, `landing::land`).
+    pub const US_REGATHER: usize = 27;
+    /// Imaged spans walked by the plan, in place or beside the steps
+    /// (submitting thread, `submit::plan`, `submit::plan_begin`).
+    pub const SPANS: usize = 28;
+    /// Of those, spans that gave a run, counted as the plan collects them
+    /// (submitting thread).
+    pub const SPANS_STALE: usize = 29;
+    /// Submissions whose plan was begun beside the steps (submitting
+    /// thread, `submit::plan_begin`).
+    pub const PLANS_BESIDE: usize = 30;
+    /// Microseconds the submitting thread spent in the join of a plan begun
+    /// beside the steps: running what was left and waiting for the rest
+    /// (submitting thread, `submit::plan_join`; also in `US_PLAN`).
+    pub const US_PLAN_JOIN: usize = 31;
+    /// Microseconds of `submit::record` on the send thread, which records the
+    /// prelude and the gather of a submission sent late (send thread).
+    pub const US_RECORD_SENDER: usize = 32;
+    /// Microseconds the submitting thread waited for the gate's lock and handed
+    /// the job on, in `GATE.issue` (submitting thread, `ring::enqueue`).
+    pub const US_ISSUE: usize = 33;
+    /// Microseconds the capture thread waited for a landing that was open when
+    /// its capture was issued to end (capture thread, `ring::run`).
+    pub const US_AFTER_LANDING: usize = 34;
     /// How many there are.
-    pub const COUNT: usize = 26;
+    pub const COUNT: usize = 35;
 }
 
 /// The image's counters, indexed by [`stat`].
@@ -185,6 +219,8 @@ pub(super) fn log(frames: f64) {
             // As they stand, since the start of the run.
             let total = |i: usize| STATS[i].load(Ordering::Relaxed);
             let gauge = |i: usize| IMAGE_COPIES[i].load(Ordering::Relaxed);
+            // Used by both lines: a counter is read and cleared once.
+            let (take_ms, twins_ms) = (ms(stat::US_TAKE), ms(stat::TWINS_US));
             tracing::info!(
                 "title memory imaged on the card per frame (VICTORY_IMAGE): {:.1} captures of {:.1} runs, {:.2} MB from opened parts and {:.2} MB by memcpy ({:.1} runs beside an opened part), {:.2} MB merged by dword; {:.1} applies of {:.0} pairs; {:.1} gathers gave {:.0} pairs, {:.0} dwords put into title memory, {:.0} not there, {:.2} second gathers; the submitting thread: {:.2} ms planning, {:.2} ms taking, {:.2} ms recording, {:.2} ms at the gate, {:.1} waits before title writes; the relay: {:.2} ms fetching, {:.2} ms landing; {} imaged copies of {:.1} MB, twins {:.1} MB made in {:.2} ms a frame, {} carded copies made before the image was ready, {} windows promoted late; {} MB of our view opened in {} parts, {} refused; refreshes that reached an imaged copy {} (must be 0), copies refused twins {} (must be 0)",
                 n(stat::CAPTURES),
@@ -201,7 +237,7 @@ pub(super) fn log(frames: f64) {
                 n(stat::PAIRS_NOT_THERE),
                 n(stat::OVERFLOWS),
                 ms(stat::US_PLAN),
-                ms(stat::US_TAKE),
+                take_ms,
                 ms(stat::US_RECORD),
                 ms(stat::US_GATE),
                 n(stat::WAITS_TITLE_WRITES),
@@ -210,7 +246,7 @@ pub(super) fn log(frames: f64) {
                 gauge(0),
                 gauge(1) as f64 / (1 << 20) as f64,
                 gauge(2) as f64 / (1 << 20) as f64,
-                ms(stat::TWINS_US),
+                twins_ms,
                 gauge(3),
                 gauge(4),
                 total(stat::MB_OPEN),
@@ -218,6 +254,37 @@ pub(super) fn log(frames: f64) {
                 total(stat::PARTS_REFUSED),
                 IMAGE_STRAYS.load(Ordering::Relaxed),
                 total(stat::NO_TWINS),
+            );
+            // The second line: where the submitting thread and the capture thread
+            // spend their time, and what the pools made. The first run made about
+            // 13 buffers a frame (derived from the waits for new memory).
+            let [[stages_made, stages_dropped, stages_put], [slots_made, slots_dropped, slots_put]] =
+                ring::pool_counts();
+            let [landing_made, landing_dropped, landing_put] = landing::pool_counts();
+            let per = |count: u64| count as f64 / frames;
+            tracing::info!(
+                "the image's threads per frame (VICTORY_IMAGE): the submitting thread {:.2} ms taking, twins made in {:.2} ms; the plan: {:.0} spans a frame, {:.0} gave runs, {:.2} plans begun beside the steps, {:.2} ms joining them; the capture thread {:.2} ms resolving, the send thread {:.2} ms recording; the gate: {:.2} ms in issue, {:.2} ms the capture thread waited after a landing; buffers made: {:.2} stages ({:.2} dropped, {:.2} put out), {:.2} upload slots ({:.2} dropped, {:.2} put out), {:.2} of the landing's ({:.2} dropped, {:.2} put out), {:.2} MB of streams, {:.2} ms in second gathers",
+                take_ms,
+                twins_ms,
+                n(stat::SPANS),
+                n(stat::SPANS_STALE),
+                n(stat::PLANS_BESIDE),
+                ms(stat::US_PLAN_JOIN),
+                ms(stat::US_RESOLVE),
+                ms(stat::US_RECORD_SENDER),
+                ms(stat::US_ISSUE),
+                ms(stat::US_AFTER_LANDING),
+                per(stages_made),
+                per(stages_dropped),
+                per(stages_put),
+                per(slots_made),
+                per(slots_dropped),
+                per(slots_put),
+                per(landing_made),
+                per(landing_dropped),
+                per(landing_put),
+                mb(stat::STREAM_BYTES),
+                ms(stat::US_REGATHER),
             );
         }
     }

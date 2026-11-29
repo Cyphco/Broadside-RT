@@ -34,7 +34,11 @@
 //!
 //! The thread never takes the queue-order lock, the submission lock or the
 //! line lock: the submitting thread waits for it in [`wait_idle`] while it
-//! holds the queue-order lock in `card_before`.
+//! holds the queue-order lock in `card_before`. A job that images records the
+//! prelude and the gather on the thread ([`Job::run`]) and so takes the
+//! image's lists and pools, the landing's gather plan, the host's buffer
+//! pools and spares and the residency barrier. That is free of deadlock only
+//! while no caller of [`wait_idle`] holds any of those.
 
 use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
@@ -70,6 +74,13 @@ pub(super) struct Job {
     /// The card plan's number of the submission, 0 when it has none; only
     /// used to check the order the jobs come in.
     sent_as: u64,
+    /// With `VICTORY_IMAGE=1`: what the image took for the submission, and
+    /// where its record is left. The prelude and the gather are recorded by
+    /// whoever runs the job, as the sender ([`image::record`]); the gather
+    /// goes behind the title's lists and ahead of the `tail` lists pushed
+    /// after them (the timeline's closing stamps), as on the other paths.
+    /// (Boxed: a take is large, and [`hand_over`] gives the job back in an `Err`.)
+    image: Option<Box<(image::Take, image::Later, usize)>>,
     /// Set once the fence value was signalled, so a panic after that does
     /// not signal it a second time.
     signalled: bool,
@@ -91,6 +102,7 @@ impl Job {
             fence,
             waits: Vec::new(),
             sent_as,
+            image: None,
             signalled: false,
             #[cfg(feature = "diagnostics")]
             timeline: None,
@@ -100,6 +112,15 @@ impl Job {
     /// Adds fences the queue waits for ahead of the lists ([`Job::waits`]).
     pub(super) fn waiting(mut self, waits: Vec<(ID3D12Fence, u64)>) -> Job {
         self.waits = waits;
+        self
+    }
+
+    /// Has the job record the image's prelude and gather itself, leaving what
+    /// it holds in `later` ([`Job::run`]). `lists` and `cuts` stay as given;
+    /// `tail` is how many of the last `lists` are not the title's (the
+    /// diagnostics build's closing stamps), which the gather goes ahead of.
+    pub(super) fn imaging(mut self, take: image::Take, later: image::Later, tail: usize) -> Job {
+        self.image = Some(Box::new((take, later, tail)));
         self
     }
 
@@ -114,6 +135,30 @@ impl Job {
     /// `Host::submit` always did. The signal's result is returned; the
     /// caller fails the run on an error, after the bookkeeping it owes.
     pub(super) fn run(&mut self, host: &Host) -> windows::core::Result<()> {
+        // With the image: the prelude is recorded and executed here, ahead of
+        // everything the job puts on the queue (the lists of the submissions
+        // before it are all on it already: this is the sender), and the gather
+        // goes behind the title's lists, ahead of the closing stamps (`tail`),
+        // where the other paths put it, so the timeline's span covers it. Every
+        // cut lies before that place, so none moves. What it holds is left for
+        // the relay, which reads it after this job's fence.
+        //
+        // Locks: record takes the image's lists and its table, stream, count
+        // and back pools, `LAST` of the landing's gather plan, the host's
+        // buffer pools and spares (and frees the spares on an out-of-memory),
+        // and the residency barrier. A thread that holds one of those must not
+        // wait for this thread ([`wait_idle`]); none does today (the relay
+        // holds only its rig over a regather, `card_before` holds the queue
+        // order, which record does not take).
+        if let Some(imaged) = self.image.take() {
+            let (take, later, tail) = *imaged;
+            let (done, gather) = image::record(host, take, true);
+            if let Some(gather) = gather {
+                let at = self.lists.len().saturating_sub(tail);
+                self.lists.insert(at, Some(gather));
+            }
+            *later.lock().unwrap_or_else(|e| e.into_inner()) = done;
+        }
         // SAFETY: closed lists; the fence is ours.
         let signal = unsafe {
             // The fills this submission's lists stand behind, done on
@@ -221,7 +266,9 @@ fn in_order(last: &mut (u64, u64), fence: u64, sent_as: u64) -> bool {
 }
 
 /// The thread: takes jobs in the order they were handed over and runs them.
-/// It does nothing else, and takes none of the host's other locks.
+/// It does nothing else. It takes none of the queue-order, submission or line
+/// locks; a job that images takes the locks [`Job::run`] names, so no caller
+/// of [`wait_idle`] may hold any of them.
 fn worker() {
     crate::cores::keep_on_fast_cores("victory-send");
     let Some(host) = host() else {
@@ -335,6 +382,16 @@ mod tests {
         assert!(!in_order(&mut last, 4, 0));
         assert!(!in_order(&mut last, 3, 0));
         assert!(in_order(&mut last, 5, 0));
+    }
+
+    #[test]
+    fn imaging_leaves_the_lists_and_cuts_as_given() {
+        let job = Job::new(vec![None, None, None], vec![1, 2], 7, 3);
+        assert!(job.image.is_none());
+        let later = image::Later::default();
+        let job = job.imaging(image::Take::empty(), later, 0);
+        assert!(job.image.is_some());
+        assert_eq!((job.lists.len(), job.cuts.clone(), job.fence, job.sent_as), (3, vec![1, 2], 7, 3));
     }
 
     // The queue state machine (hand_over, the thread, wait_idle against

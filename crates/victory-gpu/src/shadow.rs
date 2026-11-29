@@ -256,6 +256,10 @@ struct Card {
     /// card last learned it, GATHERED the copy as it was when shader writes
     /// were last looked for.
     twins: std::sync::OnceLock<(ID3D12Resource, ID3D12Resource)>,
+    /// True until the first take that sees the twins has taken it
+    /// ([`Shadow::image_twins_fresh`]): the twins are filled from LIVE by that
+    /// take's prelude, whoever made them.
+    twins_fresh: std::sync::atomic::AtomicBool,
 }
 
 /// What a [`Card`] is of the ray-tracing arenas of title memory by address.
@@ -1137,6 +1141,7 @@ fn card_late_windows() {
             size: len,
             arena: Arena::No,
             twins: std::sync::OnceLock::new(),
+            twins_fresh: std::sync::atomic::AtomicBool::new(true),
         });
         for (to, from) in [
             (&shadow.used, &old.used),
@@ -3057,6 +3062,16 @@ pub(crate) fn copy_beside(copies: Vec<(usize, usize, usize)>) -> Beside {
         return Beside(None);
     }
     Beside(Some(spread(copy_jobs(copies, false), 0)))
+}
+
+/// `jobs` begun on the kept threads while this one does other work; they are
+/// done when the result is joined or dropped (the plan of the image's
+/// submission, `host::image::submit::plan_begin`).
+pub(crate) fn work_beside(jobs: Vec<Box<dyn FnOnce() + Send>>) -> Beside {
+    if jobs.is_empty() {
+        return Beside(None);
+    }
+    Beside(Some(spread(jobs, 0)))
 }
 
 /// [`wide`], for the host's own work on host copies (a submission's
@@ -8356,14 +8371,30 @@ impl Shadow {
         self.card.as_ref()?.twins.get().map(|(seen, gathered)| (seen, gathered))
     }
 
+    /// Whether the twins are new to the take that asks: true exactly once for a
+    /// copy, when it is imaged, its twins are made and nobody has asked since
+    /// they were. That take fills the twins from LIVE in its prelude and no
+    /// other does. The submitting thread, under the submission lock (the twins
+    /// themselves may have been made earlier, by a recording thread: see
+    /// `host::image_twins_ahead`).
+    pub(crate) fn image_twins_fresh(&self) -> bool {
+        self.imaged
+            && self.card.as_ref().is_some_and(|card| {
+                card.twins.get().is_some() && card.twins_fresh.swap(false, Ordering::AcqRel)
+            })
+    }
+
     /// Makes the twins with `make` (bytes to a buffer in the card's memory) if
     /// the copy has none. `Some(true)`: just made, and the caller copies LIVE
     /// into both on the card before anything reads them. `Some(false)`: it had
     /// them. `None`: not an imaged copy, or `make` gave no buffer (nothing is
     /// kept, a later call tries again). Both twins are `self.len` bytes (the
     /// copy's title length, not the 64 KiB-rounded width of `buffer`), so the
-    /// copy of LIVE into them is `self.len` bytes. The submitting thread, under
-    /// the submission lock: the twins are made once, there.
+    /// copy of LIVE into them is `self.len` bytes. Made once: a second maker
+    /// loses (`OnceLock`) and its buffers are dropped. Whoever makes them, the
+    /// first take that sees them fills them ([`Shadow::image_twins_fresh`]).
+    /// The twins gauge (`IMAGE_COPIES[2]`) is the caller's to charge, before the
+    /// make (`host::image::twins_ahead` reserves the budget atomically).
     pub(crate) fn image_make_twins(&self, make: impl Fn(u64) -> Option<ID3D12Resource>) -> Option<bool> {
         if !self.imaged {
             return None;
@@ -8381,7 +8412,6 @@ impl Shadow {
             // Another caller made them first: ours are dropped.
             return Some(false);
         }
-        IMAGE_COPIES[2].fetch_add(2 * len, Ordering::Relaxed);
         Some(true)
     }
 }
@@ -8426,6 +8456,7 @@ impl Shadow {
                 size: len.next_multiple_of(PIECE as u64),
                 arena: Arena::No,
                 twins: std::sync::OnceLock::new(),
+                twins_fresh: std::sync::atomic::AtomicBool::new(true),
             });
         }
         let shadow = Arc::new(shadow);
@@ -8451,6 +8482,7 @@ impl Shadow {
             size: len.next_multiple_of(PIECE as u64),
             arena: Arena::No,
             twins: std::sync::OnceLock::new(),
+            twins_fresh: std::sync::atomic::AtomicBool::new(true),
         });
         let shadow = Arc::new(shadow);
         std::mem::forget(shadow.clone());
@@ -8477,6 +8509,7 @@ impl Shadow {
             size: len.next_multiple_of(PIECE as u64),
             arena: Arena::No,
             twins: std::sync::OnceLock::new(),
+            twins_fresh: std::sync::atomic::AtomicBool::new(true),
         });
         let shadow = Arc::new(shadow);
         std::mem::forget(shadow.clone());
@@ -8685,6 +8718,7 @@ mod land_tests {
             size: len as u64,
             arena: super::Arena::No,
             twins: std::sync::OnceLock::new(),
+            twins_fresh: std::sync::atomic::AtomicBool::new(true),
         });
         Some(shadow)
     }
@@ -9222,6 +9256,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                 size,
                 arena: Arena::No,
                 twins: std::sync::OnceLock::new(),
+                twins_fresh: std::sync::atomic::AtomicBool::new(true),
             }
         });
         if card.is_none() { crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0)); }
@@ -9708,6 +9743,7 @@ pub(crate) fn by_address(start: u64, len: u64, fresh: bool) -> Option<Arc<Shadow
         size: len,
         arena,
         twins: std::sync::OnceLock::new(),
+        twins_fresh: std::sync::atomic::AtomicBool::new(true),
     });
     let shadow = Arc::new(shadow);
     carded(&shadow);
@@ -9828,6 +9864,7 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
             size: len,
             arena: Arena::No,
             twins: std::sync::OnceLock::new(),
+            twins_fresh: std::sync::atomic::AtomicBool::new(true),
         }
     });
     if card.is_none() { crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}")); }
@@ -11409,6 +11446,7 @@ mod image_tests {
             size: len,
             arena,
             twins: std::sync::OnceLock::new(),
+            twins_fresh: std::sync::atomic::AtomicBool::new(true),
         });
         if place {
             // SAFETY: as above.
@@ -11548,6 +11586,21 @@ mod image_tests {
         assert!(!copy.imaged());
         assert!(copy.image_stale(title.0, PAGE).is_empty());
         assert_eq!(copy.image_make_twins(|_| None), None);
+    }
+
+    #[test]
+    fn twins_are_fresh_once_after_they_are_made() {
+        let copy = Shadow::unbacked_imaged(0x1000, 0x1000);
+        // No twins: not fresh, and asking does not use the freshness up.
+        assert!(!copy.image_twins_fresh());
+        assert!(!copy.image_twins_fresh());
+        let Some(host) = crate::host::host() else { return };
+        assert_eq!(copy.image_make_twins(|size| host.uav_buffer(size)), Some(true));
+        assert!(copy.image_twins_fresh());
+        assert!(!copy.image_twins_fresh());
+        // A copy that is not imaged is never fresh.
+        let plain = Shadow::unbacked(0x1000, std::ptr::null_mut(), 0x1000, true);
+        assert!(!plain.image_twins_fresh());
     }
 
     #[test]

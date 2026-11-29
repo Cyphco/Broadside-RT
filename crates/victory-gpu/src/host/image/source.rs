@@ -10,7 +10,8 @@
 //! read them across the bus: one crossing, no memcpy. Nothing is copied to
 //! open a part, and no page is committed, protected or freed here.
 //!
-//! Threads: [`of`] runs on the submitting thread, under one lock and with no
+//! Threads: [`of`] runs on the capture thread (`ring.rs` resolves where each run
+//! is read from), under one lock and with no
 //! call into Windows or the driver. Opening runs on `victory-image-open`
 //! ([`opener`]), fed by a channel; it is never started by, nor waited for by,
 //! a thread that submits. A part nobody has opened yet answers `None`, and
@@ -61,9 +62,14 @@ enum State {
     Asked,
     /// Open: runs inside `from..to` are copied out of the buffer.
     Open(Part),
-    /// Not opened (too little committed, over the budget, or the driver said
+    /// Not opened (too little committed, or the driver said
     /// no); the number is the asks since.
     Refused(u32),
+    /// Not opened because the lock budget is used. Kept for the run: the
+    /// opened sum never goes down, so asking again can only be refused again
+    /// (a walk of the part and a line in the log each time, 883 of them in
+    /// the first run). [`of`] answers `None` for it without counting asks.
+    Full,
 }
 
 /// By part number (our address divided by [`part_bytes`]).
@@ -168,7 +174,7 @@ pub(super) fn cut(title: usize, ours: usize, len: usize, part: usize) -> Vec<(us
 /// memcpy (the part was never asked for, is being opened, was refused, or the
 /// run is outside what was opened; a part never asked for is asked for now).
 ///
-/// The run must not cross a part line ([`cut`] makes sure). Submitting thread.
+/// The run must not cross a part line ([`cut`] makes sure). Capture thread.
 pub(super) fn of(ours: usize, len: usize) -> Option<(ID3D12Resource, u64)> {
     if len == 0 || !parts_on() {
         return None;
@@ -189,7 +195,7 @@ pub(super) fn of(ours: usize, len: usize) -> Option<(ID3D12Resource, u64)> {
                     None
                 }
             }
-            Some(State::Asked) => None,
+            Some(State::Asked | State::Full) => None,
             Some(State::Refused(asks)) => {
                 *asks += 1;
                 if *asks >= ASKS_BEFORE_AGAIN {
@@ -333,12 +339,17 @@ fn open_part(device: &ID3D12Device, key: usize, asked: usize) -> State {
     // Exact bytes, kept here: whole MiB per part would undercount the budget.
     let open_now = OPENED.load(Relaxed);
     if open_now.saturating_add(bytes as u64) > lock_bytes() {
-        tracing::info!(
-            mb = bytes >> 20,
-            open_mb = open_now >> 20,
-            "a part of the title's memory is not opened for the image: the lock budget (VICTORY_IMAGE_LOCK_MB) is used"
-        );
-        return refuse();
+        // Said once a run: every later part is refused for the same reason.
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                mb = bytes >> 20,
+                open_mb = open_now >> 20,
+                "a part of the title's memory is not opened for the image: the lock budget (VICTORY_IMAGE_LOCK_MB) is used, and no part is asked for again"
+            );
+        }
+        STATS[stat::PARTS_REFUSED].fetch_add(1, Relaxed);
+        return State::Full;
     }
     let began = std::time::Instant::now();
     let heap = match crate::inplace::open(device, crate::inplace::From::Part(from, bytes)) {

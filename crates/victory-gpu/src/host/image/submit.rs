@@ -24,8 +24,11 @@
 //! after the landing.
 //!
 //! Threads: [`plan`], [`take`] and [`wait_issued`] run on the submitting
-//! thread under the submission lock; [`record`] on that thread, or on the
-//! sender when the submission is published; [`land`] and [`done`] on the relay
+//! thread under the submission lock (the twins of a copy are made ahead, by
+//! [`twins_ahead`], on the recording thread that declares a shader write to it;
+//! the capture's resolving and reading run on the capture thread); [`record`]
+//! on the submitting thread, or on the sender when the submission is published
+//! or sent late; [`land`] and [`done`] on the relay
 //! thread, or on the submitting thread for a submission that is waited for;
 //! [`census`] on the threads that refresh copies.
 
@@ -52,7 +55,7 @@ pub(super) const WIRED: bool = true;
 /// Imaged spans above which [`plan`] spreads its walks over the helper
 /// threads (a walk is a few microseconds; a few hundred are worth waking
 /// them for).
-const WIDE: usize = 256;
+const WIDE: usize = 48;
 
 /// A part of a merge by dword is at most this many bytes (one group of the
 /// merge pass: 64 threads of 16 dwords).
@@ -109,10 +112,36 @@ fn us(since: Instant) -> u64 {
 /// imaged copies that have twins.
 pub(in crate::host) struct Take {
     plan: Vec<(Arc<Shadow>, Vec<ImageRun>)>,
+    /// Per copy of `plan`: whether it had twins when this take was made.
+    /// [`prelude`] goes by this and not by what the copy has when it records:
+    /// twins made after the take (ahead, on a recording thread) are not filled
+    /// by this take, so its runs must not be merged by dword against them.
+    twinned: Vec<bool>,
     capture: Option<Capture>,
     applies: Vec<Arc<Stream>>,
     fresh: Vec<Arc<Shadow>>,
     declared: Vec<Declared>,
+}
+
+/// Where the sender leaves what [`record`] made for a submission it records
+/// for ([`record`]'s `sender`): read by the relay once the submission's fence
+/// is reached, which is after the job that filled it has run, so the slot is
+/// full (or empty, when nothing was recorded) by then.
+pub(in crate::host) type Later = Arc<Mutex<Option<Done>>>;
+
+impl Take {
+    /// A take that plans nothing, for tests.
+    #[cfg(test)]
+    pub(in crate::host) fn empty() -> Take {
+        Take {
+            plan: Vec::new(),
+            twinned: Vec::new(),
+            capture: None,
+            applies: Vec::new(),
+            fresh: Vec::new(),
+            declared: Vec::new(),
+        }
+    }
 }
 
 /// What a submission holds until it has landed: the capture (its stage and
@@ -127,6 +156,48 @@ pub(in crate::host) struct Done {
     applied: Vec<Arc<Stream>>,
 }
 
+impl Done {
+    /// A record that holds nothing, for tests.
+    #[cfg(test)]
+    pub(in crate::host) fn empty() -> Done {
+        Done {
+            capture: None,
+            lists: Vec::new(),
+            table: None,
+            gathered: None,
+            applied: Vec::new(),
+        }
+    }
+}
+
+/// The imaged spans of `spans` that name something: the ones [`plan`] and
+/// [`plan_begin`] walk.
+fn imaged_spans(spans: &[(Arc<Shadow>, usize, usize)]) -> Vec<(Arc<Shadow>, usize, usize)> {
+    spans
+        .iter()
+        .filter(|(shadow, from, to)| shadow.imaged() && to > from)
+        .cloned()
+        .collect()
+}
+
+/// Gathers the runs left in `slots` (one a span of `imaged`, in order) as
+/// [`plan`] returns them: copies with no run are left out. Counts the spans
+/// walked and the spans that gave a run.
+fn collect_plan(
+    imaged: &[(Arc<Shadow>, usize, usize)],
+    slots: impl IntoIterator<Item = Vec<ImageRun>>,
+) -> Vec<(Arc<Shadow>, Vec<ImageRun>)> {
+    let mut planned = Vec::with_capacity(imaged.len());
+    for (runs, (shadow, _, _)) in slots.into_iter().zip(imaged) {
+        if !runs.is_empty() {
+            planned.push((shadow.clone(), runs));
+        }
+    }
+    add(stat::SPANS, imaged.len() as u64);
+    add(stat::SPANS_STALE, planned.len() as u64);
+    planned
+}
+
 /// Step 8 of section 4.6: for every `(copy, from, to)` of the submission's
 /// refreshed spans whose copy is imaged, the stale runs of it, and the pages
 /// are stamped as taken. Copies with no run are left out. No byte is copied:
@@ -134,7 +205,9 @@ pub(in crate::host) struct Done {
 ///
 /// Submitting thread, under the submission lock, inside the submission's one
 /// asking (before `watch::ask_once_end`). Over [`WIDE`] spans the walks are
-/// spread over the helper threads, one slot a span.
+/// spread over the helper threads, one slot a span. A submission whose steps
+/// write no title memory is planned beside them instead ([`plan_begin`],
+/// [`plan_join`]); this is the plan of the rest.
 pub(in crate::host) fn plan(
     spans: &[(Arc<Shadow>, usize, usize)],
 ) -> Vec<(Arc<Shadow>, Vec<ImageRun>)> {
@@ -159,7 +232,7 @@ pub(in crate::host) fn plan(
                 *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = runs;
             }
         });
-        for (slot, (shadow, _, _)) in slots.into_iter().zip(imaged) {
+        for (slot, (shadow, _, _)) in slots.into_iter().zip(imaged.iter().copied()) {
             let runs = slot.into_inner().unwrap_or_else(|e| e.into_inner());
             if !runs.is_empty() {
                 planned.push((shadow.clone(), runs));
@@ -173,8 +246,127 @@ pub(in crate::host) fn plan(
             }
         }
     }
+    add(stat::SPANS, imaged.len() as u64);
+    add(stat::SPANS_STALE, planned.len() as u64);
     add(stat::US_PLAN, us(began));
     planned
+}
+
+/// Spans each job of [`plan_begin`] walks, and the fewest imaged spans it
+/// begins a plan for (under it the plan is made in place: a job is not worth
+/// handing over).
+const BESIDE_GRAIN: usize = 32;
+
+/// A plan begun on the helper threads while the submission's steps run:
+/// the imaged spans, one slot a span (written by whichever thread walks the
+/// span, read only by [`plan_join`]), and the jobs.
+pub(in crate::host) struct Planning {
+    imaged: Arc<Vec<(Arc<Shadow>, usize, usize)>>,
+    slots: Arc<Vec<Mutex<Vec<ImageRun>>>>,
+    beside: crate::shadow::Beside,
+}
+
+/// Begins [`plan`] on the helper threads, for a submission whose steps store
+/// nothing into title memory on the CPU (`writes_title_memory` is false), so
+/// that [`plan_join`] after the steps gives what `plan` would have given
+/// there. `spans` is the submission's `Batch::spans`, complete.
+///
+/// What the steps change meanwhile is only the copies' pending writes, which
+/// decide `ImageRun::words`: a run found before this submission's own declared
+/// ranges are pending is merged whole where `plan` after the steps would have
+/// it merged by dword. Where no earlier flight is pending over it SEEN and
+/// GATHERED equal LIVE, and the two merges leave the same bytes (model.rs,
+/// `a_whole_merge_where_nothing_is_pending_is_a_merge_by_dword`); where one is
+/// pending the answer is "by dword" either way.
+///
+/// `None` under [`BESIDE_GRAIN`] imaged spans. Submitting thread, under the
+/// submission lock, inside the submission's asking.
+pub(in crate::host) fn plan_begin(spans: &[(Arc<Shadow>, usize, usize)]) -> Option<Planning> {
+    let began = Instant::now();
+    let imaged = imaged_spans(spans);
+    if imaged.len() < BESIDE_GRAIN {
+        return None;
+    }
+    let imaged = Arc::new(imaged);
+    let slots: Arc<Vec<Mutex<Vec<ImageRun>>>> =
+        Arc::new(imaged.iter().map(|_| Mutex::new(Vec::new())).collect());
+    // Jobs of BESIDE_GRAIN spans each, one slot a span.
+    let jobs: Vec<Box<dyn FnOnce() + Send>> = (0..imaged.len())
+        .step_by(BESIDE_GRAIN)
+        .map(|lo| {
+            let (imaged, slots) = (imaged.clone(), slots.clone());
+            let hi = (lo + BESIDE_GRAIN).min(imaged.len());
+            Box::new(move || {
+                for i in lo..hi {
+                    let (shadow, from, to) = &imaged[i];
+                    let runs = shadow.image_stale(*from, to - from);
+                    *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = runs;
+                }
+            }) as Box<dyn FnOnce() + Send>
+        })
+        .collect();
+    let beside = crate::shadow::work_beside(jobs);
+    add(stat::PLANS_BESIDE, 1);
+    add(stat::US_PLAN, us(began));
+    Some(Planning { imaged, slots, beside })
+}
+
+/// What [`plan`] would return, for a plan begun by [`plan_begin`]: this thread
+/// runs the jobs that are left, waits for the rest, and collects the slots.
+/// The stamps the helpers stored are read only by this thread after this, which
+/// is before the take. Submitting thread, after the steps, inside the
+/// submission's asking.
+pub(in crate::host) fn plan_join(planning: Planning) -> Vec<(Arc<Shadow>, Vec<ImageRun>)> {
+    let began = Instant::now();
+    let Planning { imaged, slots, beside } = planning;
+    beside.join();
+    let planned = collect_plan(
+        &imaged,
+        slots
+            .iter()
+            .map(|slot| std::mem::take(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()))),
+    );
+    let joined = us(began);
+    add(stat::US_PLAN, joined);
+    add(stat::US_PLAN_JOIN, joined);
+    planned
+}
+
+/// Makes the twins of an imaged copy (SEEN and GATHERED, each the copy's
+/// length, filled later from LIVE by the first prelude that sees them) if it
+/// has none and the budget (`VICTORY_IMAGE_TWINS_MB`) allows. `Some(true)`:
+/// made now; `Some(false)`: it had them; `None`: refused (not imaged, over the
+/// budget, or no memory). Says nothing: [`take`] warns for a copy that still
+/// has none when it is declared.
+///
+/// Called by `host::image_twins_ahead` on a recording thread where a shader
+/// write is first declared for the copy (so a make of two buffers is not on the
+/// submitting thread), and by [`take`] for any copy that still has none.
+pub(in crate::host) fn twins_ahead(host: &Host, shadow: &Shadow) -> Option<bool> {
+    if !shadow.imaged() {
+        return None;
+    }
+    if shadow.image_twins().is_some() {
+        return Some(false);
+    }
+    // The budget is reserved before anything is made: this runs on every
+    // recording thread at once, and a check followed by a charge after the make
+    // would let each of them pass the same figure. The reservation is the
+    // gauge's own charge (`IMAGE_COPIES[2]`) for the pair; it is given back when
+    // nothing was made (no memory, or another thread made the twins first).
+    let need = shadow.span().1.saturating_mul(2);
+    let most = twins_most();
+    if IMAGE_COPIES[2]
+        .fetch_update(Relaxed, Relaxed, |held| held.checked_add(need).filter(|total| *total <= most))
+        .is_err()
+    {
+        return None;
+    }
+    let made = shadow.image_make_twins(|size| host.uav_buffer(size));
+    if made != Some(true) {
+        IMAGE_COPIES[2].fetch_sub(need, Relaxed);
+    }
+    made
 }
 
 /// Step 12 of section 4.6: twins for the imaged copies declared for the first
@@ -197,30 +389,28 @@ pub(in crate::host) fn take(
     declared: Vec<Declared>,
 ) -> Option<Take> {
     let began = Instant::now();
-    // 1. Twins, for every declared imaged copy that has none.
-    let making = Instant::now();
+    // 1. Twins. Made ahead by `twins_ahead` where the write was declared
+    // (`host::image_twins_ahead`, a recording thread); a copy that still has
+    // none gets them here, timed in `TWINS_US`, and that is the slow path. A
+    // copy is fresh for the first take that sees its twins, whoever made them:
+    // the prelude fills them from LIVE.
     let mut fresh: Vec<Arc<Shadow>> = Vec::new();
     let mut kept: Vec<Declared> = Vec::with_capacity(declared.len());
     for (shadow, ranges) in declared {
         if !shadow.imaged() || ranges.is_empty() {
             continue;
         }
-        let made = shadow.image_make_twins(|size| {
-            // Both twins are asked for one after the other: the budget is
-            // checked for the pair, and the first is counted only when the copy
-            // has set them, so the second sees the same figure.
-            let held = IMAGE_COPIES[2].load(Relaxed);
-            if held.saturating_add(size.saturating_mul(2)) > twins_most() {
-                return None;
-            }
-            host.uav_buffer(size)
-        });
-        match made {
-            Some(true) => {
-                fresh.push(shadow.clone());
+        let making = Instant::now();
+        match twins_ahead(host, &shadow) {
+            Some(made) => {
+                if made {
+                    add(stat::TWINS_US, us(making));
+                }
+                if shadow.image_twins_fresh() {
+                    fresh.push(shadow.clone());
+                }
                 kept.push((shadow, ranges));
             }
-            Some(false) => kept.push((shadow, ranges)),
             None => {
                 let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
                 // Counted once a copy, not once a take: the stat is a number of
@@ -236,9 +426,22 @@ pub(in crate::host) fn take(
             }
         }
     }
-    if !fresh.is_empty() {
-        add(stat::TWINS_US, us(making));
-    }
+    // Twins are decided here, not when the prelude records: a copy of the plan
+    // that has twins now is `twinned`, and this take fills them (they are fresh
+    // to it) unless an earlier take already claimed them. The snapshot is taken
+    // before the freshness is asked for, so twins that appear between the two
+    // are left alone, still fresh, for the next take that sees them. A copy
+    // whose twins appear after this point is merged whole by this take.
+    let twinned: Vec<bool> = plan
+        .iter()
+        .map(|(shadow, _)| {
+            let has = shadow.image_twins().is_some();
+            if has && shadow.image_twins_fresh() {
+                fresh.push(shadow.clone());
+            }
+            has
+        })
+        .collect();
     // 2. The capture, or the streams alone.
     let (capture, applies) = if plan.is_empty() {
         let gating = Instant::now();
@@ -266,6 +469,7 @@ pub(in crate::host) fn take(
     }
     Some(Take {
         plan,
+        twinned,
         capture,
         applies,
         fresh,
@@ -298,15 +502,20 @@ struct Merge {
 /// Submitting thread, or the sender with the submission. The prelude is
 /// executed here before the submission's lists are handed to anything, and
 /// after the list `card_record` executes for the copies of the old path.
+/// `sender` is true on the send thread ([`send_thread::Job::run`]): that
+/// thread is in send order by being itself, so it does not wait for itself
+/// before the prelude, and its time is counted apart ([`stat::US_RECORD_SENDER`]).
 /// Bytes: stage -> LIVE (and SEEN, GATHERED), card to card; streams -> SEEN,
 /// card to card.
 pub(in crate::host) fn record(
     host: &Host,
     take: Take,
+    sender: bool,
 ) -> (Option<Done>, Option<ID3D12CommandList>) {
     let began = Instant::now();
     let Take {
         plan,
+        twinned,
         capture,
         applies,
         fresh,
@@ -315,7 +524,7 @@ pub(in crate::host) fn record(
     let mut lists: Vec<Prelude> = Vec::new();
     let mut table = None;
     if !plan.is_empty() || !applies.is_empty() || !fresh.is_empty() {
-        match prelude(host, &plan, capture.as_ref(), &applies, &fresh) {
+        match prelude(host, &plan, &twinned, capture.as_ref(), &applies, &fresh, sender) {
             Ok((used, parts)) => {
                 lists.push(used);
                 table = parts;
@@ -339,7 +548,7 @@ pub(in crate::host) fn record(
             )),
         }
     }
-    add(stat::US_RECORD, us(began));
+    add(if sender { stat::US_RECORD_SENDER } else { stat::US_RECORD }, us(began));
     // Nothing was recorded: no prelude (so no capture and no stream either) and
     // no gather.
     if lists.is_empty() {
@@ -363,12 +572,18 @@ pub(in crate::host) fn record(
 fn prelude(
     host: &Host,
     plan: &[(Arc<Shadow>, Vec<ImageRun>)],
+    twinned: &[bool],
     capture: Option<&Capture>,
     applies: &[Arc<Stream>],
     fresh: &[Arc<Shadow>],
+    sender: bool,
 ) -> windows::core::Result<(Prelude, Option<(u64, ID3D12Resource, usize)>)> {
-    let had_twins = |shadow: &Arc<Shadow>| {
-        shadow.image_twins().is_some() && !fresh.iter().any(|f| Arc::ptr_eq(f, shadow))
+    // Whether copy `copy` of the plan had twins before this take and so keeps
+    // them in step with LIVE: by the take's snapshot, never by what the copy
+    // has now. A copy fresh to this take has them filled from LIVE in step 3.
+    let had_twins = |copy: usize| {
+        twinned.get(copy).copied().unwrap_or(false)
+            && !fresh.iter().any(|f| Arc::ptr_eq(f, &plan[copy].0))
     };
     // The runs, sorted by how they merge: whole (stage -> LIVE, and the twins
     // of a copy that had them), or by dword (a part table, one part of at most
@@ -380,7 +595,7 @@ fn prelude(
     // `plan` is empty when `take` found no capture; an empty plan makes no run.
     for (copy, (shadow, runs)) in plan.iter().enumerate() {
         let Some(capture) = capture else { break };
-        let twinned = shadow.image_twins().is_some();
+        let twinned = twinned.get(copy).copied().unwrap_or(false);
         let first = parts.len();
         for (run_at, run) in runs.iter().enumerate() {
             let Some(&from) = capture.offsets.get(copy).and_then(|of| of.get(run_at)) else {
@@ -523,7 +738,7 @@ fn prelude(
             for &(copy, ..) in &wholes {
                 let shadow = &plan[copy].0;
                 states.want(&shadow.buffer, D3D12_RESOURCE_STATE_COPY_DEST);
-                if had_twins(shadow)
+                if had_twins(copy)
                     && let Some((seen, gathered)) = shadow.image_twins()
                 {
                     states.want(seen, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -534,7 +749,7 @@ fn prelude(
             for &(copy, from, at, len) in &wholes {
                 let shadow = &plan[copy].0;
                 list.CopyBufferRegion(&shadow.buffer, at, &capture.stage, from, len);
-                if had_twins(shadow)
+                if had_twins(copy)
                     && let Some((seen, gathered)) = shadow.image_twins()
                 {
                     list.CopyBufferRegion(seen, at, &capture.stage, from, len);
@@ -629,11 +844,14 @@ fn prelude(
         list.Close()?;
 
         // The previous submission's lists may still be on their way to the
-        // queue on the send thread, and this one comes after them. Then the
+        // queue on the send thread, and this one comes after them (the send
+        // thread itself has run every job before this one). Then the
         // drawing queue waits for the capture the stage is read from. The
         // list is not numbered into the order of `QUEUE_ORDER`: it touches no
         // copy of the old path, which is what that order is for.
-        send_thread::wait_idle();
+        if !sender {
+            send_thread::wait_idle();
+        }
         if let Some(capture) = capture {
             let Some(copying) = queue::get() else {
                 fail(format_args!("the image's copy queue is gone at a prelude"));
@@ -825,6 +1043,68 @@ mod tests {
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
 
+    /// `count` imaged copies of one write-watched page each, as spans over
+    /// their whole page, in memory the caller frees with `VirtualFree`.
+    fn imaged_pages(count: usize) -> (usize, Vec<(Arc<Shadow>, usize, usize)>) {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+        };
+        const WATCH: u32 = 0x20_0000;
+        const PAGE: usize = 64 << 10;
+        // SAFETY: a fresh write-watched allocation, freed by the caller.
+        let at = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                count * PAGE,
+                MEM_RESERVE | MEM_COMMIT | WATCH,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert!(at != 0);
+        let spans = (0..count)
+            .map(|i| {
+                let start = at + i * PAGE;
+                (Shadow::unbacked_imaged(start as u64, PAGE as u64), start, start + PAGE)
+            })
+            .collect();
+        (at, spans)
+    }
+
+    /// The runs of a plan, without the copies, in order.
+    fn runs_of(planned: &[(Arc<Shadow>, Vec<ImageRun>)]) -> Vec<Vec<ImageRun>> {
+        planned.iter().map(|(_, runs)| runs.clone()).collect()
+    }
+
+    /// A plan begun beside the steps and joined gives the runs `plan` gives
+    /// over a second set made the same way, only once, and is not begun for
+    /// fewer than 32 imaged spans.
+    #[test]
+    fn a_plan_begun_beside_the_steps_gives_the_plan() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+        let _one = crate::watch::one_view_test();
+        let (a, in_place) = imaged_pages(200);
+        let (b, beside) = imaged_pages(200);
+        let expected = plan(&in_place);
+        assert_eq!(expected.len(), 200);
+        let begun = plan_begin(&beside).expect("200 spans are begun");
+        let got = plan_join(begun);
+        assert_eq!(runs_of(&got), runs_of(&expected));
+        for ((shadow, _), (copy, _, _)) in got.iter().zip(&beside) {
+            assert!(Arc::ptr_eq(shadow, copy));
+        }
+        // Taken: a second begin and join over the same spans gives nothing.
+        let again = plan_begin(&beside).expect("200 spans are begun");
+        assert!(plan_join(again).is_empty());
+        // Under 32 imaged spans nothing is begun.
+        assert!(plan_begin(&beside[..31]).is_none());
+        assert!(plan_begin(&[]).is_none());
+        // SAFETY: the allocations made above.
+        unsafe {
+            VirtualFree(a as *mut _, 0, MEM_RELEASE);
+            VirtualFree(b as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
     /// The words of `bytes`, as the card holds them.
     fn words(bytes: &[u8]) -> Vec<u32> {
         bytes
@@ -848,6 +1128,43 @@ mod tests {
     /// next take applies the stream to SEEN.
     #[test]
     fn a_run_goes_up_a_shader_write_comes_back_and_its_stream_is_applied() {
+        a_run_goes_through(false);
+    }
+
+    /// The same path with [`record`] called as the sender, from a thread of
+    /// the test's own: the same title memory, LIVE and twins.
+    #[test]
+    fn a_run_recorded_as_the_sender_gives_the_same_bytes() {
+        a_run_goes_through(true);
+    }
+
+    /// [`record`] for `take`, on this thread, or with `sender` on a thread of
+    /// its own that is joined (nothing is outstanding on the send thread in a
+    /// test, so the order is the same).
+    fn recorded(host: &Host, take: Take, sender: bool) -> (Option<Done>, Option<ID3D12CommandList>) {
+        if !sender {
+            return record(host, take, false);
+        }
+        /// A take and what it makes cross to the thread and back; every object
+        /// in it is free-threaded, as in `send_thread::Job`.
+        struct Moved<T>(T);
+        // SAFETY: free-threaded D3D12 objects and plain data, handed over once.
+        unsafe impl<T> Send for Moved<T> {}
+        let moved = Moved(take);
+        let made = std::thread::scope(|scope| {
+            scope
+                .spawn(move || {
+                    let moved = moved;
+                    Moved(record(host, moved.0, true))
+                })
+                .join()
+                .expect("the recording thread")
+        });
+        made.0
+    }
+
+    /// The body of the two tests above, recording as `sender` or not.
+    fn a_run_goes_through(sender: bool) {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
@@ -913,7 +1230,7 @@ mod tests {
         );
         let first = take(host, planned, Vec::new()).expect("a take");
         assert!(first.capture.is_some());
-        let (done_first, behind) = record(host, first);
+        let (done_first, behind) = recorded(host, first, sender);
         let done_first = done_first.expect("a prelude");
         assert!(behind.is_none());
         fenced += 1;
@@ -937,7 +1254,7 @@ mod tests {
         let declared: Vec<Declared> = vec![(shadow.clone(), vec![(at, at + 4096)])];
         let second = take(host, planned, declared).expect("a take");
         assert_eq!(second.fresh.len(), 1, "twins are made for a declared copy");
-        let (done_second, behind) = record(host, second);
+        let (done_second, behind) = recorded(host, second, sender);
         let mut done_second = done_second.expect("a prelude and a gather");
         let gather = behind.expect("a gather");
         fenced += 1;
@@ -979,7 +1296,7 @@ mod tests {
         let planned = plan(&[(shadow.clone(), at, at + bytes)]);
         if let Some(third) = take(host, planned, Vec::new()) {
             let applied = !third.applies.is_empty();
-            let (done_third, behind) = record(host, third);
+            let (done_third, behind) = recorded(host, third, sender);
             assert!(behind.is_none());
             fenced += 1;
             settled(host, &own, fenced);
@@ -997,6 +1314,92 @@ mod tests {
                 done(done_third);
             }
         }
+        // SAFETY: the allocation made above.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// Twins made ahead of a take (on a recording thread, where a shader write
+    /// was declared) and not filled yet: a take that plans the copy without
+    /// declaring it claims them, fills them from LIVE in its prelude, and
+    /// merges its by-dword run against the filled twins, so the title's change
+    /// reaches LIVE.
+    #[test]
+    fn twins_made_ahead_are_filled_by_the_take_that_plans_the_copy() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let Some(copying) = queue::ensure(&host.device) else {
+            return;
+        };
+        if passes::ensure(&host.device).is_none()
+            || !ring::start(copying)
+            || send::pass(host).is_none()
+        {
+            return;
+        }
+        let _one = crate::watch::one_view_test();
+        const PAGE: usize = 64 << 10;
+        const WATCH: u32 = 0x20_0000;
+        const WORDS: usize = 17 * 1024;
+        let bytes = WORDS * 4;
+        // SAFETY: a fresh write-watched allocation of two pages, freed at the end.
+        let at = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                2 * PAGE,
+                MEM_RESERVE | MEM_COMMIT | WATCH,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert!(at != 0);
+        let title = at as *mut u32;
+        // SAFETY: committed pages of ours, `WORDS` dwords of them.
+        unsafe {
+            for i in 0..WORDS {
+                title.add(i).write_volatile(i as u32 + 1);
+            }
+        }
+        let live = host.uav_buffer(bytes as u64).expect("a buffer");
+        let shadow = Shadow::imaged_on(live.clone(), at as u64, bytes as u64);
+        let mut rig = crate::inplace::Rig::new(&host.device).expect("a rig");
+        // SAFETY: plain creation on a live device.
+        let own: ID3D12Fence =
+            unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("a fence");
+        let mut fenced = 0u64;
+
+        // The first take brings the copy up, with no twins.
+        let planned = plan(&[(shadow.clone(), at, at + bytes)]);
+        let first = take(host, planned, Vec::new()).expect("a take");
+        assert_eq!(first.twinned, [false]);
+        let (done_first, _) = record(host, first, false);
+        fenced += 1;
+        settled(host, &own, fenced);
+        done(done_first.expect("a prelude"));
+
+        // A recording thread makes the twins ahead; a shader write is pending
+        // and the title changes a dword under it.
+        assert_eq!(twins_ahead(host, &shadow), Some(true));
+        shadow.writing(at, 4096);
+        // SAFETY: inside the allocation.
+        unsafe { title.add(2).write_volatile(0xAAAA_0001) };
+        let planned = plan(&[(shadow.clone(), at, at + bytes)]);
+        assert!(planned.iter().flat_map(|p| &p.1).any(|r| r.words));
+        let second = take(host, planned, Vec::new()).expect("a take");
+        assert_eq!(second.twinned, [true]);
+        assert_eq!(second.fresh.len(), 1, "the take that plans the copy fills its twins");
+        let (done_second, _) = record(host, second, false);
+        fenced += 1;
+        settled(host, &own, fenced);
+        let now = words(&rig.fetch(&live, 0, bytes).expect("LIVE"));
+        assert_eq!(now[2], 0xAAAA_0001, "the title's change reached LIVE");
+        let (seen, _) = shadow.image_twins().expect("twins");
+        let seen_now = words(&rig.fetch(seen, 0, bytes).expect("SEEN"));
+        assert_eq!(seen_now[2], 0xAAAA_0001);
+        assert_eq!(seen_now[3], 4, "the twins were filled from LIVE");
+        done(done_second.expect("a prelude"));
         // SAFETY: the allocation made above.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
