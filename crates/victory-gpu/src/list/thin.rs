@@ -322,6 +322,9 @@ pub(crate) struct Recording {
     done: AtomicBool,
     moved: Condvar,
     abandoned: AtomicBool,
+    /// Its streams are timed by kind of call (`VICTORY_LIST_CLOCK`): drawn once,
+    /// for the whole list, on the title's thread that begins it ([`Sample::drawn`]).
+    sampled: bool,
 }
 
 #[derive(Default)]
@@ -353,6 +356,7 @@ impl Recording {
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
+            sampled: Sample::drawn(),
         }
     }
 
@@ -421,10 +425,15 @@ impl Recording {
     fn translate_on(&self, back: This, stream: &[u64]) -> bool {
         let began = std::time::Instant::now();
         let span = crate::timeline::span("translate list chunk");
+        // Every stream of a sampled list is timed, at the call and on the workers.
+        let sample = self.sampled.then(Sample::new);
         #[cfg(not(test))]
-        let (calls, closed) = translate(back, stream, || self.abandoned.load(Acquire));
+        let (calls, closed) = translate(back, stream, || self.abandoned.load(Acquire), sample);
         #[cfg(test)]
-        let (calls, closed) = tests::translate(back, stream);
+        let (calls, closed) = {
+            drop(sample);
+            tests::translate(back, stream)
+        };
         span.end();
         let us = began.elapsed().as_micros() as u64;
         STATS[0].fetch_add(calls, Relaxed);
@@ -594,6 +603,42 @@ pub(crate) fn line(frames: f64) {
     if repeat::on() {
         repeat::line(frames);
     }
+    clock_line(frames);
+}
+
+/// The clock's figures since the last line, scaled by the sampling: calls, the
+/// translator's time over them (all threads) and the microseconds a call took,
+/// by kind (`VICTORY_LIST_CLOCK`). Nothing is said when it is off.
+fn clock_line(frames: f64) {
+    let n = clock_every();
+    if n == 0 || frames <= 0.0 {
+        return;
+    }
+    let mut tally = [[0u64; 2]; KINDS.len()];
+    for (kind, t) in tally.iter_mut().enumerate() {
+        *t = [CLOCK[kind * 2].swap(0, Relaxed), CLOCK[kind * 2 + 1].swap(0, Relaxed)];
+    }
+    tracing::info!(
+        "list calls by kind, one list in {n} timed (VICTORY_LIST_CLOCK), per frame: {}",
+        clock_text(n, frames, &tally)
+    );
+}
+
+/// The text of [`clock_line`]: `tally` is `[calls, nanoseconds]` by kind as
+/// summed over the sampled lists; calls and time are scaled by `n` and divided
+/// by `frames`, the time a call took is not scaled.
+fn clock_text(n: u64, frames: f64, tally: &[[u64; 2]; KINDS.len()]) -> String {
+    let scale = n as f64;
+    let mut text = String::new();
+    for (kind, name) in KINDS.iter().enumerate() {
+        let (calls, ns) = (tally[kind][0] as f64, tally[kind][1] as f64);
+        let per_call = if calls > 0.0 { ns / calls / 1000.0 } else { 0.0 };
+        if kind > 0 {
+            text.push_str(", ");
+        }
+        text.push_str(&format!("{name} {:.0} in {:.1} ms ({per_call:.2} us a call)", calls * scale / frames, ns * scale / 1.0e6 / frames));
+    }
+    text
 }
 
 #[inline]
@@ -996,9 +1041,190 @@ extern "system" fn copy_texture_region_x(
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
+/// How many recorded lists in one are timed by kind of call
+/// (`VICTORY_LIST_CLOCK=<n>`, read once beside `VICTORY_THIN_THREADS`; unset,
+/// 0 or not a number: none, and [`translate`] does what it did before).
+///
+/// Why: 147.65 ms of translator time a frame on 8 threads is one figure; what
+/// it is made of (draws, table binds, barriers, copies) decides what is worth
+/// doing to it, and whether `VICTORY_THIN_THREADS=12` is worth its cores. A
+/// clock read around each of 40,000 calls a frame is about 2 ms of translator
+/// time, so one list in `n` is timed (all its streams: a pattern of calls inside
+/// a list cannot line up with the draw) and the figures are scaled by `n` when
+/// they are printed.
+///
+/// Where the bytes are: none are touched, this is a counter and a clock. Which
+/// thread: the title's, which draws whether a list is timed when it begins it;
+/// then each of ours that translates (`victory-list-*`), or the title's own when
+/// a bake's calls are translated at the call ([`in_order`]); the tally is per
+/// call of [`translate`] and added to [`CLOCK`] once, at its end.
+fn clock_every() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_LIST_CLOCK").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(1 << 20)
+    })
+}
+
+/// The kinds of call the clock tells apart ([`kind_of`]), in the order of
+/// [`CLOCK`] and of the line of the log.
+const KINDS: [&str; 9] = [
+    "draws",
+    "dispatches",
+    "table binds",
+    "root views and constants",
+    "pipeline binds",
+    "barriers",
+    "copies",
+    "resets and closes",
+    "the rest",
+];
+
+/// Calls and nanoseconds by kind of call, summed over the sampled streams
+/// since the last line of the log (`[calls, nanoseconds]` per kind, flat).
+static CLOCK: [AtomicU64; KINDS.len() * 2] = [const { AtomicU64::new(0) }; KINDS.len() * 2];
+
+/// The kind of a call word (an op of [`Plain`], or [`RESET`] to [`EXTERNAL`]).
+/// Every word has one: the words this file does not know, uploads, work of
+/// ours, state calls (topology, viewports, targets, clears, writes, waits)
+/// are "the rest". A mesh dispatch and an indirect execute are draws.
+fn kind_of(op: u64) -> usize {
+    use Plain as P;
+    let is = |ops: &[u64]| ops.contains(&op);
+    if is(&[P::DRAW as u64, P::DRAW_INDEXED as u64, P::EXECUTE_INDIRECT as u64, P::DISPATCH_MESH as u64, P::DISPATCH_MESH_X as u64]) {
+        0
+    } else if is(&[P::DISPATCH as u64, P::DISPATCH_X as u64]) {
+        1
+    } else if is(&[P::COMPUTE_TABLE as u64, P::GRAPHICS_TABLE as u64, HEAPS]) {
+        2
+    } else if is(&[
+        P::COMPUTE_CONSTANT as u64,
+        P::GRAPHICS_CONSTANT as u64,
+        P::COMPUTE_VIEW as u64,
+        P::GRAPHICS_VIEW as u64,
+        COMPUTE_CONSTANTS,
+        GRAPHICS_CONSTANTS,
+    ]) {
+        3
+    } else if op == P::SET_PIPELINE as u64 {
+        4
+    } else if is(&[P::SYNC as u64, BARRIER, BARRIER_GROUPS]) {
+        5
+    } else if is(&[
+        P::COPY_BUFFER as u64,
+        P::COPY_RESOURCE as u64,
+        P::COPY_RESOURCE_X as u64,
+        P::COPY_MEMORY as u64,
+        P::RESOLVE as u64,
+        P::RESOLVE_QUERIES as u64,
+        COPY_TEXTURE,
+    ]) {
+        6
+    } else if op == RESET || op == CLOSE {
+        7
+    } else {
+        8
+    }
+}
+
+/// The clock of one sampled call of [`translate`]. The time between the start
+/// of one call and the start of the next goes to the kind of the first, so
+/// each call costs one clock read; the walk over the stream and the skipped
+/// calls of an abandoned recording are in it too.
+struct Sample {
+    at: std::time::Instant,
+    /// The call in progress, none before the first.
+    kind: Option<usize>,
+    /// `[calls, nanoseconds]` by kind, for this stream alone.
+    tally: [[u64; 2]; KINDS.len()],
+}
+
+impl Sample {
+    /// A clock started now.
+    fn new() -> Sample {
+        Sample { at: std::time::Instant::now(), kind: None, tally: [[0; 2]; KINDS.len()] }
+    }
+
+    /// The clock for the `seen`th list (from 0) of a thread when one in `n` is
+    /// timed, the first included; none for `n` 0.
+    fn every(n: u64, seen: u64) -> Option<Sample> {
+        (n != 0 && seen.is_multiple_of(n)).then(Sample::new)
+    }
+
+    /// Whether the list being begun on this thread is timed: one in
+    /// [`clock_every`] of the thread's lists. With the switch unset this is a
+    /// cached read and a branch, once per list.
+    fn drawn() -> bool {
+        let n = clock_every();
+        if n == 0 {
+            return false;
+        }
+        thread_local! { static SEEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+        let seen = SEEN.get();
+        SEEN.set(seen.wrapping_add(1));
+        Sample::every(n, seen).is_some()
+    }
+
+    /// The call in progress is over: it and its time go to its kind.
+    fn close(&mut self) {
+        let now = std::time::Instant::now();
+        if let Some(kind) = self.kind.take() {
+            let tally = &mut self.tally[kind.min(KINDS.len() - 1)];
+            tally[0] += 1;
+            tally[1] += now.duration_since(self.at).as_nanos() as u64;
+        }
+        self.at = now;
+    }
+}
+
+/// What [`translate_with`] does around each call: time it or do nothing. The
+/// choice is made once per stream so the loop of an untimed stream is the loop
+/// that was there before the clock.
+trait Clock {
+    /// The call `op` begins: the call before it is over.
+    fn lap(&mut self, op: u64);
+    /// The stream is translated.
+    fn flush(self);
+}
+
+/// No clock: both methods are empty and vanish from the loop.
+struct NoClock;
+
+impl Clock for NoClock {
+    #[inline(always)]
+    fn lap(&mut self, _op: u64) {}
+    #[inline(always)]
+    fn flush(self) {}
+}
+
+impl Clock for Sample {
+    fn lap(&mut self, op: u64) {
+        self.close();
+        self.kind = Some(kind_of(op));
+    }
+
+    /// The stream's tally is added to [`CLOCK`].
+    fn flush(mut self) {
+        self.close();
+        for (kind, [calls, ns]) in self.tally.into_iter().enumerate() {
+            CLOCK[kind * 2].fetch_add(calls, Relaxed);
+            CLOCK[kind * 2 + 1].fetch_add(ns, Relaxed);
+        }
+    }
+}
+
 /// Makes the calls of a stream on `list`: how many, and whether the last one
-/// closed it. Once `left` says so only what must not be lost is done.
-fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
+/// closed it. Once `left` says so only what must not be lost is done. `sample`
+/// times the calls by kind (a sampled list's stream, `VICTORY_LIST_CLOCK`);
+/// none: the loop has no clock in it.
+fn translate(list: This, stream: &[u64], left: impl Fn() -> bool, sample: Option<Sample>) -> (u64, bool) {
+    match sample {
+        Some(sample) => translate_with(list, stream, left, sample),
+        None => translate_with(list, stream, left, NoClock),
+    }
+}
+
+/// [`translate`] with the clock chosen.
+fn translate_with(list: This, stream: &[u64], left: impl Fn() -> bool, mut clock: impl Clock) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
     while i < stream.len() {
@@ -1006,6 +1232,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         let w = &stream[i + 1..i + 1 + len];
         i += 1 + len;
         calls += 1;
+        clock.lap(op);
         if calls % 64 == 0 {
             skip = left();
         }
@@ -1115,6 +1342,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             _ => {}
         }
     }
+    clock.flush();
     (calls, closed)
 }
 
@@ -1564,15 +1792,149 @@ mod tests {
         f.put(Plain::TOPOLOGY as u64, &[4]);
         f.put(EXTERNAL, &[Box::into_raw(Box::new(make())) as u64]);
         let s = std::mem::take(&mut f.words);
-        let (calls, closed) = super::translate(std::ptr::null(), &s, || true);
+        let (calls, closed) = super::translate(std::ptr::null(), &s, || true, None);
         assert_eq!((calls, closed), (3, false));
         assert_eq!((ran.load(Relaxed), dropped.load(Relaxed)), (0, 2));
         // Not let go of, but without a host list behind it: dropped unrun.
         f.put(EXTERNAL, &[Box::into_raw(Box::new(make())) as u64]);
         let s = std::mem::take(&mut f.words);
-        assert_eq!(super::translate(std::ptr::null(), &s, || false), (1, false));
+        assert_eq!(super::translate(std::ptr::null(), &s, || false, None), (1, false));
         assert_eq!((ran.load(Relaxed), dropped.load(Relaxed)), (0, 3));
         f.recording = None;
+    }
+
+    /// Every call word and the kind the clock gives it. A word moved to
+    /// another arm of [`kind_of`] fails here.
+    #[test]
+    fn every_call_word_has_its_kind() {
+        use Plain as P;
+        let table: [(u64, usize); 47] = [
+            (P::TOPOLOGY as u64, 8),
+            (P::STENCIL_REF as u64, 8),
+            (P::DEPTH_BOUNDS as u64, 8),
+            (P::COMPUTE_TABLE as u64, 2),
+            (P::GRAPHICS_TABLE as u64, 2),
+            (P::COMPUTE_CONSTANT as u64, 3),
+            (P::GRAPHICS_CONSTANT as u64, 3),
+            (P::COMPUTE_VIEW as u64, 3),
+            (P::GRAPHICS_VIEW as u64, 3),
+            (P::SET_PIPELINE as u64, 4),
+            (P::DRAW as u64, 0),
+            (P::DRAW_INDEXED as u64, 0),
+            (P::DISPATCH as u64, 1),
+            (P::DISPATCH_X as u64, 1),
+            (P::DISPATCH_MESH as u64, 0),
+            (P::DISPATCH_MESH_X as u64, 0),
+            (P::COPY_BUFFER as u64, 6),
+            (P::COPY_RESOURCE as u64, 6),
+            (P::COPY_RESOURCE_X as u64, 6),
+            (P::COPY_MEMORY as u64, 6),
+            (P::RESOLVE as u64, 6),
+            (P::RESOLVE_QUERIES as u64, 6),
+            (P::EXECUTE_INDIRECT as u64, 0),
+            (P::WRITE32 as u64, 8),
+            (P::WRITE64 as u64, 8),
+            (P::WAIT_VALUE as u64, 8),
+            (P::WAIT_VALUE64 as u64, 8),
+            (P::SYNC as u64, 5),
+            (P::SAMPLE_MASK as u64, 8),
+            (RESET, 7),
+            (CLOSE, 7),
+            (UPLOAD, 8),
+            (BARRIER, 5),
+            (BARRIER_GROUPS, 5),
+            (VIEWPORTS, 8),
+            (SCISSORS, 8),
+            (BLEND_FACTOR, 8),
+            (HEAPS, 2),
+            (COMPUTE_CONSTANTS, 3),
+            (GRAPHICS_CONSTANTS, 3),
+            (INDEX_BUFFER, 8),
+            (VERTEX_BUFFERS, 8),
+            (TARGETS, 8),
+            (CLEAR_RTV, 8),
+            (CLEAR_DSV, 8),
+            (COPY_TEXTURE, 6),
+            (EXTERNAL, 8),
+        ];
+        for (op, kind) in table {
+            assert_eq!(kind_of(op), kind, "word {op}");
+        }
+        // Words the file does not know are "the rest".
+        assert_eq!(kind_of(u64::MAX), KINDS.len() - 1);
+    }
+
+    /// A sampled stream counts each call once, under the kind of its word.
+    #[test]
+    fn a_sample_counts_calls_by_kind() {
+        let mut sample = Sample::new();
+        for op in [RESET, Plain::SET_PIPELINE as u64, Plain::DRAW as u64, Plain::DRAW as u64, BARRIER, CLOSE] {
+            sample.lap(op);
+        }
+        sample.close();
+        let calls: Vec<u64> = sample.tally.iter().map(|t| t[0]).collect();
+        assert_eq!(calls, [2, 0, 0, 0, 1, 1, 0, 2, 0]);
+        // Nothing is in progress after the close: closing again adds nothing.
+        sample.close();
+        assert_eq!(sample.tally.iter().map(|t| t[0]).sum::<u64>(), 6);
+    }
+
+    /// One list in `n` is timed, the first included; `n` 0 times none.
+    #[test]
+    fn one_list_in_n_is_sampled() {
+        assert!((0..8).all(|seen| Sample::every(0, seen).is_none()));
+        let timed: Vec<bool> = (0..6).map(|seen| Sample::every(3, seen).is_some()).collect();
+        assert_eq!(timed, [true, false, false, true, false, false]);
+        assert!((0..4).all(|seen| Sample::every(1, seen).is_some()));
+    }
+
+    /// With the switch unset no list is sampled.
+    #[test]
+    fn nothing_is_sampled_when_it_is_off() {
+        if clock_every() == 0 {
+            assert!(!Sample::drawn());
+            assert!(!Recording::new(0).sampled);
+        }
+    }
+
+    /// The text scales a known tally by `n` and divides it by the frames.
+    #[test]
+    fn the_clock_text_scales_and_divides() {
+        let mut tally = [[0u64; 2]; KINDS.len()];
+        // 10 sampled draws that took 5 ms in all.
+        tally[0] = [10, 5_000_000];
+        // n = 4 and 2 frames: 20 draws a frame in 10 ms a frame; 0.5 ms a call.
+        let text = clock_text(4, 2.0, &tally);
+        assert!(text.starts_with("draws 20 in 10.0 ms (500.00 us a call), dispatches 0 in 0.0 ms (0.00 us a call)"), "{text}");
+        assert!(text.ends_with("the rest 0 in 0.0 ms (0.00 us a call)"), "{text}");
+        assert_eq!(text.matches(" us a call").count(), KINDS.len());
+    }
+
+    /// The real `translate` laps every call of a stream, the skipped ones of an
+    /// abandoned recording included, and adds its tally to the clock.
+    #[test]
+    fn translate_flushes_what_it_counted() {
+        let words = |ops: &[u64]| -> Vec<u64> { ops.iter().flat_map(|&op| [op | 1 << 16, 0]).collect() };
+        let ops = [
+            Plain::DRAW as u64,
+            Plain::DRAW as u64,
+            Plain::GRAPHICS_TABLE as u64,
+            BARRIER,
+            Plain::SET_PIPELINE as u64,
+            Plain::TOPOLOGY as u64,
+        ];
+        // The stream is abandoned: nothing is made on the (null) list.
+        let stream = words(&ops);
+        let at = |kind: usize| CLOCK[kind * 2].load(Relaxed);
+        let before: Vec<u64> = (0..KINDS.len()).map(at).collect();
+        let (calls, closed) = super::translate(std::ptr::null(), &stream, || true, Some(Sample::new()));
+        assert_eq!((calls, closed), (6, false));
+        let added: Vec<u64> = (0..KINDS.len()).map(|k| at(k) - before[k]).collect();
+        assert_eq!(added, [2, 0, 1, 0, 1, 1, 0, 0, 1]);
+        // Without a sample the clock is not touched.
+        let before: Vec<u64> = (0..KINDS.len()).map(at).collect();
+        assert_eq!(super::translate(std::ptr::null(), &stream, || true, None), (6, false));
+        assert_eq!((0..KINDS.len()).map(at).collect::<Vec<_>>(), before);
     }
 
     /// A view's record is the one at the call, also if its slot is written
