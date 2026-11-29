@@ -3032,8 +3032,10 @@ pub(crate) fn let_go_idle() {
         usize::MAX
     };
     // First, whatever the card's use: copies of placed textures the title
-    // streamed out (their first page unmapped) that nothing holds and nothing
-    // asked for in `STREAMED_OUT_IDLE_MS`. The title cannot read them, and by
+    // streamed out (their first page unmapped, a quick filter; all of their
+    // layout's range must be unmapped before one goes, `take_unmapped_host`)
+    // that nothing holds and nothing asked for in `STREAMED_OUT_IDLE_MS`.
+    // The title cannot read them, and by
     // age alone they stayed (census run f-h1: 2.0 GB of them on average,
     // 4.4 GB at most, three quarters held by nothing and idle 30 s and more,
     // while the sweep let go older copies still mapped and 9,224 of those were
@@ -3281,7 +3283,8 @@ pub(crate) fn let_go_idle() {
         }
     }
     // Every 5 s, also reclaim placed render targets / UAVs whose title memory
-    // has been unmapped and which have been idle and unreferenced for 30 s.
+    // has been unmapped (all of the layout's range, `take_unmapped_host`) and
+    // which have been idle and unreferenced for 30 s.
     static NEXT_DEAD_RT_SWEEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now_ms = crate::host::now_ms();
     let next_rt = NEXT_DEAD_RT_SWEEP.load(Relaxed);
@@ -4586,20 +4589,41 @@ pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     (r.desc.dimension == BUFFER).then(|| (r.data(), r.desc.width))
 }
 
-// Keep the nonblocking remap guard through detachment, but not through staging cleanup.
+/// Takes `slot` when `[at, at + len)` is proven wholly unmapped; `None`
+/// (and `slot` left as it was) when it is not, when the range is bad or when
+/// the runtime is changing a mapping (the guard is only tried, never waited
+/// for: the caller holds the table and the texture's own lock). The guard is
+/// held while the copy leaves `slot` and is gone when this returns, before
+/// the caller takes the staging lock (`texture::unstage`).
 #[cfg(windows)]
 fn take_if_unmapped<T>(at: usize, len: usize, slot: &mut Option<T>) -> Option<T> {
     if at == 0 || len == 0 || at.checked_add(len).is_none() {
         return None;
     }
+    // Try the mapping guard only; a busy one means a mapping is changing
+    // right now, so the copy stays and a later pass looks again.
     let reading = crate::watch::title_memory_reading_of_now(at, len)?;
-    if !crate::texture::wholly_unmapped(at, len, &reading) {
+    // The range checks are done: the proof and the take happen under the guard.
+    take_if_unmapped_under(at, len, &reading, slot)
+}
+
+/// [`take_if_unmapped`] under a guard the caller already holds.
+#[cfg(windows)]
+fn take_if_unmapped_under<T>(at: usize, len: usize, reading: &crate::watch::Reading, slot: &mut Option<T>) -> Option<T> {
+    // Any committed page, unknown region or too fragmented a range keeps the copy.
+    if !crate::texture::wholly_unmapped(at, len, reading) {
         return None;
     }
+    // Proven unmapped while the guard is held: the copy can leave its slot.
     slot.take()
 }
 
 impl Resource {
+    /// The host copy out of `made` (the texture's own lock, held by the
+    /// caller) if all of the texture's layout range is unmapped
+    /// ([`take_if_unmapped`]); `None`, the copy left alone, when the layout
+    /// is not known, the texture is not placed at an address or the runtime
+    /// is changing a mapping.
     #[cfg(windows)]
     fn take_unmapped_host(&self, made: &mut Option<Made>) -> Option<Made> {
         let Backing::Address(address) = self.backing else { return None };
@@ -5489,10 +5513,10 @@ mod tests {
             let middle = base.byte_add(PAGE);
             assert_eq!(VirtualAlloc(middle, PAGE, MEM_COMMIT, PAGE_READWRITE), middle);
             let mut owner = Some(7);
-            assert_eq!(take_if_unmapped(base as usize, 3 * PAGE, &mut owner), None);
+            assert_eq!(take_if_unmapped_under(base as usize, 3 * PAGE, &crate::watch::title_memory_reading(), &mut owner), None);
             assert_eq!(owner, Some(7));
             assert_ne!(VirtualFree(middle, PAGE, MEM_DECOMMIT), 0);
-            assert_eq!(take_if_unmapped(base as usize, 3 * PAGE, &mut owner), Some(7));
+            assert_eq!(take_if_unmapped_under(base as usize, 3 * PAGE, &crate::watch::title_memory_reading(), &mut owner), Some(7));
             assert_eq!(owner, None);
             assert_ne!(VirtualFree(base, 0, MEM_RELEASE), 0);
         }

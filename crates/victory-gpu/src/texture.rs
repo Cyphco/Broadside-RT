@@ -3243,9 +3243,12 @@ pub(crate) fn wholly_unmapped(at: usize, len: usize, _reading: &crate::watch::Re
         return false;
     }
     let mut cursor = at;
-    // Skip highly fragmented candidates instead of walking without a bound
-    // on the submitting thread. Any uncertain region keeps the host copy.
-    for _ in 0..64 {
+    // Bounded by the range's own size: an unmapped view leaves its own
+    // placeholder (64 KiB at least), so a range of n such units is at most
+    // n + 2 regions. A fixed count refused large textures mapped a page at
+    // a time even once all of them was gone. Any uncertain region keeps the
+    // host copy.
+    for _ in 0..len.div_ceil(64 << 10).saturating_add(2) {
         if cursor >= end {
             return true;
         }
@@ -3287,6 +3290,47 @@ fn a_committed_middle_page_is_not_wholly_unmapped() {
     }
     // SAFETY: release the entire private reservation.
     assert_ne!(unsafe { VirtualFree(base, 0, MEM_RELEASE) }, 0);
+}
+
+/// A range of more than 64 placeholders, all unmapped (what an unmapped
+/// texture mapped a page at a time leaves), is wholly unmapped.
+#[cfg(test)]
+#[test]
+fn many_placeholders_side_by_side_are_wholly_unmapped() {
+    use windows_sys::Win32::System::Memory::{
+        MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, VirtualAlloc2,
+        VirtualFree,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    const UNIT: usize = 64 << 10;
+    const UNITS: usize = 100;
+    // SAFETY: a new placeholder reservation for this test alone.
+    let base = unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            std::ptr::null(),
+            UNITS * UNIT,
+            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+            PAGE_NOACCESS,
+            std::ptr::null_mut(),
+            0,
+        )
+    } as usize;
+    assert_ne!(base, 0);
+    // Cut into one placeholder per unit, as views of a page each leave it.
+    for k in 0..UNITS - 1 {
+        // SAFETY: a unit of the placeholder above.
+        assert_ne!(unsafe { VirtualFree((base + k * UNIT) as _, UNIT, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) }, 0);
+    }
+    {
+        let reading = crate::watch::title_memory_reading();
+        assert!(wholly_unmapped(base, UNITS * UNIT, &reading));
+        assert!(wholly_unmapped(base + UNIT / 2, UNITS * UNIT - UNIT, &reading));
+    }
+    for k in 0..UNITS {
+        // SAFETY: each placeholder of this test's reservation.
+        assert_ne!(unsafe { VirtualFree((base + k * UNIT) as _, 0, MEM_RELEASE) }, 0);
+    }
 }
 
 /// How many bytes of `[at, at + len)` are committed memory: all of a
