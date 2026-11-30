@@ -203,7 +203,7 @@ pub(crate) fn mode() -> Mode {
 /// inline ray tracing or not (`inline`), and whether the table of no slots
 /// was made for the walks that cannot have ours (`no_slots`): the switch's
 /// own mode only with all three, else off, and the walks are lowered as
-/// before. `masked` (on unless `VICTORY_RT_HW_MASK=0`) or's the translator's mask bit
+/// before. `masked` (`VICTORY_RT_HW_MASK=1`) or's the translator's mask bit
 /// into a native mode (the trace uses the walk's own instance mask) and is
 /// dropped for every other; `places` (on in `native` and `check-native` unless
 /// `VICTORY_RT_HW_PLACES=0`, in `native-card` only with `=1`, [`places_asked`])
@@ -331,14 +331,14 @@ fn places_for(mode: Mode, on_unless_zero: impl FnOnce() -> bool, only_with_one: 
     }
 }
 
-/// `VICTORY_RT_HW_MASK` (read once, on unless `0`; the native modes alone):
+/// `VICTORY_RT_HW_MASK=1` (read once, off by default; the native modes alone):
 /// the trace uses the instance mask the walk's own code tests, where one is
 /// recognised. Check native counts `MASK_WRONG` and `DECLINED_HIDDEN` only
-/// with it, which [`RtCheck::mask_counted`] says. On since the run in which
-/// mask wrong was 0 in every line of every native program.
+/// with it, which [`RtCheck::mask_counted`] says. Off by default: measured, it
+/// does not make the native walk faster on the card it was tried on.
 #[cfg(windows)]
 pub(crate) fn masked_asked() -> bool {
-    native(mode()) && crate::toggled!("VICTORY_RT_HW_MASK")
+    native(mode()) && crate::asked_for!("VICTORY_RT_HW_MASK")
 }
 
 /// Off the card's platform nothing asks for the mask.
@@ -3185,7 +3185,7 @@ pub struct RtCheck {
     pub native_lost_walks: u64,
     pub lost_on_miss_walks: u64,
     pub declined_hidden: u64,
-    /// Whether the mask is on (unless `VICTORY_RT_HW_MASK=0`): without it the
+    /// Whether the mask was asked for (`VICTORY_RT_HW_MASK=1`): without it the
     /// check never made `mask_wrong` or `declined_hidden`, they are not zero.
     pub mask_counted: bool,
 }
@@ -3822,7 +3822,7 @@ mod card {
                     false
                 }
             };
-        // `VICTORY_RT_HW_MASK` (read once here, on unless 0): a native
+        // `VICTORY_RT_HW_MASK=1` (read once here, off by default): a native
         // mode's trace uses the instance mask the walk's own code tests, where
         // one is recognised; the other modes ignore it.
         let masked = super::masked_asked();

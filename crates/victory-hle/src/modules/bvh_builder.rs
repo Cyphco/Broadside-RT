@@ -1066,8 +1066,8 @@ fn check_said(c: &victory_gpu::RtCheck) -> String {
 /// triangle clause says what the title's test of the presented triangle disagreed
 /// on (in statics, with the test a miss, with the ray off or the same, on the face
 /// alone), the instances offered with another id and the declines the mask would
-/// have hidden. `mask wrong` and the declines are not counted with
-/// `VICTORY_RT_HW_MASK=0`, which the line says. The parts a walk are over the
+/// have hidden. `mask wrong` and the declines are not counted without
+/// `VICTORY_RT_HW_MASK=1`, which the line says. The parts a walk are over the
 /// walks driven (1 for none), the lost part over the walks that were not left to
 /// the title's own (1 for none). Totals since the last line.
 fn native_said(c: &victory_gpu::RtCheck) -> String {

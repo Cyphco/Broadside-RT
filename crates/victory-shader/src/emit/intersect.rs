@@ -165,7 +165,7 @@ pub const RAY_QUERY_NATIVE_CARD: u32 = 6;
 pub const RAY_QUERY_CHECK_NATIVE: u32 = 7;
 /// Or'ed into a native mode ([`RAY_QUERY_NATIVE`] to
 /// [`RAY_QUERY_CHECK_NATIVE`]): the trace uses the walk's own instance mask
-/// where one is recognised (`VICTORY_RT_HW_MASK`, on unless `0`).
+/// where one is recognised (`VICTORY_RT_HW_MASK=1`).
 pub const RAY_QUERY_MASKED: u32 = 0x100;
 /// Or'ed into a native mode ([`RAY_QUERY_NATIVE`] to
 /// [`RAY_QUERY_CHECK_NATIVE`]), beside [`RAY_QUERY_MASKED`] or alone: the

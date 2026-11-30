@@ -72,8 +72,8 @@ pub(crate) enum Shape {
 
 /// The instances a walk enters, as its own code tests them (the title's instance mask test:
 /// an instance is entered when its node's mask byte and the walk's mask share a bit). Worked
-/// out once with the walks, by [`mask_of`], and used only when the host has it on
-/// (`VICTORY_RT_HW_MASK`, on unless `0`, `RAY_QUERY_MASKED`) to hand the trace the same mask.
+/// out once with the walks, by [`mask_of`], and used only when the host asks for it
+/// (`VICTORY_RT_HW_MASK`, `RAY_QUERY_MASKED`) to hand the trace the same mask.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WalkMask {
     /// Not known: every instance.
