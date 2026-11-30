@@ -4457,6 +4457,70 @@ impl Step {
     }
 }
 
+/// Precomputed summary of a `HostList`'s recorded steps so `blocked_by` and
+/// `joinable` can skip lists in O(spans) instead of re-walking individual
+/// `Step` entries.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ListSummary {
+    /// Sorted, merged `[from, to)` title-memory spans checked by `blocked_with`.
+    reads: Vec<(usize, usize)>,
+    /// Sorted, merged `[from, to)` ranges declared by `Step::GpuWrite`.
+    declared_writes: Vec<(usize, usize)>,
+    has_run: bool,
+    has_copy: bool,
+}
+
+impl ListSummary {
+    fn from_steps(steps: &[Step]) -> Self {
+        let mut reads = Vec::new();
+        let mut declared_writes = Vec::new();
+        let mut has_run = false;
+        let mut has_copy = false;
+        for step in steps {
+            match step {
+                &Step::Copy(dst, src, len) => {
+                    has_copy = true;
+                    reads.push((src, src.saturating_add(len)));
+                    reads.push((dst, dst.saturating_add(len)));
+                }
+                &Step::Fill(_, src, len, _) => {
+                    reads.push((src, src.saturating_add(len)));
+                }
+                Step::Texture(staging) => {
+                    let (at, len) = staging.memory();
+                    reads.push((at, at.saturating_add(len)));
+                }
+                &Step::Plane((at, len), _) => {
+                    reads.push((at, at.saturating_add(len)));
+                }
+                Step::Run(_) => has_run = true,
+                Step::Placed(p) => {
+                    reads.push((p.src, p.src.saturating_add(p.len)));
+                    reads.push((p.dst, p.dst.saturating_add(p.len)));
+                }
+                &Step::GpuWrite(_, address, len) => {
+                    declared_writes.push((address, address.saturating_add(len)));
+                }
+                Step::Refresh(..) | Step::RefreshSet(_) | Step::Host(..) => {}
+            }
+        }
+        join_ranges(&mut reads, []);
+        join_ranges(&mut declared_writes, []);
+        Self {
+            reads,
+            declared_writes,
+            has_run,
+            has_copy,
+        }
+    }
+}
+
+/// Whether `HostList` summarizes its steps on close for O(spans) submit-thread
+/// dependency checks (`VICTORY_LIST_SUMMARY=1`; off by default).
+fn list_summary() -> bool {
+    crate::asked_for!("VICTORY_LIST_SUMMARY")
+}
+
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
@@ -4543,9 +4607,21 @@ struct Deferred {
     between_uavs: Vec<(ID3D12Resource, u64)>,
     /// Device-local scratch buffers already in `COMMON`, recycled on drop.
     retired_uavs: Vec<(ID3D12Resource, u64)>,
+    /// True once `HostList::close_with` finishes closing this recording.
+    closed: bool,
+    /// Cached `ListSummary` for this immutable closed recording.
+    summary: Option<ListSummary>,
 }
 
 impl Deferred {
+    fn summary(&mut self) -> std::borrow::Cow<'_, ListSummary> {
+        if self.closed {
+            let summary = self.summary.get_or_insert_with(|| ListSummary::from_steps(&self.copies));
+            std::borrow::Cow::Borrowed(summary)
+        } else {
+            std::borrow::Cow::Owned(ListSummary::from_steps(&self.copies))
+        }
+    }
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
     fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64) {
@@ -4600,6 +4676,8 @@ impl Deferred {
         self.detiles.clear();
         self.placed_written.clear();
         self.placed_cbv = None;
+        self.closed = false;
+        self.summary = None;
     }
 
     /// Brings `[address, address + len)` of `shadow`'s host copy up to date
@@ -5632,6 +5710,32 @@ fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
     ranges.get(at).is_some_and(|r| r.0 < to)
 }
 
+/// Whether any span in sorted disjoint `a` overlaps any span in sorted disjoint `b`.
+fn ranges_touch(a: &[(usize, usize)], b: &[(usize, usize)]) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if b.len() == 1 {
+        return touches(a, b[0].0, b[0].1);
+    }
+    if a.len() == 1 {
+        return touches(b, a[0].0, a[0].1);
+    }
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        let (a0, a1) = a[i];
+        let (b0, b1) = b[j];
+        if a1 <= b0 {
+            i += 1;
+        } else if b1 <= a0 {
+            j += 1;
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
 /// `ranges` with `more`, in order, joined where they overlap or touch.
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
@@ -5850,11 +5954,39 @@ fn blocked_with(written: &[(usize, usize)], runs: &[&HostList], count: bool, fil
     if written.is_empty() {
         return None;
     }
+    let use_summary = list_summary();
+    let mut start = 0;
+    if use_summary {
+        let mut first_touch = None;
+        for (n, list) in runs.iter().enumerate() {
+            let mut deferred = list.deferred();
+            let summary = deferred.summary();
+            if ranges_touch(written, &summary.reads) {
+                first_touch = Some(n);
+                break;
+            }
+            if summary.has_run {
+                return Some(WHY_RUN);
+            }
+        }
+        let first = first_touch?;
+        start = first;
+    }
     // Destinations of copies at their place, if a step reads them.
     let mut placed: Vec<(usize, usize)> = Vec::new();
     let forwards = place::forwards(written, runs);
-    for (n, list) in runs.iter().enumerate() {
-        for (i, step) in list.deferred().copies.iter().enumerate() {
+    for (n, list) in runs.iter().enumerate().skip(start) {
+        let mut deferred = list.deferred();
+        if use_summary && n > start {
+            let summary = deferred.summary();
+            if !ranges_touch(written, &summary.reads) {
+                if summary.has_run {
+                    return Some(WHY_RUN);
+                }
+                continue;
+            }
+        }
+        for (i, step) in deferred.copies.iter().enumerate() {
             match step {
                 &Step::Copy(dst, src, len) => {
                     if let Some(_read) = copy_blocked(written, dst, src, len) {
@@ -6085,18 +6217,43 @@ fn steps_write_title_memory(steps: &[Step]) -> bool {
 /// changes no title memory that they read ([`Step::Copy`], [`Step::Run`]).
 pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> bool {
     let _walk = lean::walking(lean::Walk::Joinable);
-    if next.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Run(_)))) {
-        JOIN_NO[0].fetch_add(1, Ordering::Relaxed);
-        return false;
-    }
-    let ahead: Vec<&HostList> = ahead.collect();
-    let mut written: Vec<(usize, usize)> = declared_writes(&ahead).into_iter().flat_map(|(_, ranges)| ranges).collect();
-    for list in &ahead {
-        let deferred = list.deferred();
-        written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
-        written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| (at, at + rows.saturating_sub(1) * pitch + row)));
-        written.extend(deferred.texture_backs.iter().map(crate::texback::Back::range));
-    }
+    let use_summary = list_summary();
+    let written: Vec<(usize, usize)> = if use_summary {
+        if next.iter().any(|l| {
+            let mut d = l.deferred();
+            let s = d.summary();
+            s.has_copy || s.has_run
+        }) {
+            JOIN_NO[0].fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let mut ranges = Vec::new();
+        for list in ahead {
+            let mut deferred = list.deferred();
+            {
+                let summary = deferred.summary();
+                ranges.extend_from_slice(&summary.declared_writes);
+            }
+            ranges.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
+            ranges.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| (at, at + rows.saturating_sub(1) * pitch + row)));
+            ranges.extend(deferred.texture_backs.iter().map(crate::texback::Back::range));
+        }
+        ranges
+    } else {
+        if next.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Run(_)))) {
+            JOIN_NO[0].fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let ahead: Vec<&HostList> = ahead.collect();
+        let mut ranges: Vec<(usize, usize)> = declared_writes(&ahead).into_iter().flat_map(|(_, ranges)| ranges).collect();
+        for list in &ahead {
+            let deferred = list.deferred();
+            ranges.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
+            ranges.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| (at, at + rows.saturating_sub(1) * pitch + row)));
+            ranges.extend(deferred.texture_backs.iter().map(crate::texback::Back::range));
+        }
+        ranges
+    };
     let mut joined = Vec::new();
     join_ranges(&mut joined, written);
     let free = blocked_by(&joined, next, false).is_none();
@@ -6224,6 +6381,35 @@ pub(crate) fn late_signal(fence: crate::object::This, value: u64) -> bool {
     true
 }
 
+/// Whether `late_met` waits only for flights whose writes overlap `[address, address + bytes)`
+/// (`VICTORY_VALUE_WAIT_EXACT=1`; off by default).
+fn value_wait_exact() -> bool {
+    crate::asked_for!("VICTORY_VALUE_WAIT_EXACT")
+}
+
+/// Whether `line` holds any pending shader/read-back write (`written`) or
+/// bottom-of-pipe write (`in_hand` or `Late::Write`) overlapping
+/// `[address, address + bytes)`.
+fn value_wait_blocked(line: &Line, address: usize, bytes: usize) -> bool {
+    if bytes == 0 {
+        return false;
+    }
+    let Some(end) = address.checked_add(bytes) else {
+        return true;
+    };
+    if touches(&line.written, address, end) {
+        return true;
+    }
+    let overlaps = |(at, _, n): &(usize, crate::queue::Written, usize)| {
+        *at < end && address < at.saturating_add(*n)
+    };
+    line.in_hand.iter().any(overlaps)
+        || line.line.iter().any(|item| match item {
+            Late::Write(at, what, n) => overlaps(&(*at, *what, *n)),
+            _ => false,
+        })
+}
+
 /// A queue stands at `wait`, which memory does not meet now ([`late`]):
 /// whether it is met once the flights in the air have run. A flight's
 /// bottom-of-pipe write of a value that meets it says yes without a wait
@@ -6234,6 +6420,11 @@ pub(crate) fn late_signal(fence: crate::object::This, value: u64) -> bool {
 pub(crate) fn late_met(wait: &crate::list::ValueWait) -> bool {
     if let Some(met) = late_met_known(wait) {
         return met;
+    }
+    if relay() && value_wait_exact() {
+        let (address, bytes) = wait.place();
+        relay_wait(WHY_VALUE, |line| !value_wait_blocked(line, address, bytes));
+        return wait.met();
     }
     settle_now(WHY_VALUE);
     wait.met()
@@ -6325,6 +6516,27 @@ pub(crate) fn settle_now(why: usize) {
     }
     let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
     host.settle(&mut submitted, why);
+}
+
+/// Settles in-flight GPU work and synchronously drops retired objects so live
+/// in-place `ID3D12Heap` references are released before `VirtualFree`.
+/// Registered in `Host::create` upon integration with `inplace`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn drain_for_inplace_free() {
+    if host_made().is_none() {
+        return;
+    }
+    crate::queue::before_sync();
+    settle_now(WHY_SYNC);
+    let landed: Vec<_> = {
+        let mut line = line();
+        std::mem::take(&mut line.landed)
+    };
+    for (lists, order) in landed {
+        crate::list::recycle(lists, &order);
+    }
+    uav_pool::drain_retired_uavs(u64::MAX);
+    bury_from(&RETIRED, u64::MAX, 0, None);
 }
 
 /// `VICTORY_SETTLE_UNLOCKED=1` (off by default), with [`relay`]: a
@@ -11140,6 +11352,13 @@ impl HostList {
                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
         }
+        if upto == CLOSE_STEPS && leave == usize::MAX {
+            let mut deferred = self.deferred();
+            deferred.closed = true;
+            if list_summary() {
+                deferred.summary = Some(ListSummary::from_steps(&deferred.copies));
+            }
+        }
         // SAFETY: our list.
         unsafe { self.list.Close() }
     }
@@ -11178,6 +11397,8 @@ impl HostList {
     /// [`HostList::carry_in`].
     pub(crate) fn carry_out(&self) -> Carried {
         let mut deferred = self.deferred();
+        deferred.closed = false;
+        deferred.summary = None;
         let (kept, rest): (Vec<Step>, Vec<Step>) =
             std::mem::take(&mut deferred.copies).into_iter().partition(|s| matches!(s, Step::Host(..) | Step::Refresh(..)));
         deferred.copies = rest;
@@ -11191,6 +11412,8 @@ impl HostList {
     /// brings a range up to date.
     pub(crate) fn carry_in(&self, carried: Carried) {
         let mut deferred = self.deferred();
+        deferred.closed = false;
+        deferred.summary = None;
         deferred.copies.splice(0..0, carried.0);
         // The places noted for joining refreshes moved with the steps.
         deferred.open.clear();
@@ -17261,6 +17484,7 @@ impl Host {
             // presenting on its own queue; DLSS alone or no DLSS did not.
             send_thread::wait_idle();
             crate::frame_bound::send_idle();
+            crate::frame::pace_present();
             let called = crate::streamline::present_called(&presenting);
             let shown = p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
             let mut retry = None;
@@ -20318,5 +20542,142 @@ mod image_wiring_tests {
         assert!(steps_write_title_memory(&[Step::Run(Box::new(|| {}))]));
         assert!(!steps_write_title_memory(&[]));
         assert!(!writes_title_memory(&[]));
+    }
+}
+
+#[cfg(test)]
+mod submit_pacing_tests {
+    use super::{
+        Late, Line, ListSummary, Step, drain_for_inplace_free, join_ranges, place, ranges_touch, touches,
+        value_wait_blocked,
+    };
+    use crate::queue::Written;
+    use crate::shadow::Shadow;
+
+    fn empty_line() -> Line {
+        Line {
+            line: Vec::new(),
+            written: Vec::new(),
+            narrow: Vec::new(),
+            lists: 0,
+            target: 0,
+            settling: false,
+            poke: false,
+            landed: Vec::new(),
+            in_hand: Vec::new(),
+            landing: Vec::new(),
+            landed_items: 0,
+            taking: 0,
+        }
+    }
+
+    #[test]
+    fn value_wait_blocked_checks_written_line_and_in_hand_overlaps() {
+        let addr = 0x10_0000usize;
+        let bytes = 8usize;
+
+        // Disjoint flight write (`written` and `Late::Write`) does not block.
+        let mut line = empty_line();
+        line.written = vec![(0x0F_0000, addr), (addr + bytes, 0x11_0000)];
+        line.line.push(Late::Write(addr - 4, Written::Value(1), 4));
+        line.line.push(Late::Write(addr + bytes, Written::GpuTimestamp, 8));
+        line.in_hand.push((addr + 16, Written::Value(2), 8));
+        assert!(!value_wait_blocked(&line, addr, bytes));
+
+        // Overlapping `written` range blocks.
+        let mut line_written = empty_line();
+        line_written.written = vec![(addr - 4, addr + 1)];
+        assert!(value_wait_blocked(&line_written, addr, bytes));
+
+        // Overlapping `Late::Write` in `line` blocks.
+        let mut line_late_write = empty_line();
+        line_late_write.line.push(Late::Write(addr + 4, Written::GpuTimestamp, 8));
+        assert!(value_wait_blocked(&line_late_write, addr, bytes));
+
+        // Overlapping `in_hand` write blocks.
+        let mut line_in_hand = empty_line();
+        line_in_hand.in_hand.push((addr - 2, Written::Value(42), 4));
+        assert!(value_wait_blocked(&line_in_hand, addr, bytes));
+    }
+
+    #[test]
+    fn list_summary_matches_direct_step_scan_on_mixed_lists() {
+        let shadow_a = Shadow::unbacked(0x20_0000, std::ptr::null_mut(), 0x2_0000, true);
+        let shadow_b = Shadow::unbacked(0x30_0000, std::ptr::null_mut(), 0x2_0000, true);
+
+        let list_reads_and_writes = vec![
+            Step::Refresh(shadow_a.clone(), 0x20_0000, 0x1000),
+            Step::GpuWrite(shadow_a.clone(), 0x20_1000, 0x800),
+            Step::GpuWrite(shadow_a.clone(), 0x20_1800, 0x800),
+            Step::Fill(0x1000, 0x40_0000, 0x20_000, None),
+            Step::Plane((0x50_0000, 0x1000), Box::new(|| {})),
+            Step::Placed(place::Placed::constructed(0x30_2000, 0x30_0000, 0x400, shadow_b.clone())),
+        ];
+        let list_with_copy = vec![
+            Step::Refresh(shadow_b.clone(), 0x30_0000, 0x400),
+            Step::Copy(0x60_0000, 0x61_0000, 0x200),
+            Step::GpuWrite(shadow_b.clone(), 0x30_4000, 0x100),
+        ];
+        let list_with_run = vec![
+            Step::Refresh(shadow_a.clone(), 0x20_2000, 0x400),
+            Step::Run(Box::new(|| {})),
+            Step::GpuWrite(shadow_a.clone(), 0x20_8000, 0x200),
+        ];
+
+        for steps in [&list_reads_and_writes, &list_with_copy, &list_with_run] {
+            let summary = ListSummary::from_steps(steps);
+
+            // Exact match for Copy / Run flags.
+            let direct_has_copy = steps.iter().any(|s| matches!(s, Step::Copy(..)));
+            let direct_has_run = steps.iter().any(|s| matches!(s, Step::Run(_)));
+            assert_eq!(summary.has_copy, direct_has_copy);
+            assert_eq!(summary.has_run, direct_has_run);
+
+            // Exact match for declared GpuWrite spans.
+            let mut direct_writes = Vec::new();
+            for step in steps {
+                if let &Step::GpuWrite(_, addr, len) = step {
+                    direct_writes.push((addr, addr + len));
+                }
+            }
+            join_ranges(&mut direct_writes, []);
+            assert_eq!(summary.declared_writes, direct_writes);
+
+            // Exact match against direct step read-blocking across probe intervals.
+            let probes = [
+                vec![(0x10_0000usize, 0x10_1000usize)],
+                vec![(0x20_0000, 0x20_1000)],
+                vec![(0x30_0000, 0x30_0100)],
+                vec![(0x30_2100, 0x30_2200)],
+                vec![(0x41_0000, 0x41_1000)],
+                vec![(0x50_0200, 0x50_0400)],
+                vec![(0x60_0000, 0x60_0100)],
+                vec![(0x61_0100, 0x61_0200)],
+            ];
+            for written in &probes {
+                let direct_reads = steps.iter().any(|s| match s {
+                    &Step::Copy(dst, src, len) => {
+                        touches(written, src, src + len) || touches(written, dst, dst + len)
+                    }
+                    &Step::Fill(_, src, len, _) => touches(written, src, src + len),
+                    Step::Texture(staging) => {
+                        let (at, len) = staging.memory();
+                        touches(written, at, at + len)
+                    }
+                    &Step::Plane((at, len), _) => touches(written, at, at + len),
+                    Step::Placed(p) => {
+                        touches(written, p.src, p.src + p.len) || touches(written, p.dst, p.dst + p.len)
+                    }
+                    _ => false,
+                });
+                assert_eq!(ranges_touch(written, &summary.reads), direct_reads);
+            }
+        }
+    }
+
+    #[test]
+    fn drain_for_inplace_free_runs_cleanly_without_deadlock() {
+        // Safe to call when no host is initialized (or when no flights are active).
+        drain_for_inplace_free();
     }
 }

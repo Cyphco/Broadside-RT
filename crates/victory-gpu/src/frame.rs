@@ -155,6 +155,84 @@ pub(crate) fn test_advance() {
 /// Per event kind (origin, vblank, flip and later kinds): the last tick a
 /// wait for it ended on.
 static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Last frame-clock tick paced by `pace_present`; separate from `LAST` so
+/// present pacing never advances the title's origin/flip wait counters.
+static LAST_PRESENT_TICK: AtomicU64 = AtomicU64::new(0);
+
+fn pace_present_on() -> bool {
+    #[cfg(windows)]
+    {
+        crate::asked_for!("VICTORY_PACE_PRESENT")
+    }
+    #[cfg(not(windows))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_PACE_PRESENT").is_some_and(|v| v == "1"))
+    }
+}
+
+/// Computes `(next_tick, sleep)` for pacing a host `Present` against a frame
+/// clock starting at `start_ns` with period `interval_ns`, given current time
+/// `now_ns` and the last presented tick `last_presented_tick`.
+///
+/// Returns `None` when `interval_ns == 0`, `Some((tick, Duration::ZERO))` when
+/// an unpresented tick has already passed, or `Some((next_tick, sleep))` until
+/// the next tick boundary.
+fn present_sleep_duration(
+    now_ns: u128,
+    start_ns: u128,
+    interval_ns: u128,
+    last_presented_tick: u64,
+) -> Option<(u64, Duration)> {
+    if interval_ns == 0 {
+        return None;
+    }
+    let elapsed_ns = now_ns.saturating_sub(start_ns);
+    let current_tick = (elapsed_ns / interval_ns) as u64;
+    if current_tick > last_presented_tick {
+        return Some((current_tick, Duration::ZERO));
+    }
+    let next_tick = last_presented_tick + 1;
+    let deadline_ns = u128::from(next_tick) * interval_ns;
+    let sleep_ns = deadline_ns.saturating_sub(elapsed_ns);
+    Some((
+        next_tick,
+        Duration::from_nanos(sleep_ns.min(u128::from(u64::MAX)) as u64),
+    ))
+}
+
+/// Paces host `Present` against `CLOCK` when `VICTORY_PACE_PRESENT=1` (off by
+/// default), without advancing the title's origin/flip `LAST` counters.
+pub(crate) fn pace_present() {
+    if !pace_present_on() {
+        return;
+    }
+    let (first, rel_tick, sleep) = {
+        let mut clock = clock();
+        let c = clock.get_or_insert_with(|| Clock {
+            start: Instant::now(),
+            interval: asked().or_else(interval_override).unwrap_or(SIXTIETH),
+            first: 0,
+        });
+        let interval_ns = c.interval.as_nanos();
+        if interval_ns == 0 {
+            return;
+        }
+        let elapsed_ns = c.start.elapsed().as_nanos();
+        let last_rel = LAST_PRESENT_TICK
+            .load(Ordering::Relaxed)
+            .saturating_sub(c.first);
+        let Some((rel_tick, sleep)) = present_sleep_duration(elapsed_ns, 0, interval_ns, last_rel)
+        else {
+            return;
+        };
+        (c.first, rel_tick, sleep)
+    };
+    if !sleep.is_zero() {
+        std::thread::sleep(sleep);
+    }
+    LAST_PRESENT_TICK.fetch_max(first + rel_tick, Ordering::Relaxed);
+}
 
 fn last(kind: u32) -> &'static AtomicU64 {
     &LAST[(kind as usize).min(LAST.len() - 1)]
@@ -494,5 +572,39 @@ mod tests {
         // Even when a flip wait begins on the tick another just ended on.
         let (tick, _) = next_tick(FLIP);
         assert!(tick > flips[3]);
+    }
+
+    #[test]
+    fn present_sleep_duration_paces_and_advances_monotonically() {
+        let start = 1_000_000u128;
+        let interval = 16_667_000u128;
+
+        // Zero interval is a no-op.
+        assert_eq!(present_sleep_duration(start + 5_000_000, start, 0, 0), None);
+
+        // On-time frame sleeps until tick 1.
+        let (t1, s1) = present_sleep_duration(start + 5_000_000, start, interval, 0).unwrap();
+        assert_eq!(t1, 1);
+        assert_eq!(s1, Duration::from_nanos(11_667_000));
+
+        // Frame arriving right on tick 1 boundary sleeps until tick 2.
+        let (t2, s2) = present_sleep_duration(start + interval, start, interval, t1).unwrap();
+        assert_eq!(t2, 2);
+        assert_eq!(s2, Duration::from_nanos(interval as u64));
+
+        // Same-interval early frame still advances monotonically to tick 3.
+        let (t3, s3) = present_sleep_duration(start + interval + 1_000, start, interval, t2).unwrap();
+        assert_eq!(t3, 3);
+        assert_eq!(s3, Duration::from_nanos(2 * interval as u64 - 1_000));
+
+        // Already-late frame past tick 5 returns immediately with zero sleep.
+        let (t4, s4) = present_sleep_duration(start + 5 * interval + 250_000, start, interval, t3).unwrap();
+        assert_eq!(t4, 5);
+        assert_eq!(s4, Duration::ZERO);
+
+        // Subsequent frame resumes monotonically at tick 6.
+        let (t5, s5) = present_sleep_duration(start + 5 * interval + 500_000, start, interval, t4).unwrap();
+        assert_eq!(t5, 6);
+        assert_eq!(s5, Duration::from_nanos(interval as u64 - 500_000));
     }
 }
