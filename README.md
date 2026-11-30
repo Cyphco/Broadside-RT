@@ -124,11 +124,11 @@ there (C) replaces them. Every other F1 choice is kept as F1 saved it.
 
 On the very first start (no saved choices yet) the launcher asks `victory.exe` what the PC has (`victory.exe rig`
 prints the RAM, the card, and whether it is a small PC). A PC with under 24 GB of RAM or a card with under 9 GB of its
-own memory (an 8 GB card) starts on the Series S profile with frame generation not loaded, which is what keeps those
-PCs from running out of memory; the first screen says what was found and why, and **C** changes it. The console and
-frame generation questions mark those two as the recommended ones on such a PC. Any other PC keeps the defaults
-above, a later start uses what was saved, and `last` and the precompile ask nothing. `LaunchAMD.bat` does the same for the console profile (it has no NVIDIA frame
-generation).
+own memory (an 8 GB card) starts on the Series S profile with frame generation not loaded, which asks less of the RAM
+and the card than the Series X profile; the first screen says what was found and why, and **C** changes it. The
+console and frame generation questions mark those two as the recommended ones on such a PC. Any other PC keeps the
+defaults above, a later start uses what was saved, and `last` and the precompile ask nothing.
+`LaunchAMD.bat` does the same for the console profile (it has no NVIDIA frame generation).
 
 ### AMD and Intel cards, `LaunchAMD.bat`
 
