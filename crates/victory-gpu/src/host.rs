@@ -3988,6 +3988,63 @@ fn over_the_ceiling(size: u64) -> bool {
     true
 }
 
+/// Whether the line about refused buffers of a kind is due at `now` (the
+/// coarse clock, in milliseconds): the first one, then one a second at most.
+/// `before` is when the last line was written, 0 for none yet.
+fn refusal_line_due(now: u64, before: u64) -> bool {
+    before == 0 || now >= before.saturating_add(1000)
+}
+
+/// What is known of the buffers of one kind the system refused: how many since
+/// the last line about them and the size of the latest, so a PC that is out of
+/// memory asks thousands of times a second and the log still gets a line a
+/// second for each kind ([`Refusals::note`]). Every refusal is counted.
+struct Refusals {
+    /// Refusals since the last line.
+    since: std::sync::atomic::AtomicU64,
+    /// Size in bytes of the latest refused buffer.
+    size: std::sync::atomic::AtomicU64,
+    /// When the last line was written (`coarse_ms`, at least 1), 0 for none.
+    last: std::sync::atomic::AtomicU64,
+}
+
+impl Refusals {
+    const fn new() -> Self {
+        use std::sync::atomic::AtomicU64;
+        Self { since: AtomicU64::new(0), size: AtomicU64::new(0), last: AtomicU64::new(0) }
+    }
+
+    /// Counts a refused buffer of `size` bytes seen at `now`. When a line is
+    /// due, returns the refusals counted since the last one (this included) and
+    /// the latest size, and starts a new count; one thread wins each line.
+    fn note_at(&self, now: u64, size: u64) -> Option<(u64, u64)> {
+        self.since.fetch_add(1, Ordering::Relaxed);
+        self.size.store(size, Ordering::Relaxed);
+        let before = self.last.load(Ordering::Relaxed);
+        if refusal_line_due(now, before)
+            && self.last.compare_exchange(before, now.max(1), Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        {
+            return Some((self.since.swap(0, Ordering::Relaxed), self.size.load(Ordering::Relaxed)));
+        }
+        None
+    }
+
+    /// [`Refusals::note_at`] now, and the warning when a line is due: `what`
+    /// is the old line's text, `error` what the system said, `size` the latest
+    /// refused size and `refused` the count since the last line.
+    fn warn(&self, what: &str, error: &windows::core::Error, size: u64) {
+        if let Some((refused, size)) = self.note_at(coarse_ms(), size) {
+            tracing::warn!(error = %error, size, refused, "{what}");
+        }
+    }
+}
+
+static REFUSED_READ_BACK: Refusals = Refusals::new();
+static REFUSED_UPLOAD: Refusals = Refusals::new();
+static REFUSED_SHARED: Refusals = Refusals::new();
+static REFUSED_CARD_MAPPED: Refusals = Refusals::new();
+static REFUSED_UAV: Refusals = Refusals::new();
+
 /// Upload buffers made on the second try ([`make_or_free_and_retry`]).
 static UPLOAD_RETRIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -15148,7 +15205,7 @@ impl Host {
             }
             Err(e) => {
                 crate::residency::allocation_error(&e);
-                tracing::warn!(error = %e, size, "no read-back buffer");
+                REFUSED_READ_BACK.warn("no read-back buffer", &e, size);
                 None
             }
         }
@@ -15193,7 +15250,7 @@ impl Host {
             Ok(made) => Some(made),
             Err(e) => {
                 crate::residency::allocation_error(&e);
-                tracing::warn!(error = %e, size, "no upload buffer");
+                REFUSED_UPLOAD.warn("no upload buffer", &e, size);
                 None
             }
         }
@@ -18224,7 +18281,7 @@ impl Host {
             Ok(made) => Some(made),
             Err(e) => {
                 crate::residency::allocation_error(&e);
-                tracing::warn!(error = %e, size, "no shared buffer");
+                REFUSED_SHARED.warn("no shared buffer", &e, size);
                 None
             }
         }
@@ -18363,7 +18420,7 @@ impl Host {
                 // A refusal for want of memory opens the shared 500 ms pause: texture uploads, the
                 // draw-time texture readying and compile admission all wait (see `allocation_error`).
                 crate::residency::allocation_error(&e);
-                tracing::warn!(error = %e, size, "no buffer in card memory the CPU maps");
+                REFUSED_CARD_MAPPED.warn("no buffer in card memory the CPU maps", &e, size);
                 None
             }
         }
@@ -18442,7 +18499,7 @@ impl Host {
             Ok(()) => buffer,
             Err(e) => {
                 crate::residency::allocation_error(&e);
-                tracing::warn!(error = %e, size, "no unordered-access buffer");
+                REFUSED_UAV.warn("no unordered-access buffer", &e, size);
                 None
             }
         }
@@ -18938,6 +18995,28 @@ mod spare {
         let other = super::close_failure_text(&Error::from(E_INVALIDARG));
         assert!(other.contains("a command recorded into it was invalid"), "{other}");
         assert!(!other.contains("ran out of memory"), "{other}");
+    }
+
+    /// Every refused buffer is counted, a line is written the first time and
+    /// then once a second, with the count since the last line and the last size.
+    #[test]
+    fn refused_buffers_are_logged_once_a_second_and_all_counted() {
+        use super::{Refusals, refusal_line_due};
+        assert!(refusal_line_due(5, 0));
+        assert!(!refusal_line_due(1_999, 1_000));
+        assert!(refusal_line_due(2_000, 1_000));
+        let log = Refusals::new();
+        // The first refusal writes a line at once.
+        assert_eq!(log.note_at(10_000, 4096), Some((1, 4096)));
+        // 4,500 more within the second: no line, all counted.
+        for i in 0..4_500u64 {
+            assert_eq!(log.note_at(10_000 + i / 10, 100 + i), None);
+        }
+        // The next second's first one: the line has the 4,501 since the last and its own size.
+        assert_eq!(log.note_at(11_000, 777), Some((4_501, 777)));
+        // Counting starts again.
+        assert_eq!(log.note_at(11_500, 1), None);
+        assert_eq!(log.note_at(12_000, 2), Some((2, 2)));
     }
 
     /// The text of a failed call that reports a windows error: out of memory
