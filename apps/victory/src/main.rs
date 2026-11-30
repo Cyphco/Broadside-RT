@@ -544,6 +544,13 @@ enum Command {
     #[cfg(windows)]
     #[command(hide = true)]
     ShaderModel,
+    /// Print what the launchers ask on a first start, as NAME=value lines
+    /// (`RAM_MB`, `CARD_NAME`, `CARD_MB`, `SMALL`, `WHY`): the PC's RAM, the
+    /// card the game would run on with its own memory, and whether this is a
+    /// small PC (under 24 GB of RAM or a card under 9 GB) and why. It reads
+    /// the adapter list and nothing else, and ends with status 0.
+    #[cfg(windows)]
+    Rig,
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -799,6 +806,11 @@ fn main() -> Result<()> {
         Command::Pads { seconds } => {
             play::pad_settings();
             victory_hle::modules::gameinput::monitor_pads(seconds);
+            Ok(())
+        }
+        #[cfg(windows)]
+        Command::Rig => {
+            play::rig();
             Ok(())
         }
         #[cfg(windows)]

@@ -1292,6 +1292,55 @@ fn read_shader_model(text: &str) -> Option<((u32, u32), Option<String>)> {
     Some(((major.parse().ok()?, minor.parse().ok()?), card.map(str::to_owned)))
 }
 
+/// What `victory rig` says: one `NAME=value` line each for the PC's RAM in MB,
+/// the card's name and its own memory in MB, whether the PC is a small one
+/// (`SMALL=1`, [`victory_hle::residency::small_pc`]) and why, in words a
+/// player reads. A figure that could not be read is 0 (the name empty). The
+/// launchers read it with a batch `for /f`, so a card name keeps only plain
+/// characters: none that a batch line would take for its own.
+fn rig_report(ram_mb: u64, card: Option<(&str, u64)>) -> String {
+    use victory_hle::residency::{SMALL_CARD, SMALL_RAM, SmallWhy, small_pc};
+    let (name, card_mb) = card.map_or(("", 0), |(name, own)| (name, own >> 20));
+    let name: String = name
+        .chars()
+        .map(|c| if c.is_ascii_graphic() && !"%&|<>^!\"=".contains(c) || c == ' ' { c } else { ' ' })
+        .collect();
+    let (ram_gb, card_gb) = (SMALL_RAM >> 30, SMALL_CARD >> 30);
+    let small = small_pc(ram_mb, card_mb);
+    let why = match small {
+        Some(SmallWhy::Ram) => format!("this PC has under {ram_gb} GB of RAM"),
+        Some(SmallWhy::Card) => format!("its card has under {card_gb} GB of its own memory"),
+        Some(SmallWhy::RamAndCard) => {
+            format!("this PC has under {ram_gb} GB of RAM and its card under {card_gb} GB of its own memory")
+        }
+        None if ram_mb == 0 || card_mb == 0 => "the RAM or the card's memory could not be read".to_owned(),
+        None => "this PC has the RAM and card memory for the full-detail profile".to_owned(),
+    };
+    format!(
+        "RAM_MB={ram_mb}
+CARD_NAME={}
+CARD_MB={card_mb}
+SMALL={}
+WHY={why}
+",
+        name.trim(),
+        u8::from(small.is_some())
+    )
+}
+
+/// `victory rig`: [`rig_report`] of this PC, for the launchers' first start.
+/// The card is the one the game would run on (`hardware_adapter`: the adapter
+/// list is read, no device is made, nothing is loaded) and the RAM is what
+/// the layer sees ([`victory_hle::residency::physical_total_mb`]). Nothing
+/// else goes to stdout and the status is 0 whatever could not be read.
+pub(crate) fn rig() {
+    let card = victory_shader::emit::host::hardware_adapter().map(|(_, name, own)| (name, own));
+    let ram_mb = victory_hle::residency::physical_total_mb();
+    let text = rig_report(ram_mb, card.as_ref().map(|(name, own)| (name.as_str(), *own)));
+    // A closed stdout is not worth a panic: the launcher then reads nothing.
+    let _ = std::io::stdout().write_all(text.as_bytes());
+}
+
 /// Runs the fetcher: Microsoft's D3D12Core.dll from nuget.org into `to`.
 fn fetch_d3d12(to: &Path) -> Result<()> {
     std::fs::create_dir_all(to).with_context(|| format!("creating {} (beside victory.exe)", to.display()))?;
@@ -1968,6 +2017,35 @@ pub(crate) fn hold_window() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `victory rig` prints exactly these five lines, in this order, and a name a batch
+    /// line could misread is cleaned.
+    #[test]
+    fn rig_report_lines() {
+        let small = rig_report(16_011, Some(("NVIDIA GeForce RTX 4060 (8GB) & \"x\" 100%", 7_956 << 20)));
+        assert_eq!(
+            small,
+            "RAM_MB=16011
+CARD_NAME=NVIDIA GeForce RTX 4060 (8GB)    x  100
+CARD_MB=7956
+SMALL=1
+WHY=this PC has under 24 GB of RAM and its card under 9 GB of its own memory
+"
+        );
+        let roomy = rig_report(32_189, Some(("Card", 11_997 << 20)));
+        assert!(roomy.contains("SMALL=0
+WHY=this PC has the RAM and card memory"));
+        // Nothing read: zeros, an empty name, not small.
+        assert_eq!(
+            rig_report(0, None),
+            "RAM_MB=0
+CARD_NAME=
+CARD_MB=0
+SMALL=0
+WHY=the RAM or the card's memory could not be read
+"
+        );
+    }
 
     /// The pinned hash in the code is the one the fetch scripts check.
     #[test]
