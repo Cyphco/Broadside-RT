@@ -1821,48 +1821,6 @@ macro_rules! once {
     }};
 }
 
-/// Whether a descriptor-table CBV (`VICTORY_TABLE_CBV_DIRECT=1`, off by default)
-/// points directly at its live `Shadow` buffer when 256-byte aligned and
-/// covered in full, instead of copying through CPU scratch (`constants_held`).
-///
-/// Where the bytes are, and who moves them:
-/// 1. The CBV's bytes live in title memory or already on the card in `shadow`
-///    (from an earlier shader/GPU write).
-/// 2. `shadow.refresh` moves only dirty CPU pages onto the card once before
-///    submission, removing the CPU read/copy into upload scratch and avoiding
-///    stalls when flights write the shadow on the card.
-/// 3. Read directly by shaders through the dynamic CBV slot (and its raw twin).
-fn table_cbv_direct_on() -> bool {
-    crate::asked_for!("VICTORY_TABLE_CBV_DIRECT")
-}
-
-/// Returns the clamped CBV size (`min(size, 64 KiB)` rounded up to 256 bytes)
-/// when `address` and `shadow_gpu` are 256-byte aligned and both the shadow's
-/// title-memory span and host D3D12 buffer width cover that full clamped size
-/// from `address`.
-fn table_cbv_direct_eligible(
-    address: u64,
-    size: u32,
-    shadow_start: u64,
-    shadow_len: u64,
-    shadow_gpu: u64,
-    shadow_offset: u64,
-    shadow_width: u64,
-) -> Option<u64> {
-    if address == 0 || size == 0 || !address.is_multiple_of(256) || !shadow_gpu.is_multiple_of(256) {
-        return None;
-    }
-    let clamped = u64::from(size).min(64 << 10).next_multiple_of(256);
-    let rel = address.checked_sub(shadow_start)?;
-    if rel.checked_add(clamped)? > shadow_len {
-        return None;
-    }
-    if shadow_offset.checked_add(clamped)? > shadow_width {
-        return None;
-    }
-    Some(clamped)
-}
-
 /// Whether redundant identical host IA vertex/index and root CBV/SRV bind calls
 /// on the same recording `HostList` are skipped (`VICTORY_DEDUP_BINDS=1`; off by
 /// default).
@@ -3611,6 +3569,7 @@ impl State {
                     list.list.SetGraphicsRootUnorderedAccessView(param, gpu);
                 }
             }
+            self.host_binds.clear_root_param(compute, param);
             return true;
         }
         let heap = match self.heaps[0] {
@@ -3664,6 +3623,7 @@ impl State {
                 list.list.SetGraphicsRootDescriptorTable(param, handle);
             }
         }
+        self.host_binds.clear_root_param(compute, param);
         true
     }
 
@@ -3750,6 +3710,7 @@ impl State {
                 list.list.SetGraphicsRootDescriptorTable(param, handle);
             }
         }
+        self.host_binds.clear_root_param(compute, param);
         true
     }
 
@@ -5508,6 +5469,7 @@ impl State {
             if let Some((param, word)) = compute_word(p, victory_shader::emit::USER_DISPATCH_THREADS_X) {
                 // SAFETY: an open list; the root signature has the word.
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
+                self.host_binds.clear_root_param(true, param);
             }
         }
         // With `VICTORY_BVH_STATS`: the card's time for a dispatch that walks
@@ -6999,13 +6961,10 @@ impl State {
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
                         constants = true;
-                        // One lookup of the copy for the port switches and direct
-                        // table CBV binding (each lookup takes the copies' map
-                        // locks, and this runs for every table constant buffer of
-                        // every draw).
-                        let found = (crate::port_cbv::in_place_on()
-                            || crate::port_cbv::card_on()
-                            || table_cbv_direct_on())
+                        // One lookup of the copy for both switches (each
+                        // lookup takes the copies' map locks, and this runs
+                        // for every table constant buffer of every draw).
+                        let found = (crate::port_cbv::in_place_on() || crate::port_cbv::card_on())
                             .then(|| crate::shadow::find(address, u64::from(size)))
                             .flatten();
                         // How the in-place case ended, counted below only if
@@ -7054,25 +7013,6 @@ impl State {
                         if let Some((buffer, gpu)) = list.place_constant(address as usize, size as usize) {
                             host.constant_at(index, &buffer, gpu, size);
                             continue;
-                        }
-                        if table_cbv_direct_on()
-                            && let Some(shadow) = found.as_ref()
-                        {
-                            let (shadow_start, shadow_len) = shadow.span();
-                            let shadow_gpu = shadow.gpu(address);
-                            if let Some(clamped) = table_cbv_direct_eligible(
-                                address,
-                                size,
-                                shadow_start,
-                                shadow_len,
-                                shadow_gpu,
-                                shadow.offset(address),
-                                shadow.width(),
-                            ) {
-                                shadow.refresh(list, address, clamped);
-                                host.constant_at(index, &shadow.buffer, shadow_gpu, size);
-                                continue;
-                            }
                         }
                         let slot = (std::ptr::from_ref(heap) as usize, index);
                         let Some((buffer, gpu)) = list.constants_held(address as *const u8, u64::from(size), slot) else {
@@ -10569,54 +10509,10 @@ mod zero_alloc_tests {
 }
 
 #[cfg(test)]
-mod direct_cbv_and_dedup_tests {
-    use super::{HostBindCache, HostRootView, table_cbv_direct_eligible};
+mod dedup_binds_tests {
+    use super::{HostBindCache, HostRootView};
     use windows::Win32::Graphics::Direct3D12::{D3D12_INDEX_BUFFER_VIEW, D3D12_VERTEX_BUFFER_VIEW};
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT};
-
-    #[test]
-    fn table_cbv_direct_checks_alignment_and_clamped_bounds() {
-        let base = 0x1000_0000u64;
-        let gpu = 0x2_0000_0000u64;
-        // 64-byte CBV clamps to 256 bytes; fits inside 0x1000-byte shadow & buffer.
-        assert_eq!(
-            table_cbv_direct_eligible(base, 64, base, 0x1000, gpu, 0, 0x1000),
-            Some(256)
-        );
-        // Size > 64 KiB clamps at 64 KiB.
-        assert_eq!(
-            table_cbv_direct_eligible(base, 128 << 10, base, 64 << 10, gpu, 0, 64 << 10),
-            Some(64 << 10)
-        );
-        // Unaligned title address or unaligned host GPU VA is ineligible.
-        assert_eq!(
-            table_cbv_direct_eligible(base + 16, 64, base, 0x1000, gpu + 16, 16, 0x1000),
-            None
-        );
-        assert_eq!(
-            table_cbv_direct_eligible(base, 64, base, 0x1000, gpu + 16, 0, 0x1000),
-            None
-        );
-        // Zero address or zero size is ineligible.
-        assert_eq!(
-            table_cbv_direct_eligible(0, 64, 0, 0x1000, gpu, 0, 0x1000),
-            None
-        );
-        assert_eq!(
-            table_cbv_direct_eligible(base, 0, base, 0x1000, gpu, 0, 0x1000),
-            None
-        );
-        // Unaligned size 200 rounds up to 256: must be rejected if shadow or buffer
-        // only covers 200 bytes.
-        assert_eq!(
-            table_cbv_direct_eligible(base, 200, base, 200, gpu, 0, 0x1000),
-            None
-        );
-        assert_eq!(
-            table_cbv_direct_eligible(base, 200, base, 0x1000, gpu, 0x1000 - 200, 0x1000),
-            None
-        );
-    }
 
     #[test]
     fn bind_cache_dedups_and_invalidates_across_resets_and_root_changes() {
@@ -10677,9 +10573,14 @@ mod direct_cbv_and_dedup_tests {
         assert!(!cache.should_bind_root_view_with(true, true, 0, HostRootView::Cbv(0x5000)));
         assert!(!cache.should_bind_index_buffer_with(true, &idx_fmt));
 
-        // Clearing a single root param invalidates only that slot.
+        // Clearing a single root param (e.g. after a root UAV, descriptor table,
+        // or 32-bit constant overwrites that slot) invalidates only that slot.
+        assert!(cache.should_bind_root_view_with(true, true, 1, HostRootView::Srv(0x6000)));
         cache.clear_root_param(true, 0);
         assert!(cache.should_bind_root_view_with(true, true, 0, HostRootView::Cbv(0x5000)));
+        assert!(!cache.should_bind_root_view_with(true, true, 1, HostRootView::Srv(0x6000)));
+        cache.clear_root_param(false, 0);
+        assert!(cache.should_bind_root_view_with(true, false, 0, HostRootView::Srv(0x5000)));
 
         // Command-list reset / replay invalidates all cached bindings.
         cache.invalidate_all();
