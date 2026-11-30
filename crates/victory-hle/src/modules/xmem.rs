@@ -393,6 +393,14 @@ pub extern "system" fn XMemVirtualAlloc(
     if watch_placement || constrained && kind & MEM_RESERVE_PLACEHOLDER == 0 {
         kind |= MEM_WRITE_WATCH;
     }
+    const MEM_RESET: u32 = 0x0008_0000;
+    if !base.is_null()
+        && !placeholder
+        && (protect != PAGE_READWRITE || kind & MEM_RESET != 0)
+        && let Some((page_at, page_size)) = page_aligned_range(base as usize, size)
+    {
+        victory_gpu::title_memory_freeing(page_at, page_size);
+    }
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
     let mut allocate = |kind| unsafe {
@@ -3733,10 +3741,16 @@ extern "system" fn title_virtual_query(address: *const c_void, out: *mut MEMORY_
     unsafe { VirtualQuery(address, out, size) }
 }
 
-/// The title's own `VirtualProtect`, as [`title_virtual_query`].
+/// The title's own `VirtualProtect`, as [`title_virtual_query`], and
+/// releasing any open in-place heap over the pages before changing protection
+/// (Windows fails `VirtualProtect` with error 87 while an in-place heap pins
+/// those pages).
 extern "system" fn title_virtual_protect(address: *const c_void, size: usize, protect: u32, old: *mut u32) -> BOOL {
     use windows_sys::Win32::System::Memory::VirtualProtect;
     materialize_for(address as usize, size, Touch::TitleCall);
+    if let Some((page_at, page_size)) = page_aligned_range(address as usize, size) {
+        victory_gpu::title_memory_freeing(page_at, page_size);
+    }
     // SAFETY: the title's own arguments.
     let ok = unsafe { VirtualProtect(address, size, protect, old) };
     if ok != 0 {
@@ -3881,14 +3895,25 @@ pub extern "system" fn XMemResetWriteWatch(base: *mut c_void, size: usize) -> u3
     unsafe { windows_sys::Win32::System::Memory::ResetWriteWatch(base, size) }
 }
 
+fn inplace_export_needed(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| {
+        let t = v.trim();
+        !t.is_empty() && t != "0"
+    })
+}
+
 pub(crate) fn module() -> HleModule {
     // (Asked of the environment here, not of [`soft_views`], which says what
     // it does to a log that is not open yet.)
     let soft = std::env::var_os("VICTORY_SOFT_VIEWS").is_some_and(|v| v != "0");
-    let asks = [
-        crate::HleExport { name: "VirtualQuery", address: title_virtual_query as *const () as usize },
-        crate::HleExport { name: "VirtualProtect", address: title_virtual_protect as *const () as usize },
-    ];
+    let inplace = inplace_export_needed(std::env::var("VICTORY_INPLACE").ok().as_deref());
+    let asks = soft
+        .then_some(crate::HleExport { name: "VirtualQuery", address: title_virtual_query as *const () as usize })
+        .into_iter()
+        .chain(
+            (soft || inplace)
+                .then_some(crate::HleExport { name: "VirtualProtect", address: title_virtual_protect as *const () as usize }),
+        );
     HleModule {
         name: "xmem",
         dlls: &[
@@ -3898,7 +3923,7 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-memory-*",
             "api-ms-win-core-sysinfo-*",
         ],
-        exports: soft.then_some(asks).into_iter().flatten().chain([
+        exports: asks.chain([
             crate::HleExport { name: "VirtualFree", address: title_virtual_free as *const () as usize },
             hle_export!(XMemAlloc),
             hle_export!(XMemFree),
@@ -5702,6 +5727,35 @@ mod tests {
         assert_eq!(classify_gpu_protection(PAGE_READWRITE), GpuProtection::Clear);
         // Placeholder reservation (PAGE_NOACCESS | PAGE_GRAPHICS_NOACCESS) neither marks RO nor clears.
         assert_eq!(classify_gpu_protection(PAGE_NOACCESS | PAGE_GRAPHICS_NOACCESS), GpuProtection::Keep);
+    }
+
+    #[test]
+    fn virtual_protect_hook_follows_inplace_switch() {
+        assert!(!inplace_export_needed(None));
+        assert!(!inplace_export_needed(Some("")));
+        assert!(!inplace_export_needed(Some("0")));
+        assert!(!inplace_export_needed(Some(" 0 ")));
+        assert!(inplace_export_needed(Some("1")));
+        assert!(inplace_export_needed(Some("2")));
+        assert!(inplace_export_needed(Some("auto")));
+        assert!(inplace_export_needed(Some(" AUTO ")));
+    }
+
+    #[test]
+    fn title_virtual_protect_releases_and_changes_protection() {
+        use windows_sys::Win32::System::Memory::PAGE_READONLY;
+        let p = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            PAGE,
+            MEM_RESERVE | MEM_COMMIT,
+            GRAPHICS,
+            PAGE_READWRITE,
+        );
+        assert!(!p.is_null());
+        let mut old = 0;
+        assert_ne!(title_virtual_protect(p, PAGE, PAGE_READONLY, &mut old), 0);
+        assert_eq!(old, PAGE_READWRITE);
+        assert_ne!(title_virtual_free(p, 0, MEM_RELEASE), 0);
     }
 }
 
