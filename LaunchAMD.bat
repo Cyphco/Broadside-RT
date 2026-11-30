@@ -75,7 +75,7 @@ echo ============================================================
 echo   VIctory-NVIDIA-RT   AMD and Intel cards
 echo ============================================================
 call :show
-if defined RIG_NOTE (
+if defined RIG_NOTE if /i "!C_CONSOLE!"=="s" (
   echo.
   echo   Detected: !RIG_RAM! MB of RAM, !RIG_CARD! with !RIG_CARDMB! MB of its own.
   echo   Picked because !RIG_WHY!: Series S profile. C changes it.

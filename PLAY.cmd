@@ -85,7 +85,7 @@ echo ============================================================
 echo   VIctory-NVIDIA-RT
 echo ============================================================
 call :show
-if defined RIG_NOTE (
+if defined RIG_NOTE if /i "!C_CONSOLE!"=="s" if "!C_FG!"=="none" (
   echo.
   echo   Detected: !RIG_RAM! MB of RAM, !RIG_CARD! with !RIG_CARDMB! MB of its own.
   echo   Picked because !RIG_WHY!: Series S profile, frame generation not loaded. C changes them.
