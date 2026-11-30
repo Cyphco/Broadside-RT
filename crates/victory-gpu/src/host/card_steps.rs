@@ -261,21 +261,53 @@ const BETWEEN: u64 = 4 << 20;
 /// submissions are taken, so it is met more often.
 const MOST: usize = 12288;
 
-/// The most steps of a submission done on the card (`VICTORY_CARD_STEPS_MOST`,
-/// read once; [`MOST`] when unset or not a number, and kept within
-/// `MOST..=65536`).
+/// The most steps of a submission done on the card (`VICTORY_CARD_STEPS_MAX`
+/// or `VICTORY_CARD_STEPS_MOST`, read once; [`MOST`] when unset or not a
+/// number, and kept within `MOST..=65536`).
 ///
 /// What it costs: planning takes 1.5-2.7 us a fill on the submitting thread,
 /// so 49152 steps are some 75-130 ms of planning at worst, and the levels of
 /// [`plan`] walk every step taken for each copy taken: their product is kept
 /// at most `MOST * MOST`, as it is at the default ([`too_many`]).
+fn resolve_most_steps(max_raw: Option<&str>, most_raw: Option<&str>) -> usize {
+    if let Some(raw) = max_raw {
+        let trimmed = raw.trim();
+        match trimmed.parse::<usize>() {
+            Ok(n) => {
+                let clamped = n.clamp(MOST, 65536);
+                if clamped != n {
+                    tracing::warn!(
+                        requested = n,
+                        clamped,
+                        min = MOST,
+                        max = 65536,
+                        "VICTORY_CARD_STEPS_MAX out of range; clamping"
+                    );
+                } else if clamped != MOST {
+                    tracing::info!(steps = clamped, "card steps limit overridden (VICTORY_CARD_STEPS_MAX)");
+                }
+                return clamped;
+            }
+            Err(_) => {
+                tracing::warn!(
+                    value = trimmed,
+                    default = MOST,
+                    "invalid VICTORY_CARD_STEPS_MAX; falling back"
+                );
+            }
+        }
+    }
+    most_raw
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(MOST, |n| n.clamp(MOST, 65536))
+}
+
 fn most() -> usize {
     static MOST_STEPS: OnceLock<usize> = OnceLock::new();
     *MOST_STEPS.get_or_init(|| {
-        std::env::var("VICTORY_CARD_STEPS_MOST")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .map_or(MOST, |n| n.clamp(MOST, 65536))
+        let max_var = std::env::var("VICTORY_CARD_STEPS_MAX").ok();
+        let most_var = std::env::var("VICTORY_CARD_STEPS_MOST").ok();
+        resolve_most_steps(max_var.as_deref(), most_var.as_deref())
     })
 }
 
@@ -1001,20 +1033,181 @@ impl Writers {
     }
 }
 
-/// The host copy that holds `[from, to)` on the card once what `writers`
-/// write is there: the one they all write it through, or without any the
-/// one shaders would be given.
-fn holder(writers: &Writers, from: usize, to: usize) -> Result<Arc<Shadow>, &'static str> {
+/// Whether a queried range whose writers in the air write disjoint byte
+/// subranges through different host copies is resolved per-subrange instead of
+/// refusing the whole submission with [`TWO_COPIES`]
+/// (`VICTORY_CARD_STEPS_MULTI_COPY=1`; off by default).
+///
+/// Where the bytes are, and who moves them:
+/// 1. Each disjoint subrange written by an in-flight shader sits in that
+///    writer's host copy on the card; any unwritten gap sits in title memory
+///    and is refreshed into its covering host copy by `Shadow::refresh`.
+/// 2. Copies each subrange on the card into our contiguous `between` buffer
+///    for the step, avoiding a CPU wait-and-copy round-trip when writers never
+///    overlap the same byte subrange.
+/// 3. Read by the submission's constant-buffer fills or buffer copies on the
+///    card.
+fn multi_copy_on() -> bool {
+    crate::asked_for!("VICTORY_CARD_STEPS_MULTI_COPY")
+}
+
+/// Resolves a single host copy holding `[from, to)` using `find_shadow` when
+/// no in-flight writer touches the range.
+fn holder_with(
+    writers: &Writers,
+    from: usize,
+    to: usize,
+    find_shadow: &impl Fn(usize, usize) -> Option<Arc<Shadow>>,
+) -> Result<Arc<Shadow>, &'static str> {
     let shadow = match writers.said(from, to) {
         Said::Refused(why) => return Err(why),
         Said::Through(i) => writers.all[i].shadow.clone().ok_or(READ_BACK)?,
-        Said::Nothing => crate::shadow::find(from as u64, (to - from) as u64).ok_or("no host copy of it")?,
+        Said::Nothing => find_shadow(from, to - from).ok_or("no host copy of it")?,
     };
     let (start, len) = shadow.span();
     if shadow.in_place() || (from as u64) < start || to as u64 > start + len {
         return Err("no host copy holds all of it");
     }
     Ok(shadow)
+}
+
+/// The host copy that holds `[from, to)` on the card once what `writers`
+/// write is there: the one they all write it through, or without any the
+/// one shaders would be given.
+fn holder(writers: &Writers, from: usize, to: usize) -> Result<Arc<Shadow>, &'static str> {
+    holder_with(writers, from, to, &|a, len| crate::shadow::find(a as u64, len as u64))
+}
+
+/// Resolves `[from, to)` into contiguous `(shadow, sub_from, sub_to)` pieces
+/// covering `[from, to)` in order. With `multi_copy` off, behaves identically
+/// to [`holder`] and returns a single piece. With `multi_copy` on, when
+/// writers in the air write disjoint byte subranges through different host
+/// copies, resolves each writer subrange to its own host copy and fills any
+/// unwritten gaps via `find_shadow`; overlapping subranges written through two
+/// different host copies still return `Err(TWO_COPIES)`.
+fn resolve_range_holders(
+    writers: &Writers,
+    from: usize,
+    to: usize,
+    multi_copy: bool,
+    find_shadow: impl Fn(usize, usize) -> Option<Arc<Shadow>>,
+) -> Result<Vec<(Arc<Shadow>, usize, usize)>, &'static str> {
+    if !multi_copy {
+        return holder_with(writers, from, to, &find_shadow).map(|s| vec![(s, from, to)]);
+    }
+
+    match holder_with(writers, from, to, &find_shadow) {
+        Ok(s) => return Ok(vec![(s, from, to)]),
+        Err(why) if why != TWO_COPIES => return Err(why),
+        Err(_) => {}
+    }
+
+    // Collect every writer meeting `[from, to)`, clipped to `[from, to)`.
+    let mut spans: Vec<(usize, usize, Arc<Shadow>)> = Vec::new();
+    for w in &writers.all {
+        if !meet((w.from, w.to), (from, to)) {
+            continue;
+        }
+        let Some(shadow) = &w.shadow else {
+            return Err(READ_BACK);
+        };
+        let a = w.from.max(from);
+        let b = w.to.min(to);
+        if a < b {
+            spans.push((a, b, shadow.clone()));
+        }
+    }
+    spans.sort_unstable_by_key(|&(a, b, _)| (a, b));
+
+    // Verify no byte subrange inside `[from, to)` is written through two
+    // different host copies: track the largest end seen (`top`) and the
+    // largest end seen from a different host copy (`other`).
+    let mut top: Option<(usize, Arc<Shadow>)> = None;
+    let mut other: Option<(usize, Arc<Shadow>)> = None;
+    for (a, b, s) in &spans {
+        let conflict = match (&top, &other) {
+            (Some((end, ts)), _) if *end > *a && !Arc::ptr_eq(ts, s) => true,
+            (Some((end, ts)), Some((o_end, _))) if *end > *a && Arc::ptr_eq(ts, s) && *o_end > *a => true,
+            _ => false,
+        };
+        if conflict {
+            return Err(TWO_COPIES);
+        }
+        match &mut top {
+            None => top = Some((*b, s.clone())),
+            Some((end, ts)) if Arc::ptr_eq(ts, s) => *end = (*end).max(*b),
+            Some((end, _)) => {
+                if *b > *end {
+                    other = top.replace((*b, s.clone()));
+                } else if other.as_ref().is_none_or(|(oe, _)| *b > *oe) {
+                    other = Some((*b, s.clone()));
+                }
+            }
+        }
+    }
+
+    // Merge touching or overlapping spans of the same host copy.
+    let mut merged: Vec<(usize, usize, Arc<Shadow>)> = Vec::with_capacity(spans.len());
+    for (a, b, s) in spans {
+        if let Some(last) = merged.last_mut()
+            && Arc::ptr_eq(&last.2, &s)
+            && a <= last.1
+        {
+            last.1 = last.1.max(b);
+        } else {
+            merged.push((a, b, s));
+        }
+    }
+
+    let push_piece = |out: &mut Vec<(Arc<Shadow>, usize, usize)>, shadow: Arc<Shadow>, p_from: usize, p_to: usize| {
+        let (start, len) = shadow.span();
+        if shadow.in_place() || (p_from as u64) < start || p_to as u64 > start + len {
+            return Err("no host copy holds all of it");
+        }
+        if let Some(last) = out.last_mut()
+            && Arc::ptr_eq(&last.0, &shadow)
+            && last.2 == p_from
+        {
+            last.2 = p_to;
+        } else {
+            out.push((shadow, p_from, p_to));
+        }
+        Ok(())
+    };
+
+    let fill_gap = |out: &mut Vec<(Arc<Shadow>, usize, usize)>, gap_from: usize, gap_to: usize| {
+        let mut cur = gap_from;
+        while cur < gap_to {
+            let gap = find_shadow(cur, gap_to - cur)
+                .or_else(|| find_shadow(cur, 1))
+                .ok_or("no host copy of it")?;
+            let (start, len) = gap.span();
+            if gap.in_place() || (cur as u64) < start {
+                return Err("no host copy holds all of it");
+            }
+            let end = (start + len).min(gap_to as u64) as usize;
+            if end <= cur {
+                return Err("no host copy holds all of it");
+            }
+            push_piece(out, gap, cur, end)?;
+            cur = end;
+        }
+        Ok(())
+    };
+
+    let mut out = Vec::with_capacity(merged.len());
+    let mut cursor = from;
+    for (a, b, s) in merged {
+        if cursor < a {
+            fill_gap(&mut out, cursor, a)?;
+        }
+        push_piece(&mut out, s, a, b)?;
+        cursor = b;
+    }
+    if cursor < to {
+        fill_gap(&mut out, cursor, to)?;
+    }
+    Ok(out)
 }
 
 /// What the steps of `runs` do, and which step each is (its list by address,
@@ -1239,7 +1432,9 @@ fn show_placed(
 
 /// A step done on the card.
 struct Op {
-    from: (Arc<Shadow>, usize),
+    /// Host copy pieces covering `[src, src + len)` in order.
+    from: Vec<(Arc<Shadow>, usize, usize)>,
+    src: usize,
     len: usize,
     /// Its place in the buffer between.
     at: u64,
@@ -1248,12 +1443,30 @@ struct Op {
 }
 
 enum To {
-    /// A host copy, and the title address.
-    Copy(Arc<Shadow>, usize),
+    /// Host copy piece(s) covering `[dst, dst + len)` and the base title address.
+    Copy { dst: usize, pieces: Vec<(Arc<Shadow>, usize, usize)> },
     /// A descriptor slot (title heap, slot).
     Slot(usize, u32),
     /// A buffer, and the byte offset in it.
     Buffer(ID3D12Resource, u64),
+}
+
+/// Contiguous read of multiple disjoint host-copy pieces into `between`
+/// (used when `VICTORY_CARD_STEPS_MULTI_COPY=1` resolves a source across
+/// multiple host copies).
+struct MultiPlace {
+    src: usize,
+    len: usize,
+    level: u32,
+    slot: bool,
+    at: u64,
+    pieces: Vec<(Arc<Shadow>, usize, usize)>,
+}
+
+#[derive(Clone, Copy)]
+enum OpPlace {
+    Single(usize),
+    Multi(usize),
 }
 
 /// Records a level of what [`stage`] describes into `list` (open): `reads`
@@ -1885,19 +2098,30 @@ impl Host {
         // What is asked of them: what the steps read, and what copies write.
         let asked = chosen.iter().filter_map(|&(i, _)| reads_writes(&does[i])).flat_map(|(r, w)| [r, w]);
         let mut writers = Writers::new(writers, asked, writers_sweep());
+        let multi_copy = multi_copy_on();
         let mut ops: Vec<Op> = Vec::with_capacity(chosen.len());
+        let mut op_places: Vec<OpPlace> = Vec::with_capacity(chosen.len());
         // The places read (host copy, address, bytes, level), by their number
         // in `read_at`: where in the buffer between their bytes are is laid
-        // out once all are known ([`lay_out`]), and `Op::at` holds the number
-        // until then.
+        // out once all are known ([`lay_out`]), and `op_places` holds the
+        // index until then.
         let mut places: HashMap<(usize, usize, usize, u32), usize> = HashMap::default();
         let mut read_at: Vec<Place> = Vec::new();
         // The host copy each of `read_at` reads.
         let mut read_from: Vec<Arc<Shadow>> = Vec::new();
+        let mut multi_places: HashMap<(usize, usize, u32), usize> = HashMap::default();
+        let mut multi_read: Vec<MultiPlace> = Vec::new();
         // Some 2,800 fills a frame, of a few hundred places: what holds each
         // is looked for once, as long as no copy is added to the writers.
-        let mut held: HashMap<(usize, usize), Arc<Shadow>> = HashMap::default();
+        let mut held: HashMap<(usize, usize), Vec<(Arc<Shadow>, usize, usize)>> = HashMap::default();
         let mut room = HashMap::default();
+        let resolve = |writers: &Writers, from: usize, to: usize| {
+            if multi_copy {
+                resolve_range_holders(writers, from, to, true, |a, len| crate::shadow::find(a as u64, len as u64))
+            } else {
+                holder(writers, from, to).map(|s| vec![(s, from, to)])
+            }
+        };
         for &(i, level) in &chosen {
             let Some(((src, _), (dst, _))) = reads_writes(&does[i]) else {
                 continue;
@@ -1911,30 +2135,34 @@ impl Host {
             let from = match held.get(&(src, len)) {
                 Some(from) => from.clone(),
                 None => {
-                    let from = holder(&writers, src, src + len)?;
+                    let from = resolve(&writers, src, src + len)?;
                     held.insert((src, len), from.clone());
                     from
                 }
             };
             let to = match does[i] {
                 Does::Copy { .. } => {
-                    let to = holder(&writers, dst, dst + len)?;
-                    if elsewhere(&does, Arc::as_ptr(&to) as usize, dst, dst + len) {
-                        return Err("another host copy of what it writes is read");
+                    let pieces = resolve(&writers, dst, dst + len)?;
+                    for (to, d_from, d_to) in &pieces {
+                        if elsewhere(&does, Arc::as_ptr(to) as usize, *d_from, *d_to) {
+                            return Err("another host copy of what it writes is read");
+                        }
                     }
                     if !mapped(dst, dst + len, &mut room) {
                         return Err("not all of what it writes is mapped");
                     }
-                    // What the steps behind it read of it is in that host
-                    // copy, or nowhere.
-                    writers.push(Writer {
-                        shadow: Some(to.clone()),
-                        from: dst,
-                        to: dst + len,
-                        copy: true,
-                    });
+                    // What the steps behind it read of it is in those host
+                    // copies, or nowhere.
+                    for (to, d_from, d_to) in &pieces {
+                        writers.push(Writer {
+                            shadow: Some(to.clone()),
+                            from: *d_from,
+                            to: *d_to,
+                            copy: true,
+                        });
+                    }
                     held.clear();
-                    To::Copy(to, dst)
+                    To::Copy { dst, pieces }
                 }
                 _ => match fill_to(runs, steps[i]) {
                     Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
@@ -1942,38 +2170,74 @@ impl Host {
                     None => continue,
                 },
             };
-            let place = (Arc::as_ptr(&from) as usize, src, len, level);
-            let number = match places.get(&place) {
-                Some(&number) => number,
-                None => {
-                    if !mapped(src, src + len, &mut room) {
-                        return Err("not all of what it reads is mapped");
+            let op_place = if from.len() == 1 {
+                let single = &from[0].0;
+                let place = (Arc::as_ptr(single) as usize, src, len, level);
+                let number = match places.get(&place) {
+                    Some(&number) => number,
+                    None => {
+                        if !mapped(src, src + len, &mut room) {
+                            return Err("not all of what it reads is mapped");
+                        }
+                        let number = read_at.len();
+                        read_at.push(Place { from: place.0, src, len, level, slot: false, at: 0 });
+                        read_from.push(single.clone());
+                        places.insert(place, number);
+                        number
                     }
-                    let number = read_at.len();
-                    read_at.push(Place { from: place.0, src, len, level, slot: false, at: 0 });
-                    read_from.push(from.clone());
-                    places.insert(place, number);
-                    number
-                }
+                };
+                // A constant buffer view must be on 256 bytes in the buffer.
+                read_at[number].slot |= matches!(to, To::Slot(..));
+                OpPlace::Single(number)
+            } else {
+                let number = match multi_places.get(&(src, len, level)) {
+                    Some(&number) => number,
+                    None => {
+                        if !mapped(src, src + len, &mut room) {
+                            return Err("not all of what it reads is mapped");
+                        }
+                        let number = multi_read.len();
+                        multi_read.push(MultiPlace {
+                            src,
+                            len,
+                            level,
+                            slot: false,
+                            at: 0,
+                            pieces: from.clone(),
+                        });
+                        multi_places.insert((src, len, level), number);
+                        number
+                    }
+                };
+                multi_read[number].slot |= matches!(to, To::Slot(..));
+                OpPlace::Multi(number)
             };
-            // A constant buffer view must be on 256 bytes in the buffer.
-            read_at[number].slot |= matches!(to, To::Slot(..));
+            op_places.push(op_place);
             ops.push(Op {
-                from: (from, src),
+                from,
+                src,
                 len,
-                at: number as u64,
+                at: 0,
                 level,
                 to,
             });
         }
         let read_spans = lay_out(&mut read_at, join_gap());
-        let end = read_spans.iter().map(|s| s.at + s.len as u64).max().unwrap_or(0);
-        // (At most [`between_most`]: `VICTORY_CARD_STEPS_MOST` grows it.)
+        let mut end = read_spans.iter().map(|s| s.at + s.len as u64).max().unwrap_or(0);
+        for mp in &mut multi_read {
+            let at = if mp.slot { end.next_multiple_of(256) } else { end };
+            mp.at = at;
+            end = at + mp.len as u64;
+        }
+        // (At most [`between_most`]: `VICTORY_CARD_STEPS_MOST` / `VICTORY_CARD_STEPS_MAX` grows it.)
         if end > between_most() {
             return Err("too much at once");
         }
-        for op in &mut ops {
-            op.at = read_at[op.at as usize].at;
+        for (op, op_place) in ops.iter_mut().zip(&op_places) {
+            op.at = match *op_place {
+                OpPlace::Single(idx) => read_at[idx].at,
+                OpPlace::Multi(idx) => multi_read[idx].at,
+            };
         }
         // Copies of earlier flights brought into another host copy
         // ([`forward_on`]): their places in the buffer between, after the
@@ -2000,13 +2264,15 @@ impl Host {
         // to the last, whatever the steps.)
         let mut spans: ByCopy<(Arc<Shadow>, usize, usize)> = ByCopy::default();
         for op in &ops {
-            let to = match &op.to {
-                To::Copy(to, dst) => Some((to, *dst)),
-                _ => None,
+            let to_pieces = match &op.to {
+                To::Copy { pieces, .. } => pieces.as_slice(),
+                _ => &[],
             };
-            for (shadow, at) in std::iter::once((&op.from.0, op.from.1)).chain(to) {
-                let span = spans.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| (shadow.clone(), at, at + op.len));
-                (span.1, span.2) = (span.1.min(at), span.2.max(at + op.len));
+            for (shadow, at, end_at) in op.from.iter().chain(to_pieces) {
+                let span = spans
+                    .entry(Arc::as_ptr(shadow) as usize)
+                    .or_insert_with(|| (shadow.clone(), *at, *end_at));
+                (span.1, span.2) = (span.1.min(*at), span.2.max(*end_at));
             }
         }
         for (shadow, from, to) in spans.into_values() {
@@ -2014,9 +2280,11 @@ impl Host {
         }
         let mut copied = Vec::new();
         for op in &ops {
-            if let To::Copy(to, dst) = &op.to {
-                to.gpu_writes(&own.list, *dst as u64, op.len as u64);
-                copied.push((to.clone(), *dst, *dst + op.len));
+            if let To::Copy { pieces, .. } = &op.to {
+                for (to, d_from, d_to) in pieces {
+                    to.gpu_writes(&own.list, *d_from as u64, (*d_to - *d_from) as u64);
+                    copied.push((to.clone(), *d_from, *d_to));
+                }
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -2046,6 +2314,16 @@ impl Host {
                     (&from.buffer, from.offset(s.src as u64), s.at, s.len as u64)
                 })
                 .collect();
+            for mp in multi_read.iter().filter(|m| m.level == level) {
+                for (from, p_from, p_to) in &mp.pieces {
+                    reads.push((
+                        &from.buffer,
+                        from.offset(*p_from as u64),
+                        mp.at + (*p_from - mp.src) as u64,
+                        (*p_to - *p_from) as u64,
+                    ));
+                }
+            }
             let mut writes = Vec::new();
             // Those first: what the submission's copies write over them
             // comes after.
@@ -2057,7 +2335,16 @@ impl Host {
             for op in ops.iter().filter(|op| op.level == level) {
                 let len = op.len as u64;
                 match &op.to {
-                    To::Copy(to, dst) => writes.push((&to.buffer, to.offset(*dst as u64), op.at, len)),
+                    To::Copy { dst, pieces } => {
+                        for (to, d_from, d_to) in pieces {
+                            writes.push((
+                                &to.buffer,
+                                to.offset(*d_from as u64),
+                                op.at + (*d_from - *dst) as u64,
+                                (*d_to - *d_from) as u64,
+                            ));
+                        }
+                    }
                     To::Buffer(buffer, offset) => writes.push((buffer, *offset, op.at, len)),
                     To::Slot(..) => {}
                 }
@@ -2075,9 +2362,9 @@ impl Host {
             // least `end` (`own_list`).
             unsafe { own.list.list.CopyBufferRegion(back, 0, &own.between, 0, end) };
             let mut seen: HashMap<(usize, usize), ()> = HashMap::default();
-            for op in ops.iter().filter(|op| !matches!(op.to, To::Copy(..))) {
-                if seen.insert((op.from.1, op.len), ()).is_none() {
-                    sent.push((op.from.1, op.len, op.at));
+            for op in ops.iter().filter(|op| !matches!(op.to, To::Copy { .. })) {
+                if seen.insert((op.src, op.len), ()).is_none() {
+                    sent.push((op.src, op.len, op.at));
                 }
             }
         }
@@ -2123,13 +2410,13 @@ impl Host {
             crate::descriptor::constant_slot(s.heap, s.index, &s.shadow.buffer, s.gpu, s.len);
         }
         drop(planning);
-        let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
+        let copies = ops.iter().filter(|op| matches!(op.to, To::Copy { .. })).count();
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
         DONE[2].fetch_add(ops.iter().map(|op| op.len as u64).sum(), Ordering::Relaxed);
         DONE[5].fetch_add(read_once, Ordering::Relaxed);
         SERVED.fetch_add(shown.len() as u64, Ordering::Relaxed);
-        READS.fetch_add(read_spans.len() as u64, Ordering::Relaxed);
+        READS.fetch_add(read_spans.len() as u64 + multi_read.iter().map(|m| m.pieces.len() as u64).sum::<u64>(), Ordering::Relaxed);
         COPIED[2].fetch_add(forwards.len() as u64, Ordering::Relaxed);
         COPIED[3].fetch_add(forwards.iter().map(|f| (f.end - f.at) as u64).sum(), Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
@@ -2208,12 +2495,13 @@ fn noted(ops: &[Op]) {
     let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
     let noted = noted.get_or_insert_with(Default::default);
     for op in ops {
+        let from_span = op.from.first().map_or((0, 0), |(s, _, _)| s.span());
         let (to, dst) = match &op.to {
-            To::Copy(to, dst) => (to.span(), *dst),
+            To::Copy { dst, pieces } => (pieces.first().map_or((0, 0), |(s, _, _)| s.span()), *dst),
             To::Slot(..) | To::Buffer(..) => ((0, 0), 0),
         };
-        let e = noted.entry((op.len, op.from.0.span(), to)).or_default();
-        *e = (e.0 + 1, op.from.1, dst);
+        let e = noted.entry((op.len, from_span, to)).or_default();
+        *e = (e.0 + 1, op.src, dst);
     }
 }
 
@@ -3597,5 +3885,134 @@ void main() {
             assert_eq!(refused, ROUNDS as u64, "expected 1 refusal per round with VICTORY_SCRATCH_SHARED=0");
             assert_eq!(fills_done, 0);
         }
+    }
+
+    #[test]
+    fn card_steps_max_override_bounds_and_clamping() {
+        assert_eq!(resolve_most_steps(None, None), MOST);
+        assert_eq!(resolve_most_steps(Some("32768"), None), 32768);
+        assert_eq!(resolve_most_steps(Some(" 49152 "), None), 49152);
+        // Below MOST clamps up to MOST; above 65536 clamps down to 65536.
+        assert_eq!(resolve_most_steps(Some("0"), None), MOST);
+        assert_eq!(resolve_most_steps(Some("4096"), None), MOST);
+        assert_eq!(resolve_most_steps(Some("100000"), None), 65536);
+        assert_eq!(resolve_most_steps(Some("65536"), None), 65536);
+        // Invalid VICTORY_CARD_STEPS_MAX falls back cleanly.
+        assert_eq!(resolve_most_steps(Some("not-a-number"), None), MOST);
+        assert_eq!(resolve_most_steps(Some("not-a-number"), Some("24576")), 24576);
+        // VICTORY_CARD_STEPS_MAX takes precedence over VICTORY_CARD_STEPS_MOST.
+        assert_eq!(resolve_most_steps(Some("32768"), Some("24576")), 32768);
+        assert_eq!(resolve_most_steps(None, Some("100")), MOST);
+        assert_eq!(resolve_most_steps(None, Some("99999")), 65536);
+    }
+
+    #[test]
+    fn multi_copy_resolves_disjoint_subranges_and_refuses_overlaps() {
+        let mut buf_a = vec![0u8; 0x1000];
+        let mut buf_b = vec![0u8; 0x1000];
+        let mut buf_gap = vec![0u8; 0x3000];
+        let base = 0x1000_0000usize;
+        let shadow_a = Shadow::unbacked(base as u64, buf_a.as_mut_ptr(), 0x1000, false);
+        let shadow_b = Shadow::unbacked((base + 0x2000) as u64, buf_b.as_mut_ptr(), 0x1000, false);
+        let shadow_gap = Shadow::unbacked(base as u64, buf_gap.as_mut_ptr(), 0x3000, false);
+
+        let find = |addr: usize, _len: usize| -> Option<Arc<Shadow>> {
+            if addr >= base && addr < base + 0x1000 {
+                Some(shadow_a.clone())
+            } else if addr >= base + 0x1000 && addr < base + 0x2000 {
+                Some(shadow_gap.clone())
+            } else if addr >= base + 0x2000 && addr < base + 0x3000 {
+                Some(shadow_b.clone())
+            } else {
+                None
+            }
+        };
+        let find_gap_whole = |addr: usize, _len: usize| -> Option<Arc<Shadow>> {
+            if addr >= base && addr < base + 0x3000 {
+                Some(shadow_gap.clone())
+            } else {
+                None
+            }
+        };
+
+        // Case 1: two writers write disjoint byte subranges through two host copies,
+        // with an unwritten gap in between.
+        let disjoint = [
+            Writer { shadow: Some(shadow_a.clone()), from: base, to: base + 0x400, copy: false },
+            Writer { shadow: Some(shadow_b.clone()), from: base + 0x2000, to: base + 0x2800, copy: false },
+        ];
+        for sweep in [false, true] {
+            let writers = Writers::new(
+                disjoint
+                    .iter()
+                    .map(|w| Writer { shadow: w.shadow.clone(), ..*w })
+                    .collect(),
+                [(base, base + 0x2800)],
+                sweep,
+            );
+            // With multi_copy disabled (default), TWO_COPIES still refuses.
+            assert_eq!(
+                resolve_range_holders(&writers, base, base + 0x2800, false, find).err(),
+                Some(TWO_COPIES)
+            );
+            // With multi_copy enabled and a covering gap shadow, resolves cleanly into 3 pieces.
+            let pieces = resolve_range_holders(&writers, base, base + 0x2800, true, find_gap_whole).unwrap();
+            assert_eq!(pieces.len(), 3);
+            assert!(Arc::ptr_eq(&pieces[0].0, &shadow_a) && (pieces[0].1, pieces[0].2) == (base, base + 0x400));
+            assert!(Arc::ptr_eq(&pieces[1].0, &shadow_gap) && (pieces[1].1, pieces[1].2) == (base + 0x400, base + 0x2000));
+            assert!(Arc::ptr_eq(&pieces[2].0, &shadow_b) && (pieces[2].1, pieces[2].2) == (base + 0x2000, base + 0x2800));
+            // When the gap begins inside `shadow_a`, adjacent `shadow_a` pieces coalesce.
+            let coalesced = resolve_range_holders(&writers, base, base + 0x2800, true, find).unwrap();
+            assert_eq!(coalesced.len(), 3);
+            assert!(Arc::ptr_eq(&coalesced[0].0, &shadow_a) && (coalesced[0].1, coalesced[0].2) == (base, base + 0x1000));
+            assert!(Arc::ptr_eq(&coalesced[1].0, &shadow_gap) && (coalesced[1].1, coalesced[1].2) == (base + 0x1000, base + 0x2000));
+            assert!(Arc::ptr_eq(&coalesced[2].0, &shadow_b) && (coalesced[2].1, coalesced[2].2) == (base + 0x2000, base + 0x2800));
+        }
+
+        // Case 2: overlapping bytes written through two different host copies must
+        // still be refused with TWO_COPIES.
+        let overlapping = [
+            Writer { shadow: Some(shadow_a.clone()), from: base, to: base + 0x800, copy: false },
+            Writer { shadow: Some(shadow_b.clone()), from: base + 0x400, to: base + 0xc00, copy: false },
+        ];
+        for sweep in [false, true] {
+            let writers = Writers::new(
+                overlapping
+                    .iter()
+                    .map(|w| Writer { shadow: w.shadow.clone(), ..*w })
+                    .collect(),
+                [(base, base + 0xc00)],
+                sweep,
+            );
+            assert_eq!(
+                resolve_range_holders(&writers, base, base + 0xc00, true, find).err(),
+                Some(TWO_COPIES)
+            );
+        }
+
+        // Case 3: writers overlap outside the queried range, but are disjoint inside it.
+        let outside_overlap = vec![
+            Writer { shadow: Some(shadow_a.clone()), from: base, to: base + 0x600, copy: false },
+            Writer { shadow: Some(shadow_gap.clone()), from: base + 0x200, to: base + 0x400, copy: false },
+            Writer { shadow: Some(shadow_gap.clone()), from: base + 0x600, to: base + 0x800, copy: false },
+        ];
+        let writers = Writers::new(outside_overlap, [(base + 0x400, base + 0x800)], true);
+        let pieces = resolve_range_holders(&writers, base + 0x400, base + 0x800, true, find).unwrap();
+        assert_eq!(pieces.len(), 2);
+        assert!(Arc::ptr_eq(&pieces[0].0, &shadow_a) && (pieces[0].1, pieces[0].2) == (base + 0x400, base + 0x600));
+        assert!(Arc::ptr_eq(&pieces[1].0, &shadow_gap) && (pieces[1].1, pieces[1].2) == (base + 0x600, base + 0x800));
+
+        // Case 4: a read-back writer inside the range still refuses with READ_BACK even
+        // when other writers triggered TWO_COPIES earlier in the scan.
+        let with_readback = vec![
+            Writer { shadow: Some(shadow_a.clone()), from: base, to: base + 0x200, copy: false },
+            Writer { shadow: Some(shadow_b.clone()), from: base + 0x200, to: base + 0x400, copy: false },
+            Writer { shadow: None, from: base + 0x400, to: base + 0x600, copy: false },
+        ];
+        let writers = Writers::new(with_readback, [], false);
+        assert_eq!(
+            resolve_range_holders(&writers, base, base + 0x600, true, find).err(),
+            Some(READ_BACK)
+        );
     }
 }
