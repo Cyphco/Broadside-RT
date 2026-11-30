@@ -1475,6 +1475,18 @@ pub(crate) fn fail_error(head: std::fmt::Arguments, e: &windows::core::Error) ->
     }
 }
 
+/// Ends the run on a close of a list that failed with `e`, with the text
+/// every refused close has ([`close_failure_message`]). A refusal for want of
+/// memory is not one a diagnostics build would explain, so it ends without the
+/// hint to run one ([`fail_named`]); any other error ends as [`fail`] does.
+pub(crate) fn fail_close(e: &windows::core::Error) -> ! {
+    let text = close_failure_message(e);
+    if e.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
+        fail_named(format_args!("{text}"))
+    }
+    fail(format_args!("{text}"))
+}
+
 /// Whether the device has been removed (a plain query; false with no host GPU).
 pub(crate) fn device_removed() -> bool {
     // SAFETY: a plain query.
@@ -11146,7 +11158,7 @@ impl HostList {
                 quiet::failed();
                 return;
             }
-            fail(format_args!("{}", close_failure_message(&e)));
+            fail_close(&e);
         }
     }
 
