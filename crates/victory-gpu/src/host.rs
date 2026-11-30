@@ -1494,6 +1494,9 @@ pub(crate) fn device_removed() -> bool {
 }
 
 fn fail_with(what: std::fmt::Arguments, hint: bool) -> ! {
+    // The refusals counted since each kind's last line go first: nothing
+    // after this one would write them.
+    flush_refusals();
     let mut text = what.to_string();
     if let Some(host) = host() {
         // SAFETY: a plain query.
@@ -4041,6 +4044,22 @@ impl Refusals {
         None
     }
 
+    /// Takes the refusals counted since the last line and returns them with
+    /// the latest size, or `None` when there are none; the count starts again.
+    fn drain(&self) -> Option<(u64, u64)> {
+        let refused = self.since.swap(0, Ordering::Relaxed);
+        (refused != 0).then(|| (refused, self.size.load(Ordering::Relaxed)))
+    }
+
+    /// Writes the refusals no line has reported yet, if there are any, so the
+    /// last burst before a run ends (or before memory comes back) is not lost
+    /// to the one-line-a-second limit.
+    fn flush(&self, what: &str) {
+        if let Some((refused, size)) = self.drain() {
+            tracing::warn!(size, refused, "{what}");
+        }
+    }
+
     /// [`Refusals::note_at`] now, and the warning when a line is due: `what`
     /// is the old line's text, `error` what the system said, `size` the latest
     /// refused size and `refused` the count since the last line.
@@ -4056,6 +4075,16 @@ static REFUSED_UPLOAD: Refusals = Refusals::new();
 static REFUSED_SHARED: Refusals = Refusals::new();
 static REFUSED_CARD_MAPPED: Refusals = Refusals::new();
 static REFUSED_UAV: Refusals = Refusals::new();
+
+/// Writes what every kind of refused buffer has counted since its last line
+/// ([`Refusals::flush`]); the run is ending, or memory is back.
+fn flush_refusals() {
+    REFUSED_READ_BACK.flush("no read-back buffer");
+    REFUSED_UPLOAD.flush("no upload buffer");
+    REFUSED_SHARED.flush("no shared buffer");
+    REFUSED_CARD_MAPPED.flush("no buffer in card memory the CPU maps");
+    REFUSED_UAV.flush("no unordered-access buffer");
+}
 
 /// Upload buffers made on the second try ([`make_or_free_and_retry`]).
 static UPLOAD_RETRIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -16117,6 +16146,9 @@ impl Meter {
             #[cfg(feature = "diagnostics")]
             self.each.line();
             crate::procmem::line();
+            // Refusals that came after a kind's last line and were not followed
+            // by another (memory is back): reported with this interval.
+            flush_refusals();
             let table_slot_drops = crate::draw::take_table_slot_drops();
             let table_slot_frames = std::mem::take(&mut self.table_slot_frames);
             let table_slot_drops_per_frame = table_slot_drops as f64 / table_slot_frames as f64;
@@ -19029,6 +19061,11 @@ mod spare {
         // Counting starts again.
         assert_eq!(log.note_at(11_500, 1), None);
         assert_eq!(log.note_at(12_000, 2), Some((2, 2)));
+        // A burst after the last line, then nothing: the drain still has it, once.
+        assert_eq!(log.note_at(12_100, 9), None);
+        assert_eq!(log.note_at(12_200, 10), None);
+        assert_eq!(log.drain(), Some((2, 10)));
+        assert_eq!(log.drain(), None);
     }
 
     /// The text of a failed call that reports a windows error: out of memory
