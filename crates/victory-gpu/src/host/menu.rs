@@ -1524,12 +1524,16 @@ impl Menu {
             .collect();
         // the settings, then the keys, by the same places as `values`
         let vars = ITEMS.iter().map(|i| i.var).chain(BINDS.iter().map(|b| b.var));
+        // What this save writes, for the log: each press of a row saves at once,
+        // so the line says which row a player changed (an empty value: unset).
+        let mut changed: Vec<String> = Vec::new();
         for (i, var) in vars.enumerate() {
             if self.values[i] == self.started[i] {
                 continue;
             }
             kept.retain(|(k, _)| k != var);
             kept.push((var.to_owned(), self.values[i].clone()));
+            changed.push(format!("{var}={}", self.values[i]));
         }
         let mut text = String::from("# Saved by the F1 menu; applied over the play settings at every start (an empty value: unset).\r\n");
         for (k, v) in &kept {
@@ -1537,7 +1541,7 @@ impl Menu {
         }
         match std::fs::write(&path, text) {
             Ok(()) => {
-                tracing::info!(path = %path.display(), "settings menu: saved");
+                tracing::info!(path = %path.display(), changed = %changed.join(" "), "settings menu: saved");
                 self.started = self.values.clone();
                 self.note = if std::env::var_os("VICTORY_MENU_FILE").is_some() {
                     "SAVED. APPLIES AT THE NEXT START"
