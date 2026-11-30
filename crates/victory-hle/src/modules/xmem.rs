@@ -26,13 +26,13 @@ use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
-    MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
+    MEM_FREE, MEM_IMAGE, MEM_MAPPED, MEM_PRESERVE_PLACEHOLDER, MEM_PRIVATE, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
     MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
     SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
-    K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
+    K32GetMappedFileNameW, K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
     PROCESS_MEMORY_COUNTERS,
 };
 use windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX;
@@ -165,6 +165,167 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits.min(TITLE_TOP_BITS as u64)) - 1)
 }
 
+/// One run of address space the walk of [`report_window`] found: where it
+/// starts, how long it is, its state (`MEM_FREE`, `MEM_RESERVE` or
+/// `MEM_COMMIT`), its type (`MEM_IMAGE`, `MEM_MAPPED` or `MEM_PRIVATE`) and
+/// the base of the allocation it belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Span {
+    base: usize,
+    size: usize,
+    state: u32,
+    kind: u32,
+    allocation: usize,
+}
+
+/// What [`window_summary`] makes of a walk: the longest run of free address
+/// space and all of it, and the allocations that hold the most of the window
+/// (allocation base, bytes in the window, state, type), the largest first.
+#[derive(Debug, PartialEq, Eq)]
+struct WindowSummary {
+    largest_gap: usize,
+    free_total: usize,
+    biggest: Vec<(usize, usize, u32, u32)>,
+}
+
+/// Sums up `spans` (in address order, inside the window) for the log line of
+/// [`report_window`]: neighbouring free spans are one gap, and spans of one
+/// allocation base are one allocation. At most `top` allocations are kept.
+fn window_summary(spans: &[Span], top: usize) -> WindowSummary {
+    let mut largest_gap = 0usize;
+    let mut free_total = 0usize;
+    let mut gap = 0usize;
+    let mut by_allocation: HashMap<usize, (usize, u32, u32)> = HashMap::new();
+    let mut previous_end = None;
+    for span in spans {
+        if span.state == MEM_FREE {
+            // Free spans that touch are one gap; one that does not starts anew.
+            if previous_end != Some(span.base) {
+                gap = 0;
+            }
+            gap = gap.saturating_add(span.size);
+            largest_gap = largest_gap.max(gap);
+            free_total = free_total.saturating_add(span.size);
+        } else {
+            gap = 0;
+            let held = by_allocation.entry(span.allocation).or_insert((0, span.state, span.kind));
+            held.0 = held.0.saturating_add(span.size);
+        }
+        previous_end = Some(span.base.saturating_add(span.size));
+    }
+    let mut biggest: Vec<(usize, usize, u32, u32)> =
+        by_allocation.into_iter().map(|(base, (size, state, kind))| (base, size, state, kind)).collect();
+    // Largest first; the base breaks ties so the order does not vary.
+    biggest.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    biggest.truncate(top);
+    WindowSummary { largest_gap, free_total, biggest }
+}
+
+/// Walks `[low, high]` of this process's address space (as `VirtualQuery`
+/// sees it) and returns its spans, clipped to the window. Stops at an
+/// answer it cannot read.
+fn walk_window(low: usize, high: usize) -> Vec<Span> {
+    let mut spans = Vec::new();
+    let mut at = low;
+    // SAFETY: a pseudo handle needs no closing.
+    let process = unsafe { GetCurrentProcess() };
+    while at <= high {
+        // SAFETY: plain data; zero is a valid value.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a query of this process into a structure of the size said.
+        let got = unsafe { VirtualQueryEx(process, at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        if got == 0 || info.RegionSize == 0 {
+            break;
+        }
+        let base = (info.BaseAddress as usize).max(low);
+        let end = (info.BaseAddress as usize).saturating_add(info.RegionSize).min(high.saturating_add(1));
+        if end > base {
+            spans.push(Span {
+                base,
+                size: end - base,
+                state: info.State,
+                kind: info.Type,
+                allocation: info.AllocationBase as usize,
+            });
+        }
+        // (A region that ends where the address space does ends the walk.)
+        if end <= at {
+            break;
+        }
+        at = end;
+    }
+    spans
+}
+
+/// The file name (no folders) of the image or mapped file at `base`, or
+/// an empty string.
+fn mapped_name(base: usize) -> String {
+    let mut buffer = [0u16; 520];
+    // SAFETY: a pseudo handle and a buffer of the length said.
+    let n = unsafe {
+        K32GetMappedFileNameW(GetCurrentProcess(), base as *const c_void, buffer.as_mut_ptr(), buffer.len() as u32)
+    } as usize;
+    let text = String::from_utf16_lossy(&buffer[..n.min(buffer.len())]);
+    text.rsplit('\\').next().unwrap_or_default().to_string()
+}
+
+/// Said once, when the title's reservation of address space was refused with
+/// `error`: who holds the window the title's memory is kept in
+/// (`address_range`). Whether
+/// the window has a gap as long as the request, how much of it is free, and
+/// the eight allocations holding the most of it, each with its base, bytes,
+/// state and type (and the file name of an image or a mapped file). The
+/// refusal of a 6.5 GB placeholder on a 24 GB card came 2.5 s into the run,
+/// and no log said what filled the window by then (#15).
+fn report_window(low: usize, high: usize, asked: usize, error: &std::io::Error) {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if SAID.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let spans = walk_window(low, high);
+    if spans.is_empty() {
+        tracing::warn!(low = format_args!("{low:#x}"), high = format_args!("{high:#x}"), "the address window of the title's memory could not be read");
+        return;
+    }
+    let summary = window_summary(&spans, 8);
+    let holders: Vec<String> = summary
+        .biggest
+        .iter()
+        .map(|&(base, size, state, kind)| {
+            let state = match state {
+                MEM_COMMIT => "committed",
+                MEM_RESERVE => "reserved",
+                _ => "other",
+            };
+            let (kind, name) = match kind {
+                MEM_IMAGE => ("image", mapped_name(base)),
+                MEM_MAPPED => ("mapped", mapped_name(base)),
+                MEM_PRIVATE => ("private", String::new()),
+                _ => ("other", String::new()),
+            };
+            format!("{base:#x} {} MB {state} {kind} {name}", size >> 20)
+        })
+        .collect();
+    // The text follows the numbers: only a window with no gap as long as the
+    // request explains the refusal; a long enough gap means another cause
+    // (the 2 MiB alignment asked for, a bad parameter, the system's limits).
+    let message = if summary.largest_gap < asked {
+        "the address window of the title's memory has no gap as long as the refused reservation: who holds it (largest first)"
+    } else {
+        "the title's reservation was refused although the window has a gap as long as it (alignment or another cause; see the error): who holds the window (largest first)"
+    };
+    tracing::warn!(
+        asked_mb = asked >> 20,
+        largest_free_gap_mb = summary.largest_gap >> 20,
+        free_mb = summary.free_total >> 20,
+        low = format_args!("{low:#x}"),
+        high = format_args!("{high:#x}"),
+        %error,
+        ?holders,
+        "{message}"
+    );
+}
+
 pub extern "system" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
@@ -289,6 +450,11 @@ pub extern "system" fn XMemVirtualAlloc(
                 %error,
                 "XMemVirtualAlloc refused"
             );
+            // A reservation held to the title's window that no gap fits: say who
+            // holds the window (once).
+            if constrained {
+                report_window(lowest, highest, size, &error);
+            }
         }
     }
     if base.is_null() {
@@ -3774,6 +3940,47 @@ mod tests {
         let process = unsafe { GetCurrentProcess() };
         assert_eq!(XMemVirtualQuery(process, address, &mut info), 1);
         info
+    }
+
+    #[test]
+    fn the_window_summary_finds_the_gap_and_the_biggest_holders() {
+        const G: usize = 1 << 30;
+        let span = |base, size, state, allocation| Span { base, size, state, kind: MEM_PRIVATE, allocation };
+        let spans = [
+            span(4 * G, 2 * G, MEM_FREE, 0),
+            span(6 * G, 3 * G, MEM_RESERVE, 6 * G),
+            // Two spans of one allocation are one holder.
+            span(9 * G, G, MEM_COMMIT, 9 * G),
+            span(10 * G, G, MEM_RESERVE, 9 * G),
+            span(11 * G, G, MEM_FREE, 0),
+            // Touching free spans are one gap of 5 GiB.
+            span(12 * G, 4 * G, MEM_FREE, 0),
+            span(16 * G, G, MEM_COMMIT, 16 * G),
+        ];
+        let summary = window_summary(&spans, 2);
+        assert_eq!(summary.largest_gap, 5 * G);
+        assert_eq!(summary.free_total, 7 * G);
+        assert_eq!(
+            summary.biggest,
+            vec![(6 * G, 3 * G, MEM_RESERVE, MEM_PRIVATE), (9 * G, 2 * G, MEM_COMMIT, MEM_PRIVATE)]
+        );
+        // Free spans that do not touch are not one gap.
+        let apart = [span(4 * G, G, MEM_FREE, 0), span(6 * G, G, MEM_FREE, 0)];
+        assert_eq!(window_summary(&apart, 8).largest_gap, G);
+        assert_eq!(window_summary(&[], 8), WindowSummary { largest_gap: 0, free_total: 0, biggest: Vec::new() });
+    }
+
+    #[test]
+    fn walking_this_process_finds_its_own_allocation() {
+        // A page of ours, reserved and not committed, is inside a walk of its neighbourhood.
+        // SAFETY: a plain reservation of our own, freed below.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 1 << 20, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert_ne!(at, 0);
+        let spans = walk_window(at, at + (1 << 20) - 1);
+        assert_eq!(spans.iter().map(|s| s.size).sum::<usize>(), 1 << 20);
+        assert!(spans.iter().all(|s| s.state == MEM_RESERVE && s.allocation == at));
+        // SAFETY: the reservation made above.
+        unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) };
     }
 
     #[test]

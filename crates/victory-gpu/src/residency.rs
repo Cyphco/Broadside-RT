@@ -8,11 +8,87 @@ const GIB: u64 = 1 << 30;
 static PRESSURED: AtomicBool = AtomicBool::new(false);
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
 
+/// The PC's memory as the layer's decisions see it. With
+/// `VICTORY_HOST_RAM_MB=<n>` set (see [`host_ram_cap`]) the PC is taken as
+/// having `n` MB of RAM: the rest is counted as missing and in use. Nothing
+/// is reserved or committed; only the figures the decisions read change.
 pub(crate) fn memory_status() -> Option<MEMORYSTATUSEX> {
     // SAFETY: the API initializes the fields of a correctly sized structure.
     let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status)
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+        return None;
+    }
+    if let Some(cap) = host_ram_cap() {
+        // This process's own working set: the game counts as fully resident
+        // on the smaller PC, other programs only in proportion (see `capped`).
+        let own_ws = crate::procmem::process_memory().0;
+        let [total, avail, page_total, page_avail] = capped(
+            status.ullTotalPhys,
+            status.ullAvailPhys,
+            status.ullTotalPageFile,
+            status.ullAvailPageFile,
+            cap,
+            own_ws,
+        );
+        status.ullTotalPhys = total;
+        status.ullAvailPhys = avail;
+        status.ullTotalPageFile = page_total;
+        status.ullAvailPageFile = page_avail;
+    }
+    Some(status)
+}
+
+/// The most RAM the PC is taken as having, in bytes (`VICTORY_HOST_RAM_MB=<n>`,
+/// 4096 at least; not given: what the system says). It lets what the layer
+/// does on a 16 GB PC be tried on a PC that has more. Read once.
+pub(crate) fn host_ram_cap() -> Option<u64> {
+    static CAP: OnceLock<Option<u64>> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let mb = std::env::var("VICTORY_HOST_RAM_MB").ok()?.trim().parse::<u64>().ok()?.max(4096);
+        let real_mb = physical_total_uncapped() / MIB;
+        let own_ws_mb = crate::procmem::process_memory().0 / MIB;
+        tracing::info!(
+            mb,
+            real_mb,
+            own_ws_mb,
+            "the PC's memory: no more than this is taken as its RAM (VICTORY_HOST_RAM_MB); free RAM is believed to be              cap - own working set - (other programs' use * cap / real RAM), so it follows this process's growth"
+        );
+        Some(mb * MIB)
+    })
+}
+
+/// The system's own figure for the PC's RAM, never capped (0 when it does
+/// not answer); for the log line of [`host_ram_cap`].
+fn physical_total_uncapped() -> u64 {
+    // SAFETY: the API initializes the fields of a correctly sized structure.
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 { 0 } else { status.ullTotalPhys }
+}
+
+/// The four figures of the system's memory status (RAM total, RAM free,
+/// commit limit, commit free) for a PC taken as having only `cap` bytes of
+/// RAM. A cap at or above the real RAM changes nothing; otherwise:
+/// - total RAM is `cap`;
+/// - free RAM models a smaller PC where this process (`own_ws`, its working
+///   set) is fully resident and every other program uses its share scaled
+///   to the smaller RAM: `cap - own_ws - others * cap / total`, never above
+///   what the PC really has free. Taking the whole PC's use off the cap (as
+///   an earlier version did) read 0 free from the first second on a big PC
+///   that is busy with other work, which is not the slow slide of a real
+///   16 GB PC that Windows pages out;
+/// - the commit figures fall by the bytes above the cap (to 0 at worst).
+pub(crate) fn capped(total: u64, avail: u64, page_total: u64, page_avail: u64, cap: u64, own_ws: u64) -> [u64; 4] {
+    let cut = total.saturating_sub(cap);
+    if cut == 0 {
+        return [total, avail, page_total, page_avail];
+    }
+    // Everything the PC uses that is not this process, scaled to the smaller RAM.
+    let others = total.saturating_sub(avail).saturating_sub(own_ws);
+    let others_scaled = (others as u128 * cap as u128 / total as u128) as u64;
+    let believed_free = cap.saturating_sub(own_ws).saturating_sub(others_scaled).min(avail);
+    [cap, believed_free, page_total.saturating_sub(cut), page_avail.saturating_sub(cut)]
 }
 
 /// The PC's physical memory in bytes, all of it and what is free now; for
@@ -183,9 +259,26 @@ static NEXT_COMMIT_SAMPLE: AtomicU64 = AtomicU64::new(0);
 static AVAILABLE_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);
 static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
 
+/// How long, in milliseconds, a refusal for want of memory holds work back.
+const REFUSAL_PAUSE_MS: u64 = 500;
+
+/// The moment (in `coarse_ms` terms) until which work waits after a
+/// resource was refused with `code`: `now` plus the pause for "out of
+/// memory" (`E_OUTOFMEMORY`), nothing for any other refusal. Pure, so a
+/// test can read it without touching the process-wide window.
+fn refusal_until(code: windows::core::HRESULT, now: u64) -> Option<u64> {
+    (code == windows::Win32::Foundation::E_OUTOFMEMORY).then(|| now.saturating_add(REFUSAL_PAUSE_MS))
+}
+
+/// A resource (texture, buffer, read-back buffer) was refused with `error`.
+/// For want of memory (`E_OUTOFMEMORY`) this opens a 500 ms window that
+/// [`upload_refused`] and its other readers see: texture uploads, the
+/// draw-time texture readying and slot service (draw.rs), and compile
+/// admission (compilemem.rs, as `just_failed` of `memguard::admit`) all
+/// wait. A PC with enough memory is never refused, so it sees nothing.
 pub(crate) fn allocation_error(error: &windows::core::Error) {
-    if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
-        RETRY_UPLOAD_AT.fetch_max(crate::host::coarse_ms().saturating_add(500), Ordering::Relaxed);
+    if let Some(until) = refusal_until(error.code(), crate::host::coarse_ms()) {
+        RETRY_UPLOAD_AT.fetch_max(until, Ordering::Relaxed);
     }
 }
 
@@ -293,7 +386,19 @@ pub(crate) fn limited_host_ram() -> bool {
 /// small: nothing is scaled then, as the launcher did before.
 pub(crate) fn small_host_ram() -> bool {
     static SMALL: OnceLock<bool> = OnceLock::new();
-    *SMALL.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys < 24 * GIB))
+    *SMALL.get_or_init(|| {
+        let small = memory_status().is_some_and(|s| s.ullTotalPhys < 24 * GIB);
+        if small {
+            // Said once, at the first decision that reads it: runs on PCs under
+            // the README's 32 GB ended out of memory after 2 to 10 minutes.
+            let mb = memory_status().map_or(0, |s| s.ullTotalPhys / MIB);
+            tracing::warn!(
+                mb,
+                "this PC has under 24 GB of RAM; the README asks for 32 GB; runs on 16 GB PCs have ended out of memory after 2 to 10 minutes (sizes that follow the PC's RAM are scaled down)"
+            );
+        }
+        small
+    })
 }
 
 /// The default of a switch whose size follows [`small_host_ram`]: the value
@@ -640,6 +745,37 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_refusal_for_memory_opens_the_pause() {
+        use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
+        // Another refusal leaves uploads, draws and compiles alone.
+        assert_eq!(refusal_until(E_INVALIDARG, 1_000), None);
+        // Out of memory holds them back for the pause.
+        assert_eq!(refusal_until(E_OUTOFMEMORY, 1_000), Some(1_000 + REFUSAL_PAUSE_MS));
+        assert_eq!(refusal_until(E_OUTOFMEMORY, u64::MAX), Some(u64::MAX));
+    }
+
+    #[test]
+    fn host_ram_cap_changes_only_what_is_above_it() {
+        const G: u64 = 1 << 30;
+        // No cut: a cap at the real RAM or above leaves every figure alone.
+        assert_eq!(capped(16 * G, 3 * G, 40 * G, 20 * G, 16 * G, 2 * G), [16 * G, 3 * G, 40 * G, 20 * G]);
+        assert_eq!(capped(16 * G, 3 * G, 40 * G, 20 * G, 64 * G, 2 * G), [16 * G, 3 * G, 40 * G, 20 * G]);
+        // A 64 GB PC with 40 GB free (24 GB used, 10 GB of it this process),
+        // taken as 16 GB: others 14 GB * 16/64 = 3.5 GB, so 16 - 10 - 3.5 = 2.5 GB free.
+        assert_eq!(
+            capped(64 * G, 40 * G, 90 * G, 60 * G, 16 * G, 10 * G),
+            [16 * G, 2 * G + G / 2, 42 * G, 12 * G]
+        );
+        // A process that has not grown yet leaves the small PC mostly free.
+        assert_eq!(capped(64 * G, 40 * G, 90 * G, 60 * G, 16 * G, 0), [16 * G, 16 * G - 6 * G, 42 * G, 12 * G]);
+        // A PC that is nearly full: 62 GB used by others, 15.5 GB of it on the small PC.
+        assert_eq!(capped(64 * G, 2 * G, 90 * G, 80 * G, 16 * G, 0), [16 * G, G / 2, 42 * G, 32 * G]);
+        // Nothing underflows: a working set above the cap, free smaller than the cut.
+        assert_eq!(capped(64 * G, 1, 10 * G, 0, 16 * G, 20 * G), [16 * G, 0, 0, 0]);
+        assert_eq!(capped(0, 0, 0, 0, 16 * G, 0), [0, 0, 0, 0]);
+    }
+
     use super::*;
 
     #[test]

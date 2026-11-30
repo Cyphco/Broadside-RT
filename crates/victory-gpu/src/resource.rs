@@ -3488,9 +3488,12 @@ pub(crate) static SLOT_EVICT: [std::sync::atomic::AtomicU64; 8] = [const { std::
 /// idle-looking textures (the last, their count), those it kept because a
 /// draw's table showed one of their slots within the idle time, and those
 /// it may not take because a slot shaders pick by index (or a dynamic one,
-/// or one no table showed lately) shows them.
+/// or one no table showed lately) shows them; then how many of them no slot
+/// of a shader-visible heap shows at all (eviction cannot take those), and
+/// of those how many another reference to the texture object holds (no sweep
+/// takes those either).
 #[cfg(windows)]
-pub(crate) static SLOT_STATE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+pub(crate) static SLOT_STATE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// A texture back within this time was a bad victim; one that came back
 /// is not a victim again for [`PROTECT_MS`].
@@ -3531,16 +3534,16 @@ fn eviction_delta(last: &mut [u64; 8], totals: [u64; 8]) -> [u64; 8] {
 /// line and [`SLOT_STATE`]; `None` when nothing was let go, put back to
 /// waiting, made again or given up.
 #[cfg(windows)]
-fn slot_evict_text(counts: [u64; 8], state: [u64; 4]) -> Option<String> {
+fn slot_evict_text(counts: [u64; 8], state: [u64; 6]) -> Option<String> {
     let [gone, bytes, waiting, back, soon, away, given_up, _] = counts;
     if gone + waiting + back + given_up == 0 {
         return None;
     }
-    let [on, kept, blocked, idle] = state;
+    let [on, kept, blocked, idle, unshown, held] = state;
     // Tenths of a second, summed over the textures made again.
     let away = if back == 0 { 0.0 } else { away as f64 / 10.0 / back as f64 };
     Some(format!(
-        "slot eviction since the last line (VICTORY_SLOT_EVICT=1): {gone} host copies of textures let go though slots showed them ({:.1} MB), {waiting} slots put back to waiting; {back} let go before and made again, {soon} of them within {} s (let go too soon), away {away:.1} s on average; {given_up} given up as a draw used the texture meanwhile. Evicting: {}; of the last {idle} idle-looking textures, {kept} kept as a draw's table showed them, {blocked} not to be taken (a slot shaders pick by index shows them)",
+        "slot eviction since the last line (VICTORY_SLOT_EVICT=1): {gone} host copies of textures let go though slots showed them ({:.1} MB), {waiting} slots put back to waiting; {back} let go before and made again, {soon} of them within {} s (let go too soon), away {away:.1} s on average; {given_up} given up as a draw used the texture meanwhile. Evicting: {}; of the last {idle} idle-looking textures, {kept} kept as a draw's table showed them, {blocked} not to be taken (a slot shaders pick by index shows them), {unshown} shown by no slot of a shader-visible heap ({held} of them held by another reference, which no sweep or eviction takes)",
         bytes as f64 / 1e6,
         FAST_BACK_MS / 1000,
         if on != 0 { "yes" } else { "no" },
@@ -3709,6 +3712,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     let all = textures();
     let mut copies = Vec::new();
     let mut raws = std::collections::HashMap::new();
+    let mut held = std::collections::HashSet::new();
     let protect_ms = if over_budget { 10_000 } else { PROTECT_MS };
     for &at in all.iter() {
         // SAFETY: as in `let_go_idle`.
@@ -3729,14 +3733,23 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
             && std::sync::Arc::strong_count(host) == 1
         {
             copies.push((at, stamp & 0xffff_ffff, host.bytes));
-            raws.insert(windows::core::Interface::as_raw(&host.texture) as usize, at);
+            let raw = windows::core::Interface::as_raw(&host.texture) as usize;
+            raws.insert(raw, at);
+            // Held by another reference (a list's keep, a view): no sweep takes
+            // it, and no slot of a heap need show it for that to be so.
+            if crate::host::references(&host.texture) > 1 {
+                held.insert(raw);
+            }
         }
     }
     drop(all);
     if copies.is_empty() {
         return (0, 0);
     }
-    let (slots, kept, blocked, cold) = crate::descriptor::evictable_slots(&raws, frame, cutoff);
+    let (slots, kept, blocked, cold, shown) = crate::descriptor::evictable_slots(&raws, frame, cutoff);
+    let (unshown, unshown_held) = unshown_counts(&raws, &shown, &held);
+    SLOT_STATE[5].store(unshown_held, Relaxed);
+    SLOT_STATE[4].store(unshown, Relaxed);
     SLOT_STATE[3].store(raws.len() as u64, Relaxed);
     SLOT_STATE[2].store(blocked, Relaxed);
     SLOT_STATE[1].store(kept, Relaxed);
@@ -3810,6 +3823,20 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         crate::host::trail(|| format!("sweep: {n} host copies let go with their slots under pressure ({} KiB)", bytes >> 10));
     }
     (n, bytes)
+}
+
+/// Of the idle-looking textures `raws` (keyed by their texture objects), how
+/// many no slot shows (not in `shown`), and of those how many another
+/// reference holds (in `held`): the textures [`slot_evict`] cannot take
+/// because no slot of a heap shows them.
+#[cfg(windows)]
+fn unshown_counts<V>(
+    raws: &std::collections::HashMap<usize, V>,
+    shown: &std::collections::HashSet<usize>,
+    held: &std::collections::HashSet<usize>,
+) -> (u64, u64) {
+    let unshown = raws.keys().filter(|raw| !shown.contains(raw));
+    unshown.fold((0, 0), |(all, kept), raw| (all + 1, kept + u64::from(held.contains(raw))))
 }
 
 /// Since the start: looks of [`let_go_idle`], their microseconds, and the
@@ -5478,9 +5505,9 @@ mod tests {
         assert_eq!(eviction_delta(&mut last, cumulative), cumulative);
         assert_eq!(eviction_delta(&mut last, cumulative), [0; 8]);
         assert_eq!(last, cumulative);
-        assert_eq!(slot_evict_text([0; 8], [1, 5, 2, 40]), None);
+        assert_eq!(slot_evict_text([0; 8], [1, 5, 2, 40, 9, 4]), None);
         // 50 tenths of a second away for the two made again.
-        let text = slot_evict_text([3, 12_000_000, 7, 2, 1, 50, 1, 0], [1, 5, 2, 40]).unwrap();
+        let text = slot_evict_text([3, 12_000_000, 7, 2, 1, 50, 1, 0], [1, 5, 2, 40, 9, 4]).unwrap();
         for part in [
             "3 host copies",
             "(12.0 MB)",
@@ -5493,11 +5520,29 @@ mod tests {
             "40 idle-looking",
             "5 kept",
             "2 not to be taken",
+            "9 shown by no slot",
+            "4 of them held by another reference",
         ] {
             assert!(text.contains(part), "{part:?} in {text:?}");
         }
         // Only made again, nothing let go this time: still told.
-        assert!(slot_evict_text([0, 0, 0, 1, 0, 30, 0, 0], [0, 0, 0, 0]).is_some_and(|t| t.contains("Evicting: no")));
+        assert!(slot_evict_text([0, 0, 0, 1, 0, 30, 0, 0], [0, 0, 0, 0, 0, 0]).is_some_and(|t| t.contains("Evicting: no")));
+    }
+
+    /// Textures no slot shows are counted apart from those a slot shows, and
+    /// of them those another reference holds.
+    #[cfg(windows)]
+    #[test]
+    fn textures_shown_by_no_slot_are_counted_with_those_held() {
+        use std::collections::{HashMap, HashSet};
+        let raws: HashMap<usize, u8> = (1..=6).map(|raw| (raw, 0)).collect();
+        // 1 and 2 are shown by a slot; 3, 4, 5 and 6 are not; 4 and 6 are held,
+        // as is 1 (shown, so not counted) and 99 (not idle-looking at all).
+        let shown: HashSet<usize> = [1, 2].into();
+        let held: HashSet<usize> = [1, 4, 6, 99].into();
+        assert_eq!(unshown_counts(&raws, &shown, &held), (4, 2));
+        assert_eq!(unshown_counts(&raws, &HashSet::new(), &HashSet::new()), (6, 0));
+        assert_eq!(unshown_counts(&HashMap::<usize, u8>::new(), &shown, &held), (0, 0));
     }
 
     #[cfg(windows)]

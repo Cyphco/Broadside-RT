@@ -4172,9 +4172,7 @@ impl State {
                     // counts the closes of the lists it owns, not this one):
                     // a list that did not close must not be submitted.
                     if let Err(e) = bake_list.close_result() {
-                        crate::host::fail(format_args!(
-                            "a host command list did not close ({e}): a command recorded into it was invalid"
-                        ));
+                        crate::host::fail(format_args!("{}", crate::host::close_failure_message(&e)));
                     }
                     gpu.execute_sync_internal(bake_list);
                     bake_list.reset();

@@ -147,15 +147,34 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
     (now >> 32).saturating_sub(moment >> 32) >= frames && tenths * 100 >= ms
 }
 
+/// What the log says when a host command list did not close: the driver's
+/// error, and, when it is "out of memory" (`0x8007000E`), that it is that
+/// and not a bad command. Only the head: [`close_failure_message`] appends the
+/// memory figures ([`out_of_memory_figures`]), the same ones a refused reset
+/// gives. A refusal for want of memory was reported as "a command recorded
+/// into it was invalid" in every 16 GB PC run that ended there.
+pub(crate) fn close_failure_text(error: &windows::core::Error) -> String {
+    if error.code() != windows::Win32::Foundation::E_OUTOFMEMORY {
+        return format!("a host command list did not close ({error}): a command recorded into it was invalid");
+    }
+    format!("a host command list did not close: the driver ran out of memory ({error})")
+}
+
+/// [`close_failure_text`] with, for a refusal for want of memory, the memory
+/// figures read now (free RAM and commit, both memory groups of the card).
+pub(crate) fn close_failure_message(error: &windows::core::Error) -> String {
+    let mut text = close_failure_text(error);
+    if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
+        out_of_memory_figures(&mut text);
+    }
+    text
+}
+
 /// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
 pub(crate) fn available_physical_ram() -> Option<u64> {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    // SAFETY: plain data the call fills in.
-    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    // SAFETY: a sized structure.
-    let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    ok.then_some(m.ullAvailPhys)
+    // Through the residency module's status, so `VICTORY_HOST_RAM_MB`
+    // (a PC taken as having less RAM) reaches every reader of free RAM.
+    crate::residency::memory_status().map(|m| m.ullAvailPhys)
 }
 
 /// How long host copies of textures the title fills must have been idle to
@@ -11035,9 +11054,7 @@ impl HostList {
                 quiet::failed();
                 return;
             }
-            fail(format_args!(
-                "a host command list did not close ({e}): a command recorded into it was invalid"
-            ));
+            fail(format_args!("{}", close_failure_message(&e)));
         }
     }
 
@@ -15095,6 +15112,7 @@ impl Host {
                 buffer
             }
             Err(e) => {
+                crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no read-back buffer");
                 None
             }
@@ -16213,11 +16231,14 @@ impl Meter {
             if crate::resource::slot_evict_on() {
                 let e = crate::resource::SLOT_EVICT.each_ref().map(|a| a.load(Ordering::Relaxed));
                 let s = crate::resource::SLOT_STATE.each_ref().map(|a| a.load(Ordering::Relaxed));
+                let kinds = crate::resource::KINDS.each_ref().map(|a| a.load(Ordering::Relaxed));
                 tracing::info!(
                     "textures let go with their slots under pressure (VICTORY_SLOT_EVICT), since the start: {} textures ({} MB), \
                      {} slots put back to waiting, {} made again ({} of them within 2 s, away {:.1} s on average), {} given up \
                      as a draw used them meanwhile; the last look: {}, of {} idle-looking textures {} kept as a table showed \
-                     them lately and {} not to be taken (a slot shaders pick by index shows them)",
+                     them lately and {} not to be taken (a slot shaders pick by index shows them); {} of the idle-looking ones are shown \
+                     by no slot of a shader-visible heap ({} of them held by another reference, which no sweep or eviction \
+                     takes); the sweep itself let go {} host copies ({} MB) since the start",
                     e[0],
                     e[1] >> 20,
                     e[2],
@@ -16228,7 +16249,12 @@ impl Meter {
                     if s[0] != 0 { "evicting" } else { "not evicting" },
                     s[3],
                     s[1],
-                    s[2]
+                    s[2],
+                    s[4],
+                    s[5],
+                    // (what the sweeps let go as idle, less what slot eviction did)
+                    kinds[2].saturating_sub(e[0]),
+                    kinds[3].saturating_sub(e[1]) >> 20
                 );
             }
             {
@@ -18299,6 +18325,9 @@ impl Host {
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
+                // A refusal for want of memory opens the shared 500 ms pause: texture uploads, the
+                // draw-time texture readying and compile admission all wait (see `allocation_error`).
+                crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no buffer in card memory the CPU maps");
                 None
             }
@@ -18377,6 +18406,7 @@ impl Host {
         match made {
             Ok(()) => buffer,
             Err(e) => {
+                crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no unordered-access buffer");
                 None
             }
@@ -18859,6 +18889,21 @@ mod trail {
 #[cfg(test)]
 mod spare {
     use super::{Spare, make_or_free_and_retry};
+
+    /// A list close refused for want of memory says so; any other refusal
+    /// keeps the old text. The figures come from `out_of_memory_figures`.
+    #[test]
+    fn a_close_refused_for_memory_is_not_called_an_invalid_command() {
+        use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
+        use windows::core::Error;
+        let oom = super::close_failure_text(&Error::from(E_OUTOFMEMORY));
+        assert!(oom.starts_with("a host command list did not close: the driver ran out of memory ("), "{oom}");
+        assert!(!oom.contains("was invalid"), "{oom}");
+        // Another error keeps the old wording.
+        let other = super::close_failure_text(&Error::from(E_INVALIDARG));
+        assert!(other.contains("a command recorded into it was invalid"), "{other}");
+        assert!(!other.contains("ran out of memory"), "{other}");
+    }
 
     /// Refused for want of memory, a buffer is asked again once memory was
     /// given back; not when none was, nor after another refusal (#944).
