@@ -396,11 +396,13 @@ pub enum SmallWhy {
 
 /// Whether a PC with `ram_mb` MB of RAM and a card with `card_mb` MB of its
 /// own memory is a small one, and why; `None`: not small. A figure that could
-/// not be read (0) says nothing about its side, so the other side decides and
-/// a PC that told nothing is not small: its defaults stay as they were.
+/// not be read (0) leaves the PC not small: its defaults stay as they were.
 pub fn small_pc(ram_mb: u64, card_mb: u64) -> Option<SmallWhy> {
-    let ram = ram_mb != 0 && ram_mb.saturating_mul(MIB) < SMALL_RAM;
-    let card = card_mb != 0 && card_mb.saturating_mul(MIB) < SMALL_CARD;
+    if ram_mb == 0 || card_mb == 0 {
+        return None;
+    }
+    let ram = ram_mb.saturating_mul(MIB) < SMALL_RAM;
+    let card = card_mb.saturating_mul(MIB) < SMALL_CARD;
     match (ram, card) {
         (true, true) => Some(SmallWhy::RamAndCard),
         (true, false) => Some(SmallWhy::Ram),
@@ -997,9 +999,9 @@ mod small_pc_tests {
         assert_eq!(small_pc(0, 0), None);
         assert_eq!(small_pc(0, 24_000), None);
         assert_eq!(small_pc(32_000, 0), None);
-        // The side that was read still counts.
-        assert_eq!(small_pc(16_000, 0), Some(SmallWhy::Ram));
-        assert_eq!(small_pc(0, 7_956), Some(SmallWhy::Card));
+        // The side that was read does not decide alone.
+        assert_eq!(small_pc(16_000, 0), None);
+        assert_eq!(small_pc(0, 7_956), None);
     }
 }
 
