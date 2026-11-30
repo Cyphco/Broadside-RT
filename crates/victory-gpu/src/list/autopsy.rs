@@ -940,7 +940,8 @@ mod tests {
         // Built in two parts so this test does not contain what it looks for.
         let wording = concat!("a command recorded into it ", "was invalid");
         assert!(!source.contains(wording));
-        assert!(source.contains("close_failure_message(&error)"));
+        // Also in two parts, for the same reason: the whole call line is what must be here.
+        assert!(source.contains(concat!("let plain = crate::host::", "close_failure_message(&error);")));
     }
 
     /// A call as `Front::put` writes it: the word `op | len << 16`, then the
