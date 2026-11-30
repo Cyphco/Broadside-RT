@@ -3181,31 +3181,38 @@ pub(crate) fn let_go_idle() {
                     && crate::host::references(&host.texture) == 1
             });
             if idle {
-                let pressure_gone = if host_idle.is_some() {
-                    let Backing::Address(address) = r.backing else {
-                        return None;
-                    };
-                    if !r.host.placed.load(Relaxed) || crate::texture::host_wrote(at) {
-                        return None;
-                    }
-                    let Some(size) = texture_layout(&r.desc)
-                        .and_then(|layout| layout_footprint(&r.desc, &layout))
-                        .and_then(|footprint| usize::try_from(footprint.size).ok())
-                    else {
-                        return None;
-                    };
-                    let Some(reading) = crate::watch::title_memory_reading_now() else {
-                        return None;
-                    };
-                    if !crate::texture::wholly_unmapped(address as usize, size, &reading) {
-                        return None;
-                    }
-                    // Detach before the remap guard goes away. The guard is
-                    // released before taking the staging lock.
-                    made.take()
-                } else {
-                    None
-                };
+                // Only the sweep for the PC's memory (`unmapped_only`) must
+                // show the copy is for title memory that is no longer mapped;
+                // with the card's rule running (the card past its line, the
+                // PC's memory tight or not), an idle copy that nothing else
+                // refers to goes whatever its title memory does.
+                let may_go = idle_may_go(
+                    unmapped_only,
+                    matches!(r.backing, Backing::Address(_)),
+                    r.host.placed.load(Relaxed),
+                    crate::texture::host_wrote(at),
+                    || {
+                        let Backing::Address(address) = r.backing else {
+                            return false;
+                        };
+                        let Some(size) = texture_layout(&r.desc)
+                            .and_then(|layout| layout_footprint(&r.desc, &layout))
+                            .and_then(|footprint| usize::try_from(footprint.size).ok())
+                        else {
+                            return false;
+                        };
+                        let Some(reading) = crate::watch::title_memory_reading_now() else {
+                            return false;
+                        };
+                        crate::texture::wholly_unmapped(address as usize, size, &reading)
+                    },
+                );
+                if !may_go {
+                    return None;
+                }
+                // Detach before the remap guard goes away. The guard is
+                // released before taking the staging lock.
+                let pressure_gone = if unmapped_only { made.take() } else { None };
                 // Under the lock: the next use must not find the staging
                 // state of the texture let go (it says "uploaded").
                 // Kept, to be retired with the host copy (see the caller).
@@ -3451,6 +3458,19 @@ fn walk_table<T>(
         }
     }
     (looked, cursor)
+}
+
+/// Whether an idle host copy whose references are all gone may be let go by
+/// the sweep. The card's rule (`unmapped_only` false) lets every such copy go,
+/// mapped or not. The sweep for the PC's memory (`unmapped_only`) takes only
+/// a copy of address-backed title memory that is placed, was not written by
+/// the host, and is wholly unmapped (`wholly_unmapped`, read only when the
+/// cheaper conditions hold: it queries the system).
+fn idle_may_go(
+    unmapped_only: bool, address_backed: bool, placed: bool, host_wrote: bool,
+    wholly_unmapped: impl FnOnce() -> bool,
+) -> bool {
+    !unmapped_only || (address_backed && placed && !host_wrote && wholly_unmapped())
 }
 
 /// Decides `(idle_ms, most, unmapped_only)` for [`let_go_idle`].
@@ -7651,6 +7671,31 @@ float4 lit() : SV_Target { return 1.0; }
         // Both card (VICTORY_TEXTURE_KEEP=0/1 short idle_ms) and host pressured: card eviction wins.
         assert_eq!(idle_sweep_policy(Some(1_000), (5_000, u64::MAX)), (5_000, u64::MAX, false));
         assert_eq!(idle_sweep_policy(Some(5_000), (1_000, u64::MAX)), (1_000, u64::MAX, false));
+    }
+
+    /// With the card's rule running, an idle copy that nothing else refers to
+    /// goes even when its title memory is mapped (no proof is even read); with
+    /// the sweep for the PC's memory every old condition still holds.
+    #[test]
+    fn the_cards_rule_lets_an_idle_mapped_texture_go_under_memory_pressure() {
+        // Under memory pressure and past the card's line the policy is not unmapped-only.
+        let (_, _, unmapped_only) = idle_sweep_policy(Some(1_000), (0, 256 << 20));
+        assert!(!unmapped_only);
+        let mapped = || panic!("the card's rule needs no unmapped proof");
+        assert!(idle_may_go(unmapped_only, true, true, false, mapped));
+        // Not address-backed, not placed, even written by the host: it goes.
+        assert!(idle_may_go(unmapped_only, false, false, true, mapped));
+
+        // The sweep for the PC's memory alone: all four must hold.
+        let (_, _, unmapped_only) = idle_sweep_policy(Some(1_000), (600_000, u64::MAX));
+        assert!(unmapped_only);
+        assert!(idle_may_go(unmapped_only, true, true, false, || true));
+        assert!(!idle_may_go(unmapped_only, true, true, false, || false), "still mapped");
+        assert!(!idle_may_go(unmapped_only, false, true, false, || true), "not address-backed");
+        assert!(!idle_may_go(unmapped_only, true, false, false, || true), "not placed");
+        assert!(!idle_may_go(unmapped_only, true, true, true, || true), "written by the host");
+        // The system is not asked when a cheaper condition already refuses.
+        assert!(!idle_may_go(unmapped_only, true, false, false, mapped));
     }
 
     #[test]
