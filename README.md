@@ -75,7 +75,7 @@ Enter starts with the recommended settings, or with your last ones. **C** walks 
    says so at the top of the picture.
 8. **Frame cap:** none, 30, 60, 120, 144 or any.
 9. **Interface on ultrawide screens:** kept 16:9 in the middle, or stretched.
-10. **Speed:** fast (recommended), plain (only the sampler tables, none of the fast switches), or fast with the title's own ray tracing (experimental, 14-17 fps at 2560x1440 on an RTX 5090 with its card stamps on; the switch alone is still to be measured).
+10. **Speed:** fast (recommended), plain (only the sampler tables, none of the fast switches), or fast with the title's own ray tracing: emulated (experimental, 14-17 fps at 2560x1440 on an RTX 5090 with its card stamps on; the switch alone is still to be measured), guided or bound only on the RTX cores (experimental), or native on the RTX cores (the RTX cores trace every ray and the game decides each triangle) or native with the card's triangle (the RTX cores trace every ray and the card decides each triangle).
 
 The choices are remembered; `PLAY.cmd last` starts with no questions. What the F1 menu saved for these (picture,
 console, DLSS, Ray Reconstruction, frame generation, frame cap, window, Reflex, HDR, HDR paper white, interface,
@@ -144,7 +144,7 @@ ever created on this PC, which takes much longer.
 - **32:9 and HDR10.** The display mode is patched wider, so the camera, culling and motion vectors are made for
   the wide picture; the interface stays 16:9 in the middle. The upload memory that crashed 32:9 runs is fixed.
 - **NVIDIA Reflex.** Low latency mode is on by itself whenever frame generation is on, which takes back much of the delay generated frames add. The launcher turns it on with boost by default.
-- **Ray tracing (experimental).** The title's own builder calls are interposed (`VICTORY_RT_NATIVE=1`) and its
+- **Ray tracing (emulated, guided and bound only: experimental).** The title's own builder calls are interposed (`VICTORY_RT_NATIVE=1`) and its
   structures are built and traced in place on the card. It reaches the world and keeps going at 14-17 fps at
   2560x1440 on an RTX 5090 (59.4-70.9 ms a frame against 39.0 without it, measured with the card stamps of
   `VICTORY_BVH_STATS=1` on, against an off run that drew fewer draws; the switch alone is still to be measured);
@@ -163,6 +163,9 @@ ever created on this PC, which takes much longer.
   the title's own walk still runs after the card's hit.
   Next: compacted sizes known on the CPU at the call (the race behind the lost accesses), from a builder of our own;
   then DLSS Ray Reconstruction. Shadow rays on RayQuery would save at most about 1.6 ms a frame.
+  The native modes (launcher choices 7 and 2) trace every ray on the RTX cores: in native the title still decides
+  each triangle, in native with the card's triangle the card decides. Measured, their card time is the same as the
+  emulated walk's.
   Details: `docs/fork-ray-tracing.md`.
 
 ## How the frame pipeline was rebuilt

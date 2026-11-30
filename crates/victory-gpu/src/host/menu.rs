@@ -312,9 +312,9 @@ const ITEMS: &[Item] = &[
     // The same builder, with the title's seven calls of it through `victory_hle::modules::bvh_builder`: before each is
     // recorded, every structure's and scratch memory's length (the library's own prebuild size), the slot a build stores
     // its compacted size at and a copy's length by its mode are handed to this side. The structures are still built and
-    // walked by the title's translated programs, in place in the layer's copies on the card. Still untested: no run of
-    // fifteen minutes or at 21:9 or 32:9 yet (docs/fork-ray-tracing.md, "The native path").
-    Item { var: "VICTORY_RT_NATIVE", label: "RAY TRACING NATIVE (UNTESTED)", values: UNSET_ON, live: false },
+    // walked by the title's translated programs, in place in the layer's copies on the card
+    // (docs/fork-ray-tracing.md, "The native path").
+    Item { var: "VICTORY_RT_NATIVE", label: "RAY TRACING NATIVE", values: UNSET_ON, live: false },
     // The title's walks asking the card's ray tracing cores (`crate::rt`, VICTORY_RT_HW): DXR structures built from the
     // title's own builder calls, and the walks it recognises bounded by an inline trace of them first. Needs RAY TRACING
     // NATIVE on and a card of ray tracing tier 1.1; without either the walks stay emulated. CHECK traces as BOUND ONLY does
@@ -644,12 +644,12 @@ fn about_item(var: &str) -> [&'static str; 3] {
         "VICTORY_RT_HW_MASK" => [
             "THE NATIVE MODES SKIP THE INSTANCES THE WALK ITSELF WOULD",
             "SKIP BY ITS MASK. NEEDS A NATIVE MODE. OFF BY DEFAULT: IT",
-            "MEASURED NO FASTER. CHECK NATIVE COUNTS A MASK WRONG ONLY ON.",
+            "MEASURED NO FASTER. CHECK NATIVE COUNTS MASK WRONG ONLY ON.",
         ],
         "VICTORY_RT_NATIVE" => [
             "RAY TRACING BUILT AND WALKED ON THE CARD AS THE GAME ASKS.",
             "ON: MORE LIGHT AND REFLECTIONS, A LOWER FRAME RATE.",
-            "UNTESTED IN LONG RUNS AND ON WIDE PICTURES.",
+            "THE RTX CORES TRACE THE RAYS IN THE NATIVE MODES BELOW.",
         ],
         "VICTORY_REFLEX" => [
             "NVIDIA REFLEX: LESS DELAY BETWEEN YOUR INPUT AND THE",

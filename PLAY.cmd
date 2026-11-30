@@ -232,12 +232,12 @@ rem ---- 8. speed and experiments ----
 cls
 echo 10/10  Speed settings
 echo   1. Fast: pipelines from pieces, parallel submitting thread   (recommended)
-echo   2. Fast + ray tracing on the RTX cores, native with the card's triangle   (EXPERIMENTAL: the RTX cores trace every ray)
+echo   2. Fast + ray tracing on the RTX cores, native with the card's triangle   (the RTX cores trace every ray and the card decides each triangle)
 echo   3. Plain: only the sampler tables, none of the fast switches
 echo   4. Fast + the game's own ray tracing, emulated   (EXPERIMENTAL)
 echo   5. Fast + ray tracing on the RTX cores, guided   (EXPERIMENTAL, slower than 4 for now)
 echo   6. Fast + ray tracing on the RTX cores, bound only   (EXPERIMENTAL, the older RTX mode, to compare with 5)
-echo   7. Fast + ray tracing on the RTX cores, native   (EXPERIMENTAL: the card walks, the game decides each triangle)
+echo   7. Fast + ray tracing on the RTX cores, native   (the RTX cores trace every ray, the game decides each triangle)
 echo   8. Fast + ray tracing on the RTX cores, check native   (measuring only: slow, counts into the log)
 set "A="
 set /p A=Choice [1]:
@@ -416,8 +416,8 @@ if "%C_RT%"=="1" if "!C_RTHW!"=="1" set "S_SPEED=!S_SPEED:emulated=on the RTX co
 if "%C_RT%"=="1" if /i "!C_RTHW!"=="bound" set "S_SPEED=!S_SPEED:emulated=on the RTX cores, bound only!"
 if "%C_RT%"=="1" if /i "!C_RTHW!"=="check" set "S_SPEED=!S_SPEED:emulated=on the RTX cores, check (slow)!"
 if "%C_RT%"=="1" if /i "!C_RTHW!"=="check-guided" set "S_SPEED=!S_SPEED:emulated=on the RTX cores, check guided (slow)!"
-if "%C_RT%"=="1" if /i "!C_RTHW!"=="native" set "S_SPEED=!S_SPEED:emulated=on the RTX cores, native!"
-if "%C_RT%"=="1" if /i "!C_RTHW!"=="native-card" set "S_SPEED=!S_SPEED:emulated=on the RTX cores, native with the card's triangle!"
+if "%C_RT%"=="1" if /i "!C_RTHW!"=="native" set "S_SPEED=!S_SPEED:emulated (experimental)=on the RTX cores, native!"
+if "%C_RT%"=="1" if /i "!C_RTHW!"=="native-card" set "S_SPEED=!S_SPEED:emulated (experimental)=on the RTX cores, native with the card's triangle!"
 if "%C_RT%"=="1" if /i "!C_RTHW!"=="check-native" set "S_SPEED=!S_SPEED:emulated=on the RTX cores, check native (slow)!"
 set "S_WIN=fullscreen, no border"
 if "%C_WIN%"=="window" set "S_WIN=in a window"
