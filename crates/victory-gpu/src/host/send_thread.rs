@@ -318,7 +318,7 @@ fn worker() {
         IDLE.notify_all();
         match outcome {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
+            Ok(Err(e)) => fail_error(format_args!("a submission sent ahead could not be followed by a signal"), &e),
             Err(_) => fail(format_args!("the thread that sends submissions panicked")),
         }
     }
