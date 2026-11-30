@@ -68,6 +68,9 @@ pub use victory_gpu::replay;
 pub use victory_gpu::pipeline::known as known_pipelines;
 #[cfg(windows)]
 pub use victory_gpu::heap_hooks;
+/// What the PC has: its RAM and whether it is a small one (`victory rig`).
+#[cfg(windows)]
+pub use victory_gpu::residency;
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;

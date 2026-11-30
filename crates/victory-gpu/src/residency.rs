@@ -375,6 +375,46 @@ pub(crate) fn limited_host_ram() -> bool {
     *LIMITED.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
 }
 
+/// RAM below which a PC is a small one (24 GiB): [`small_host_ram`]'s line,
+/// and the launcher's for the profile it starts a PC on ([`small_pc`]).
+pub const SMALL_RAM: u64 = 24 * GIB;
+
+/// Memory of its own below which a card is a small one (9 GiB): the 8 GB
+/// cards report about 7,956 MB, the 12 GB ones about 11,997 MB.
+pub const SMALL_CARD: u64 = 9 * GIB;
+
+/// What makes a PC small ([`small_pc`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SmallWhy {
+    /// Under [`SMALL_RAM`] of RAM.
+    Ram,
+    /// A card with under [`SMALL_CARD`] of its own memory.
+    Card,
+    /// Both.
+    RamAndCard,
+}
+
+/// Whether a PC with `ram_mb` MB of RAM and a card with `card_mb` MB of its
+/// own memory is a small one, and why; `None`: not small. A figure that could
+/// not be read (0) says nothing about its side, so the other side decides and
+/// a PC that told nothing is not small: its defaults stay as they were.
+pub fn small_pc(ram_mb: u64, card_mb: u64) -> Option<SmallWhy> {
+    let ram = ram_mb != 0 && ram_mb.saturating_mul(MIB) < SMALL_RAM;
+    let card = card_mb != 0 && card_mb.saturating_mul(MIB) < SMALL_CARD;
+    match (ram, card) {
+        (true, true) => Some(SmallWhy::RamAndCard),
+        (true, false) => Some(SmallWhy::Ram),
+        (false, true) => Some(SmallWhy::Card),
+        (false, false) => None,
+    }
+}
+
+/// The PC's RAM in MB as the layer sees it (0 when Windows does not say);
+/// for the launcher's question ([`small_pc`]).
+pub fn physical_total_mb() -> u64 {
+    physical_memory().map_or(0, |(total, _)| total / MIB)
+}
+
 /// PCs with under 24 GiB of RAM. Windows lets a card share at most half the
 /// RAM, and the L0 caches of ours — the pools of upload and shared buffers,
 /// the submission send spares, the buffers made ahead — add up past what is
@@ -387,7 +427,7 @@ pub(crate) fn limited_host_ram() -> bool {
 pub(crate) fn small_host_ram() -> bool {
     static SMALL: OnceLock<bool> = OnceLock::new();
     *SMALL.get_or_init(|| {
-        let small = memory_status().is_some_and(|s| s.ullTotalPhys < 24 * GIB);
+        let small = memory_status().is_some_and(|s| s.ullTotalPhys < SMALL_RAM);
         if small {
             // Said once, at the first decision that reads it: runs on PCs under
             // the README's 32 GB ended out of memory after 2 to 10 minutes.
@@ -923,6 +963,43 @@ mod tests {
         // bigger machines.
         assert_eq!(scaled_default_with(true, None, 128, 1024), 128);
         assert_eq!(scaled_default_with(false, None, 128, 1024), 1024);
+    }
+}
+
+#[cfg(test)]
+mod small_pc_tests {
+    use super::*;
+
+    #[test]
+    fn small_ram_and_card_make_a_small_pc() {
+        assert_eq!(small_pc(16_011, 7_956), Some(SmallWhy::RamAndCard));
+        assert_eq!(small_pc(32_000, 7_956), Some(SmallWhy::Card));
+        assert_eq!(small_pc(16_000, 24_000), Some(SmallWhy::Ram));
+    }
+
+    #[test]
+    fn roomy_pcs_are_not_small() {
+        assert_eq!(small_pc(32_189, 11_997), None);
+        assert_eq!(small_pc(65_000, 32_000), None);
+    }
+
+    #[test]
+    fn the_lines_are_the_ones_of_small_host_ram() {
+        // Just under and at each line.
+        assert_eq!(small_pc(SMALL_RAM / MIB - 1, 24_000), Some(SmallWhy::Ram));
+        assert_eq!(small_pc(SMALL_RAM / MIB, 24_000), None);
+        assert_eq!(small_pc(32_000, SMALL_CARD / MIB - 1), Some(SmallWhy::Card));
+        assert_eq!(small_pc(32_000, SMALL_CARD / MIB), None);
+    }
+
+    #[test]
+    fn a_figure_not_read_leaves_the_defaults() {
+        assert_eq!(small_pc(0, 0), None);
+        assert_eq!(small_pc(0, 24_000), None);
+        assert_eq!(small_pc(32_000, 0), None);
+        // The side that was read still counts.
+        assert_eq!(small_pc(16_000, 0), Some(SmallWhy::Ram));
+        assert_eq!(small_pc(0, 7_956), Some(SmallWhy::Card));
     }
 }
 
