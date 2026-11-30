@@ -232,7 +232,7 @@ rem ---- 8. speed and experiments ----
 cls
 echo 10/10  Speed settings
 echo   1. Fast: pipelines from pieces, parallel submitting thread   (recommended)
-echo   2. Fast + ray tracing on the RTX cores, native with the card's triangle   (the RTX cores trace every ray and the card decides each triangle)
+echo   2. Fast + ray tracing on the RTX cores, native with the card's triangle   (as 7, but the card decides each triangle)
 echo   3. Plain: only the sampler tables, none of the fast switches
 echo   4. Fast + the game's own ray tracing, emulated   (EXPERIMENTAL)
 echo   5. Fast + ray tracing on the RTX cores, guided   (EXPERIMENTAL, slower than 4 for now)

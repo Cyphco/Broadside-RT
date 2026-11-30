@@ -463,7 +463,7 @@ the walk's own instance mask where one is recognised. In `native` and
 traces every instance and counts what the mask would have hidden
 (`MASK_WRONG`; "The native walk", "The mask"). Any other mode drops the word.
 The F1 menu has the three native values (above) and its own row for the mask,
-`RAY TRACING NATIVE: WALK MASK`; PLAY.cmd options 6 to 8 set the three modes.
+`RAY TRACING NATIVE: WALK MASK`; PLAY.cmd options 7, 2 and 8 set the three modes (native, native-card, check-native).
 
 BOUND and CHECK are pinned byte for byte by the lowering tests
 (`hw_walks_tests.rs`: `bound_alone_is_the_walk_first_shipped_byte_for_byte`,

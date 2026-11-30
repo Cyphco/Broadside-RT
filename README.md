@@ -157,7 +157,7 @@ ever created on this PC, which takes much longer.
   title's own walk starting just short of the card's nearest hit. `VICTORY_RT_HW=bound` (BOUND ONLY) is that bound
   alone, as ON first shipped, kept to measure ON against; `check` and `check-guided` (CHECK, CHECK GUIDED) count the
   bound's and the guided walk's answers against the title's whole walk. Built, not yet measured in the game. The
-  launcher's ray tracing choice (speed screen) starts emulated (3); 4 is the RTX cores (ON) and 5 is BOUND ONLY, both
+  launcher's ray tracing choice (speed screen) starts emulated (4); 5 is the RTX cores (ON, guided) and 6 is BOUND ONLY, both
   opt-in. The title's compressed meshes are now decoded for the RTX cores, so the world's scenes are built whole on
   them, but ON is still slower than emulated in the world (13.8 against 17.7 fps over six minutes on an RTX 5090):
   the title's own walk still runs after the card's hit.

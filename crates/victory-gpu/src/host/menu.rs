@@ -1191,7 +1191,10 @@ impl Menu {
             .iter()
             .map(|i| {
                 let v = get(i.var);
-                if i.var == "VICTORY_VEHICLE_AUTO_CENTER" && v != "1" {
+                // The in-between build saved OFF as "0"; unset is OFF now, so show it as unset.
+                if (i.var == "VICTORY_VEHICLE_AUTO_CENTER" && v != "1")
+                    || (i.var == "VICTORY_RT_HW_MASK" && v == "0")
+                {
                     String::new()
                 } else {
                     v
