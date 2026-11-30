@@ -62,11 +62,72 @@ pub(crate) fn probe_level() -> u8 {
     *LEVEL.get_or_init(|| std::env::var("VICTORY_INPLACE_PROBE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
+/// Memory architecture reported by the D3D12 device.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UmaKind {
+    Discrete,
+    Uma,
+    CacheCoherentUma,
+}
+
+/// Queries whether `device` shares system memory with the CPU (`UMA` /
+/// `CacheCoherentUMA`), cached once per run.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn device_uma_kind(device: &ID3D12Device) -> UmaKind {
+    static KIND: std::sync::OnceLock<UmaKind> = std::sync::OnceLock::new();
+    *KIND.get_or_init(|| {
+        let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE::default();
+        // SAFETY: `arch` is a plain D3D12 feature struct of `size_of_val(&arch)` bytes.
+        let ok = unsafe {
+            device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_ARCHITECTURE,
+                    (&raw mut arch).cast(),
+                    size_of_val(&arch) as u32,
+                )
+                .is_ok()
+        };
+        let kind = if !ok || !arch.UMA.as_bool() {
+            UmaKind::Discrete
+        } else if arch.CacheCoherentUMA.as_bool() {
+            UmaKind::CacheCoherentUma
+        } else {
+            UmaKind::Uma
+        };
+        tracing::info!(
+            ?kind,
+            ok,
+            uma = arch.UMA.as_bool(),
+            cache_coherent_uma = arch.CacheCoherentUMA.as_bool(),
+            "D3D12 device architecture queried for VICTORY_INPLACE"
+        );
+        kind
+    })
+}
+
+/// Resolves `VICTORY_INPLACE` (`spec`) against a device's [`UmaKind`]:
+/// `"auto"` (case-insensitive trimmed) selects `1` on UMA / APU devices and
+/// `0` on discrete cards; explicit values preserve [`level`]'s parsing.
+pub(crate) fn resolve_level(spec: Option<&str>, uma: UmaKind) -> u8 {
+    let Some(trimmed) = spec.map(str::trim) else {
+        return 0;
+    };
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return match uma {
+            UmaKind::Uma | UmaKind::CacheCoherentUma => 1,
+            UmaKind::Discrete => 0,
+        };
+    }
+    trimmed.parse().ok().unwrap_or(0)
+}
+
 /// `VICTORY_INPLACE`: 0 (unset) off. 1: a window of title memory outside
 /// buffers that lies in private memory committed whole is not copied: a
 /// part of the title's allocation is opened as a host heap and the window
 /// is a buffer placed over it ([`place_for`]). 2: title buffers too,
-/// except the big ones in the card's memory.
+/// except the big ones in the card's memory. `auto`: 1 on UMA / APU
+/// devices, 0 on discrete cards (resolved via [`effective_level`]).
 ///
 /// What stage 1 covers is private memory (`XMemVirtualAlloc`'s). View
 /// memory (the page pool) is turned down here: its section is made
@@ -81,12 +142,32 @@ pub(crate) fn probe_level() -> u8 {
 ///
 /// shortcut: while a window is in place the title cannot decommit, free
 /// or protect its pages (the call fails with error 87; the probe shows
-/// it). The title's heaps are allocated once and kept, and nothing of the
-/// kind was seen; [`title_memory_freeing`] is there for the runtime to
-/// call before such a call once it takes them over.
+/// it). [`title_memory_freeing`] lets go of them and runs the registered
+/// drain hook before such a call proceeds.
 pub(crate) fn level() -> u8 {
     static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *LEVEL.get_or_init(|| std::env::var("VICTORY_INPLACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+    *LEVEL.get_or_init(|| resolve_level(std::env::var("VICTORY_INPLACE").ok().as_deref(), UmaKind::Discrete))
+}
+
+/// `VICTORY_INPLACE` resolved against `device`'s architecture
+/// (`VICTORY_INPLACE=auto` enables stage 1 on UMA / APU devices).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn effective_level(device: &ID3D12Device) -> u8 {
+    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        let raw = std::env::var("VICTORY_INPLACE").ok();
+        let auto = raw.as_deref().is_some_and(|v| v.trim().eq_ignore_ascii_case("auto"));
+        let uma = if auto {
+            device_uma_kind(device)
+        } else {
+            UmaKind::Discrete
+        };
+        let resolved = resolve_level(raw.as_deref(), uma);
+        if auto {
+            tracing::info!(level = resolved, ?uma, "VICTORY_INPLACE=auto resolved");
+        }
+        resolved
+    })
 }
 
 /// The most title memory in place at once, in bytes
@@ -188,19 +269,58 @@ pub(crate) fn holds_any() -> bool {
     STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) != 0 || crate::port::holds_any()
 }
 
+static DRAIN_HOOK: std::sync::Mutex<Option<fn()>> = std::sync::Mutex::new(None);
+
+/// Registers the host drain callback invoked when [`title_memory_freeing`]
+/// releases one or more in-place entries so in-flight command lists settle
+/// and retired heaps drop before the caller's `VirtualFree` / `VirtualProtect`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn register_drain_hook(f: fn()) {
+    *DRAIN_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
+}
+
+fn invoke_drain_hook() {
+    let hook = *DRAIN_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(drain) = hook {
+        drain();
+    }
+}
+
+fn align_64k_range(at: usize, len: usize) -> Option<(usize, usize)> {
+    if len == 0 {
+        return None;
+    }
+    let start = at & !(K64 - 1);
+    let end = at.saturating_add(len).checked_next_multiple_of(K64).unwrap_or(usize::MAX);
+    let bytes = end.saturating_sub(start);
+    (bytes != 0).then_some((start, bytes))
+}
+
 /// Title memory `[at, at + len)` is about to show something else, or the
-/// title is about to decommit, free or protect it: what is in place there
-/// is let go (the tables forget it; its heap goes when the last list and
-/// slot that hold it do). Called for memory the runtime maps anew, and
-/// before the title's own `VirtualFree` (`crate::watch::title_memory_freed`).
+/// title is about to decommit, free or protect it: what is in place over
+/// any of its 64 KiB pages is let go (the tables forget it, and if any
+/// in-place entries were retired the registered drain hook runs after
+/// releasing locks so retired heaps drop before the OS call). Called for
+/// memory the runtime maps anew, and before the title's own `VirtualFree`
+/// / `VirtualProtect` (`crate::watch::title_memory_freed`).
 pub fn title_memory_freeing(at: usize, len: usize) {
+    let Some((start, bytes)) = align_64k_range(at, len) else {
+        return;
+    };
+    title_memory_freeing_with(start, bytes, crate::shadow::in_place_let_go);
+}
+
+fn title_memory_freeing_with(at: usize, len: usize, let_go: impl FnOnce(u64, u64) -> u64) {
     // Renderer port 1's regions there: no longer what the title shows.
     crate::port::forget(at, len);
     if STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) == 0 {
         return;
     }
-    let gone = crate::shadow::in_place_let_go(at as u64, len as u64);
+    let gone = let_go(at as u64, len as u64);
     STATS[7].fetch_add(gone, Ordering::Relaxed);
+    if gone > 0 {
+        invoke_drain_hook();
+    }
 }
 
 /// The line of what is in place, every ten seconds while [`level`] is on.
@@ -1734,5 +1854,91 @@ pub(crate) mod tests {
             views_gone(view as usize, 3 * K64);
             mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
         }
+    }
+
+    #[test]
+    fn resolve_level_handles_auto_and_explicit_specs() {
+        for uma in [UmaKind::Discrete, UmaKind::Uma, UmaKind::CacheCoherentUma] {
+            assert_eq!(resolve_level(None, uma), 0);
+            assert_eq!(resolve_level(Some("0"), uma), 0);
+            assert_eq!(resolve_level(Some("1"), uma), 1);
+            assert_eq!(resolve_level(Some(" 2 "), uma), 2);
+            assert_eq!(resolve_level(Some(""), uma), 0);
+            assert_eq!(resolve_level(Some("invalid"), uma), 0);
+            assert_eq!(resolve_level(Some("-1"), uma), 0);
+        }
+        assert_eq!(resolve_level(Some("auto"), UmaKind::Discrete), 0);
+        assert_eq!(resolve_level(Some("AUTO"), UmaKind::Discrete), 0);
+        assert_eq!(resolve_level(Some("  Auto "), UmaKind::Uma), 1);
+        assert_eq!(resolve_level(Some("auto"), UmaKind::CacheCoherentUma), 1);
+        assert_eq!(resolve_level(Some("AUTO"), UmaKind::CacheCoherentUma), 1);
+    }
+
+    #[test]
+    fn title_memory_freeing_invokes_drain_hook_only_when_entries_released() {
+        use std::sync::atomic::AtomicUsize;
+
+        static TEST_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        static DRAINS: AtomicUsize = AtomicUsize::new(0);
+
+        struct HookGuard(Option<fn()>);
+        impl Drop for HookGuard {
+            fn drop(&mut self) {
+                *DRAIN_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = self.0;
+            }
+        }
+
+        fn count_drain() {
+            DRAINS.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let _turn = TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = *DRAIN_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = HookGuard(prev);
+        DRAINS.store(0, Ordering::Relaxed);
+        register_drain_hook(count_drain);
+
+        // Fast-path when holds_any() is false: skips let_go and drain hook.
+        assert!(!holds_any());
+        title_memory_freeing(0x1000_0000, K64);
+        assert_eq!(DRAINS.load(Ordering::Relaxed), 0);
+
+        // With an active in-place entry: gone == 0 skips drain hook.
+        counted(true, K64 as u64);
+        struct CountGuard;
+        impl Drop for CountGuard {
+            fn drop(&mut self) {
+                gone(true, K64 as u64);
+            }
+        }
+        let _counted = CountGuard;
+        assert!(holds_any());
+        title_memory_freeing_with(0x1000_0000, K64, |_, _| 0);
+        assert_eq!(DRAINS.load(Ordering::Relaxed), 0);
+
+        // When in-place entries are released (gone > 0): drain hook runs once.
+        title_memory_freeing_with(0x1000_0000, K64, |_, _| 2);
+        assert_eq!(DRAINS.load(Ordering::Relaxed), 1);
+
+        // Unaligned sub-page range aligns outward to full 64 KiB heap pages.
+        let mut seen = (0u64, 0u64);
+        let (start, bytes) = align_64k_range(0x2000_8000, 0x1000).expect("non-empty range");
+        title_memory_freeing_with(start, bytes, |a, l| {
+            seen = (a, l);
+            1
+        });
+        assert_eq!(seen, (0x2000_0000, K64 as u64));
+        assert_eq!(DRAINS.load(Ordering::Relaxed), 2);
+        assert_eq!(align_64k_range(0x2000_8000, 0), None);
+    }
+
+    #[test]
+    fn warp_device_uma_kind_and_effective_level() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = warp() else { return };
+        let kind = device_uma_kind(&device);
+        assert!(matches!(kind, UmaKind::Discrete | UmaKind::Uma | UmaKind::CacheCoherentUma));
+        // Unless VICTORY_INPLACE is set externally, effective_level matches level().
+        assert_eq!(effective_level(&device), resolve_level(std::env::var("VICTORY_INPLACE").ok().as_deref(), kind));
     }
 }
