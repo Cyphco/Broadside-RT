@@ -48,6 +48,17 @@ rem the game's own ray tracing, emulated (VICTORY_RT_NATIVE); the RTX cores' mod
 set "C_RT=0"
 set "C_UI=band"
 set "C_WIN=full"
+rem the marks of the console question: the recommended one follows the PC
+set "R_CON=1"
+set "R_TX=(default: the full-detail profile)"
+set "R_TS=(only for weaker cards: 1280x720 inside, much softer)"
+rem a first start (no saved choices, not "last"): victory.exe says whether this is a small PC (under
+rem 24 GB of RAM or a card under 9 GB of its own memory), and on one the default is the Series S
+rem profile. An older victory.exe says nothing.
+set "RIG_ASKED="
+set "RIG_SMALL=0"
+set "RIG_NOTE="
+if not exist "%LAST%" if /i not "%~1"=="last" call :rig_defaults
 if exist "%LAST%" call "%LAST%"
 rem what was changed in the F1 menu since goes over the last choices, so its
 rem "SAVED. APPLIES AT THE NEXT START" holds through this launcher too
@@ -64,6 +75,11 @@ echo ============================================================
 echo   VIctory-NVIDIA-RT   AMD and Intel cards
 echo ============================================================
 call :show
+if defined RIG_NOTE (
+  echo.
+  echo   Detected: !RIG_RAM! MB of RAM, !RIG_CARD! with !RIG_CARDMB! MB of its own.
+  echo   Picked because !RIG_WHY!: Series S profile. C changes it.
+)
 echo.
 echo   Enter  start with these
 echo   C      change them
@@ -109,12 +125,14 @@ set "C_WIN=full"
 if "%A%"=="2" set "C_WIN=window"
 
 rem ---- 3. console profile ----
+call :rig_marks
 cls
 echo 3/8  Console profile
-echo   1. Series X   (default: the full-detail profile)
-echo   2. Series S   (only for weaker cards: 1280x720 inside, much softer)
+echo   1. Series X   %R_TX%
+echo   2. Series S   %R_TS%
 set "A="
-set /p A=Choice [1]:
+set /p A=Choice [%R_CON%]:
+if "%A%"=="" set "A=%R_CON%"
 set "C_CONSOLE=x"
 if "%A%"=="2" set "C_CONSOLE=s"
 
@@ -378,6 +396,56 @@ echo   HDR10           !S_HDR!
 echo   Frame cap       !S_FPS!
 echo   Wide interface  !S_UI!
 echo   Speed           !S_SPEED!
+exit /b 0
+
+:rig_ask
+rem Asks victory.exe what this PC is (victory rig prints NAME=value lines), once for a run. The
+rem lines go through a file, so that a path with a bracket in it cannot break a command line.
+rem An older victory.exe, or a call that fails, leaves RIG_SMALL at 0 and nothing is said.
+if defined RIG_ASKED exit /b 0
+set "RIG_ASKED=1"
+set "RIG_SMALL=0"
+set "RIG_RAM="
+set "RIG_CARD="
+set "RIG_CARDMB="
+set "RIG_WHY="
+set "RIG_F=%TEMP%\victory-rig-%RANDOM%.txt"
+"%VX%" rig > "%RIG_F%" 2>nul
+if exist "%RIG_F%" (
+  for /f "usebackq tokens=1,* delims==" %%A in ("%RIG_F%") do (
+    set "F_K=%%A"
+    set "F_V=%%B"
+    call :rig_one
+  )
+  del "%RIG_F%" >nul 2>nul
+)
+if not defined RIG_CARD set "RIG_CARD=card not read"
+exit /b 0
+
+:rig_one
+rem Only the names victory rig prints are taken, each compared whole and never run; the
+rem value is used with !...! only, so a quote, & or ) in it cannot break a line.
+if /i "!F_K!"=="RAM_MB" set "RIG_RAM=!F_V!"
+if /i "!F_K!"=="CARD_NAME" set "RIG_CARD=!F_V!"
+if /i "!F_K!"=="CARD_MB" set "RIG_CARDMB=!F_V!"
+if /i "!F_K!"=="WHY" set "RIG_WHY=!F_V!"
+if /i "!F_K!"=="SMALL" if "!F_V!"=="1" set "RIG_SMALL=1"
+exit /b 0
+
+:rig_defaults
+call :rig_ask
+if not "!RIG_SMALL!"=="1" exit /b 0
+set "C_CONSOLE=s"
+set "RIG_NOTE=1"
+exit /b 0
+
+:rig_marks
+rem on a small PC the Series S profile is the recommended answer
+call :rig_ask
+if not "!RIG_SMALL!"=="1" exit /b 0
+set "R_CON=2"
+set "R_TX=(the full-detail profile)"
+set "R_TS=(recommended for this PC: 1280x720 inside, much softer)"
 exit /b 0
 
 :win10

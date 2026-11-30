@@ -54,6 +54,20 @@ set "C_UI=band"
 set "C_WIN=full"
 set "C_REFLEX=boost"
 set "DO_PC="
+rem the marks of the console and frame generation questions: the recommended one follows the PC
+set "R_CON=1"
+set "R_TX=(default: the full-detail profile)"
+set "R_TS=(only for weaker cards: 1280x720 inside, much softer)"
+set "R_FGN=1"
+set "R_F1=(switch it on in the F1 menu while playing; recommended)"
+set "R_F7=(a little more memory for textures)"
+rem a first start (no saved choices; not "last", not the precompile): victory.exe says whether
+rem this is a small PC (under 24 GB of RAM or a card under 9 GB of its own memory), and on one the
+rem defaults are the Series S profile and no frame generation. An older victory.exe says nothing.
+set "RIG_ASKED="
+set "RIG_SMALL=0"
+set "RIG_NOTE="
+if not exist "%LAST%" if /i not "%~1"=="last" if /i not "%~1"=="precompile" call :rig_defaults
 if exist "%LAST%" call "%LAST%"
 rem what was changed in the F1 menu since goes over the last choices, so its
 rem "SAVED. APPLIES AT THE NEXT START" holds through this launcher too
@@ -71,6 +85,11 @@ echo ============================================================
 echo   VIctory-NVIDIA-RT
 echo ============================================================
 call :show
+if defined RIG_NOTE (
+  echo.
+  echo   Detected: !RIG_RAM! MB of RAM, !RIG_CARD! with !RIG_CARDMB! MB of its own.
+  echo   Picked because !RIG_WHY!: Series S profile, frame generation not loaded. C changes them.
+)
 echo.
 echo   Enter  start with these
 echo   C      change them
@@ -118,12 +137,14 @@ set "C_WIN=full"
 if "%A%"=="2" set "C_WIN=window"
 
 rem ---- 3. console profile ----
+call :rig_marks
 cls
 echo 3/10  Console profile
-echo   1. Series X   (default: the full-detail profile)
-echo   2. Series S   (only for weaker cards: 1280x720 inside, much softer)
+echo   1. Series X   %R_TX%
+echo   2. Series S   %R_TS%
 set "A="
-set /p A=Choice [1]:
+set /p A=Choice [%R_CON%]:
+if "%A%"=="" set "A=%R_CON%"
 set "C_CONSOLE=x"
 if "%A%"=="2" set "C_CONSOLE=s"
 
@@ -160,15 +181,16 @@ if "%A%"=="2" set "C_RR=0"
 rem ---- 4. frame generation ----
 cls
 echo 5/10  Frame generation   (needs DLSS on; by DLSS on RTX 40 and later, 3x-6x on an RTX 50; by AMD FSR 3, 2x, on other cards)
-echo   1. Ready, off   (switch it on in the F1 menu while playing; recommended)
+echo   1. Ready, off   %R_F1%
 echo   2. 2x
 echo   3. 3x
 echo   4. 4x
 echo   5. 5x
 echo   6. 6x
-echo   7. Not loaded at all   (a little more memory for textures)
+echo   7. Not loaded at all   %R_F7%
 set "A="
-set /p A=Choice [1]:
+set /p A=Choice [%R_FGN%]:
+if "%A%"=="" set "A=%R_FGN%"
 set "C_FG=ready"
 if "%A%"=="2" set "C_FG=2"
 if "%A%"=="3" set "C_FG=3"
@@ -463,6 +485,60 @@ echo.
 "%VX%" precompile !ARGS!
 if not "!errorlevel!"=="0" echo The precompile did not finish. What it did is kept; the game starts anyway.
 goto :eof
+
+:rig_ask
+rem Asks victory.exe what this PC is (victory rig prints NAME=value lines), once for a run. The
+rem lines go through a file, so that a path with a bracket in it cannot break a command line.
+rem An older victory.exe, or a call that fails, leaves RIG_SMALL at 0 and nothing is said.
+if defined RIG_ASKED exit /b 0
+set "RIG_ASKED=1"
+set "RIG_SMALL=0"
+set "RIG_RAM="
+set "RIG_CARD="
+set "RIG_CARDMB="
+set "RIG_WHY="
+set "RIG_F=%TEMP%\victory-rig-%RANDOM%.txt"
+"%VX%" rig > "%RIG_F%" 2>nul
+if exist "%RIG_F%" (
+  for /f "usebackq tokens=1,* delims==" %%A in ("%RIG_F%") do (
+    set "F_K=%%A"
+    set "F_V=%%B"
+    call :rig_one
+  )
+  del "%RIG_F%" >nul 2>nul
+)
+if not defined RIG_CARD set "RIG_CARD=card not read"
+exit /b 0
+
+:rig_one
+rem Only the names victory rig prints are taken, each compared whole and never run; the
+rem value is used with !...! only, so a quote, & or ) in it cannot break a line.
+if /i "!F_K!"=="RAM_MB" set "RIG_RAM=!F_V!"
+if /i "!F_K!"=="CARD_NAME" set "RIG_CARD=!F_V!"
+if /i "!F_K!"=="CARD_MB" set "RIG_CARDMB=!F_V!"
+if /i "!F_K!"=="WHY" set "RIG_WHY=!F_V!"
+if /i "!F_K!"=="SMALL" if "!F_V!"=="1" set "RIG_SMALL=1"
+exit /b 0
+
+:rig_defaults
+call :rig_ask
+if not "!RIG_SMALL!"=="1" exit /b 0
+set "C_CONSOLE=s"
+set "C_FG=none"
+set "RIG_NOTE=1"
+exit /b 0
+
+:rig_marks
+rem on a small PC the Series S profile and no frame generation are the recommended answers
+call :rig_ask
+if not "!RIG_SMALL!"=="1" exit /b 0
+set "R_CON=2"
+set "R_TX=(the full-detail profile)"
+set "R_TS=(recommended for this PC: 1280x720 inside, much softer)"
+set "R_FGN=7"
+set "R_F1=(switch it on in the F1 menu while playing)"
+set "R_F7=(a little more memory for textures; recommended for this PC)"
+exit /b 0
 
 :win10
 rem victory.exe asks Windows for the runtime in D3D12 by itself, so the
