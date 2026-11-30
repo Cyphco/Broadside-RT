@@ -127,6 +127,13 @@ pub(crate) struct Shadow {
     /// null, `card.staging` is [`CardCpu::Absent`], and no old step may reach it.
     /// Decided when the copy is made ([`image_wanted`]) and never changes.
     imaged: bool,
+    /// True if initial creation tried [`card_for`] and was refused a card copy.
+    card_refused: bool,
+    /// Frame and [`FREED_EPOCH`] of the last promotion check/attempt (`VICTORY_CARD_PROMOTE`).
+    last_promote_frame: AtomicU64,
+    last_promote_epoch: AtomicU64,
+    /// Serializes concurrent promotion attempts on this `Shadow`.
+    promoting: std::sync::atomic::AtomicBool,
 }
 
 /// From crossducking/RAZDA4A-XEN 76b58130 via vix0e0e/VIctory-LITE e66dcc25
@@ -790,6 +797,228 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     buffer
 }
 
+/// Whether previously refused title buffer copies retry getting a card copy when
+/// accessed (`VICTORY_CARD_PROMOTE=1`; off by default).
+fn promote_on() -> bool {
+    crate::asked_for!("VICTORY_CARD_PROMOTE")
+}
+
+/// Bumped whenever [`let_go_idle`] (or a non-window VRAM copy drop) frees VRAM
+/// card copies or mapped windows, waking refused buffers ahead of their frame
+/// cooldown.
+static FREED_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Minimum frames between promotion retries on the same refused buffer when
+/// [`FREED_EPOCH`] has not advanced.
+const PROMOTE_COOLDOWN_FRAMES: u64 = 120;
+
+/// Per-frame byte cap for promotion retries (`32 MiB/frame`) once the first
+/// candidate in that frame is attempted.
+const PROMOTE_BYTES_PER_FRAME: u64 = 32 << 20;
+
+/// `(frame, bytes_attempted_in_frame)` for [`try_promote_card`].
+static PROMOTE_FRAME_BUDGET: Mutex<(u64, u64)> = Mutex::new((0, 0));
+
+/// Promotion retry counters logged and cleared in [`back_line`]:
+/// `[attempts, successes, promoted_bytes]`.
+static PROMOTE_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Pure decision helper for whether a previously refused buffer should retry
+/// card promotion on `now_frame`.
+fn should_retry_card_promotion(
+    now_frame: u64,
+    last_try_frame: u64,
+    freed_epoch: u64,
+    last_freed_epoch: u64,
+    promoted_this_frame: u64,
+    size: u64,
+    budget_ok: bool,
+) -> bool {
+    if !budget_ok || size == 0 {
+        return false;
+    }
+    if promoted_this_frame > 0 && promoted_this_frame.saturating_add(size) > PROMOTE_BYTES_PER_FRAME {
+        return false;
+    }
+    let epoch_advanced = freed_epoch != last_freed_epoch;
+    let cooldown_elapsed = now_frame.saturating_sub(last_try_frame) >= PROMOTE_COOLDOWN_FRAMES;
+    epoch_advanced || cooldown_elapsed
+}
+
+/// Lock-free pre-check matching [`card_room_for`]'s limits before allocating a
+/// D3D12 resource for promotion.
+fn promote_budget_ok(size: u64) -> bool {
+    let (least, most) = card_limits();
+    if !card_copy_size_allowed(size, least) {
+        return false;
+    }
+    if CARD_BYTES[0].load(Ordering::Relaxed).saturating_add(size) > most {
+        return false;
+    }
+    let Some(host) = host() else {
+        return false;
+    };
+    if !host.card_ready() {
+        return false;
+    }
+    let hundredths = if card_room_kept_on() { 97 } else { 80 };
+    if let Some([budget, used, ..]) = host.video_memory()
+        && used.saturating_add(size) > budget / 100 * hundredths
+    {
+        return false;
+    }
+    true
+}
+
+/// Attempts to promote a previously refused `Shadow` in `BUFFERS` to a card
+/// copy by replacing its `BUFFERS` entry with a new `Shadow` that owns a
+/// `uav_buffer` on the card and keeps `old.buffer` as its CPU staging side.
+///
+/// Must be called with NO global locks held (`card_room_for` allocates D3D12
+/// resources). Only promotes when `old` is exclusively held by `BUFFERS` +
+/// the caller (`Arc::strong_count == 2`), has no pending/landing GPU writes,
+/// and (if shaders have ever written it) has no descriptor slots holding
+/// `old.buffer`.
+fn try_promote_card(old: &Arc<Shadow>) -> Option<Arc<Shadow>> {
+    if !promote_on()
+        || !cards()
+        || !old.card_refused
+        || old.window
+        || old.card.is_some()
+        || old.place.is_some()
+        || old.mapped
+        || old.imaged
+    {
+        return None;
+    }
+    let size = old.len.next_multiple_of(1 << 16);
+    if !card_copy_size_allowed(size, card_limits().0) {
+        return None;
+    }
+    if old.writes_pending()
+        || old.landing.load(Ordering::Acquire)
+        || Arc::strong_count(old) != 2
+        || (old.written.load(Ordering::Relaxed) && crate::host::references(&old.buffer) != 1)
+    {
+        return None;
+    }
+    let now_frame = crate::frame::current();
+    let freed_epoch = FREED_EPOCH.load(Ordering::Acquire);
+    let last_frame = old.last_promote_frame.load(Ordering::Relaxed);
+    let last_epoch = old.last_promote_epoch.load(Ordering::Relaxed);
+    if freed_epoch == last_epoch && now_frame.saturating_sub(last_frame) < PROMOTE_COOLDOWN_FRAMES {
+        return None;
+    }
+    if old.promoting.swap(true, Ordering::AcqRel) {
+        return None;
+    }
+    struct PromoteGuard<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for PromoteGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let _guard = PromoteGuard(&old.promoting);
+
+    let last_frame = old.last_promote_frame.load(Ordering::Relaxed);
+    let last_epoch = old.last_promote_epoch.load(Ordering::Relaxed);
+    {
+        let budget = PROMOTE_FRAME_BUDGET.lock().unwrap_or_else(|e| e.into_inner());
+        let promoted_this_frame = if budget.0 == now_frame { budget.1 } else { 0 };
+        if promoted_this_frame > 0 && promoted_this_frame.saturating_add(size) > PROMOTE_BYTES_PER_FRAME {
+            return None;
+        }
+    }
+    let budget_ok = promote_budget_ok(size);
+    old.last_promote_frame.store(now_frame, Ordering::Relaxed);
+    old.last_promote_epoch.store(freed_epoch, Ordering::Relaxed);
+    {
+        let mut budget = PROMOTE_FRAME_BUDGET.lock().unwrap_or_else(|e| e.into_inner());
+        let promoted_this_frame = if budget.0 == now_frame { budget.1 } else { 0 };
+        if !should_retry_card_promotion(
+            now_frame,
+            last_frame,
+            freed_epoch,
+            last_epoch,
+            promoted_this_frame,
+            size,
+            budget_ok,
+        ) {
+            return None;
+        }
+        budget.0 = now_frame;
+        budget.1 = promoted_this_frame.saturating_add(size);
+    }
+
+    PROMOTE_STATS[0].fetch_add(1, Ordering::Relaxed);
+    // No locks are held across `card_room_for` / `host.uav_buffer`.
+    let on_card = card_room_for(size)?;
+    let (start, len) = (old.start, old.len);
+    crate::host::name(&on_card, || format!("title buffer {start:#x}+{len:#x} on the card"));
+    // SAFETY: `on_card` is a live D3D12 buffer resource.
+    let gpu = unsafe { on_card.GetGPUVirtualAddress() };
+    let mut shadow = Shadow::new(on_card, old.data, gpu, start, len);
+    shadow.wc.store(old.wc.load(Ordering::Relaxed), Ordering::Relaxed);
+    shadow.written.store(old.written.load(Ordering::Relaxed), Ordering::Relaxed);
+    shadow.card = Some(Card {
+        staging: CardCpu::Shared(old.buffer.clone()),
+        before: std::sync::OnceLock::new(),
+        before_lock: Mutex::new(()),
+        dirty: Mutex::default(),
+        sent: Mutex::default(),
+        touched: Default::default(),
+        me: std::sync::OnceLock::new(),
+        size,
+        arena: Arena::No,
+        twins: std::sync::OnceLock::new(),
+        twins_fresh: std::sync::atomic::AtomicBool::new(true),
+    });
+    for (to, from) in [
+        (&shadow.used, &old.used),
+        (&shadow.asked[0], &old.asked[0]),
+        (&shadow.asked[1], &old.asked[1]),
+        (&shadow.unsized_asks, &old.unsized_asks),
+    ] {
+        to.store(from.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+    shadow.frames.store(old.frames.load(Ordering::Relaxed), Ordering::Relaxed);
+    let new_shadow = Arc::new(shadow);
+    let swapped = {
+        let mut map = buffers();
+        let entry = map
+            .range_mut(..=(start, usize::MAX))
+            .rev()
+            .take(64)
+            .find(|(_, e)| e.shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, old)))
+            .map(|(_, e)| e);
+        if let Some(entry) = entry
+            && Arc::strong_count(old) == 2
+            && !old.writes_pending()
+            && !old.landing.load(Ordering::Acquire)
+            && (!old.written.load(Ordering::Relaxed) || crate::host::references(&old.buffer) == 1)
+        {
+            entry.shadow = Some(new_shadow.clone());
+            true
+        } else {
+            false
+        }
+    };
+    if !swapped {
+        drop(new_shadow);
+        return None;
+    }
+    carded(&new_shadow);
+    PROMOTE_STATS[1].fetch_add(1, Ordering::Relaxed);
+    PROMOTE_STATS[2].fetch_add(size, Ordering::Relaxed);
+    tracing::info!(
+        start = format_args!("{start:#x}"),
+        len,
+        size_mb = size >> 20,
+        "promoted previously refused title buffer to card memory"
+    );
+    Some(new_shadow)
+}
+
 /// The most bytes of windows outside buffers whose copies go to the card's
 /// memory (`VICTORY_CARD_WINDOWS_MB`; 0, the default, none).
 ///
@@ -956,25 +1185,75 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
 ///
 /// Windows go there while a fifth of the card's budget is free, as with
 /// [`window_room_for`], which this comes before.
+/// Auto-sized ReBAR window budget in MiB (`25%` of local DXGI VRAM budget,
+/// clamped to `512..=4096` MiB) when `VICTORY_BAR_AUTO=1` and
+/// `host.mapped_card_memory()` (`bar_supported`) is true.
+fn auto_window_mapped_mb(local_budget_bytes: Option<u64>, bar_supported: bool) -> u64 {
+    if !bar_supported {
+        return 0;
+    }
+    let Some(budget_mb) = local_budget_bytes.map(|b| b >> 20).filter(|&mb| mb > 0) else {
+        return 0;
+    };
+    (budget_mb / 4).clamp(512, 4096)
+}
+
+/// Resolves the ReBAR window budget in MiB from an optional explicit
+/// `VICTORY_WINDOWS_BAR_MB`, `VICTORY_BAR_AUTO`, adapter support, and legacy
+/// small-host defaults. Explicit values (including `0`) always win.
+fn resolve_window_mapped_mb(
+    explicit_mb: Option<u64>,
+    bar_auto: bool,
+    local_budget_bytes: Option<u64>,
+    bar_supported: bool,
+    shared_is_small: bool,
+    small_host_ram: bool,
+) -> u64 {
+    if let Some(mb) = explicit_mb {
+        return mb;
+    }
+    if bar_auto {
+        return auto_window_mapped_mb(local_budget_bytes, bar_supported);
+    }
+    if shared_is_small {
+        4096
+    } else if small_host_ram {
+        3072
+    } else {
+        0
+    }
+}
+
 fn window_mapped_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        // Unset: 4096 when the shared budget is small and card memory can be
-        // mapped; else 3072 on a small host, by itself: Windows lets a card
-        // share at most half the RAM, and the windows filled that on a 16 GB
-        // PC (RTX 3060) about a minute into the world: `0x8007000E` on a host
-        // command list, then a driver fault (issue #1520; PR #6, the
-        // launcher's auto of 85a529b, lost when the script became a shim).
+        // Unset: with `VICTORY_BAR_AUTO=1` and `GPU_UPLOAD` support, 25% of
+        // local DXGI VRAM budget clamped to 512..=4096 MiB; otherwise 4096
+        // when the shared budget is small or 3072 on a small host (issue #1520).
         // An explicit `VICTORY_WINDOWS_BAR_MB` (0 included) decides as before.
-        // Bigger machines keep it off, as before.
-        let unset = if crate::residency::shared_is_small() {
-            4096
-        } else if crate::residency::small_host_ram() {
-            3072
-        } else {
-            0
-        };
-        std::env::var("VICTORY_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(unset) << 20
+        let explicit = std::env::var("VICTORY_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let auto = bar_auto();
+        let host = host();
+        let bar_supported = host.is_some_and(|h| h.mapped_card_memory());
+        let budget = host.and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
+        let mb = resolve_window_mapped_mb(
+            explicit,
+            auto,
+            budget,
+            bar_supported,
+            crate::residency::shared_is_small(),
+            crate::residency::small_host_ram(),
+        );
+        if explicit.is_some() || mb > 0 {
+            tracing::info!(
+                window_mapped_mb = mb,
+                asked = explicit.is_some(),
+                bar_auto = auto,
+                bar_supported,
+                "card memory mapped for windows"
+            );
+        }
+        mb << 20
     })
 }
 
@@ -3556,6 +3835,15 @@ static BACK_CLASS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 /// where the card does the search (`VICTORY_CARD_BUFFERS_MIN_MB`); a
 /// window outside buffers cannot as the code stands.
 pub(crate) fn back_line(frames: f64) {
+    let promote: [u64; 3] = std::array::from_fn(|i| PROMOTE_STATS[i].swap(0, Ordering::Relaxed));
+    if promote[0] + promote[1] > 0 {
+        tracing::info!(
+            "refused card buffer promotion retries in the last interval (VICTORY_CARD_PROMOTE=1): {} attempts, {} promoted ({:.1} MiB)",
+            promote[0],
+            promote[1],
+            promote[2] as f64 / (1 << 20) as f64,
+        );
+    }
     let c: Vec<f64> = BACK_CLASS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     if c.iter().all(|&v| v == 0.0) {
         return;
@@ -4525,22 +4813,42 @@ pub(crate) static WC_LEFT: AtomicU64 = AtomicU64::new(0);
 /// fifth of the budget is free; the PC's memory of the CPU's side is saved.
 /// Copies already made, or turned down for room, keep their two sides or
 /// stay in the PC's memory.
+/// Whether single-sided `D3D12_HEAP_TYPE_GPU_UPLOAD` (ReBAR) auto mode is
+/// enabled (`VICTORY_BAR_AUTO=1`, off by default) when `VICTORY_WC_BAR` /
+/// `VICTORY_WINDOWS_BAR_MB` are unset and the adapter supports `GPU_UPLOAD`.
+fn bar_auto() -> bool {
+    crate::asked_for!("VICTORY_BAR_AUTO")
+}
+
+/// Resolves the `wc_bar` mode string when `VICTORY_WC_BAR` may be unset and
+/// `VICTORY_BAR_AUTO=1` is active. Explicit values (including `"0"`) win.
+fn resolve_wc_bar_mode(explicit: Option<&str>, bar_auto: bool) -> Option<&str> {
+    explicit.or_else(|| bar_auto.then_some("auto"))
+}
+
 fn wc_bar(len: u64, on_card: bool) -> bool {
     // The switch is read once; the size is the copy's own.
     static MODE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    let mode = MODE.get_or_init(|| std::env::var("VICTORY_WC_BAR").ok());
-    wc_bar_allowed(mode.as_deref(), wc_no_back_cutoff(), len, on_card)
+    let mode = MODE.get_or_init(|| {
+        let explicit = std::env::var("VICTORY_WC_BAR").ok();
+        resolve_wc_bar_mode(explicit.as_deref(), bar_auto()).map(str::to_owned)
+    });
+    let bar_supported = host().is_some_and(|h| h.mapped_card_memory());
+    wc_bar_allowed(mode.as_deref(), wc_no_back_cutoff(), len, on_card, bar_supported)
 }
 
 /// [`wc_bar`]'s answer for a copy of `len` bytes, with the switch's value
-/// `mode`, the write-back cutoff `cutoff` ([`wc_no_back_cutoff`]) and
-/// whether the copy would get a side in the card's memory (`on_card`).
-fn wc_bar_allowed(mode: Option<&str>, cutoff: Option<u64>, len: u64, on_card: bool) -> bool {
+/// `mode`, the write-back cutoff `cutoff` ([`wc_no_back_cutoff`]), whether the
+/// copy would get a side in the card's memory (`on_card`), and whether the
+/// adapter supports `D3D12_HEAP_TYPE_GPU_UPLOAD` (`bar_supported`).
+fn wc_bar_allowed(mode: Option<&str>, cutoff: Option<u64>, len: u64, on_card: bool, bar_supported: bool) -> bool {
     match mode {
         // Only where the write-back is skipped anyway: `gpu_writes` keeps it
         // for a copy past the cutoff that has no card side, so such a copy
         // is not mapped either.
         Some("1") => on_card && cutoff.is_some_and(|min| len >= min),
+        // Auto mode behaves like `1` when the adapter supports `GPU_UPLOAD`.
+        Some("auto") => bar_supported && on_card && cutoff.is_some_and(|min| len >= min),
         // Every size, the write-back of small copies lost with it.
         Some("2") => true,
         _ => false,
@@ -5195,6 +5503,7 @@ impl Drop for Shadow {
             KEPT_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         }
         let window = self.window;
+        let freed_vram = self.mapped || self.card.as_ref().is_some_and(|c| c.arena != Arena::Spilled);
         if self.mapped && window {
             WINDOW_MAPPED_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         } else if self.mapped {
@@ -5222,6 +5531,11 @@ impl Drop for Shadow {
                     IMAGE_COPIES[2].fetch_sub(2 * self.len, Ordering::Relaxed);
                 }
             }
+        }
+        // Non-window VRAM releases (e.g., unregistered title buffers) also wake
+        // refused-buffer promotion retries; windows are bumped in `let_go_idle`.
+        if freed_vram && !window {
+            FREED_EPOCH.fetch_add(1, Ordering::Release);
         }
     }
 }
@@ -5954,12 +6268,19 @@ pub(crate) fn let_go_idle() {
             format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
         });
     }
+    let mut freed_vram = false;
     for shadow in gone {
+        if shadow.card.as_ref().is_some_and(|c| c.arena != Arena::Spilled) || shadow.mapped {
+            freed_vram = true;
+        }
         LET_GO[0].fetch_add(1, Ordering::Relaxed);
         LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
         // Nothing names it: freed at once if no submission is in the air,
         // else when every one running now has finished.
         crate::host::retire(shadow);
+    }
+    if freed_vram {
+        FREED_EPOCH.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -6315,6 +6636,10 @@ impl Shadow {
             before_me: Mutex::default(),
             taken_over: Default::default(),
             imaged: false,
+            card_refused: false,
+            last_promote_frame: AtomicU64::new(0),
+            last_promote_epoch: AtomicU64::new(0),
+            promoting: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -9156,6 +9481,12 @@ pub(crate) fn peek_overlapping(address: u64, len: u64) -> Vec<Arc<Shadow>> {
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
+        if shadow.card_refused && promote_on()
+            && let Some(promoted) = try_promote_card(&shadow)
+        {
+            remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), &promoted);
+            return Some(promoted);
+        }
         return Some(shadow);
     }
     let end = address.checked_add(len.max(1))?;
@@ -9164,6 +9495,17 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
             // The copy is made already (nearly always).
             Some((_, Entry { shadow: Some(shadow), .. })) => {
+                if shadow.card_refused && promote_on() {
+                    let shadow = shadow.clone();
+                    drop(map);
+                    if let Some(promoted) = try_promote_card(&shadow) {
+                        if quick {
+                            remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), &promoted);
+                        }
+                        return Some(promoted);
+                    }
+                    return Some(shadow);
+                }
                 if quick {
                     // (Nobody changes the map while this lock is held.)
                     remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
@@ -9278,6 +9620,11 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
         shadow.card = card;
         shadow.imaged = imaged;
+        if shadow.card.is_none() && big && size < 1 << 30 && !imaged {
+            shadow.card_refused = true;
+            *shadow.last_promote_frame.get_mut() = crate::frame::current();
+            *shadow.last_promote_epoch.get_mut() = FREED_EPOCH.load(Ordering::Relaxed);
+        }
         if imaged {
             image_counted(len);
         }
@@ -9551,10 +9898,17 @@ fn let_go_taken_over() {
         TAKEN_OVER_N.store(map.len() as u64, Ordering::Relaxed);
         gone
     };
+    let mut freed_vram = false;
     for shadow in gone {
+        if shadow.card.as_ref().is_some_and(|c| c.arena != Arena::Spilled) || shadow.mapped {
+            freed_vram = true;
+        }
         LET_GO[0].fetch_add(1, Ordering::Relaxed);
         LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
         crate::host::retire(shadow);
+    }
+    if freed_vram {
+        FREED_EPOCH.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -10476,26 +10830,49 @@ pub(crate) fn exact_line(frames: f64) {
 
 #[cfg(test)]
 mod write_combined_tests {
-    use super::{is_write_combined, title_memory_write_combined, wc_bar_allowed, write_combined_freed};
+    use super::{
+        is_write_combined, resolve_wc_bar_mode, title_memory_write_combined, wc_bar_allowed,
+        write_combined_freed,
+    };
 
     /// `VICTORY_WC_BAR=1` maps only copies at or past the write-back cutoff
     /// that would get a card side, and none while the write-back is kept for
-    /// all; `2` maps every size; unset or any other value maps none.
+    /// all; `auto` behaves like `1` when `bar_supported` is true; `2` maps
+    /// every size; unset or any other value maps none.
     #[test]
     fn bar_obeys_write_back_policy_unless_legacy_mode_is_selected() {
         let min = 1 << 20;
-        assert!(!wc_bar_allowed(None, Some(min), min, true));
-        assert!(!wc_bar_allowed(Some("0"), Some(min), min, true));
-        assert!(!wc_bar_allowed(Some("1"), None, min, true));
-        assert!(!wc_bar_allowed(Some("1"), Some(min), min - 1, true));
-        assert!(wc_bar_allowed(Some("1"), Some(min), min, true));
-        assert!(wc_bar_allowed(Some("1"), Some(0), 4, true));
-        // Past the cutoff but without a card side: `gpu_writes` keeps the
-        // write-back for it, so it is not mapped.
-        assert!(!wc_bar_allowed(Some("1"), Some(min), min, false));
-        assert!(!wc_bar_allowed(Some("1"), Some(0), 4, false));
-        assert!(wc_bar_allowed(Some("2"), None, 4, false));
-        assert!(wc_bar_allowed(Some("2"), Some(min), 4, true));
+        for bar_supported in [false, true] {
+            assert!(!wc_bar_allowed(None, Some(min), min, true, bar_supported));
+            assert!(!wc_bar_allowed(Some("0"), Some(min), min, true, bar_supported));
+            assert!(!wc_bar_allowed(Some("1"), None, min, true, bar_supported));
+            assert!(!wc_bar_allowed(Some("1"), Some(min), min - 1, true, bar_supported));
+            assert!(wc_bar_allowed(Some("1"), Some(min), min, true, bar_supported));
+            assert!(wc_bar_allowed(Some("1"), Some(0), 4, true, bar_supported));
+            // Past the cutoff but without a card side: `gpu_writes` keeps the
+            // write-back for it, so it is not mapped.
+            assert!(!wc_bar_allowed(Some("1"), Some(min), min, false, bar_supported));
+            assert!(!wc_bar_allowed(Some("1"), Some(0), 4, false, bar_supported));
+            assert!(wc_bar_allowed(Some("2"), None, 4, false, bar_supported));
+            assert!(wc_bar_allowed(Some("2"), Some(min), 4, true, bar_supported));
+        }
+
+        // `"auto"` behaves like `"1"` when `bar_supported` is true, and returns
+        // false when `bar_supported` is false.
+        assert!(!wc_bar_allowed(Some("auto"), Some(min), min, true, false));
+        assert!(!wc_bar_allowed(Some("auto"), Some(0), 4, true, false));
+        assert!(!wc_bar_allowed(Some("auto"), None, min, true, true));
+        assert!(!wc_bar_allowed(Some("auto"), Some(min), min - 1, true, true));
+        assert!(!wc_bar_allowed(Some("auto"), Some(min), min, false, true));
+        assert!(wc_bar_allowed(Some("auto"), Some(min), min, true, true));
+        assert!(wc_bar_allowed(Some("auto"), Some(0), 4, true, true));
+
+        // Explicit `VICTORY_WC_BAR=0` still disables when `VICTORY_BAR_AUTO=1`.
+        assert_eq!(resolve_wc_bar_mode(None, false), None);
+        assert_eq!(resolve_wc_bar_mode(None, true), Some("auto"));
+        assert_eq!(resolve_wc_bar_mode(Some("0"), true), Some("0"));
+        assert_eq!(resolve_wc_bar_mode(Some("1"), true), Some("1"));
+        assert_eq!(resolve_wc_bar_mode(Some("2"), true), Some("2"));
     }
 
     /// A copy counts as write-combined only inside one such region, and not
@@ -11623,6 +12000,106 @@ mod image_tests {
         assert_eq!(Shadow::unbacked_imaged(0x1000, 0x1000).image_why(), 0);
         // Made now with the switch unset (as in these tests): never wanted.
         assert!(!image_wanted(0x1000, 0x1000));
+    }
+}
+
+#[cfg(test)]
+mod rebar_and_promote_tests {
+    use super::{
+        PROMOTE_BYTES_PER_FRAME, PROMOTE_COOLDOWN_FRAMES, auto_window_mapped_mb,
+        resolve_window_mapped_mb, should_retry_card_promotion,
+    };
+
+    #[test]
+    fn auto_window_mapped_mb_scales_with_vram_and_requires_bar() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(auto_window_mapped_mb(Some(12 * GIB), false), 0);
+        assert_eq!(auto_window_mapped_mb(None, false), 0);
+        assert_eq!(auto_window_mapped_mb(None, true), 0);
+        assert_eq!(auto_window_mapped_mb(Some(0), true), 0);
+        assert_eq!(auto_window_mapped_mb(Some(GIB), true), 512);
+        assert_eq!(auto_window_mapped_mb(Some(8 * GIB), true), 2048);
+        assert_eq!(auto_window_mapped_mb(Some(12 * GIB), true), 3072);
+        assert_eq!(auto_window_mapped_mb(Some(16 * GIB), true), 4096);
+        assert_eq!(auto_window_mapped_mb(Some(24 * GIB), true), 4096);
+    }
+
+    #[test]
+    fn resolve_window_mapped_mb_respects_explicit_zero_override() {
+        const GIB: u64 = 1 << 30;
+        // Explicit `0` disables even when `VICTORY_BAR_AUTO=1` and on small hosts.
+        assert_eq!(resolve_window_mapped_mb(Some(0), true, Some(16 * GIB), true, true, true), 0);
+        assert_eq!(resolve_window_mapped_mb(Some(1024), true, Some(16 * GIB), true, false, false), 1024);
+        // Unset + `VICTORY_BAR_AUTO=1` + `bar_supported` auto-sizes from VRAM budget.
+        assert_eq!(resolve_window_mapped_mb(None, true, Some(12 * GIB), true, false, false), 3072);
+        assert_eq!(resolve_window_mapped_mb(None, true, Some(12 * GIB), false, false, false), 0);
+        // Unset + `VICTORY_BAR_AUTO=0` keeps legacy small-host defaults.
+        assert_eq!(resolve_window_mapped_mb(None, false, Some(12 * GIB), true, true, false), 4096);
+        assert_eq!(resolve_window_mapped_mb(None, false, Some(12 * GIB), true, false, true), 3072);
+        assert_eq!(resolve_window_mapped_mb(None, false, Some(12 * GIB), true, false, false), 0);
+    }
+
+    #[test]
+    fn should_retry_card_promotion_obeys_cooldown_epoch_and_budget() {
+        const MIB: u64 = 1 << 20;
+        // Budget denied blocks everything.
+        assert!(!should_retry_card_promotion(500, 0, 1, 0, 0, 4 * MIB, false));
+        assert!(!should_retry_card_promotion(500, 0, 1, 0, 0, 0, true));
+
+        // Cooldown of 120 frames when epoch is unchanged.
+        assert!(!should_retry_card_promotion(100, 10, 3, 3, 0, 4 * MIB, true));
+        assert!(!should_retry_card_promotion(
+            10 + PROMOTE_COOLDOWN_FRAMES - 1,
+            10,
+            3,
+            3,
+            0,
+            4 * MIB,
+            true
+        ));
+        assert!(should_retry_card_promotion(
+            10 + PROMOTE_COOLDOWN_FRAMES,
+            10,
+            3,
+            3,
+            0,
+            4 * MIB,
+            true
+        ));
+
+        // Advancing `freed_epoch` wakes up immediately without waiting for cooldown.
+        assert!(should_retry_card_promotion(10, 10, 4, 3, 0, 4 * MIB, true));
+
+        // Per-frame byte cap (`32 MiB/frame`): fits up to cap, then rejects until next frame.
+        assert!(should_retry_card_promotion(
+            500,
+            0,
+            0,
+            0,
+            16 * MIB,
+            PROMOTE_BYTES_PER_FRAME - 16 * MIB,
+            true
+        ));
+        assert!(!should_retry_card_promotion(
+            500,
+            0,
+            0,
+            0,
+            16 * MIB,
+            PROMOTE_BYTES_PER_FRAME - 16 * MIB + 1,
+            true
+        ));
+        assert!(!should_retry_card_promotion(
+            500,
+            0,
+            0,
+            0,
+            PROMOTE_BYTES_PER_FRAME,
+            MIB,
+            true
+        ));
+        // An oversized single buffer is still allowed as the frame's first attempt.
+        assert!(should_retry_card_promotion(500, 0, 0, 0, 0, 64 * MIB, true));
     }
 }
 
