@@ -232,12 +232,12 @@ rem ---- 8. speed and experiments ----
 cls
 echo 10/10  Speed settings
 echo   1. Fast: pipelines from pieces, parallel submitting thread   (recommended)
-echo   2. Fast + ray tracing on the RTX cores, native with the card's triangle   (as 7, but the card decides each triangle)
+echo   2. Fast + ray tracing on the RTX cores, native with the card's triangle   (EXPERIMENTAL: the RTX cores trace every ray)
 echo   3. Plain: only the sampler tables, none of the fast switches
 echo   4. Fast + the game's own ray tracing, emulated   (EXPERIMENTAL)
 echo   5. Fast + ray tracing on the RTX cores, guided   (EXPERIMENTAL, slower than 4 for now)
 echo   6. Fast + ray tracing on the RTX cores, bound only   (EXPERIMENTAL, the older RTX mode, to compare with 5)
-echo   7. Fast + ray tracing on the RTX cores, native   (the RTX cores trace every ray, the game decides each triangle)
+echo   7. Fast + ray tracing on the RTX cores, native   (EXPERIMENTAL: the card walks, the game decides each triangle)
 echo   8. Fast + ray tracing on the RTX cores, check native   (measuring only: slow, counts into the log)
 set "A="
 set /p A=Choice [1]:
@@ -308,7 +308,7 @@ rem launcher's own above, so they are dropped from the file here: the
 rem arguments are then the one source of them at a start, and a restart from
 rem F1 carries them. Every other F1 choice is kept and applies as saved.
 if exist "%SETS%" (
-  "%SystemRoot%\System32\findstr.exe" /v /b /i /c:"VICTORY_MENU_RES=" /c:"VICTORY_MENU_DLSS=" /c:"VICTORY_DLSS_RR=" /c:"VICTORY_MENU_FRAMEGEN=" /c:"VICTORY_MENU_FPS=" /c:"VICTORY_MENU_CONSOLE=" /c:"VICTORY_HDR=" /c:"VICTORY_HDR_WHITE=" /c:"VICTORY_DISPLAY_WIDE=" /c:"VICTORY_RT_NATIVE=" /c:"VICTORY_RT_HW=" /c:"VICTORY_UI_LETTERBOX=" /c:"VICTORY_FULLSCREEN=" /c:"VICTORY_REFLEX=" "%SETS%" > "%SETS%.tmp" 2>nul
+  findstr /v /b /i /c:"VICTORY_MENU_RES=" /c:"VICTORY_MENU_DLSS=" /c:"VICTORY_DLSS_RR=" /c:"VICTORY_MENU_FRAMEGEN=" /c:"VICTORY_MENU_FPS=" /c:"VICTORY_MENU_CONSOLE=" /c:"VICTORY_HDR=" /c:"VICTORY_HDR_WHITE=" /c:"VICTORY_DISPLAY_WIDE=" /c:"VICTORY_RT_NATIVE=" /c:"VICTORY_RT_HW=" /c:"VICTORY_UI_LETTERBOX=" /c:"VICTORY_FULLSCREEN=" /c:"VICTORY_REFLEX=" "%SETS%" > "%SETS%.tmp" 2>nul
   if exist "%SETS%.tmp" move /y "%SETS%.tmp" "%SETS%" >nul
 )
 
@@ -321,6 +321,13 @@ echo.
 call :show
 echo.
 echo Starting...  F1 settings menu, F3 stats.
+rem ---- ScriptHook VI trainer (optional) ----
+rem With shvi\shvi_core.dll next to this file, victory.exe loads it into the game before the
+rem title runs (VICTORY_LOAD_DLLS). In the game: F4 opens the trainer. Log: shvi\shvi.log.
+rem Off for one start with: set SHVI=0   (or delete / rename the shvi folder).
+set "VICTORY_LOAD_DLLS="
+if /i not "%SHVI%"=="0" if exist "%~dp0shvi\shvi_core.dll" set "VICTORY_LOAD_DLLS=%~dp0shvi\shvi_core.dll"
+if defined VICTORY_LOAD_DLLS (echo ScriptHook VI trainer on: F4 opens it in the game.) else echo ScriptHook VI trainer off: no shvi\shvi_core.dll next to this file.
 rem a crash leaves crash-<run>.log and crash-<run>.dmp next to this file
 set "BEFORE="
 for /f "delims=" %%F in ('dir /b /o-d "%~dp0crash-*.log" 2^>nul') do if not defined BEFORE set "BEFORE=%%F"
@@ -416,8 +423,8 @@ if "%C_RT%"=="1" if "!C_RTHW!"=="1" set "S_SPEED=!S_SPEED:emulated=on the RTX co
 if "%C_RT%"=="1" if /i "!C_RTHW!"=="bound" set "S_SPEED=!S_SPEED:emulated=on the RTX cores, bound only!"
 if "%C_RT%"=="1" if /i "!C_RTHW!"=="check" set "S_SPEED=!S_SPEED:emulated=on the RTX cores, check (slow)!"
 if "%C_RT%"=="1" if /i "!C_RTHW!"=="check-guided" set "S_SPEED=!S_SPEED:emulated=on the RTX cores, check guided (slow)!"
-if "%C_RT%"=="1" if /i "!C_RTHW!"=="native" set "S_SPEED=!S_SPEED:emulated (experimental)=on the RTX cores, native!"
-if "%C_RT%"=="1" if /i "!C_RTHW!"=="native-card" set "S_SPEED=!S_SPEED:emulated (experimental)=on the RTX cores, native with the card's triangle!"
+if "%C_RT%"=="1" if /i "!C_RTHW!"=="native" set "S_SPEED=!S_SPEED:emulated=on the RTX cores, native!"
+if "%C_RT%"=="1" if /i "!C_RTHW!"=="native-card" set "S_SPEED=!S_SPEED:emulated=on the RTX cores, native with the card's triangle!"
 if "%C_RT%"=="1" if /i "!C_RTHW!"=="check-native" set "S_SPEED=!S_SPEED:emulated=on the RTX cores, check native (slow)!"
 set "S_WIN=fullscreen, no border"
 if "%C_WIN%"=="window" set "S_WIN=in a window"
@@ -483,7 +490,7 @@ if not exist "%HERE%D3D12\D3D12Core.dll" (
   "%SystemRoot%\System32\tar.exe" -xf "!PKG!\d3d12.nupkg" -C "!PKG!" build/native/bin/x64/D3D12Core.dll
   rem only Microsoft's file goes in: its SHA-256 is checked first
   set "SUM="
-  for /f "skip=1 delims=" %%H in ('%SystemRoot%\System32\certutil.exe -hashfile "!PKG!\build\native\bin\x64\D3D12Core.dll" SHA256 2^>nul') do if not defined SUM set "SUM=%%H"
+  for /f "skip=1 delims=" %%H in ('certutil -hashfile "!PKG!\build\native\bin\x64\D3D12Core.dll" SHA256 2^>nul') do if not defined SUM set "SUM=%%H"
   set "SUM=!SUM: =!"
   if /i "!SUM!"=="70a6d47d335b4a15180544c01a35b84474522a369dc582d85fe057313a3aeaa0" (
     if not exist "%HERE%D3D12" mkdir "%HERE%D3D12"

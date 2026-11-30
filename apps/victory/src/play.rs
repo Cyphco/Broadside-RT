@@ -174,6 +174,8 @@ const KEPT: &[&str] = &[
     "VICTORY_WHEEL_SCROLL_INVERT",
     "VICTORY_VEHICLE_AUTO_CENTER",
     "VICTORY_PROMPTS",
+    // ScriptHook VI: the host DLL list PLAY.cmd sets when shvi\shvi_core.dll is there.
+    "VICTORY_LOAD_DLLS",
 ];
 
 /// A `VICTORY_...` variable (in any case, as Windows reads the names) that is not a kept path.
@@ -2485,6 +2487,13 @@ VICTORY_MENU_S_RES=360
         for k in ["VICTORY_HOME", "VICTORY_ADAPTER", "VICTORY_CACHE_DIR", "VICTORY_DATA_DIR"] {
             assert!(KEPT.contains(&k), "{k}");
         }
+    }
+
+    /// ScriptHook VI's host DLL list is set by PLAY.cmd and must reach `run`.
+    #[test]
+    fn host_dll_list_survives_startup_cleanup() {
+        assert!(KEPT.contains(&"VICTORY_LOAD_DLLS"));
+        assert!(!stale_switch("VICTORY_LOAD_DLLS"));
     }
 
     #[test]
