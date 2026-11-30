@@ -149,9 +149,17 @@ pub(crate) fn level() -> u8 {
     *LEVEL.get_or_init(|| resolve_level(std::env::var("VICTORY_INPLACE").ok().as_deref(), UmaKind::Discrete))
 }
 
+fn is_auto() -> bool {
+    static AUTO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AUTO.get_or_init(|| {
+        std::env::var("VICTORY_INPLACE")
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("auto"))
+    })
+}
+
 /// `VICTORY_INPLACE` resolved against `device`'s architecture
 /// (`VICTORY_INPLACE=auto` enables stage 1 on UMA / APU devices).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn effective_level(device: &ID3D12Device) -> u8 {
     static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *LEVEL.get_or_init(|| {
@@ -215,9 +223,19 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
 /// buffers or a title buffer, if [`level`] asks for it and the memory can
 /// be opened; `None` leaves the caller to make a copy, as before.
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
-    if level() < if window { 1 } else { 2 } {
-        return None;
-    }
+    let threshold = if window { 1 } else { 2 };
+    let host = if is_auto() {
+        let host = crate::host::host()?;
+        if effective_level(&host.device) < threshold {
+            return None;
+        }
+        Some(host)
+    } else {
+        if level() < threshold {
+            return None;
+        }
+        None
+    };
     // View memory: known from the runtime without asking Windows.
     if cover(start as usize, len as usize) != Cover::None {
         STATS[4].fetch_add(1, Ordering::Relaxed);
@@ -227,7 +245,10 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
         STATS[6].fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    let host = crate::host::host()?;
+    let host = match host {
+        Some(h) => h,
+        None => crate::host::host()?,
+    };
     match place_part(&host.device, start, len) {
         Ok(placed) => {
             let at = if window { 0 } else { 2 };
@@ -274,7 +295,6 @@ static DRAIN_HOOK: std::sync::Mutex<Option<fn()>> = std::sync::Mutex::new(None);
 /// Registers the host drain callback invoked when [`title_memory_freeing`]
 /// releases one or more in-place entries so in-flight command lists settle
 /// and retired heaps drop before the caller's `VirtualFree` / `VirtualProtect`.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn register_drain_hook(f: fn()) {
     *DRAIN_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
 }
@@ -1551,7 +1571,12 @@ fn real_part(spans: &[(u64, u64, bool)]) -> Vec<String> {
 /// census (on a thread of its own: it asks Windows about every copy) 30
 /// and 150 seconds later.
 pub(crate) fn tick() {
-    if level() > 0 {
+    let active = if is_auto() {
+        crate::host::host_made().is_some_and(|h| effective_level(&h.device) > 0)
+    } else {
+        level() > 0
+    };
+    if active {
         say();
     }
     if probe_level() == 0 {

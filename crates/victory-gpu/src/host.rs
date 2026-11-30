@@ -1901,6 +1901,7 @@ fn create() -> anyhow::Result<Host> {
         let rtv_start = rtvs.GetCPUDescriptorHandleForHeapStart().ptr;
         let dsv_start = dsvs.GetCPUDescriptorHandleForHeapStart().ptr;
         tracing::info!("host D3D12 device ready");
+        crate::inplace::register_drain_hook(drain_for_inplace_free);
         crate::upload::reserve_early();
         // The image's start thread (off unless VICTORY_IMAGE or VICTORY_IMAGE_PROBE is set).
         image::start();
@@ -6520,8 +6521,6 @@ pub(crate) fn settle_now(why: usize) {
 
 /// Settles in-flight GPU work and synchronously drops retired objects so live
 /// in-place `ID3D12Heap` references are released before `VirtualFree`.
-/// Registered in `Host::create` upon integration with `inplace`.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn drain_for_inplace_free() {
     if host_made().is_none() {
         return;
