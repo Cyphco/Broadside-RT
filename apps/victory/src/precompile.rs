@@ -1427,7 +1427,7 @@ fn mark_of(program: &[u8], values: &[(&str, Option<String>)]) -> String {
     hasher.finalize().to_hex().as_str()[..16].to_owned()
 }
 
-/// The ray tracing switches, with their values, when at least one is set; none otherwise, so that a
+/// The ray tracing switches, with their values, when `VICTORY_RT_HW` or `VICTORY_RT_NATIVE` is set; none otherwise, so that a
 /// PC without ray tracing keeps the mark it had. They decide the host's ray query word, which every
 /// translation's key holds (`lower::host_settings`), but they are not switches of the translator:
 /// it learns the word from the device, and the offer opens none. Without them a precompile made
@@ -1440,6 +1440,13 @@ fn ray_tracing_switches() -> Vec<(&'static str, Option<String>)> {
 /// [`ray_tracing_switches`] with the environment given as `read`.
 #[cfg(windows)]
 fn ray_tracing_pairs(read: impl Fn(&str) -> Option<String>) -> Vec<(&'static str, Option<String>)> {
+    // The sub-switches (the mask, the places, the floor) only act in a native mode, which needs
+    // one of these two; with neither set to a value a stray sub-switch line (the F1 menu writes
+    // them) changes no translation, so it must not change the mark, nor the precompile's order.
+    let set = |name: &str| read(name).is_some_and(|value| !value.is_empty());
+    if !set("VICTORY_RT_HW") && !set("VICTORY_RT_NATIVE") {
+        return Vec::new();
+    }
     let values: Vec<(&'static str, Option<String>)> = [
         "VICTORY_RT_HW",
         "VICTORY_RT_NATIVE",
@@ -1452,7 +1459,7 @@ fn ray_tracing_pairs(read: impl Fn(&str) -> Option<String>) -> Vec<(&'static str
     .into_iter()
     .map(|name| (name, read(name)))
     .collect();
-    if values.iter().any(|(_, value)| value.is_some()) { values } else { Vec::new() }
+    values
 }
 
 /// [`mark_of`] for this program's translator and the environment as it is
@@ -1685,6 +1692,10 @@ mod tests {
         };
         // none set: no pair is appended, the mark is the one without them
         assert!(ray_tracing_pairs(|_| None).is_empty());
+        // a sub-switch alone, or a main switch that is empty, with ray tracing off: still none
+        assert!(ray_tracing_pairs(|n| (n == "VICTORY_RT_HW_PLACES").then(|| "0".to_owned())).is_empty());
+        assert!(ray_tracing_pairs(|n| (n == "VICTORY_RT_HW_MASK").then(|| "1".to_owned())).is_empty());
+        assert!(ray_tracing_pairs(|n| matches!(n, "VICTORY_RT_HW" | "VICTORY_RT_NATIVE").then(String::new)).is_empty());
         assert_eq!(with(None), mark_of(b"p", &base));
         // one set: the mark changes, and with the mode
         let check = with(Some("check-native"));
