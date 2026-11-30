@@ -529,8 +529,8 @@ set "RIG_NOTE=1"
 exit /b 0
 
 :rig_marks
-rem on a small PC the Series S profile and no frame generation are the recommended answers
-call :rig_ask
+rem on a small PC's first start (RIG_SMALL set by :rig_defaults) the Series S profile and no frame
+rem generation are the recommended answers; a start with saved choices never asks the exe
 if not "!RIG_SMALL!"=="1" exit /b 0
 set "R_CON=2"
 set "R_TX=(the full-detail profile)"
