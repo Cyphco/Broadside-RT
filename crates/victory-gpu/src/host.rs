@@ -1440,6 +1440,41 @@ pub(crate) fn fail_named(what: std::fmt::Arguments) -> ! {
     fail_with(what, false)
 }
 
+/// The text of a host GPU failure that reports a windows error: `head`, then
+/// the error in brackets, as [`fail`] has always printed it. When the driver
+/// refused for want of memory (`0x8007000E`) the text says so (the same words
+/// as [`close_failure_text`]) and carries `figures`, the memory figures read at
+/// the failure ([`out_of_memory_figures`]); that failure is not one a
+/// diagnostics build would explain, so the second value, whether the failure
+/// keeps the hint to run one, is false. Pure, so the text can be tested on
+/// constructed codes and figures.
+pub(crate) fn error_failure_text(
+    head: &str, code: windows::core::HRESULT, shown: &str, figures: &str,
+) -> (String, bool) {
+    if code != windows::Win32::Foundation::E_OUTOFMEMORY {
+        return (format!("{head} ({shown})"), true);
+    }
+    (format!("{head}: the driver ran out of memory ({shown}){figures}"), false)
+}
+
+/// [`fail`] for a failure of a call that returned the windows error `e`:
+/// `head` says what failed (the error follows it in brackets). A refusal for
+/// want of memory ends the run with the memory figures and without the hint to
+/// run a diagnostics build ([`error_failure_text`]); any other error ends it
+/// exactly as [`fail`] does.
+pub(crate) fn fail_error(head: std::fmt::Arguments, e: &windows::core::Error) -> ! {
+    let mut figures = String::new();
+    if e.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
+        out_of_memory_figures(&mut figures);
+    }
+    let (text, hint) = error_failure_text(&head.to_string(), e.code(), &e.to_string(), &figures);
+    if hint {
+        fail(format_args!("{text}"))
+    } else {
+        fail_named(format_args!("{text}"))
+    }
+}
+
 /// Whether the device has been removed (a plain query; false with no host GPU).
 pub(crate) fn device_removed() -> bool {
     // SAFETY: a plain query.
@@ -6741,7 +6776,7 @@ mod beside {
         }
         // SAFETY: our fence.
         if let Err(e) = unsafe { fence.Signal(job.value) } {
-            fail(format_args!("fills made beside a submission could not be signalled ({e})"));
+            fail_error(format_args!("fills made beside a submission could not be signalled"), &e);
         }
         let jobs = STATS[0].fetch_add(1, Ordering::Relaxed) + 1;
         let fills = STATS[1].fetch_add(job.fills.len() as u64, Ordering::Relaxed) + job.fills.len() as u64;
@@ -8261,7 +8296,7 @@ impl Host {
                 })()
             };
             if let Err(e) = recorded {
-                fail(format_args!("host copies in the card's memory could not be brought up to date ({e})"));
+                fail_error(format_args!("host copies in the card's memory could not be brought up to date"), &e);
             }
             used.push((false, sync));
         } else {
@@ -8518,7 +8553,7 @@ impl Host {
             lean::card_part(lean::CardPart::RecordCompare, comparing);
             match recorded {
                 Ok(list) => plan.check = Some(list),
-                Err(e) => fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})")),
+                Err(e) => fail_error(format_args!("the compare of host copies in the card's memory could not be recorded"), &e),
             }
             plan.lists.push((true, check));
         } else {
@@ -9285,7 +9320,7 @@ impl Host {
                 })()
             };
             if let Err(e) = ran {
-                fail(format_args!("what shaders wrote to the card's memory could not be fetched ({e})"));
+                fail_error(format_args!("what shaders wrote to the card's memory could not be fetched"), &e);
             }
             {
                 use crate::shadow::CARD_STATS;
@@ -9641,7 +9676,7 @@ impl Host {
         crate::timeline::sent(sending, h.fence, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
         self.card_sent();
         if let Err(e) = signalled {
-            fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
+            fail_error(format_args!("a submission sent ahead could not be followed by a signal"), &e);
         }
         split.part(5);
         SEND_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -10442,7 +10477,7 @@ impl Host {
             };
             next("submit: noting what is in the air");
             if let Err(e) = signalled {
-                fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
+                fail_error(format_args!("a submission sent ahead could not be followed by a signal"), &e);
             }
             split.part(5);
             let back = crate::picked::with(declared, &picked.written);
@@ -12147,7 +12182,7 @@ impl HostList {
             })
         };
         if let Err(e) = recorded {
-            fail(format_args!("a host state prelude did not record ({e})"));
+            fail_error(format_args!("a host state prelude did not record"), &e);
         }
         list.cast().ok()
     }
@@ -18903,6 +18938,27 @@ mod spare {
         let other = super::close_failure_text(&Error::from(E_INVALIDARG));
         assert!(other.contains("a command recorded into it was invalid"), "{other}");
         assert!(!other.contains("ran out of memory"), "{other}");
+    }
+
+    /// The text of a failed call that reports a windows error: out of memory
+    /// says so, carries the figures and drops the hint to run a diagnostics
+    /// build; any other code prints what `fail` always printed.
+    #[test]
+    fn a_failure_with_a_windows_error_says_when_the_driver_ran_out_of_memory() {
+        use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
+        use windows::core::Error;
+        let figures = "; available RAM 328 MiB, available commit 900 MiB";
+        let shown = Error::from(E_OUTOFMEMORY).to_string();
+        let (text, hint) = super::error_failure_text("a host state prelude did not record", E_OUTOFMEMORY, &shown, figures);
+        assert_eq!(text, format!("a host state prelude did not record: the driver ran out of memory ({shown}){figures}"));
+        assert!(!hint, "out of memory has no command for a diagnostics build to name");
+        // The same words as the close's own text.
+        assert!(super::close_failure_text(&Error::from(E_OUTOFMEMORY)).contains("the driver ran out of memory ("));
+        // Another code: the text and the hint are unchanged, the figures unused.
+        let shown = Error::from(E_INVALIDARG).to_string();
+        let (text, hint) = super::error_failure_text("a host state prelude did not record", E_INVALIDARG, &shown, figures);
+        assert_eq!(text, format!("a host state prelude did not record ({shown})"));
+        assert!(hint);
     }
 
     /// Refused for want of memory, a buffer is asked again once memory was

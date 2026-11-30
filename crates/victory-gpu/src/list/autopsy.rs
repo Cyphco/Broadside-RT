@@ -32,7 +32,7 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
-use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG};
+use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, E_OUTOFMEMORY};
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE3D};
 
 use super::thin::{self, BARRIER, CLOSE, COPY_TEXTURE, EXTERNAL, OP_COPY_RESOURCE, OP_COPY_RESOURCE_X, OP_RESOLVE, RESET, UPLOAD};
@@ -659,15 +659,27 @@ enum Outcome {
     Told(String),
 }
 
+/// Ends the run with the close's own text. A refusal for want of memory gets
+/// no hint to run a diagnostics build: there is no command to name.
+fn end_plain(plain: &str, error: &windows::core::Error) -> ! {
+    if error.code() == E_OUTOFMEMORY {
+        crate::host::fail_named(format_args!("{plain}"))
+    }
+    crate::host::fail(format_args!("{plain}"))
+}
+
 /// A close of the host list of `back` failed with `error` at the end of
 /// `stream` (`kept`: the streams of the recording translated before, in
 /// order). Whether the list is closed after all (mode 2); otherwise the run
 /// ends here with what was found in the text.
 pub(super) fn after_failed_close(kind: u32, back: This, kept: &[Vec<u64>], stream: &[u64], error: windows::core::Error) -> bool {
-    let plain = format!("a host command list did not close ({error}): a command recorded into it was invalid");
+    // The text of the run's other closes (`HostList::close`): a refusal for
+    // want of memory says so, with the memory figures, and is not blamed on a
+    // command.
+    let plain = crate::host::close_failure_message(&error);
     let mode = mode();
     if mode == 0 {
-        crate::host::fail(format_args!("{plain}"));
+        end_plain(&plain, &error);
     }
     // The refusal first, in the log: what follows replays the recording on
     // lists of ours, and anything that goes wrong there must not take the
@@ -678,7 +690,7 @@ pub(super) fn after_failed_close(kind: u32, back: This, kept: &[Vec<u64>], strea
     // recording would only be refused again for the same reason.
     let code = error.code();
     if (code != E_INVALIDARG && code != E_FAIL) || crate::host::device_removed() {
-        crate::host::fail(format_args!("{plain}"));
+        end_plain(&plain, &error);
     }
     let run = RUNS.fetch_add(1, Relaxed);
     let streams: Vec<&[u64]> = kept.iter().map(Vec::as_slice).chain(std::iter::once(stream)).collect();
@@ -918,6 +930,18 @@ mod tests {
     use super::thin::CLEAR_UAV;
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+
+    /// The failed close's text is the host's shared one: the wording of a
+    /// refusal for a bad command is written once, in `close_failure_text`,
+    /// so a refusal for want of memory cannot be given it again here.
+    #[test]
+    fn the_close_text_is_not_written_again_here() {
+        let source = include_str!("autopsy.rs");
+        // Built in two parts so this test does not contain what it looks for.
+        let wording = concat!("a command recorded into it ", "was invalid");
+        assert!(!source.contains(wording));
+        assert!(source.contains("close_failure_message(&error)"));
+    }
 
     /// A call as `Front::put` writes it: the word `op | len << 16`, then the
     /// arguments.

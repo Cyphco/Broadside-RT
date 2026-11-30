@@ -34,7 +34,7 @@ use windows::core::Interface;
 
 use super::pool::Pool;
 use super::{GATE, STATS, Stream, Stretch, passes, queue, stat};
-use crate::host::{Declared, Host, Prelude, QUEUE_ORDER, before_send, fail, name, send_thread};
+use crate::host::{Declared, Host, Prelude, QUEUE_ORDER, before_send, fail, fail_error, name, send_thread};
 use crate::shadow::Shadow;
 
 /// Title memory is cut into parts on lines of this many bytes: a part never
@@ -670,9 +670,9 @@ fn regather(host: &Host, rig: &mut Rig, g: &Gathered, copy: &Copy, mut remaining
             })()
         };
         if let Err(e) = ran {
-            fail(format_args!(
-                "a second gather of what shaders wrote to the card's memory failed ({e})"
-            ));
+            fail_error(format_args!(
+                "a second gather of what shaders wrote to the card's memory failed"
+            ), &e);
         }
         add(stat::OVERFLOWS, 1);
         // SAFETY: the gather ran (the fence is reached); the mapping holds a

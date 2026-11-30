@@ -150,12 +150,12 @@ pub(super) unsafe fn send(
             q.sent += 1;
             // After Execute, failure must never return a live slot to the pool.
             if let Err(e) = q.queue.Signal(&q.fence, q.sent) {
-                fail(format_args!("upload copy queue signal failed ({e})"));
+                fail_error(format_args!("upload copy queue signal failed"), &e);
             }
             if let Err(e) = drawing.Wait(&q.fence, q.sent) {
                 tracing::warn!(error = %e, "upload queue GPU wait failed; waiting on CPU");
                 if let Err(e) = q.fence.SetEventOnCompletion(q.sent, HANDLE::default()) {
-                    fail(format_args!("upload copy queue CPU wait failed ({e})"));
+                    fail_error(format_args!("upload copy queue CPU wait failed"), &e);
                 }
             }
             STATS[0].fetch_add(1, Ordering::Relaxed);
